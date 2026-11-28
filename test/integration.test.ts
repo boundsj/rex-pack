@@ -20,9 +20,10 @@ function fixture(t: TestContext) {
   const workdir = join(root, "work");
   const configHome = join(root, "provider-home");
   const configFile = join(root, "rex-pack.json");
-  function setEnv(key: string, value: string) {
+  function setEnv(key: string, value: string | undefined) {
     const previous = process.env[key];
-    process.env[key] = value;
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
     t.after(() => {
       if (previous === undefined) delete process.env[key];
       else process.env[key] = previous;
@@ -123,7 +124,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.equal(job.transport, "host");
   const dir = hostDirectory(f.ctx.stateDir, job.id);
   const spec = HostSpec.parse(JSON.parse(readFileSync(join(dir, "spec.json"), "utf8")));
-  assert.deepEqual([spec.command, spec.configHome, spec.effort, spec.cliDecisions], [command, f.configHome, "high", false]);
+  assert.deepEqual([spec.command, spec.configHome, spec.configDirEnv, spec.effort, spec.cliDecisions],
+    [command, f.configHome, f.configHome, "high", false]);
   assert.equal(loadConfig(f.configFile).workers?.opus?.command, "/edited");
   const args: string[] = JSON.parse(readFileSync(wire, "utf8"));
   assert.equal((await wait(f.ctx, job.id, "3s")).status, "done");
@@ -152,7 +154,8 @@ exec "${fixtureCommand}" "$@"
   assert.equal(job.status, "running", `${job.detail}\n${f.stderr()}`);
   const dir = hostDirectory(f.ctx.stateDir, job.id);
   const spec = HostSpec.parse(JSON.parse(readFileSync(join(dir, "spec.json"), "utf8")));
-  assert.deepEqual([spec.command, spec.configHome, spec.cliDecisions], [command, f.configHome, false]);
+  assert.deepEqual([spec.command, spec.configHome, spec.configDirEnv, spec.cliDecisions],
+    [command, f.configHome, f.configHome, false]);
   const [environment] = readFileSync(join(f.configHome, "wire.jsonl"), "utf8").split("\n");
   assert.equal(JSON.parse(environment!).env.configHome, f.configHome);
   const blocked = await wait(f.ctx, job.id, "3s");
@@ -198,4 +201,31 @@ fi
   assert.equal(refused.failure?.class, "sign_in");
   assert.equal(refused.failure?.code, "auth_settings_env");
   assert.equal(f.rex.opened.length, 1);
+});
+
+test("Claude pane preflight and wrapper keep the default config override unset", async (t) => {
+  const f = fixture(t);
+  f.setEnv("HOME", f.root);
+  f.setEnv("CLAUDE_CONFIG_DIR", undefined);
+  const command = join(f.root, "pane-claude");
+  writeFileSync(command, `#!/bin/sh
+[ -z "\${CLAUDE_CONFIG_DIR+x}" ] || exit 2
+printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}'
+`, { mode: 0o700 });
+  f.ctx.config = { workers: { claude: { command, transport: "pane" } } };
+
+  const defaultHome = join(f.root, ".claude");
+  mkdirSync(defaultHome);
+  const settings = join(defaultHome, "settings.json");
+  writeFileSync(settings, '{"apiKeyHelper":"fixture"}');
+  const blocked = await launch(f.ctx, { worker: "claude", task: "fixture", workdir: f.workdir });
+  assert.equal(blocked.failure?.code, "auth_settings_key_helper");
+  rmSync(settings);
+
+  const job = await launch(f.ctx, { worker: "claude", task: "fixture", workdir: f.workdir });
+  assert.equal(job.status, "running", job.detail ?? "");
+  const pane = f.rex.opened[0]!;
+  execFileSync(pane.command, pane.args, {
+    cwd: pane.dir, env: { PATH: "/usr/bin:/bin", HOME: f.root, CLAUDE_CONFIG_DIR: "/inherited" },
+  });
 });

@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import type { Failure } from "../host/session.ts";
 
 function record(value: unknown): Record<string, unknown> {
@@ -72,14 +73,20 @@ export function checkClaudePaneSettings(args: readonly string[], settings: reado
   return null;
 }
 
+export function claudeConfigDirEnv(): string | null {
+  const value = process.env.CLAUDE_CONFIG_DIR;
+  return value ? resolve(value) : value ?? null;
+}
+
 export function claudeEnvironment(
-  configHome: string, scrubEnv: readonly string[], inherited: NodeJS.ProcessEnv = process.env,
+  configDirEnv: string | null, scrubEnv: readonly string[], inherited: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const env = { ...inherited };
   for (const key of Object.keys(env)) {
     if (key === "CLAUDECODE" || key.startsWith("CLAUDE_CODE_") || key.startsWith("ANTHROPIC_")
       || key.startsWith("REX_PACK_") || scrubEnv.includes(key)) delete env[key];
   }
-  env.CLAUDE_CONFIG_DIR = configHome;
+  if (configDirEnv === null) delete env.CLAUDE_CONFIG_DIR;
+  else env.CLAUDE_CONFIG_DIR = configDirEnv;
   return env;
 }

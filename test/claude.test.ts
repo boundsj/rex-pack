@@ -22,7 +22,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
     version: 1, jobId: "test", stateDir: "/state", hostDir: "/state/test",
     jobDir, workdir: "/work", provider: "claude", command: "/fixture/claude",
     model: null, effort: null, trust: { folder: true, hooks: false, reason: "test" },
-    configHome: "/chosen", cliDecisions: false, scrubEnv: ["TEST_REMOVE"], ...overrides,
+    configHome: "/chosen", configDirEnv: "/chosen", cliDecisions: false, scrubEnv: ["TEST_REMOVE"], ...overrides,
   };
   const output = new Readable({ objectMode: true, read() {} });
   const prompts: SDKUserMessage[] = [];
@@ -105,6 +105,12 @@ test("SDK setup checks the account before emitting any prompt", async (t) => {
   assert.deepEqual(f.prompts, [
     { type: "user", uuid: id, parent_tool_use_id: null, message: { role: "user", content: "test" } },
   ]);
+});
+
+test("SDK setup leaves the config override unset for the default home", async (t) => {
+  const f = fixture(t, plan, { configDirEnv: null });
+  await f.session.open();
+  assert.equal(Object.hasOwn(f.options.env!, "CLAUDE_CONFIG_DIR"), false);
 });
 
 test("each rejected account closes the prompt iterator with zero sends", async (t) => {

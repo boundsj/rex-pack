@@ -258,7 +258,8 @@ export class CodexSession implements ProviderSession {
     if (!this.spec.scrubEnv.includes("PATH")) {
       env.PATH = [env.PATH, dirname(process.execPath)].filter(Boolean).join(delimiter);
     }
-    env.CODEX_HOME = this.spec.configHome;
+    if (this.spec.configDirEnv === null) delete env.CODEX_HOME;
+    else env.CODEX_HOME = this.spec.configDirEnv;
     const child = spawn(this.spec.command, ["app-server"], {
       cwd: this.spec.workdir, env, detached: true, stdio: ["pipe", "pipe", "pipe"],
     });

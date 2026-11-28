@@ -282,10 +282,16 @@ test("a shutdown interruption leaves the row alone until cancel confirms closure
 
 test("workers --check calls passive commands and suppresses account output", async (t) => {
   const f = fixture(t);
+  const previous = process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.CLAUDE_CONFIG_DIR;
+  t.after(() => {
+    if (previous !== undefined) process.env.CLAUDE_CONFIG_DIR = previous;
+  });
   const codex = join(f.root, "codex");
   const claude = join(f.root, "claude");
   writeFileSync(codex, '#!/bin/sh\n[ "$*" = "login status" ] || exit 2\necho "person@example.test" >&2\n', { mode: 0o700 });
   writeFileSync(claude, '#!/bin/sh\n[ "$*" = "auth status --json" ] || exit 2\n' +
+    '[ -z "${CLAUDE_CONFIG_DIR+x}" ] || exit 3\n' +
     `echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro","email":"person@example.test"}'\n`, { mode: 0o700 });
   const config = { workers: { codex: { command: codex }, claude: { command: claude } } };
   const listed = await f.run(["workers"], config);

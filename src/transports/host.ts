@@ -194,9 +194,9 @@ export class HostTransport implements Transport {
     try {
       const provider = z.enum(["codex", "claude"]).parse(worker.adapter.name);
       const workdir = realpathSync(job.workdir);
-      const configHome = resolve(provider === "codex"
-        ? process.env.CODEX_HOME || join(homedir(), ".codex")
-        : process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"));
+      const configDir = process.env[provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"];
+      const configDirEnv = configDir ? resolve(configDir) : configDir ?? null;
+      const configHome = resolve(configDirEnv || join(homedir(), provider === "codex" ? ".codex" : ".claude"));
       const folder = trust || recordsFolderTrust(provider, configHome, workdir);
       if (!folder) return { ok: false, block, status: "blocked", detail: "folder is untrusted; launch with --trust" };
       const hooks = trustHooks || !hasProjectHooks(provider, workdir);
@@ -212,7 +212,7 @@ export class HostTransport implements Transport {
         version: 1, jobId: job.id, stateDir, hostDir, workdir, jobDir: realpathSync(job.job_dir),
         provider, command, model: worker.model, effort: worker.effort,
         trust: { folder, hooks, reason: trust ? "explicit folder trust or rex-pack worktree" : "saved folder trust" },
-        configHome, cliDecisions: this.options.cliDecisions?.(provider) ?? false,
+        configHome, configDirEnv, cliDecisions: this.options.cliDecisions?.(provider) ?? false,
         scrubEnv: provider === "claude" ? [
           "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
           "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE",

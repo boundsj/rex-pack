@@ -3,14 +3,14 @@
 import { parseArgs } from "node:util";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { cliRex } from "./rex.ts";
 import { cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type ObservedJob } from "./jobs.ts";
 import { configPath, loadConfig, saveConfig, setField } from "./config.ts";
 import type { Decision } from "./host/session.ts";
-import { checkClaudeAuthStatus, claudeEnvironment } from "./providers/claude-auth.ts";
+import { checkClaudeAuthStatus, claudeConfigDirEnv, claudeEnvironment } from "./providers/claude-auth.ts";
 import { listWorkers, resolveWorker } from "./workers.ts";
 import { Store, type Job } from "./store.ts";
 
@@ -108,7 +108,7 @@ function checkWorker(worker: ReturnType<typeof resolveWorker>, installed: boolea
   const claude = provider === "claude";
   const command = worker.command.includes("/") ? resolve(worker.command) : worker.command;
   const probe = spawnSync(command, claude ? ["auth", "status", "--json"] : ["login", "status"], {
-    env: claude ? claudeEnvironment(resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude")), []) : process.env,
+    env: claude ? claudeEnvironment(claudeConfigDirEnv(), []) : process.env,
     cwd: tmpdir(), encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 128 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   });

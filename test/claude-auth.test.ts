@@ -68,3 +68,9 @@ test("Claude child environment uses the selected config home and scrubs credenti
     CLAUDE_CODE_OAUTH_TOKEN: "value", REX_PACK_TEST: "value",
   }), { PATH: "/bin", CLAUDE_CONFIG_DIR: "/chosen" });
 });
+
+test("Claude child environment removes an inherited config override when the launcher had none", () => {
+  const inherited = { PATH: "/bin", CLAUDE_CONFIG_DIR: "/inherited" };
+  assert.deepEqual(claudeEnvironment(null, [], inherited), { PATH: "/bin" });
+  assert.deepEqual(claudeEnvironment("", [], inherited), { PATH: "/bin", CLAUDE_CONFIG_DIR: "" });
+});

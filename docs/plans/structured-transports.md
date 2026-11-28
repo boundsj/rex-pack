@@ -84,7 +84,8 @@ export interface HostSpec {
   provider: "codex" | "claude"; command: string;          // absolute path; the host never re-reads config
   model: string | null; effort: string | null;
   trust: { folder: boolean; hooks: boolean; reason: string };  // decided by the CLI (§2.7)
-  configHome: string;                                      // effective CODEX_HOME / CLAUDE_CONFIG_DIR; the host sets it
+  configHome: string;                                      // effective path for settings and trust
+  configDirEnv: string | null;                             // explicit provider override, or null when unset
   cliDecisions: boolean;                                   // false: socket `respond` refused, pane y/n only (§2.2)
   scrubEnv: string[];                                      // variable names the host removes
 }
@@ -310,7 +311,7 @@ code stays 11.
   `session.ready`.
 - **The pane path for Claude refuses unless it can establish subscription use.** No key is ever
   used silently. The preflight runs `<the worker's actual command> auth status --json` in the
-  job's cwd, with the scrubbed environment and the effective config home. It requires
+  job's cwd, with the scrubbed environment and any explicit config override. It requires
   `loggedIn`, `authMethod:"claude.ai"`, `apiProvider:"firstParty"` and a non-empty
   `subscriptionType`. It also refuses `sign_in` when any of these could select other credentials:
   - user, project or local settings, plus managed settings, if readable, that set `apiKeyHelper`;
@@ -339,9 +340,9 @@ The CLI decides trust before the host starts, and writes the decision into `Host
 - **Settings load after the decision.** The host spawns the provider, and so loads project
   settings, only after reading the decision.
 - **The pane environment differs from the CLI's.** The pane gets Rex's environment; `rex split`
-  passes only cwd and argv (`src/rex.ts:69-73`). So the CLI resolves the config home and the
-  command's absolute path into `HostSpec`, and the host sets `CODEX_HOME` / `CLAUDE_CONFIG_DIR` from
-  it rather than inheriting them.
+  passes only cwd and argv (`src/rex.ts:69-73`). The CLI records the effective config home,
+  explicit override, and absolute command path in `HostSpec`. The host restores the recorded
+  override or clears the variable if the CLI left it unset.
 
 ### 2.8 The pane for a structured worker
 

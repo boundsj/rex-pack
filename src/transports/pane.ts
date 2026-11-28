@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { closePane, realClock, send, start, waitTurn, type Clock } from "../driver.ts";
 import type { Decision, Failure } from "../host/session.ts";
-import { checkClaudeAuthStatus, checkClaudePaneSettings, claudeEnvironment } from "../providers/claude-auth.ts";
+import { checkClaudeAuthStatus, checkClaudePaneSettings, claudeConfigDirEnv, claudeEnvironment } from "../providers/claude-auth.ts";
 import type { Rex, StatusRecord } from "../rex.ts";
 import type { Job } from "../store.ts";
 import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../transport.ts";
@@ -56,11 +56,12 @@ function claudeSettingsFailure(configHome: string, cwd: string, args: string[]):
   return null;
 }
 
-function claudePaneProbe(command: string, args: string[], cwd: string, configHome: string): Failure | null {
+function claudePaneProbe(command: string, args: string[], cwd: string, configDirEnv: string | null): Failure | null {
+  const configHome = resolve(configDirEnv || join(homedir(), ".claude"));
   const settingsFailure = claudeSettingsFailure(configHome, cwd, args);
   if (settingsFailure) return settingsFailure;
   const probe = spawnSync(command, ["auth", "status", "--json"], {
-    cwd, env: claudeEnvironment(configHome, []), encoding: "utf8", timeout: 10_000,
+    cwd, env: claudeEnvironment(configDirEnv, []), encoding: "utf8", timeout: 10_000,
     killSignal: "SIGKILL", maxBuffer: 128 * 1024, stdio: ["ignore", "pipe", "pipe"],
   });
   const failure = checkClaudeAuthStatus(probe.stdout ?? "");
@@ -68,13 +69,14 @@ function claudePaneProbe(command: string, args: string[], cwd: string, configHom
   return probe.status === 0 ? null : authFailure("auth_status_failed", "Claude auth status failed.");
 }
 
-// Rex starts panes in its own environment. Use the same config home and command lookup as the probe.
+// Rex starts panes in its own environment. Use the same config override and command lookup as the probe.
 if (import.meta.main) {
-  const [configHome, path, command, ...args] = process.argv.slice(2);
-  if (!configHome || path === undefined || !command) throw new Error("missing Claude pane launch arguments");
+  const [configDirArg, path, command, ...args] = process.argv.slice(2);
+  if (configDirArg === undefined || path === undefined || !command) throw new Error("missing Claude pane launch arguments");
+  const configDirEnv = JSON.parse(configDirArg) as string | null;
   const inherited = { ...process.env, PATH: path };
   if (!process.execve) throw new Error("Claude pane launch requires execve");
-  process.execve("/usr/bin/env", ["env", "--", command, ...args], claudeEnvironment(configHome, [], inherited));
+  process.execve("/usr/bin/env", ["env", "--", command, ...args], claudeEnvironment(configDirEnv, [], inherited));
 }
 
 export class PaneTransport implements Transport {
@@ -93,12 +95,12 @@ export class PaneTransport implements Transport {
     let command = worker.command;
     let paneArgs = args;
     if (worker.adapter.name === "claude") {
-      const configHome = resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"));
-      const failure = claudePaneProbe(command, args, job.workdir, configHome);
+      const configDirEnv = claudeConfigDirEnv();
+      const failure = claudePaneProbe(command, args, job.workdir, configDirEnv);
       if (failure) return { ok: false, block: null, status: "error", detail: failure.message, failure };
       const entry = fileURLToPath(import.meta.url);
       paneArgs = [...(entry.endsWith(".ts") ? ["--experimental-strip-types"] : []),
-        entry, configHome, process.env.PATH ?? "/usr/bin:/bin", command, ...args];
+        entry, JSON.stringify(configDirEnv), process.env.PATH ?? "/usr/bin:/bin", command, ...args];
       command = process.execPath;
     }
     const started = await start(this.rex, {

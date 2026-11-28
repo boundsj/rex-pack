@@ -36,7 +36,7 @@ function fixture(t: TestContext, options: {
     version: 1, jobId: "codex-test", stateDir: dir, hostDir: dir, jobDir: dir,
     workdir: dir, provider: "codex", command, model: null, effort: null,
     trust: { folder: true, hooks: false, reason: "fixture" },
-    configHome: dir, cliDecisions: false, scrubEnv: ["T3_SCRUB"], ...options.host,
+    configHome: dir, configDirEnv: dir, cliDecisions: false, scrubEnv: ["T3_SCRUB"], ...options.host,
   };
   const events: SessionEvent[] = [];
   const drafts: RequestDraft[] = [];
@@ -104,6 +104,19 @@ test("opens with the exact handshake, scrubbed environment and reported policy",
   assert.equal(child.pid, child.pgid);
   await fake.session.close();
   assert.throws(() => process.kill(-child.pgid, 0), { code: "ESRCH" });
+});
+
+test("an unset Codex config override clears the inherited value", async (t) => {
+  const fake = fixture(t, { host: { configDirEnv: null } });
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = join(fake.spec.workdir, "inherited");
+  try {
+    await fake.session.open();
+    assert.equal(Object.hasOwn(fake.wire()[0].env, "configHome"), false);
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+  }
 });
 
 test("refuses a signed-out account before thread/start", async (t) => {

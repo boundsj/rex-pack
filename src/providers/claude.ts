@@ -85,7 +85,7 @@ export class ClaudeSession implements ProviderSession {
   async open() {
     if (this.opening || this.closed) throw new Error("Claude session cannot be opened twice.");
     this.opening = true;
-    const { workdir, jobDir, command, configHome, scrubEnv, model, effort } = this.spec;
+    const { workdir, jobDir, command, configDirEnv, scrubEnv, model, effort } = this.spec;
     const sdkEffort = effortValues.find((value) => value === effort);
     if (effort !== null && sdkEffort === undefined) {
       throw new ClaudeFailure({
@@ -113,7 +113,7 @@ export class ClaudeSession implements ProviderSession {
         prompt: this.promptStream(),
         options: {
           cwd: workdir, additionalDirectories, pathToClaudeCodeExecutable: command,
-          env: claudeEnvironment(configHome, scrubEnv), permissionMode, settingSources,
+          env: claudeEnvironment(configDirEnv, scrubEnv), permissionMode, settingSources,
           abortController: this.abort, includePartialMessages: true,
           ...(model !== null ? { model } : {}), ...(sdkEffort ? { effort: sdkEffort } : {}),
           canUseTool: this.canUseTool,

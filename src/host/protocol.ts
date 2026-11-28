@@ -23,9 +23,14 @@ export const HostSpec = z.strictObject({
   effort: z.string().nullable(),
   trust: z.strictObject({ folder: z.boolean(), hooks: z.boolean(), reason: z.string() }),
   configHome: absolutePath,
+  configDirEnv: z.union([absolutePath, z.literal("")]).nullable().optional(),
   cliDecisions: z.boolean(),
   scrubEnv: z.array(z.string()),
-});
+}).transform((spec) => ({
+  ...spec,
+  // Older specs always set the provider's config variable to configHome.
+  configDirEnv: spec.configDirEnv === undefined ? spec.configHome : spec.configDirEnv,
+}));
 export type HostSpec = z.infer<typeof HostSpec>;
 
 export const PendingRequest = RequestDraft.extend({

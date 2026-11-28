@@ -2,12 +2,14 @@
 // Replay fixture replies over the app-server subprocess interface.
 import assert from "node:assert/strict";
 import { appendFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 assert.deepEqual(process.argv.slice(2), ["app-server"]);
-const spec = JSON.parse(readFileSync(process.env.CODEX_HOME + "/fake.json", "utf8"));
+const configHome = process.env.CODEX_HOME ?? process.cwd();
+const spec = JSON.parse(readFileSync(join(configHome, "fake.json"), "utf8"));
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/codex/session.json", import.meta.url), "utf8"));
-const log = process.env.CODEX_HOME + "/wire.jsonl";
+const log = join(configHome, "wire.jsonl");
 appendFileSync(log, JSON.stringify({
   env: { configHome: process.env.CODEX_HOME, scrubbed: !!process.env.T3_SCRUB, rexPack: !!process.env.REX_PACK_T3_TEST },
   cwd: process.cwd(),

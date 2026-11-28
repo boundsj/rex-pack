@@ -37,7 +37,9 @@ async function main(args: string[]): Promise<void> {
     if (key.startsWith("REX_PACK_") || spec.scrubEnv.includes(key)
       || (spec.provider === "claude" && key.startsWith("CLAUDE_CODE_"))) delete process.env[key];
   }
-  process.env[spec.provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"] = spec.configHome;
+  const configVariable = spec.provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
+  if (spec.configDirEnv === null) delete process.env[configVariable];
+  else process.env[configVariable] = spec.configDirEnv;
   const provider = providers[spec.provider];
   if (!fake) spec.cliDecisions &&= provider.cliDecisions;
   const factory = fake ? (launchSpec: HostSpec, hooks: SessionHooks) =>
