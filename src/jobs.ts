@@ -1,15 +1,20 @@
 // Core job operations: launch, wait, status, result, cancel. Plain functions so a later MCP
 // adapter can expose the same calls.
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Clock } from "./driver.ts";
-import type { Rex, StatusRecord } from "./rex.ts";
+import type { Rex } from "./rex.ts";
 import type { Config } from "./config.ts";
+import { SHUTDOWN_CODE } from "./host/host.ts";
+import type { PendingRequest } from "./host/protocol.ts";
+import { Failure, type Decision } from "./host/session.ts";
 import { CLI_DEFAULT, onPath, resolveWorker } from "./workers.ts";
 import { Store, type Job } from "./store.ts";
+import { HostTransport } from "./transports/host.ts";
 import { PaneTransport } from "./transports/pane.ts";
+import type { TurnOutcome } from "./transport.ts";
 import { createWorktree, integration, removeWorktree, type Worktree } from "./worktrees.ts";
 
 export interface Ctx {
@@ -22,6 +27,8 @@ export interface Ctx {
   now?: () => Date;
   /** Tests: don't require the worker command on PATH. */
   skipInstallCheck?: boolean;
+  /** Provider decision policy passed to structured launches. */
+  hostOptions?: ConstructorParameters<typeof HostTransport>[2];
 }
 
 export function defaultStateDir(): string {
@@ -97,9 +104,10 @@ export interface LaunchOptions {
   launchTimeoutMs?: number;
 }
 
-export function transportFor(job: Pick<Job, "transport">, ctx: Pick<Ctx, "rex" | "clock">): PaneTransport {
-  if (job.transport !== "pane") throw new Error("structured transport is not available yet");
-  return new PaneTransport(ctx.rex, ctx.clock);
+export function transportFor(job: Pick<Job, "transport">, ctx: Ctx): PaneTransport | HostTransport {
+  return job.transport === "host"
+    ? new HostTransport(ctx.rex, ctx.stateDir, ctx.hostOptions)
+    : new PaneTransport(ctx.rex, ctx.clock);
 }
 
 const activeTurn = ["running", "blocked"] as const;
@@ -117,7 +125,7 @@ export function durationMs(d: string): number {
 export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   const worker = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort);
   const transport = transportFor({ transport: worker.transport === "structured" ? "host" : "pane" }, ctx);
-  if (!ctx.skipInstallCheck && !onPath(worker.command)) {
+  if (transport.name === "pane" && !ctx.skipInstallCheck && !onPath(worker.command)) {
     throw new Error(`${worker.adapter.label} isn't installed here: \`${worker.command}\` is not on PATH (see \`rex-pack workers\`)`);
   }
   const startDir = realpathSync(resolve(opts.workdir));
@@ -160,6 +168,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   const release = await layoutLock(ctx);
   let anchor = ctx.parentBlock;
   let split: "right" | "below" = "right";
+  const guard = { turn: job.turn, maxSeq: job.event_seq, statuses: ["launching"] as const };
   try {
     for (const j of ctx.store.list(ctx.parentBlock).reverse()) {
       if (j.id !== id && j.block_id && (await ctx.rex.exists(j.block_id))) {
@@ -173,7 +182,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
       anchor,
       split,
       opened: (block) => {
-        if (block) ctx.store.update(id, { block_id: block });
+        if (block) ctx.store.updateIf(id, guard, { block_id: block });
         release();
       },
       // A worktree rex-pack just made for this job is a folder made for the task, so trust it.
@@ -181,7 +190,6 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
       trustHooks: opts.trustHooks ?? false,
       ...(opts.launchTimeoutMs !== undefined ? { timeoutMs: opts.launchTimeoutMs } : {}),
     });
-    const guard = { turn: job.turn, maxSeq: job.event_seq, statuses: ["launching"] as const };
     if (!started.ok) {
       return ctx.store.updateIf(id, guard, {
         block_id: started.block,
@@ -191,70 +199,155 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
         finished_at: started.status === "blocked" ? null : iso(ctx),
       });
     }
+    const ready = transport.name === "host" ? transport.events(job).find((event) => event.type === "session.ready") : undefined;
+    const warnings = ready?.effective.warnings;
+    const detail = [job.detail, started.detail, ...(Array.isArray(warnings) ? warnings.filter((w) => typeof w === "string") : [])]
+      .filter(Boolean).join("; ") || null;
     const opened = ctx.store.updateIf(id, guard, {
       block_id: started.block,
-      ...(started.detail !== undefined ? { detail: [job.detail, started.detail].filter(Boolean).join("; ") } : {}),
+      detail,
     });
     if (opened.status !== "launching") return opened;
 
     try {
-      return await submit(ctx, opened, `Read ${briefPath(job)} and do what it says.`, opened.detail);
+      return await submit(ctx, transport, opened, `Read ${briefPath(job)} and do what it says.`, opened.detail);
     } catch (e) {
-      return ctx.store.updateIf(id, guard, { status: "error", detail: (e as Error).message, finished_at: iso(ctx) });
+      const typed = Failure.safeParse(e);
+      return ctx.store.updateIf(id, guard, {
+        status: "error", detail: typed.success ? typed.data.message : String(e instanceof Error ? e.message : e),
+        failure: typed.success ? typed.data : null, finished_at: iso(ctx),
+      });
     }
   } finally {
     release();
   }
 }
 
-/** Wait for the current turn to finish, need a person, or reach the timeout. */
-export async function wait(ctx: Ctx, id: string, timeout = "540s"): Promise<Job> {
-  const job = ctx.store.get(id);
-  if ((job.status !== "running" && job.status !== "blocked") || !job.sent_at) return job;
-  const outcome = await transportFor(job, ctx).wait(job, { timeoutMs: durationMs(timeout) });
+export type ObservedJob = Job & { requests?: PendingRequest[] };
+
+function outcomeFields(ctx: Ctx, outcome: TurnOutcome) {
   const waiting = outcome.status === "running" || outcome.status === "blocked";
-  return ctx.store.updateIf(id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn }, {
+  return {
     status: outcome.status,
     detail: outcome.detail,
     failure: outcome.failure ?? null,
     finished_at: waiting ? null : iso(ctx),
     event_seq: outcome.seq,
     ...(outcome.model !== undefined ? { model: outcome.model } : {}),
-  });
+  };
 }
 
-async function submit(ctx: Ctx, job: Job, text: string, detail: string | null): Promise<Job> {
+function isShutdown(transport: HostTransport, job: Job, outcome: TurnOutcome): boolean {
+  return transport.events(job).some((event) => event.type === "turn.ended" && event.seq === outcome.seq
+    && event.status === "interrupted" && event.failure?.code === SHUTDOWN_CODE);
+}
+
+/** Wait for one turn. Passing the launch row lets run pin that turn before any follow-up. */
+export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Promise<ObservedJob> {
+  const job = typeof target === "string" ? ctx.store.get(target) : target;
+  if ((job.status !== "running" && job.status !== "blocked") || !job.sent_at) return job;
+  const transport = transportFor(job, ctx);
+  const outcome = await transport.wait(job, { timeoutMs: durationMs(timeout) });
+  if (transport.name === "host" && isShutdown(transport, job, outcome)) {
+    const current = ctx.store.get(job.id);
+    return { ...(current.turn === job.turn ? current : job), requests: [] };
+  }
+  const fields = outcomeFields(ctx, outcome);
+  const current = ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn }, fields);
+  if (transport.name === "pane") return current;
+  if (current.turn !== outcome.turn) {
+    return { ...job, ...fields, requests: outcome.requests ?? [] };
+  }
+  if (current.event_seq > outcome.seq && activeTurn.some((status) => status === current.status)) {
+    const live = await transport.live(current);
+    return { ...current, requests: live.requests.filter((request) => request.turn === current.turn) };
+  }
+  return { ...current, requests: current.status === outcome.status ? outcome.requests ?? [] : [] };
+}
+
+async function submit(ctx: Ctx, transport: ReturnType<typeof transportFor>, job: Job, text: string, detail: string | null): Promise<Job> {
   const commandId = randomUUID();
-  const { turn, sentAt } = await transportFor(job, ctx).send(job, text, commandId);
-  return ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: job.event_seq }, {
-    status: "running",
+  const { turn, sentAt } = await transport.send(job, text, commandId);
+  const accepted = transport.name === "host" ? transport.acceptedCommand(job, commandId) : undefined;
+  if (transport.name === "host" && (!accepted || accepted.turn !== turn)) {
+    throw new Error("host did not record the accepted command");
+  }
+  const seq = accepted?.seq ?? job.event_seq + 1;
+  const fields = {
+    status: "running" as const,
     turn,
     command_id: commandId,
     // Pane jobs have no event log. Use the sequence as a generation for each submitted prompt.
-    event_seq: job.event_seq + 1,
+    event_seq: seq,
     sent_at: new Date(sentAt).toISOString(),
     finished_at: null,
     failure: null,
     detail,
-  });
+  };
+  if (!accepted) return ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: job.event_seq }, fields);
+
+  // Two accepted sends can return in either order. Advance from any older row, never regress it.
+  let current = ctx.store.get(job.id);
+  while ((current.turn ?? 0) < accepted.turn && current.event_seq < seq && current.status !== "cancelled") {
+    current = ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: seq - 1 }, fields);
+  }
+  return current;
 }
 
 /** Send a follow-up prompt to a finished worker and mark it running again. */
 export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job> {
   const job = ctx.store.get(id);
   if (job.status === "cancelled") throw new Error(`job ${id} was cancelled`);
-  return submit(ctx, job, text, null);
+  return submit(ctx, transportFor(job, ctx), job, text, null);
 }
 
-export async function liveStatus(ctx: Ctx, id: string): Promise<{ job: Job; pane: (StatusRecord & { alive: boolean }) | null }> {
+export async function liveStatus(ctx: Ctx, id: string) {
   const job = ctx.store.get(id);
-  return { job, pane: await transportFor(job, ctx).live(job) };
+  const transport = transportFor(job, ctx);
+  if (transport.name === "pane") return { job, pane: await transport.live(job), requests: [], failure: job.failure };
+
+  const pane = await transport.live(job);
+  const requests = pane.requests.filter((request) => request.turn === job.turn);
+  const outcome = pane.outcome;
+  const active = activeTurn.some((status) => status === job.status);
+  let observed = job;
+  if (active && outcome && !isShutdown(transport, job, outcome)) {
+    observed = { ...job, ...outcomeFields(ctx, outcome) };
+  } else if (active && !outcome && pane.alive) {
+    const blocked = requests.some((request) => request.blocking);
+    if (blocked) observed = { ...job, status: "blocked", detail: "waiting for a response" };
+    else if (job.status === "blocked") observed = { ...job, status: "running", detail: null };
+  }
+  return { job: observed, pane, requests: active && !outcome ? requests : [], failure: observed.failure };
 }
 
-export function result(ctx: Ctx, id: string): { job: Job; text: string | null } {
+export function eventTranscript(ctx: Ctx, id: string): string {
   const job = ctx.store.get(id);
-  const p = resultPath(job);
-  return { job, text: existsSync(p) ? readFileSync(p, "utf8") : null };
+  const transport = transportFor(job, ctx);
+  if (transport.name === "pane") throw new Error("this pane worker has no structured events");
+  return transport.transcript(job);
+}
+
+export function requestFor(ctx: Ctx, id: string, requestId: string) {
+  const job = ctx.store.get(id);
+  const transport = transportFor(job, ctx);
+  if (transport.name === "pane") throw new Error("answer it in the worker pane");
+  const opened = transport.events(job).find((event) => event.type === "request.opened" && event.request.id === requestId);
+  if (!opened || opened.type !== "request.opened") throw new Error(`unknown request ${requestId}`);
+  return { job, request: opened.request, respond: (decision: Decision, seq: number) => transport.respond(job, requestId, decision, seq) };
+}
+
+export function result(ctx: Ctx, target: string | Job): { job: Job; text: string | null } {
+  const job = typeof target === "string" ? ctx.store.get(target) : target;
+  const transport = transportFor(job, ctx);
+  if (transport.name === "host" && job.turn === null) return { job, text: null };
+  const p = transport.name === "host" && job.turn !== null ? transport.reportPath(job, job.turn) : resultPath(job);
+  try {
+    return { job, text: readFileSync(p, "utf8") };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return { job, text: null };
+  }
 }
 
 /** Close the worker pane. The job's files stay on disk. A pane Rex still lists afterwards is reported, not assumed closed. */
@@ -263,12 +356,15 @@ export async function cancel(ctx: Ctx, id: string): Promise<Job> {
 }
 
 async function stopJob(ctx: Ctx, job: Job): Promise<{ job: Job; stop: "closed" | "unconfirmed"; note: string | null }> {
-  const stop = await transportFor(job, ctx).stop(job);
+  const stop = job.status === "launching" && job.block_id === null ? "unconfirmed" : await transportFor(job, ctx).stop(job);
   // A send may have updated the row while Rex was closing this same pane.
   let current = ctx.store.get(job.id);
   if (current.block_id !== job.block_id) return { job: current, stop, note: null };
   if (stop === "unconfirmed") {
-    const note = `asked Rex to close ${job.block_id}, but it is still listed; it may still be running`;
+    const note = job.block_id === null && job.status === "launching"
+      ? "the worker pane is still opening; closure is unconfirmed"
+      : job.transport === "host" ? "host shutdown or provider exit is unconfirmed; the worker may still be running"
+      : `asked Rex to close ${job.block_id}, but it is still listed; it may still be running`;
     return { job: ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: current.event_seq }, { detail: note }), stop, note };
   }
   while (current.block_id === job.block_id && nonTerminal.some((status) => current.status === status)) {

@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { main } from "../src/cli.ts";
+import type { Config } from "../src/config.ts";
+import { hostDirectory, socketFor } from "../src/host/hoststate.ts";
+import { transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
+import type { OpenPane } from "../src/rex.ts";
+import { Store } from "../src/store.ts";
+import { FakeClock, FakeRex } from "./fake-rex.ts";
+
+const command = {
+  nativeId: "command", method: "item/commandExecution/requestApproval", kind: "command",
+  blocking: true, title: "Run command", command: "pwd",
+};
+const question = {
+  nativeId: "question", method: "item/tool/requestUserInput", kind: "question",
+  blocking: false, title: "Ask questions", questions: [{ id: "q1", text: "Which option?", secret: true }],
+};
+const failure = { class: "usage_limit", code: "fixture-limit", message: "out of turns", retryable: true };
+
+function fixture(t: TestContext, script?: unknown, cliDecisions = false) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-cli-")));
+  const stateDir = join(root, "state");
+  const workdir = join(root, "work");
+  mkdirSync(join(stateDir, "jobs"), { recursive: true });
+  mkdirSync(workdir);
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const ctx: Ctx = {
+    rex, clock, stateDir, parentBlock: "parent", store: new Store(join(stateDir, "jobs.sqlite")),
+    config: { workers: { codex: script ? { transport: "structured", command: process.execPath } : { transport: "pane" } } },
+    skipInstallCheck: true, hostOptions: { cliDecisions: () => cliDecisions },
+  };
+
+  let host: ChildProcessWithoutNullStreams | undefined;
+  const alive = () => !!host && host.exitCode === null && host.signalCode === null;
+  if (script) {
+    const scriptPath = join(root, "fake.json");
+    writeFileSync(scriptPath, JSON.stringify(script));
+    const open = rex.open.bind(rex);
+    const close = rex.close.bind(rex);
+    rex.open = async (opts: OpenPane) => {
+      const block = await open(opts);
+      rex.screenText = "";
+      host = spawn(opts.command, [...opts.args, "--fake", scriptPath], { cwd: opts.dir, env: { PATH: process.env.PATH ?? "" } });
+      host.stdout.on("data", (data: Buffer) => { rex.screenText += data.toString(); });
+      host.stderr.on("data", (data: Buffer) => { rex.screenText += data.toString(); });
+      return block;
+    };
+    rex.alive = async () => alive();
+    rex.close = async (block) => {
+      await close(block);
+      if (!rex.present) host?.kill("SIGHUP");
+    };
+  }
+  t.after(async () => {
+    for (const job of ctx.store.list()) {
+      if (script && alive()) await transportFor(job, ctx).stop(job);
+      rmSync(socketFor(hostDirectory(stateDir, job.id), job.id), { force: true });
+    }
+    if (host && alive()) {
+      host.kill("SIGKILL");
+      await once(host, "exit");
+    }
+    ctx.store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  async function run(argv: string[], config?: Config) {
+    let out = "";
+    let err = "";
+    const code = await main(argv, {
+      ctx: () => ctx,
+      loadConfig: () => config ?? ctx.config,
+      stdout: { write: (chunk) => { out += String(chunk); return true; } },
+      stderr: { write: (chunk) => { err += String(chunk); return true; } },
+    });
+    return { code, out, err };
+  }
+  const start = (action: "launch" | "run", timeout = "5s") =>
+    run([action, "-w", "codex", "-d", workdir, "-t", "test task", "--trust", "--timeout", timeout]);
+  return { root, ctx, rex, run, start };
+}
+
+test("decisions require JOB and REQ; pane jobs direct the user to the pane", async (t) => {
+  const f = fixture(t);
+  for (const cmd of ["approve", "deny", "answer"]) {
+    const reply = await f.run([cmd, "anything"]);
+    assert.equal(reply.code, 2);
+    assert.match(reply.err, /needs JOB and REQ/);
+  }
+  const launched = await f.start("launch");
+  assert.equal(launched.code, 0, launched.err);
+  const { id } = JSON.parse(launched.out);
+  for (const args of [["approve"], ["deny"], ["answer"]]) {
+    const reply = await f.run([...args, id, "r1"]);
+    assert.equal(reply.code, 2);
+    assert.match(reply.err, /answer it in the worker pane/);
+  }
+  assert.equal((await f.run(["result", id])).code, 1);
+  assert.equal((await f.run(["wait", id, "--timeout", "0ms"])).code, 124);
+  assert.equal((await f.run(["cancel", id])).code, 0);
+  assert.equal((await f.run(["wait", id])).code, 11);
+});
+
+test("blocked run and wait expose the same request as status; the host owns the decision gate", async (t) => {
+  const f = fixture(t, { turns: [{ requests: [command], report: "approved report" }] });
+  const run = await f.start("run");
+  assert.equal(run.code, 10, `${run.out}\n${run.err}\n${f.rex.screenText}`);
+  const job: ObservedJob = JSON.parse(run.out);
+  const request = job.requests?.[0]!;
+  assert.equal(request.id, "r1");
+  assert.equal(request.command, "pwd");
+  assert.equal(job.turn, 1);
+  const wait = await f.run(["wait", job.id]);
+  const status = await f.run(["status", job.id]);
+  assert.equal(wait.code, 10);
+  assert.equal(status.code, 0);
+  assert.deepEqual(JSON.parse(wait.out)[0].requests, job.requests);
+  assert.deepEqual(JSON.parse(status.out).requests, job.requests);
+  assert.equal(JSON.parse(status.out).failure, null);
+  const events = await f.run(["status", "--events", job.id]);
+  assert.match(events.out, /Turn 1 accepted \(cli\)/);
+  assert.match(events.out, /r1 Run command/);
+  const approval = await f.run(["approve", job.id, request.id, "--seq", String(request.seq)]);
+  assert.equal(approval.code, 2);
+  assert.match(approval.err, /answer it in the worker pane/);
+  assert.equal((await f.run(["wait", job.id])).code, 10);
+});
+
+test("decisions use the displayed sequence and explain modern Codex denial text", async (t) => {
+  const f = fixture(t, { turns: [{ requests: [command], report: "{decisions}" }] }, true);
+  const started = await f.start("run");
+  assert.equal(started.code, 10, started.out);
+  const job: ObservedJob = JSON.parse(started.out);
+  const request = job.requests?.[0]!;
+  const wrong = await f.run(["approve", job.id, request.id, "--seq", String(request.seq + 1)]);
+  assert.equal(wrong.code, 2);
+  assert.match(wrong.err, /sequence mismatch/);
+  const denied = await f.run(["deny", job.id, request.id, "--seq", String(request.seq), "--message", "test denial"]);
+  assert.equal(denied.code, 0, denied.err);
+  assert.match(JSON.parse(denied.out).note, /does not carry denial text/);
+  assert.doesNotMatch(denied.out, /test denial/);
+  assert.equal((await f.run(["wait", job.id])).code, 0);
+  assert.equal((await f.run(["result", job.id])).out, "deny");
+  const duplicate = await f.run(["approve", job.id, request.id]);
+  assert.equal(duplicate.code, 2);
+  assert.match(duplicate.err, /already resolved by cli/);
+});
+
+test("nonblocking questions are visible, and text and JSON answers stay out of CLI output and events", async (t) => {
+  const multi = { ...question, nativeId: "multi", blocking: true, questions: [...question.questions, { id: "q2", text: "Which size?", secret: false }] };
+  const f = fixture(t, { turns: [{ requests: [question], report: "{decisions}" }, { requests: [multi], report: "{decisions}" }] }, true);
+  const first = await f.start("run", "100ms");
+  assert.equal(first.code, 124, first.out);
+  const job: ObservedJob = JSON.parse(first.out);
+  const { id, seq } = job.requests?.[0]!;
+  const answer = await f.run(["answer", job.id, id, "--seq", String(seq), "private answer"]);
+  assert.equal(answer.code, 0, answer.err);
+  assert.doesNotMatch(answer.out, /private answer/);
+  assert.equal((await f.run(["wait", job.id])).code, 0);
+  assert.equal((await f.run(["send", job.id, "next"])).code, 0);
+  const next = await f.run(["wait", job.id]);
+  assert.equal(next.code, 10, next.out);
+  const request = JSON.parse(next.out)[0].requests[0];
+  const invalid = await f.run(["answer", job.id, request.id, "--json", "private answer"]);
+  assert.equal(invalid.code, 2);
+  assert.doesNotMatch(invalid.err, /private answer/);
+  const many = await f.run(["answer", job.id, request.id, "--json", '{"q1":"private answer","q2":"large"}']);
+  assert.equal(many.code, 0, many.err);
+  assert.equal((await f.run(["wait", job.id])).code, 0);
+  assert.equal((await f.run(["result", job.id])).out, "answer");
+  assert.doesNotMatch((await f.run(["status", job.id, "--events"])).out, /private answer|large/);
+});
+
+test("run returns typed failures and preserves their exit code before and after wait", async (t) => {
+  const f = fixture(t, { turns: [{ startFailure: failure }, {}] });
+  const started = await f.start("launch");
+  assert.equal(started.code, 0, started.out);
+  const job: ObservedJob = JSON.parse(started.out);
+  let status;
+  const deadline = Date.now() + 2000;
+  do {
+    status = JSON.parse((await f.run(["status", job.id])).out);
+    if (!status.failure) await sleep(10);
+  } while (!status.failure && Date.now() < deadline);
+  assert.deepEqual(status.failure, failure);
+  const waited = await f.run(["wait", job.id]);
+  assert.equal(waited.code, 11);
+  assert.deepEqual(JSON.parse(waited.out)[0].failure, failure);
+  assert.deepEqual(JSON.parse((await f.run(["status", job.id])).out).failure, failure);
+  assert.equal((await f.run(["send", job.id, "next"])).code, 0);
+  assert.equal(JSON.parse((await f.run(["wait", job.id])).out)[0].status, "no_result");
+
+  const failed = fixture(t, { openFailure: failure });
+  const run = await failed.start("run");
+  assert.equal(run.code, 11, run.out);
+  assert.deepEqual(JSON.parse(run.out).failure, failure);
+});
+
+test("run reads its exact report even when a CLI follow-up advances the row before wait returns", async (t) => {
+  const f = fixture(t, { turns: [{ report: "first snapshot" }, { report: "second snapshot" }] });
+  const screen = f.rex.screen.bind(f.rex);
+  f.rex.screen = async () => {
+    f.rex.screen = screen;
+    const [first] = f.ctx.store.list();
+    assert.equal(first?.turn, 1);
+    assert.equal((await f.run(["send", first.id, "next"])).code, 0);
+    assert.equal((await f.run(["wait", first.id])).code, 0);
+    return screen();
+  };
+  const run = await f.start("run");
+  assert.equal(run.code, 0, run.out);
+  assert.match(run.out, /"turn": 1,/);
+  assert.match(run.out, /first snapshot$/);
+  assert.doesNotMatch(run.out, /second snapshot/);
+  const [current] = f.ctx.store.list();
+  assert.equal(current?.turn, 2);
+  assert.equal((await f.run(["result", current.id])).out, "second snapshot");
+  const transport = transportFor(current, f.ctx);
+  assert.equal(transport.name, "host");
+  const end = transport.events(current).find((event) => event.type === "turn.ended" && event.turn === 2);
+  assert.equal(current.event_seq, end?.seq);
+});
+
+test("a shutdown interruption leaves the row alone until cancel confirms closure", async (t) => {
+  const f = fixture(t, { turns: [{ requests: [command], ending: "hold" }] });
+  const run = await f.start("run");
+  assert.equal(run.code, 10, run.out);
+  const { id, block_id } = JSON.parse(run.out);
+  f.rex.closeWorks = false;
+  const unconfirmed = JSON.parse((await f.run(["cancel", id])).out);
+  assert.equal(unconfirmed.status, "blocked");
+  assert.equal(unconfirmed.block_id, block_id);
+  assert.match(unconfirmed.detail, /unconfirmed/);
+  const waited = JSON.parse((await f.run(["wait", id])).out)[0];
+  assert.equal(waited.status, "blocked");
+  assert.equal(waited.detail, unconfirmed.detail);
+  assert.deepEqual(waited.requests, []);
+  assert.equal(waited.event_seq, unconfirmed.event_seq);
+  f.rex.closeWorks = true;
+  const cancelled = JSON.parse((await f.run(["cancel", id])).out);
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal((await f.run(["wait", id])).code, 11);
+});
+
+test("workers --check calls passive commands and suppresses account output", async (t) => {
+  const f = fixture(t);
+  const codex = join(f.root, "codex");
+  const claude = join(f.root, "claude");
+  writeFileSync(codex, '#!/bin/sh\n[ "$*" = "login status" ] || exit 2\necho "person@example.test" >&2\n', { mode: 0o700 });
+  writeFileSync(claude, '#!/bin/sh\n[ "$*" = "auth status --json" ] || exit 2\n' +
+    `echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro","email":"person@example.test"}'\n`, { mode: 0o700 });
+  const config = { workers: { codex: { command: codex }, claude: { command: claude } } };
+  const listed = await f.run(["workers"], config);
+  assert.equal(listed.code, 0);
+  assert.equal(JSON.parse(listed.out).some((worker: { check?: object }) => "check" in worker), false);
+  const checked = await f.run(["workers", "--check"], config);
+  assert.equal(checked.code, 0, checked.err);
+  assert.doesNotMatch(checked.out + checked.err, /person@example/);
+  const workers = JSON.parse(checked.out);
+  for (const name of ["claude", "codex"]) {
+    assert.equal(workers.find((worker: { name: string }) => worker.name === name).check.status, "signed_in");
+  }
+});
