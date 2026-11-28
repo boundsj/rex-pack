@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { AccountInfo, Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { HostSpec } from "../src/host/protocol.ts";
-import { Failure, type Decision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
+import { Failure, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
 import { ClaudeSession, type ClaudeQuery } from "../src/providers/claude.ts";
 import { classifyClaudeFailure } from "../src/providers/claude-errors.ts";
 
@@ -28,6 +28,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
   const prompts: SDKUserMessage[] = [];
   const events: SessionEvent[] = [];
   const requests: RequestDraft[] = [];
+  const policyDecisions: PolicyDecision[] = [];
   let options!: Options;
   let inputDone: Promise<void> | undefined;
   let onRequest: (draft: RequestDraft, signal: AbortSignal) => Promise<Decision> = async () => ({ kind: "cancel" });
@@ -49,6 +50,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
   };
   const session = new ClaudeSession(spec, {
     emit: (event) => events.push(event),
+    policyDecision: (event) => policyDecisions.push(event),
     request: async (draft, signal) => {
       requests.push(draft);
       return onRequest(draft, signal);
@@ -60,7 +62,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
     rmSync(jobDir, { recursive: true, force: true });
   });
   return {
-    spec, session, events, prompts, requests,
+    spec, session, events, prompts, requests, policyDecisions,
     get options() { return options; },
     get interrupts() { return interrupts; },
     inputDone: () => inputDone,
@@ -208,10 +210,14 @@ test("AskUserQuestion maps host question IDs to Claude question text", async (t)
 test("canonical report write is allowed and logged without involving a human", async (t) => {
   const f = fixture(t);
   await f.session.open();
-  await f.session.startTurn(1, "test", randomUUID());
+  const id = randomUUID();
+  await f.session.startTurn(1, "test", id);
   const input = { file_path: join(f.spec.jobDir, "result.md"), content: "test" };
   assert.deepEqual(await f.tool("Write", input), { behavior: "allow", updatedInput: input });
   assert.equal(f.requests.length, 0);
+  assert.deepEqual(f.policyDecisions, [{
+    outcome: "approve", method: "Write", nativeId: "request-1", nativeTurnId: id,
+  }]);
   assert.match(readFileSync(join(f.spec.jobDir, "approvals.log"), "utf8"), /by:policy/);
   f.request(async () => ({ kind: "deny" }));
   assert.deepEqual(await f.options.canUseTool!("Write", input, {
@@ -219,6 +225,7 @@ test("canonical report write is allowed and logged without involving a human", a
     matchedAskRule: { source: "user", toolName: "Write" },
   }), { behavior: "deny", message: "Denied." });
   assert.equal(f.requests[0]?.nativeId, "forced");
+  assert.equal(f.policyDecisions.length, 1);
 });
 
 test("a merged result settles both UUIDs and ignores unrelated or replayed frames", async (t) => {
@@ -316,7 +323,7 @@ test("Claude classifier covers typed provider failures", () => {
 
 test("unavailable lazy SDK reports the pinned install and pane commands", async (t) => {
   const { spec } = fixture(t);
-  const session = new ClaudeSession(spec, { emit() {}, request: async () => ({ kind: "cancel" }) }, {
+  const session = new ClaudeSession(spec, { emit() {}, policyDecision() {}, request: async () => ({ kind: "cancel" }) }, {
     loadQuery: async () => { throw new Error("missing module"); },
   });
   await assert.rejects(session.open(), (error) => {

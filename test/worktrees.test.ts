@@ -24,7 +24,7 @@ function repoSetup() {
   mkdirSync(join(stateDir, "jobs"), { recursive: true });
   const clock = new FakeClock();
   const rex = new FakeRex(clock);
-  const ctx: Ctx = { store: new Store(join(stateDir, "jobs.sqlite")), rex, clock, stateDir, parentBlock: "block:p", config: {}, skipInstallCheck: true };
+  const ctx: Ctx = { store: new Store(join(stateDir, "jobs.sqlite")), rex, clock, stateDir, parentBlock: "block:p", config: { workers: { codex: { transport: "pane" } } }, skipInstallCheck: true };
   return { repo, ctx, rex };
 }
 

@@ -506,6 +506,12 @@ export class CodexSession implements ProviderSession {
 
   private request(method: string, value: unknown, requestId: RpcId, signal: AbortSignal): unknown {
     if (method === "mcpServer/elicitation/request") {
+      const params = object.safeParse(value);
+      const turn = params.success ? params.data.turnId : null;
+      this.hooks.policyDecision({
+        outcome: "deny", method,
+        nativeId: nativeRequestId(requestId), nativeTurnId: typeof turn === "string" ? turn : null,
+      });
       this.hooks.emit({ type: "notice", text: "Codex MCP elicitation declined by policy" });
       return { action: "decline", content: null, _meta: null };
     }

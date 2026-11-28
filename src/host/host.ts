@@ -1,18 +1,20 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface, type Key } from "node:readline";
+import { Writable } from "node:stream";
 import { z } from "zod";
 import { EventLog } from "./eventlog.ts";
 import { processInfo, reapGroup, snapshot, socketFor, within, type GroupIdentity } from "./hoststate.ts";
-import { renderRequest, safeText, statusOsc } from "./render.ts";
+import { renderQuestionPrompt, renderRequest, safeText, statusOsc } from "./render.ts";
 import { SocketRequest, type HostSpec, type PendingRequest } from "./protocol.ts";
 import { Failure, type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks } from "./session.ts";
 
 export const SHUTDOWN_CODE = "host_shutdown";
 export const MAX_SOCKET_FRAME = 4 * 1024 * 1024;
 export const transportFailure = (message: string): Failure => ({ class: "transport", message, code: null, retryable: true });
+export const paneLockDirectory = (stateDir: string, jobId: string): string => join(stateDir, `${jobId}.pane.lock`);
 type Source = "cli" | "pane" | "policy" | "provider" | "turn_end" | "stop" | "death";
 type Terminal = Extract<SessionEvent, { type: "turn.ended" }>;
 type NativeEvent = Extract<SessionEvent, { nativeTurnId: string }>;
@@ -84,21 +86,46 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   let sessionModel: string | null = null;
   let group: GroupIdentity | undefined;
   let shown: PendingRequest | null = null;
-  const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: process.stdin.isTTY ?? false });
-  let inputRequest: PendingRequest | null | undefined;
+  let answers: string[] = [];
+  let input: { request: PendingRequest | null; secret: boolean } | undefined;
+  let discardInput = false;
+  const questions = () => shown?.kind === "question" ? shown.questions : undefined;
+  const secretInput = () => input?.secret ?? questions()?.[answers.length]?.secret ?? false;
+  // Provider output bypasses this stream. Suppress readline echo and redraws for a secret line.
+  const echo = new Writable({
+    write(chunk: Buffer, _encoding, callback) {
+      if (!secretInput()) process.stdout.write(chunk);
+      callback();
+    },
+  });
+  Object.defineProperty(echo, "columns", { get: () => process.stdout.columns });
+  const terminal = process.stdin.isTTY ?? false;
+  const rl = createInterface({ input: process.stdin, output: echo, terminal, historySize: 0 });
   // Bind a line being typed to the request visible when typing began.
   process.stdin.prependListener("keypress", captureRequest);
   function captureRequest(_text: string, key: Key): void {
-    if (key?.name !== "return" && key?.name !== "enter" && inputRequest === undefined) inputRequest = shown;
+    if (!input && key?.name !== "return" && key?.name !== "enter") input = { request: shown, secret: secretInput() };
+  }
+
+  function promptQuestion(): void {
+    const list = questions();
+    const question = list?.[answers.length];
+    if (list && question) output(renderQuestionPrompt(question, answers.length, list.length));
   }
 
   function updatePane(): void {
     const request = [...shownRequests.values()][0]?.visible ?? null;
     if (shown?.id !== request?.id) {
       shown = request;
+      answers = [];
       if (request) {
-        output(renderRequest(request));
-        output(request.kind === "question" ? "n [reason] to decline\n" : "y to approve / n [reason] to decline\n");
+        if (questions()?.length) {
+          output(renderRequest({ ...request, questions: [] }));
+          promptQuestion();
+        } else {
+          output(renderRequest(request));
+          output(request.kind === "question" ? "n [reason] to decline\n" : "y to approve / n [reason] to decline\n");
+        }
       }
     }
     if (!stopping && !exited) {
@@ -222,9 +249,10 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
     }
   }
 
-  function showExit(): void {
+  function showExit(code: number | null, signal: string | null): void {
     status("error");
-    output("Provider stopped. Press Enter to close.\n");
+    const detail = signal ? ` (signal ${safeText(signal)})` : code === null ? "" : ` (exit ${code})`;
+    output(`Provider exited${detail}. Press Enter to close.\n`);
   }
 
   function emit(event: SessionEvent): void {
@@ -239,6 +267,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
           break;
         }
         if (exited) break;
+        const normal = !active && event.code === 0 && event.signal === null;
         exited = true;
         const failure = transportFailure("provider process exited");
         if (active) {
@@ -250,7 +279,10 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
         }
         for (const entry of pending) settle(entry, { kind: "cancel" }, stopping ? "stop" : "death");
         log.append({ type: "session.exited", code: event.code, stderrTail: event.stderrTail });
-        if (!stopping) showExit();
+        if (!stopping) {
+          if (normal) void shutdown();
+          else showExit(event.code, event.signal);
+        }
         break;
       }
       case "request.withdrawn":
@@ -299,6 +331,21 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       endTurn(turn, { status: "failed", failure: failureOf(error, "provider") }, stopping ? "stop" : "turn_end");
     });
     return accepted;
+  }
+
+  function acceptFromPane(text: string): void {
+    const lock = paneLockDirectory(spec.stateDir, spec.jobId);
+    try {
+      mkdirSync(lock);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      throw new Error("The worker pane is busy. Try again if it stays open.");
+    }
+    try {
+      accept(text, randomUUID(), "pane");
+    } finally {
+      rmdirSync(lock);
+    }
   }
 
   async function interrupt(): Promise<void> {
@@ -391,7 +438,12 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   });
   const stopSignal = () => { void shutdown(); };
   const ctrlC = () => {
-    inputRequest = undefined;
+    if (terminal && rl.line) {
+      discardInput = true;
+      rl.write(undefined, { name: "return" });
+      discardInput = false;
+    }
+    input = undefined;
     if (!active) return;
     if (active.nativeId === undefined) { active.interruptPending = true; return; }
     void interrupt().catch((error: unknown) => output(safeText(String(error)) + "\n"));
@@ -400,12 +452,24 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   process.on("SIGTERM", stopSignal);
   process.on("SIGINT", ctrlC);
   rl.on("SIGINT", ctrlC);
+  rl.on("close", stopSignal);
   rl.on("line", (line) => {
-    const bound = inputRequest === undefined ? shown : inputRequest;
-    inputRequest = undefined;
+    const bound = input ? input.request : shown;
+    if (terminal && secretInput()) output("\n");
+    input = undefined;
     const trimmed = line.trim();
     try {
-      if (stopping) return;
+      if (stopping || discardInput) return;
+      if (bound?.kind === "question" && bound.questions?.length) {
+        if (shown?.id !== bound.id) throw new Error(`${bound.id} is no longer displayed`);
+        answers.push(line);
+        if (answers.length < bound.questions.length) promptQuestion();
+        else decide(bound.id, bound.seq, {
+          kind: "answer",
+          answers: Object.fromEntries(bound.questions.map(({ id }, index) => [id, answers[index]!])),
+        }, "pane");
+        return;
+      }
       if (trimmed === "/exit" || (exited && !trimmed)) { void shutdown(); return; }
       if (bound) {
         if (/^y$/i.test(trimmed)) decide(bound.id, bound.seq, { kind: "approve" }, "pane");
@@ -417,7 +481,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       }
       if (active) { output("A turn is running. Ctrl-C interrupts.\n"); return; }
       if (/^[yn]$/i.test(trimmed)) { output("No request is displayed.\n"); return; }
-      if (trimmed) accept(line, randomUUID(), "pane");
+      if (trimmed) acceptFromPane(line);
     } catch (error) {
       output(safeText((error as Error).message) + "\n");
     }
@@ -426,7 +490,12 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   status("working");
   void (async () => {
     try {
-      const provider = factory(spec, { emit, request });
+      const provider = factory(spec, {
+        emit,
+        request,
+        policyDecision: ({ outcome, ...native }) =>
+          log.append({ type: "request.resolved", id: `r${++nextRequest}`, outcome, by: "policy", native }),
+      });
       session = provider;
       const ready = await within(() => provider.open(), options.openTimeoutMs ?? 60_000, "provider open timed out");
       if (stopping || exited) return;
@@ -444,9 +513,14 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       log.append({ type: "session.failed", failure });
       if (openingExit) log.append({ type: "session.exited", code: openingExit.code, stderrTail: openingExit.stderrTail });
       output(safeText(failure.message) + "\n");
-      showExit();
-      if (session) await within(() => session!.close(), 5000, "provider close timed out").catch(() => {});
-      if (group) await reapGroup(group, 2000, true);
+      if (openingExit) {
+        showExit(openingExit.code, openingExit.signal);
+        if (session) await within(() => session!.close(), 5000, "provider close timed out").catch(() => {});
+        if (group) await reapGroup(group, 2000, true);
+      } else {
+        status("error");
+        void shutdown();
+      }
     }
   })();
 

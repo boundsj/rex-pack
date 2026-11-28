@@ -7,11 +7,11 @@ import { join, resolve } from "node:path";
 import type { Clock } from "./driver.ts";
 import type { Rex } from "./rex.ts";
 import type { Config } from "./config.ts";
-import { SHUTDOWN_CODE } from "./host/host.ts";
+import { paneLockDirectory, SHUTDOWN_CODE } from "./host/host.ts";
 import type { PendingRequest } from "./host/protocol.ts";
 import { Failure, type Decision } from "./host/session.ts";
 import { CLI_DEFAULT, onPath, resolveWorker } from "./workers.ts";
-import { Store, type Job } from "./store.ts";
+import { Store, type Job, type JobStatus } from "./store.ts";
 import { HostTransport } from "./transports/host.ts";
 import { PaneTransport } from "./transports/pane.ts";
 import type { TurnOutcome } from "./transport.ts";
@@ -296,9 +296,28 @@ async function submit(ctx: Ctx, transport: ReturnType<typeof transportFor>, job:
 
 /** Send a follow-up prompt to a finished worker and mark it running again. */
 export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job> {
-  const job = ctx.store.get(id);
-  if (job.status === "cancelled") throw new Error(`job ${id} was cancelled`);
-  return submit(ctx, transportFor(job, ctx), job, text, null);
+  const release = await takeLock(paneLockDirectory(ctx.stateDir, ctx.store.get(id).id));
+  try {
+    const job = ctx.store.get(id);
+    if (job.status === "cancelled") throw new Error(`job ${id} was cancelled`);
+    const transport = transportFor(job, ctx);
+    const closed = () => transport.name === "host"
+      ? `job ${id} cannot resume because its worker pane is closed`
+      : `job ${id} has a closed worker pane`;
+    const block = job.block_id;
+    if (!block || !(await ctx.rex.exists(block))) throw new Error(closed());
+    try {
+      return await submit(ctx, transport, job, text, null);
+    } catch (error) {
+      if (!(await ctx.rex.exists(block))) throw new Error(closed());
+      if (transport.name === "host" && !(await transport.live(job)).alive) {
+        throw new Error(`job ${id} cannot resume because its host has exited`);
+      }
+      throw error;
+    }
+  } finally {
+    release();
+  }
 }
 
 export async function liveStatus(ctx: Ctx, id: string) {
@@ -386,6 +405,44 @@ export interface CleanupResult {
   reason: string | null;
 }
 
+const settled: readonly JobStatus[] = ["done", "no_result", "error", "exited"];
+
+/** Close only the settled turn the caller observed and keep its report and worktree. */
+export async function closeSettledPane(ctx: Ctx, observed: ObservedJob): Promise<{
+  job: ObservedJob; pane: CleanupResult["pane"]; reason: string | null;
+}> {
+  const unchanged = { job: observed, pane: "none" as const, reason: null };
+  if (!observed.block_id || !settled.includes(observed.status)) return unchanged;
+
+  const release = await takeLock(paneLockDirectory(ctx.stateDir, observed.id));
+  try {
+    const job = ctx.store.get(observed.id);
+    if (job.turn !== observed.turn || job.event_seq !== observed.event_seq || !settled.includes(job.status)) return unchanged;
+    if (job.block_id === null) return { ...unchanged, job: { ...observed, block_id: null } };
+    if (job.block_id !== observed.block_id) return unchanged;
+    const existed = await ctx.rex.exists(job.block_id);
+    const transport = transportFor(job, ctx);
+    if (transport.name === "host" && transport.events(job).some((event) =>
+      event.type === "turn.accepted" && event.turn > (job.turn ?? 0))) return unchanged;
+
+    const stopped = await stopJob(ctx, job);
+    const withPane = (row: Job) => ({ ...observed, block_id: row.block_id, detail: row.detail });
+    if (stopped.stop === "unconfirmed") {
+      return { job: withPane(stopped.job), pane: "unconfirmed", reason: stopped.note };
+    }
+    const closed = ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: job.event_seq, statuses: settled }, { block_id: null });
+    return { job: withPane(closed), pane: existed ? "closed" : "none", reason: null };
+  } finally {
+    release();
+  }
+}
+
+export async function cleanupDone(ctx: Ctx, id: string): Promise<CleanupResult> {
+  const job = ctx.store.get(id);
+  const { pane, reason } = await closeSettledPane(ctx, job);
+  return { id, pane, worktree: worktreeOf(job) ? "kept" : "none", reason };
+}
+
 /**
  * Close the job's pane and, if rex-pack made a worktree for it, remove the worktree and its branch
  * once every change the worker committed is in the checkout it came from. Unintegrated or
@@ -412,9 +469,12 @@ export async function cleanup(ctx: Ctx, id: string, force = false): Promise<Clea
   return { id, pane, worktree: "removed", reason: check.integrated ? check.reason : `forced: ${check.reason}` };
 }
 
-/** A cross-process lock (a directory) around opening a pane. Stale after 30s. */
-async function layoutLock(ctx: Ctx): Promise<() => void> {
-  const dir = join(ctx.stateDir, "layout.lock");
+function layoutLock(ctx: Ctx): Promise<() => void> {
+  return takeLock(join(ctx.stateDir, "layout.lock"));
+}
+
+/** Cross-process lock. Recover a lock left by an interrupted CLI after 30s. */
+async function takeLock(dir: string): Promise<() => void> {
   const deadline = Date.now() + 60_000;
   for (;;) {
     try {
@@ -430,7 +490,7 @@ async function layoutLock(ctx: Ctx): Promise<() => void> {
       } catch {
         // gone already
       }
-      if (Date.now() > deadline) throw new Error(`could not take the pane layout lock ${dir}`);
+      if (Date.now() > deadline) throw new Error(`could not take the pane lock ${dir}`);
       await new Promise((r) => setTimeout(r, 100));
     }
   }

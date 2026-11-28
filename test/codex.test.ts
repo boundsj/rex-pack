@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { HostSpec } from "../src/host/protocol.ts";
-import type { Decision, RequestDraft, SessionEvent, SessionHooks } from "../src/host/session.ts";
+import type { Decision, PolicyDecision, RequestDraft, SessionEvent, SessionHooks } from "../src/host/session.ts";
 import { createCodexSession } from "../src/providers/codex.ts";
 import { classifyCodexError } from "../src/providers/codex-errors.ts";
 import { JsonRpc, RpcError, RpcTransportError } from "../src/providers/jsonrpc.ts";
@@ -40,8 +40,10 @@ function fixture(t: TestContext, options: {
   };
   const events: SessionEvent[] = [];
   const drafts: RequestDraft[] = [];
+  const policyDecisions: PolicyDecision[] = [];
   const session = createCodexSession(spec, {
     emit: (event) => events.push(event),
+    policyDecision: (event) => policyDecisions.push(event),
     request: async (draft, signal) => {
       drafts.push(draft);
       return options.request ? options.request(draft, signal) : { kind: "deny" };
@@ -60,7 +62,7 @@ function fixture(t: TestContext, options: {
     .map((line) => JSON.parse(line));
   const methods = () => wire().flatMap((frame) => frame.method ? [frame.method] : []);
   const ended = () => events.find((event) => event.type === "turn.ended");
-  return { session, events, drafts, spec, wire, methods, ended };
+  return { session, events, drafts, policyDecisions, spec, wire, methods, ended };
 }
 
 test("opens with the exact handshake, scrubbed environment and reported policy", async (t) => {
@@ -206,6 +208,9 @@ for (const mode of ["approve", "deny", "cancel"] as const) {
       { id: "secret", text: "What code?", secret: true },
     ]);
     assert.match(JSON.stringify(fake.events), /elicitation declined by policy/);
+    assert.deepEqual(fake.policyDecisions, [{
+      outcome: "deny", method: "mcpServer/elicitation/request", nativeId: "27", nativeTurnId: null,
+    }]);
     assert.doesNotMatch(JSON.stringify([fake.events, fake.drafts]), /fixture-only/);
   });
 }

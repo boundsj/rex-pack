@@ -12,7 +12,16 @@ export interface ProviderSession {
 export interface SessionHooks {
   emit(e: SessionEvent): void;
   request(draft: RequestDraft, withdrawn: AbortSignal): Promise<Decision>;
+  policyDecision(event: PolicyDecision): void;
 }
+
+export const PolicyDecision = z.strictObject({
+  outcome: z.enum(["approve", "deny"]),
+  method: z.string(),
+  nativeId: z.string(),
+  nativeTurnId: z.string().nullable(),
+});
+export type PolicyDecision = z.infer<typeof PolicyDecision>;
 
 export interface Capabilities {
   approvals: boolean;

@@ -83,8 +83,8 @@ function fixture(t: TestContext, script?: unknown, cliDecisions = false) {
     });
     return { code, out, err };
   }
-  const start = (action: "launch" | "run", timeout = "5s") =>
-    run([action, "-w", "codex", "-d", workdir, "-t", "test task", "--trust", "--timeout", timeout]);
+  const start = (action: "launch" | "run", timeout = "5s", ...flags: string[]) =>
+    run([action, "-w", "codex", "-d", workdir, "-t", "test task", "--trust", "--timeout", timeout, ...flags]);
   return { root, ctx, rex, run, start };
 }
 
@@ -118,9 +118,11 @@ test("blocked run and wait expose the same request as status; the host owns the 
   assert.equal(request.id, "r1");
   assert.equal(request.command, "pwd");
   assert.equal(job.turn, 1);
-  const wait = await f.run(["wait", job.id]);
+  const wait = await f.run(["wait", job.id, "--close"]);
   const status = await f.run(["status", job.id]);
   assert.equal(wait.code, 10);
+  assert(f.rex.present);
+  assert.equal(JSON.parse(wait.out)[0].block_id, job.block_id);
   assert.equal(status.code, 0);
   assert.deepEqual(JSON.parse(wait.out)[0].requests, job.requests);
   assert.deepEqual(JSON.parse(status.out).requests, job.requests);
@@ -202,6 +204,32 @@ test("run returns typed failures and preserves their exit code before and after 
   const run = await failed.start("run");
   assert.equal(run.code, 11, run.out);
   assert.deepEqual(JSON.parse(run.out).failure, failure);
+  assert.equal(JSON.parse(run.out).block_id, null);
+});
+
+test("run captures the report and closes by default, with --keep available for follow-up", async (t) => {
+  const closed = fixture(t, { turns: [{ report: "saved report" }] });
+  const run = await closed.start("run");
+  assert.equal(run.code, 0, run.err);
+  assert.match(run.out, /saved report$/);
+  const [job] = closed.ctx.store.list();
+  assert(job);
+  assert.equal(job.block_id, null);
+  assert.equal(closed.rex.present, false);
+  assert.equal((await closed.run(["result", job.id])).out, "saved report");
+  const rejected = await closed.run(["send", job.id, "next"]);
+  assert.equal(rejected.code, 2);
+  assert.match(rejected.err, /cannot resume because its worker pane is closed/);
+
+  const kept = fixture(t, { turns: [{ report: "first" }, { report: "next" }] });
+  assert.equal((await kept.start("run", "5s", "--keep")).code, 0);
+  const [open] = kept.ctx.store.list();
+  assert(open?.block_id);
+  assert.equal(kept.rex.present, true);
+  assert.equal((await kept.run(["send", open.id, "next"])).code, 0);
+  assert.equal((await kept.run(["wait", open.id, "--close"])).code, 0);
+  assert.equal(kept.rex.present, false);
+  assert.equal((await kept.run(["result", open.id])).out, "next");
 });
 
 test("run reads its exact report even when a CLI follow-up advances the row before wait returns", async (t) => {
@@ -222,6 +250,8 @@ test("run reads its exact report even when a CLI follow-up advances the row befo
   assert.doesNotMatch(run.out, /second snapshot/);
   const [current] = f.ctx.store.list();
   assert.equal(current?.turn, 2);
+  assert(current.block_id);
+  assert.equal(f.rex.present, true);
   assert.equal((await f.run(["result", current.id])).out, "second snapshot");
   const transport = transportFor(current, f.ctx);
   assert.equal(transport.name, "host");

@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { cliRex } from "./rex.ts";
-import { cancel, cleanup, defaultStateDir, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type ObservedJob } from "./jobs.ts";
+import { cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type ObservedJob } from "./jobs.ts";
 import { configPath, loadConfig, saveConfig, setField } from "./config.ts";
 import type { Decision } from "./host/session.ts";
 import { checkClaudeAuthStatus, claudeEnvironment } from "./providers/claude-auth.ts";
@@ -21,8 +21,10 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
                                              Open a worker pane, send the brief, print the job (JSON).
                                              DIR defaults to the current directory; workers may share it.
                                              --worktree: run in a new worktree from DIR's checkout instead.
-  rex-pack wait JOB... [--timeout 540s]      Wait for jobs in parallel; prints their jobs (JSON array)
-  rex-pack run  -w WORKER [-d DIR] ...       launch + wait + print result
+  rex-pack wait JOB... [--timeout 540s] [--close]
+                                             Wait in parallel and optionally close settled panes
+  rex-pack run  -w WORKER [-d DIR] ... [--keep]
+                                             Launch, wait, print the result, and close the settled pane
   rex-pack status JOB [--events]             Job record and live status, or the structured transcript
   rex-pack approve JOB REQ [--seq N]         Approve the displayed request once
   rex-pack deny JOB REQ [--seq N] [--message TEXT]
@@ -32,6 +34,7 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack cancel JOB                        Close the worker pane (files and any worktree are kept)
   rex-pack cleanup [JOB...] [--force]        Close panes and remove the worktrees rex-pack made, once their
                                              changes are in your checkout (default: this pane's jobs)
+  rex-pack cleanup [JOB...] --done           Close settled panes and keep their worktrees
   rex-pack ls [--all]                        Jobs launched from this pane (or all)
   rex-pack config                            Show the config file and its path
   rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
@@ -165,7 +168,10 @@ async function dispatch(
 
     case "launch":
     case "run": {
-      const { values: v } = parseArgs({ args: rest, options: launchOpts });
+      const { values: v } = parseArgs({
+        args: rest,
+        options: { ...launchOpts, ...(cmd === "run" ? { keep: { type: "boolean" } as const } : {}) },
+      });
       const worker = v.worker ?? v.provider;
       if (!worker) throw new Error("launch needs -w WORKER (see `rex-pack workers`)");
       const task = v.task ?? (v["task-file"] ? readFileSync(v["task-file"], "utf8") : undefined);
@@ -187,19 +193,23 @@ async function dispatch(
         return exitFor([job]) === 124 ? 0 : exitFor([job]);
       }
       const observed = await wait(c, job, v.timeout);
-      print(withRequests(observed));
-      if (observed.status === "done") {
-        const { text } = result(c, observed);
-        if (text) stdout.write("\n" + text);
-      }
-      return exitFor([observed]);
+      const text = observed.status === "done" ? result(c, observed).text : null;
+      const finished = v.keep ? observed : (await closeSettledPane(c, observed)).job;
+      print(withRequests(finished));
+      if (text) stdout.write("\n" + text);
+      return exitFor([finished]);
     }
 
     case "wait": {
-      const { values: v, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { timeout: { type: "string" } } });
+      const { values: v, positionals } = parseArgs({
+        args: rest, allowPositionals: true, options: { timeout: { type: "string" }, close: { type: "boolean" } },
+      });
       if (!positionals.length) throw new Error("wait needs at least one JOB");
       const c = context();
-      const jobs = await Promise.all(positionals.map((id) => wait(c, id, v.timeout)));
+      const jobs = await Promise.all(positionals.map(async (id) => {
+        const observed = await wait(c, id, v.timeout);
+        return v.close ? (await closeSettledPane(c, observed)).job : observed;
+      }));
       print(jobs.map(withRequests));
       return exitFor(jobs);
     }
@@ -282,12 +292,19 @@ async function dispatch(
     }
 
     case "cleanup": {
-      const { values: v, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { force: { type: "boolean" } } });
+      const { values: v, positionals } = parseArgs({
+        args: rest, allowPositionals: true, options: { force: { type: "boolean" }, done: { type: "boolean" } },
+      });
       const c = context();
       const ids = positionals.length
         ? positionals
-        : c.store.list(c.parentBlock).filter((j) => j.block_id || j.branch).map((j) => j.id);
+        : c.store.list(c.parentBlock).filter((j) => j.block_id || (!v.done && j.branch)).map((j) => j.id);
       const out = [];
+      if (v.done) {
+        for (const id of ids) out.push(await cleanupDone(c, id));
+        print(out);
+        return out.some((r) => r.pane === "unconfirmed") ? 1 : 0;
+      }
       for (const id of ids) out.push(await cleanup(c, id, v.force ?? false));
       print(out);
       return out.some((r) => r.worktree === "kept") ? 1 : 0;

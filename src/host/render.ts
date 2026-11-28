@@ -12,12 +12,24 @@ export function renderRequest(request: PendingRequest): string {
   if (request.paths?.length) lines.push(...request.paths);
   if (request.reason) lines.push(request.reason);
   if (request.kind === "permission") lines.push("For the rest of this turn.");
-  for (const question of request.questions ?? []) {
-    lines.push(question.text);
-    if (question.options?.length) lines.push(question.options.join(" | "));
-  }
+  for (const question of request.questions ?? []) lines.push(...questionLines(question));
   lines.push(`└ ${request.id}`);
   return safeText(lines.join("\n")) + "\n";
+}
+
+type Question = NonNullable<PendingRequest["questions"]>[number];
+
+function questionLines(question: Question): string[] {
+  return [question.text, ...(question.options?.length ? [question.options.join(" | ")] : [])];
+}
+
+export function renderQuestionPrompt(question: Question, index: number, total: number): string {
+  const [text, ...options] = questionLines(question);
+  return safeText([
+    total > 1 ? `Question ${index + 1} of ${total}: ${text}` : text,
+    ...options,
+    question.secret ? "Type your answer and press Enter. Input is hidden." : "Type your answer and press Enter.",
+  ].join("\n")) + "\n";
 }
 
 export function renderEvent(event: LogEvent): string {

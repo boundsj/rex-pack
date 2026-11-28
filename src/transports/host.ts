@@ -242,7 +242,7 @@ export class HostTransport implements Transport {
         }
         const host = events.find((event) => event.type === "host.started");
         if (events.some((event) => event.type === "session.ready") && !events.some((event) => event.type === "session.exited")) {
-          return { ok: true, block };
+          return worker.launchDetail ? { ok: true, block, detail: worker.launchDetail } : { ok: true, block };
         }
         const now = Date.now();
         const gone = !(await this.rex.alive(block)) || (host !== undefined && !hostAlive(host));

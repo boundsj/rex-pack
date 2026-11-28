@@ -1,7 +1,7 @@
 // Shared schema for the immutable host spec, control requests and event log.
 import { isAbsolute } from "node:path";
 import { z } from "zod";
-import { CallerDecision, Failure, RequestDraft } from "./session.ts";
+import { CallerDecision, Failure, PolicyDecision, RequestDraft } from "./session.ts";
 
 const absolutePath = z.string().refine(isAbsolute, "expected an absolute path");
 const turnNumber = z.int().positive();
@@ -69,6 +69,7 @@ export const LogEvent = z.discriminatedUnion("type", [
     id: requestId,
     outcome: z.enum(["approve", "deny", "answer", "cancel", "withdrawn"]),
     by: z.enum(["cli", "pane", "policy", "provider", "turn_end", "stop", "death"]),
+    native: PolicyDecision.omit({ outcome: true }).exactOptional(),
   }),
   event.extend({
     type: z.literal("turn.ended"),

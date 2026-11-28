@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import type { UUID } from "node:crypto";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type {
@@ -20,7 +21,7 @@ export interface ClaudeSessionOptions {
   loadQuery?: () => Promise<ClaudeQuery>;
 }
 
-const root = fileURLToPath(new URL("../..", import.meta.url));
+const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const effortValues = ["low", "medium", "high", "xhigh", "max"] as const;
 const commandUuid = z.guid();
 
@@ -236,14 +237,17 @@ export class ClaudeSession implements ProviderSession {
     const questions = question ? questionsFor(input) : null;
     if (question && !questions) return { behavior: "deny", message: "Claude sent invalid questions." };
     const target = input.file_path;
-    if (!options.matchedAskRule && allowsClaudeReportWrite(this.spec.jobDir, tool, target)
-      && logClaudeReportWrite(this.spec.jobDir, target)) {
-      this.hooks.emit({ type: "notice", text: `Approved report write by policy: ${JSON.stringify(target)}` });
-      return { behavior: "allow", updatedInput: input };
-    }
     const nativeId = options.requestId ?? options.toolUseID;
     const nativeTurnId = this.tools.get(options.toolUseID)?.turns.at(-1)
       ?? this.frameIds.findLast((id) => this.turns.has(id)) ?? [...this.turns.keys()].at(-1) ?? null;
+    if (!options.matchedAskRule && allowsClaudeReportWrite(this.spec.jobDir, tool, target)
+      && logClaudeReportWrite(this.spec.jobDir, target)) {
+      this.hooks.policyDecision({
+        outcome: "approve", method: tool, nativeId, nativeTurnId,
+      });
+      this.hooks.emit({ type: "notice", text: `Approved report write by policy: ${JSON.stringify(target)}` });
+      return { behavior: "allow", updatedInput: input };
+    }
     const command = tool === "Bash" && typeof input.command === "string" ? input.command : undefined;
     const fileTool = tool === "Write" || tool === "Edit" || tool === "MultiEdit" || tool === "NotebookEdit";
     const path = typeof target === "string" ? target

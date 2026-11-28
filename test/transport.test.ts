@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -21,6 +21,16 @@ function setup(t: TestContext, config: Config = {}) {
   });
   const clock = new FakeClock();
   const rex = new FakeRex(clock);
+  const claude = join(workdir, "claude");
+  writeFileSync(claude, `#!/bin/sh
+[ "$*" = "auth status --json" ] || exit 2
+printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}'
+`, { mode: 0o700 });
+  config = { workers: {
+    ...config.workers,
+    codex: { transport: "pane", ...config.workers?.codex },
+    claude: { command: claude, ...config.workers?.claude },
+  } };
   const ctx: Ctx = { store, stateDir: join(workdir, "state"), rex, clock, parentBlock: "block:p", config, skipInstallCheck: true };
   return { ctx, rex, workdir };
 }
@@ -42,7 +52,9 @@ test("effort saved by field or legacy pair follows alias and variant precedence"
   assert.throws(() => resolveWorker("agy", {}, undefined, "high"), /doesn't know how .* selects effort/);
   assert.throws(() => resolveWorker("claude", { workers: { claude: { effort: "high", args: ["--effort", "low"] } } },
     undefined, "medium"), /sets effort high but its args set effort low/);
-  for (const worker of Object.keys(adapters)) assert.equal(resolveWorker(worker, {}).transport, "pane");
+  for (const worker of Object.keys(adapters)) {
+    assert.equal(resolveWorker(worker, {}).transport, ["claude", "codex"].includes(worker) ? "structured" : "pane");
+  }
 });
 
 test("pane launch emits one resolved Claude or Codex effort argument and preserves other args", async (t) => {
@@ -50,9 +62,15 @@ test("pane launch emits one resolved Claude or Codex effort argument and preserv
     claude: { effort: "high", args: ["--effort", "high", "--verbose"] },
     codex: { args: ["-c", "model_reasoning_effort=medium", "-c", "other=true"] },
   } });
+  const configHome = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = join(workdir, "claude-config");
+  t.after(() => {
+    if (configHome === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = configHome;
+  });
   const claude = await launch(ctx, { worker: "claude", task: "x", workdir });
   assert.equal(claude.transport, "pane");
-  assert.deepEqual(rex.opened[0]?.args, ["--add-dir", claude.job_dir, "--verbose", "--effort", "high"]);
+  assert.deepEqual(rex.opened[0]?.args.slice(-5), ["--add-dir", claude.job_dir, "--verbose", "--effort", "high"]);
   const codex = await launch(ctx, { worker: "codex", task: "x", workdir, effort: "low" });
   assert.equal(codex.transport, "pane");
   assert.deepEqual(rex.opened[1]?.args, [
@@ -62,23 +80,26 @@ test("pane launch emits one resolved Claude or Codex effort argument and preserv
   await assert.rejects(transportFor(codex, ctx).respond(codex, "r1", { kind: "approve" }), /answer it in the pane/);
 });
 
-test("the config round-trips effort and transport while T1 launches only panes", async (t) => {
+test("the config round-trips effort and transport and dispatches to the structured trust check", async (t) => {
   const { ctx, rex, workdir } = setup(t);
   const path = join(workdir, "config.json");
   const config = setField(setField({}, "codex.effort", "high"), "codex.transport", "structured");
   saveConfig(config, path);
   assert.deepEqual(loadConfig(path), config);
   assert.throws(() => setField(config, "codex.transport", "host"), /structured/);
-  await assert.rejects(launch({ ...ctx, config }, { worker: "codex", task: "x", workdir }), /structured transport is not available/);
+  const launched = await launch({ ...ctx, config }, { worker: "codex", task: "x", workdir });
+  assert.equal(launched.transport, "host");
+  assert.equal(launched.status, "blocked");
+  assert.match(launched.detail ?? "", /folder is untrusted/);
   assert.equal(rex.opened.length, 0);
 });
 
 test("launch and run parse effort and trust-hooks from the CLI", (t) => {
   const { ctx, workdir } = setup(t);
   const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-  for (const [command, effortFlag] of [["launch", "-e"], ["run", "--effort"]]) {
+  for (const [command, effortFlag] of [["launch", "-e"], ["run", "--effort"]] as const) {
     const result = spawnSync(process.execPath, [
-      "--experimental-strip-types", cli, command, "-w", "agy", "-t", "x", effortFlag!, "high", "--trust-hooks",
+      "--experimental-strip-types", cli, command, "-w", "agy", "-t", "x", effortFlag, "high", "--trust-hooks",
     ], {
       cwd: workdir,
       encoding: "utf8",
@@ -152,6 +173,10 @@ test("host schemas bind socket decisions and exclude secret answers from resolut
   const resolved = { seq: 3, at: "2026-01-01T00:00:00Z", type: "request.resolved", id: "r1", outcome: "answer", by: "cli" };
   assert.ok(LogEvent.safeParse(resolved).success);
   assert.ok(!LogEvent.safeParse({ ...resolved, answers: { q1: "secret" } }).success);
+  const policy = { ...resolved, by: "policy", outcome: "deny",
+    native: { method: "mcpServer/elicitation/request", nativeId: "2", nativeTurnId: null } };
+  assert.ok(LogEvent.safeParse(policy).success);
+  assert.ok(!LogEvent.safeParse({ ...policy, native: { ...policy.native, content: "secret" } }).success);
   const spec = {
     version: 1, jobId: "job", stateDir: "/state", hostDir: "/state/hosts/job", jobDir: "/state/jobs/job", workdir: "/work",
     provider: "codex", command: "/bin/codex", model: null, effort: "low", trust: { folder: true, hooks: false, reason: "test" },

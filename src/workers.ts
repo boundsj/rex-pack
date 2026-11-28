@@ -1,4 +1,4 @@
-// Workers: which agent CLI to start in a Rex pane, and how.
+// Workers: which agent CLI to start, and how.
 //
 // rex-pack does not keep a list of models. A worker runs on its CLI's own default model unless the
 // user picks one (per launch with -m, or as a saved default in the config file), and the model ID is
@@ -47,7 +47,7 @@ export const adapters: Record<string, Adapter> = {
     name: "claude",
     label: "Claude Code",
     kind: "claude",
-    // Wrapper unsets ANTHROPIC_API_KEY so the worker uses the Claude plan sign-in.
+    // The wrapper removes credential overrides before Claude starts.
     command: CLAUDE_WORKER,
     modelFlag: "--model",
     effortArgs: (effort) => ["--effort", effort],
@@ -134,6 +134,7 @@ export interface Worker {
   model: string | null;
   effort: string | null;
   transport: "pane" | "structured";
+  launchDetail: string | null;
   /** Args after `--` for the driver. */
   args: (jobDir: string) => string[];
 }
@@ -145,6 +146,7 @@ function adapterFor(name: string): Adapter | undefined {
 function configuredEffort(name: string, provider: string, config?: WorkerConfig) {
   const args = config?.args ?? [];
   const remaining: string[] = [];
+  const pairs: string[][] = [];
   let effort = config?.effort;
   for (let i = 0; i < args.length; i++) {
     const flag = args[i]!;
@@ -160,9 +162,10 @@ function configuredEffort(name: string, provider: string, config?: WorkerConfig)
       throw new Error(`worker "${name}" sets effort ${config.effort} but its args set effort ${legacy}; make the values agree or remove the effort pair from args`);
     }
     effort = legacy;
+    pairs.push([flag, value!]);
     i++;
   }
-  return { effort, args: remaining };
+  return { effort, args: remaining, pairs };
 }
 
 /** Explicit model and effort take precedence over the saved defaults. */
@@ -182,8 +185,30 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
   const inherited = !own.use && key !== base.name ? workerConfig(config, base.name) : undefined;
   const picked = model ?? own.model ?? inherited?.model;
   const saved = configuredEffort(key, base.name, own);
-  const pickedEffort = effort ?? saved.effort ?? configuredEffort(base.name, base.name, inherited).effort;
-  const transport = own.transport ?? inherited?.transport ?? "pane";
+  const inheritedEffort = configuredEffort(base.name, base.name, inherited);
+  const pickedEffort = effort ?? saved.effort ?? inheritedEffort.effort;
+  const supportsStructured = base.name === "claude" || base.name === "codex";
+  const requested = own.transport ?? inherited?.transport ?? (supportsStructured ? "structured" : "pane");
+  if (!supportsStructured && requested === "structured") {
+    throw new Error(`worker "${name}" has no structured transport; set ${key}.transport to pane`);
+  }
+  const transport = saved.args.length ? "pane" : requested;
+  const migration = saved.pairs.length ? saved : inheritedEffort;
+  const migrationKey = saved.pairs.length ? key : base.name;
+  const detail: string[] = [];
+  if (supportsStructured && requested === "structured" && saved.args.length) {
+    detail.push(`${key}: additional args require the pane transport`);
+  }
+  if (migration.pairs.length && migration.effort) {
+    const pairs = JSON.stringify(migration.pairs.flat());
+    const effortKey = shellArgument(`${migrationKey}.effort`);
+    const argsKey = shellArgument(`${migrationKey}.args`);
+    const command = `rex-pack config set ${effortKey} ${shellArgument(migration.effort)}`;
+    const argsCommand = migration.args.length
+      ? `rex-pack config set ${argsKey} ${shellArgument(JSON.stringify(migration.args))}`
+      : `rex-pack config unset ${argsKey}`;
+    detail.push(`${migrationKey}: args ${pairs} were read as effort ${migration.effort}; run: ${command} && ${argsCommand}`);
+  }
   const effortArgs = base.effortArgs;
   if (pickedEffort === "") throw new Error("effort must not be empty");
   if (pickedEffort && !effortArgs) {
@@ -202,6 +227,7 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
     model: picked ?? null,
     effort: pickedEffort ?? null,
     transport,
+    launchDetail: detail.join("; ") || null,
     args: (jobDir) => [
       ...(picked && modelFlag ? [modelFlag, picked] : []),
       ...base.args,
@@ -210,6 +236,10 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
       ...(pickedEffort && effortArgs ? effortArgs(pickedEffort) : []),
     ],
   };
+}
+
+function shellArgument(value: string): string {
+  return /^[A-Za-z0-9_.-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
 /** Every worker name a launch can use: built-ins plus config entries. */

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { paneLockDirectory } from "../src/host/host.ts";
 import { hostDirectory, processInfo, socketFor } from "../src/host/hoststate.ts";
 import { Store, type Job } from "../src/store.ts";
 import type { OpenPane, Rex } from "../src/rex.ts";
@@ -19,6 +20,32 @@ const commandRequest = {
   blocking: true, title: "Run command", command: "pwd",
 };
 const transportFailure = { class: "usage_limit", code: "fake-limit", message: "out of turns", retryable: true };
+
+const ptyBridge = `
+import errno, os, pty, select, subprocess, sys
+master, slave = pty.openpty()
+child = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave)
+os.close(slave)
+while True:
+    ready, _, _ = select.select([master, 0], [], [])
+    if master in ready:
+        try:
+            output = os.read(master, 4096)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            break
+        if not output:
+            break
+        os.write(1, output)
+    if 0 in ready:
+        data = os.read(0, 4096)
+        if not data:
+            child.terminate()
+            break
+        os.write(master, data)
+sys.exit(child.wait())
+`;
 
 async function until<T>(read: () => T | undefined | Promise<T | undefined>): Promise<T> {
   const deadline = Date.now() + 6000;
@@ -32,6 +59,7 @@ async function until<T>(read: () => T | undefined | Promise<T | undefined>): Pro
 
 function fixture(t: TestContext, script: unknown, options: {
   cliDecisions?: boolean; openTimeout?: number; workdirContainsState?: boolean; deadPane?: boolean; shortPath?: boolean;
+  terminal?: boolean;
 } = {}) {
   const root = realpathSync(mkdtempSync(options.shortPath ? "/tmp/t2-" : join(tmpdir(), "rex-pack-t2-")));
   const state = join(root, "state");
@@ -62,7 +90,8 @@ function fixture(t: TestContext, script: unknown, options: {
       assert.equal(o.anchor, "parent");
       listed = true;
       if (options.deadPane) return pane;
-      child = spawn(o.command, o.args, {
+      child = spawn(options.terminal ? "python3" : o.command,
+        options.terminal ? ["-c", ptyBridge, o.command, ...o.args] : o.args, {
         cwd: o.dir,
         env: {
           PATH: process.env.PATH ?? "",
@@ -128,7 +157,10 @@ function fixture(t: TestContext, script: unknown, options: {
       socket.destroy();
     }
   }
-  return { job, launch, send, events, wait, report, killHost, rpc, rex, pane, transport, jobDir, hostDir, root, screen: () => screen };
+  return {
+    job, launch, send, events, wait, report, killHost, rpc, rex, pane, transport, jobDir, hostDir, root, screen: () => screen,
+    endInput: () => child?.stdin.end(),
+  };
 }
 
 test("launch, exact turn snapshots, deduplication, idle pane follow-up and stale reports", async (t) => {
@@ -144,6 +176,12 @@ test("launch, exact turn snapshots, deduplication, idle pane follow-up and stale
   assert.equal((await f.wait(row)).status, "done");
   assert.equal(f.report(1), "first");
   assert.equal((await f.send("ignored", row.command_id!)).turn, 1);
+  const lock = paneLockDirectory(join(f.root, "state"), f.job.id);
+  mkdirSync(lock);
+  await f.rex.type(f.pane, "follow-up while closing\n");
+  await until(() => f.screen().includes("The worker pane is busy") ? true : undefined);
+  assert.equal(f.events().filter((event) => event.type === "turn.accepted").length, 1);
+  rmSync(lock, { recursive: true });
   await f.rex.type(f.pane, "follow-up\n");
   await until(() => f.events().find((event) => event.type === "turn.ended" && event.turn === 2));
   assert.equal(f.report(2), "pane follow-up");
@@ -170,8 +208,8 @@ test("typed launch and start failures, startup deadline, and dead pane", async (
   assert.equal(timed.ok, false, timeout.screen());
   if (!timed.ok) assert.match(timed.detail, /provider open timed out/);
   assert(timeout.events().some((event) => event.type === "session.failed"));
-  await timeout.rex.type(timeout.pane, "\n");
   await until(async () => (await timeout.rex.alive(timeout.pane)) ? undefined : true);
+  assert.doesNotMatch(timeout.screen(), /Press Enter to close/);
   const badTurn = fixture(t, { turns: [{ startFailure: transportFailure }, { report: "next" }] });
   assert.equal((await badTurn.launch()).ok, true, badTurn.screen());
   const row = await badTurn.send();
@@ -233,7 +271,57 @@ test("token and decision gate, blocked/running transitions, bounded stop", async
   assert(group);
   assert.equal(await f.transport.stop(row), "closed");
   assert.equal(processInfo(group.pid), null);
+  assert.doesNotMatch(f.screen(), /Press Enter to close/);
   assert.equal((await f.wait(row)).status, "running"); // Stop is published by the row owner.
+});
+
+test("pane answers questions in order, then accepts approval keys for an approval", async (t) => {
+  const first = {
+    ...commandRequest, nativeId: "multi", kind: "question", title: "Choose settings",
+    questions: [
+      { id: "q1", text: "First answer?", options: ["yes", "no"], secret: false },
+      { id: "q2", text: "Private answer?", secret: true },
+    ],
+  };
+  const single = {
+    ...first, nativeId: "single", questions: [{ id: "q3", text: "Final answer?", secret: false }],
+  };
+  const terminal = spawnSync("python3", ["-c", "import pty"]).status === 0;
+  if (!terminal) t.diagnostic("Python 3 PTY unavailable, using pipe input");
+  const f = fixture(t, { turns: [{ requests: [first, single, commandRequest], report: "{decisions}" }] }, { terminal });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  await until(() => f.screen().includes("Question 1 of 2") ? true : undefined);
+  assert.doesNotMatch(f.screen(), /Private answer\?|Final answer\?/);
+  await f.rex.type(f.pane, "y\n");
+  await until(() => f.screen().includes("Question 2 of 2") ? true : undefined);
+  assert.equal(f.events().filter((event) => event.type === "request.resolved").length, 0);
+
+  const secret = "fixture-private-answer";
+  await f.rex.type(f.pane, secret + "\n");
+  await until(() => f.screen().includes("Final answer?") ? true : undefined);
+  await f.rex.type(f.pane, "n\n");
+  await until(() => f.screen().includes("y to approve") ? true : undefined);
+  await f.rex.type(f.pane, "n no approval\n");
+  assert.equal((await f.wait(row)).status, "done");
+  assert.equal(f.report(1), "answer,answer,deny");
+  assert(!f.screen().includes(secret));
+  assert(!readFileSync(join(f.hostDir, "events.jsonl"), "utf8").includes(secret));
+  assert(!readFileSync(join(f.jobDir, "screen.txt"), "utf8").includes(secret));
+});
+
+test("normal pane exit and input EOF shut down without waiting for Enter", async (t) => {
+  for (const close of ["command", "eof"] as const) {
+    const f = fixture(t, { child: "normal" });
+    assert.equal((await f.launch()).ok, true, f.screen());
+    const group = f.events().find((event) => event.type === "provider.spawned");
+    assert(group);
+    if (close === "command") await f.rex.type(f.pane, "/exit\n");
+    else f.endInput();
+    await until(async () => (await f.rex.alive(f.pane)) ? undefined : true);
+    assert.equal(processInfo(group.pid), null);
+    assert.doesNotMatch(f.screen(), /Press Enter to close/);
+  }
 });
 
 test("request sequence, duplicate decision, provider withdrawal, and nonblocking input", async (t) => {

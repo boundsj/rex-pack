@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { renderEvents, renderRequest, safeText, statusOsc } from "../src/host/render.ts";
+import { renderEvents, renderQuestionPrompt, renderRequest, safeText, statusOsc } from "../src/host/render.ts";
+
+test("the current question prompt shows its position, options and hidden input state", () => {
+  const question = { id: "q", text: "Which folder?\x07", options: ["a", "b"], secret: true };
+  assert.equal(renderQuestionPrompt(question, 1, 3),
+    "Question 2 of 3: Which folder?\na | b\nType your answer and press Enter. Input is hidden.\n");
+  assert.equal(renderQuestionPrompt({ ...question, secret: false }, 0, 1),
+    "Which folder?\na | b\nType your answer and press Enter.\n");
+});
 
 test("request rendering shows scope, paths, questions and the bound ID", () => {
   const request = renderRequest({
