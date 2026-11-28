@@ -1,0 +1,10 @@
+{
+  "initialize": {"userAgent":"codex-cli/0.172.0 fixture","codexHome":"/fixture/home","platformFamily":"unix","platformOs":"macos"},
+  "account/read": {"account":{"type":"chatgpt","email":"fixture@example.invalid","planType":"pro","workspaceName":null},"requiresOpenaiAuth":true},
+  "thread/start": {"thread":{"id":"fixture-thread"},"model":"resolved-model","modelProvider":"openai","cwd":"/fixture/work","approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeSlashTmp":false,"excludeTmpdirEnvVar":false},"reasoningEffort":"medium"},
+  "model/list": [
+    {"data":[{"id":"other","model":"other","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"}]}],"nextCursor":"next-page"},
+    {"data":[{"id":"hidden-alias","model":"resolved-model","hidden":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"}]}],"nextCursor":null}
+  ],
+  "account/rateLimits/read": {"rateLimits":{"primary":{"usedPercent":100,"resetsAt":4102444800},"secondary":{"usedPercent":20,"resetsAt":4103049600},"individualLimit":null}}
+}

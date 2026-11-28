@@ -1,0 +1,11 @@
+{"id":21,"method":"item/commandExecution/requestApproval","params":{"threadId":"fixture-thread","turnId":"native-1","itemId":"cmd","kind":"command","command":"printf demo","cwd":"/fixture/work","reason":"fixture","availableDecisions":["accept","decline","cancel"]}}
+{"id":"22","jsonrpc":"2.0","method":"item/fileChange/requestApproval","params":{"threadId":"fixture-thread","turnId":"native-1","itemId":"patch","grantRoot":null}}
+{"id":23,"method":"item/permissions/requestApproval","params":{"threadId":"fixture-thread","turnId":"native-1","itemId":"perm","cwd":"/fixture/work","permissions":{"network":{"enabled":true},"fileSystem":{"read":null,"write":["/fixture/extra"],"entries":[]}}}}
+{"id":24,"method":"item/tool/requestUserInput","params":{"threadId":"fixture-thread","turnId":"native-1","itemId":"question","isBlocking":false,"questions":[{"id":"plain","header":"Label","question":"What label?","isSecret":false,"options":[{"label":"first","description":"A choice"}]},{"id":"secret","header":"Code","question":"What code?","isSecret":true,"options":null}]}}
+{"id":25,"method":"execCommandApproval","params":{"conversationId":"fixture-thread","callId":"legacy-cmd","command":["printf","a b"],"cwd":"/fixture/work","reason":null}}
+{"id":26,"method":"applyPatchApproval","params":{"conversationId":"fixture-thread","callId":"legacy-patch","fileChanges":{"/fixture/legacy.txt":{"type":"delete","content":"old"}},"reason":null,"grantRoot":null}}
+{"id":27,"method":"mcpServer/elicitation/request","params":{"threadId":"fixture-thread","turnId":null,"serverName":"fixture","mode":"form","message":"Fixture","requestedSchema":{"type":"object","properties":{}},"_meta":null}}
+{"id":28,"method":"account/chatgptAuthTokens/refresh","params":{}}
+{"id":29,"method":"attestation/generate","params":{}}
+{"id":30,"method":"item/tool/call","params":{}}
+{"id":31,"method":"unknown/request","params":{}}
