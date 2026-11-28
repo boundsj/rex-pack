@@ -12,7 +12,7 @@ import { Store, type Job } from "./store.ts";
 const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
 
   rex-pack workers                           Workers you can launch, whether installed, and their model
-  rex-pack launch -w WORKER [-d DIR] (-t TASK | -f TASK_FILE) [-m MODEL] [-l LABEL] [--trust] [--worktree]
+  rex-pack launch -w WORKER [-d DIR] (-t TASK | -f TASK_FILE) [-m MODEL] [-e EFFORT] [-l LABEL] [--trust] [--trust-hooks] [--worktree]
                                              Open a worker pane, send the brief, print the job (JSON).
                                              DIR defaults to the current directory; workers may share it.
                                              --worktree: run in a new worktree from DIR's checkout instead.
@@ -30,7 +30,7 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack config unset WORKER[.FIELD]       Remove a setting (or a whole worker entry)
 
 Workers run on their CLI's own default model unless -m or a saved default picks one.
-Fields: model, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array).
+Fields: model, effort, transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array).
 Run inside a Rex pane (REX_BLOCK set).
 Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited, 124 any still running.`;
 
@@ -57,8 +57,10 @@ const launchOpts = {
   task: { type: "string", short: "t" },
   "task-file": { type: "string", short: "f" },
   model: { type: "string", short: "m" },
+  effort: { type: "string", short: "e" },
   label: { type: "string", short: "l" },
   trust: { type: "boolean" },
+  "trust-hooks": { type: "boolean" },
   worktree: { type: "boolean" },
   timeout: { type: "string" },
 } as const;
@@ -99,8 +101,10 @@ async function main(argv: string[]): Promise<number> {
         workdir: v.dir ?? process.cwd(),
         task,
         ...(v.model ? { model: v.model } : {}),
+        ...(v.effort !== undefined ? { effort: v.effort } : {}),
         ...(v.label ? { label: v.label } : {}),
         ...(v.trust ? { trust: true } : {}),
+        ...(v["trust-hooks"] ? { trustHooks: true } : {}),
         ...(v.worktree ? { worktree: true } : {}),
       });
       if (cmd === "launch") {

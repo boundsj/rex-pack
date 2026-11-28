@@ -112,12 +112,13 @@ test("wait: blocked, error, and exit map to job states", async () => {
   }
 });
 
-test("cancel closes the pane, keeps files, and says when Rex still lists it", async () => {
+test("cancel keeps the status and files when Rex still lists the pane", async () => {
   const { ctx, rex, workdir } = setup();
   const job = await launch(ctx, { worker: "codex", task: "x", workdir });
   rex.closeWorks = false;
   const after = await cancel(ctx, job.id);
-  assert.equal(after.status, "cancelled");
+  assert.equal(after.status, "running");
+  assert.equal(after.block_id, job.block_id);
   assert.match(after.detail!, /may still be running/);
   assert.ok(rex.calls.some((c) => c[0] === "close" && c[1] === "block:w1"));
   assert.ok(readFileSync(briefPath(job), "utf8").length > 0);

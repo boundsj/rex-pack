@@ -30,6 +30,8 @@ export interface Adapter {
   command: string;
   /** Flag that selects a model, when this CLI has one rex-pack knows. */
   modelFlag?: string;
+  /** Map the selected effort to pane arguments. */
+  effortArgs?: (effort: string) => string[];
   /** Args that make the job folder writable, so the worker can write its report there. */
   jobDirArgs?: (jobDir: string) => string[];
   /** Fixed args for every launch. */
@@ -48,6 +50,7 @@ export const adapters: Record<string, Adapter> = {
     // Wrapper unsets ANTHROPIC_API_KEY so the worker uses the Claude plan sign-in.
     command: CLAUDE_WORKER,
     modelFlag: "--model",
+    effortArgs: (effort) => ["--effort", effort],
     jobDirArgs: (d) => ["--add-dir", d],
     // Default permission mode: writes prompt, and wait approves only those inside the job folder.
     args: [],
@@ -60,6 +63,7 @@ export const adapters: Record<string, Adapter> = {
     kind: "codex",
     command: "codex",
     modelFlag: "-m",
+    effortArgs: (effort) => ["-c", `model_reasoning_effort=${effort}`],
     jobDirArgs: (d) => ["--add-dir", d],
     // workspace-write lets codex write in its cwd and the job folder without asking; anything else
     // escalates through on-request approval and surfaces as `blocked`.
@@ -93,6 +97,7 @@ export const adapters: Record<string, Adapter> = {
     label: "Pi (any model Pi is set up for, local ones included)",
     command: "pi",
     modelFlag: "--model",
+    effortArgs: (effort) => ["--thinking", effort],
     // Pi has no folder sandbox or approval prompts, so the job folder is writable as is. It also
     // acts with your full user permissions: give it only tasks you would run yourself.
     args: ["--extension", PI_REX_STATUS],
@@ -127,6 +132,8 @@ export interface Worker {
   command: string;
   /** Picked model, or null for the CLI's own default. */
   model: string | null;
+  effort: string | null;
+  transport: "pane" | "structured";
   /** Args after `--` for the driver. */
   args: (jobDir: string) => string[];
 }
@@ -135,8 +142,31 @@ function adapterFor(name: string): Adapter | undefined {
   return adapters[aliases[name] ?? name];
 }
 
-/** Resolve a worker name to what to launch. Model precedence: explicit, then the config default, then the CLI's own. */
-export function resolveWorker(name: string, config: Config, model?: string): Worker {
+function configuredEffort(name: string, provider: string, config?: WorkerConfig) {
+  const args = config?.args ?? [];
+  const remaining: string[] = [];
+  let effort = config?.effort;
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i]!;
+    const value = args[i + 1];
+    let legacy: string | undefined;
+    if (provider === "claude" && flag === "--effort" && value && !value.startsWith("-")) legacy = value;
+    if (provider === "codex" && flag === "-c") legacy = value?.match(/^model_reasoning_effort=(.+)$/)?.[1];
+    if (!legacy) {
+      remaining.push(flag);
+      continue;
+    }
+    if (config?.effort !== undefined && config.effort !== legacy) {
+      throw new Error(`worker "${name}" sets effort ${config.effort} but its args set effort ${legacy}; make the values agree or remove the effort pair from args`);
+    }
+    effort = legacy;
+    i++;
+  }
+  return { effort, args: remaining };
+}
+
+/** Explicit model and effort take precedence over the saved defaults. */
+export function resolveWorker(name: string, config: Config, model?: string, effort?: string): Worker {
   const key = name.toLowerCase();
   const own: WorkerConfig = workerConfig(config, key) ?? {};
   const base = own.use ? adapterFor(own.use) : adapterFor(key);
@@ -149,7 +179,16 @@ export function resolveWorker(name: string, config: Config, model?: string): Wor
     );
   }
   // The config default only applies to the worker it was set on, or a built-in's default to its aliases.
-  const picked = model ?? own.model ?? (own.use ? undefined : workerConfig(config, base.name)?.model);
+  const inherited = !own.use && key !== base.name ? workerConfig(config, base.name) : undefined;
+  const picked = model ?? own.model ?? inherited?.model;
+  const saved = configuredEffort(key, base.name, own);
+  const pickedEffort = effort ?? saved.effort ?? configuredEffort(base.name, base.name, inherited).effort;
+  const transport = own.transport ?? inherited?.transport ?? "pane";
+  const effortArgs = base.effortArgs;
+  if (pickedEffort === "") throw new Error("effort must not be empty");
+  if (pickedEffort && !effortArgs) {
+    throw new Error(`rex-pack doesn't know how ${base.label} selects effort; remove the effort setting or pass its native flag in args`);
+  }
   const modelFlag = own.modelFlag ?? base.modelFlag;
   if (picked && !modelFlag) {
     throw new Error(
@@ -161,11 +200,14 @@ export function resolveWorker(name: string, config: Config, model?: string): Wor
     adapter: base,
     command: own.command ?? base.command,
     model: picked ?? null,
+    effort: pickedEffort ?? null,
+    transport,
     args: (jobDir) => [
       ...(picked && modelFlag ? [modelFlag, picked] : []),
       ...base.args,
       ...(base.jobDirArgs?.(jobDir) ?? []),
-      ...(own.args ?? []),
+      ...saved.args,
+      ...(pickedEffort && effortArgs ? effortArgs(pickedEffort) : []),
     ],
   };
 }

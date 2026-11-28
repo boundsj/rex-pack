@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { loadConfig, saveConfig, setField, type Config } from "../src/config.ts";
+import { HostSpec, LogEvent, SocketRequest } from "../src/host/protocol.ts";
+import { cleanup, followUp, launch, transportFor, wait, type Ctx } from "../src/jobs.ts";
+import { Store } from "../src/store.ts";
+import { adapters, resolveWorker } from "../src/workers.ts";
+import { FakeClock, FakeRex } from "./fake-rex.ts";
+
+function setup(t: TestContext, config: Config = {}) {
+  const workdir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-transport-")));
+  const store = new Store(":memory:");
+  t.after(() => {
+    store.close();
+    rmSync(workdir, { recursive: true, force: true });
+  });
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const ctx: Ctx = { store, stateDir: join(workdir, "state"), rex, clock, parentBlock: "block:p", config, skipInstallCheck: true };
+  return { ctx, rex, workdir };
+}
+
+test("effort saved by field or legacy pair follows alias and variant precedence", () => {
+  const config: Config = { workers: {
+    claude: { args: ["--effort", "medium", "--verbose"] },
+    opus: { use: "claude", effort: "max" },
+    secondary: { use: "claude" },
+  } };
+  assert.equal(resolveWorker("claude", config).effort, "medium");
+  assert.equal(resolveWorker("claude-code", config).effort, "medium");
+  assert.deepEqual(resolveWorker("claude-code", config).args("/j"), ["--add-dir", "/j", "--effort", "medium"]);
+  assert.equal(resolveWorker("opus", config).effort, "max");
+  assert.equal(resolveWorker("secondary", config).effort, null);
+  assert.equal(resolveWorker("claude-code", config, undefined, "low").effort, "low");
+  assert.equal(resolveWorker("claude-code", { workers: { "claude-code": { effort: "high" }, ...config.workers } }).effort, "high");
+  assert.deepEqual(resolveWorker("pi", {}, undefined, "high").args("/j").slice(-2), ["--thinking", "high"]);
+  assert.throws(() => resolveWorker("agy", {}, undefined, "high"), /doesn't know how .* selects effort/);
+  assert.throws(() => resolveWorker("claude", { workers: { claude: { effort: "high", args: ["--effort", "low"] } } },
+    undefined, "medium"), /sets effort high but its args set effort low/);
+  for (const worker of Object.keys(adapters)) assert.equal(resolveWorker(worker, {}).transport, "pane");
+});
+
+test("pane launch emits one resolved Claude or Codex effort argument and preserves other args", async (t) => {
+  const { ctx, rex, workdir } = setup(t, { workers: {
+    claude: { effort: "high", args: ["--effort", "high", "--verbose"] },
+    codex: { args: ["-c", "model_reasoning_effort=medium", "-c", "other=true"] },
+  } });
+  const claude = await launch(ctx, { worker: "claude", task: "x", workdir });
+  assert.equal(claude.transport, "pane");
+  assert.deepEqual(rex.opened[0]?.args, ["--add-dir", claude.job_dir, "--verbose", "--effort", "high"]);
+  const codex = await launch(ctx, { worker: "codex", task: "x", workdir, effort: "low" });
+  assert.equal(codex.transport, "pane");
+  assert.deepEqual(rex.opened[1]?.args, [
+    "-s", "workspace-write", "-a", "on-request", "--add-dir", codex.job_dir,
+    "-c", "other=true", "-c", "model_reasoning_effort=low",
+  ]);
+  await assert.rejects(transportFor(codex, ctx).respond(codex, "r1", { kind: "approve" }), /answer it in the pane/);
+});
+
+test("the config round-trips effort and transport while T1 launches only panes", async (t) => {
+  const { ctx, rex, workdir } = setup(t);
+  const path = join(workdir, "config.json");
+  const config = setField(setField({}, "codex.effort", "high"), "codex.transport", "structured");
+  saveConfig(config, path);
+  assert.deepEqual(loadConfig(path), config);
+  assert.throws(() => setField(config, "codex.transport", "host"), /structured/);
+  await assert.rejects(launch({ ...ctx, config }, { worker: "codex", task: "x", workdir }), /structured transport is not available/);
+  assert.equal(rex.opened.length, 0);
+});
+
+test("launch and run parse effort and trust-hooks from the CLI", (t) => {
+  const { ctx, workdir } = setup(t);
+  const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+  for (const [command, effortFlag] of [["launch", "-e"], ["run", "--effort"]]) {
+    const result = spawnSync(process.execPath, [
+      "--experimental-strip-types", cli, command, "-w", "agy", "-t", "x", effortFlag!, "high", "--trust-hooks",
+    ], {
+      cwd: workdir,
+      encoding: "utf8",
+      env: {
+        REX_BLOCK: ctx.parentBlock,
+        REX_PACK_STATE_DIR: ctx.stateDir,
+        REX_PACK_CONFIG: join(workdir, "absent.json"),
+      },
+    });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /doesn't know how .* selects effort/);
+  }
+});
+
+test("a pane wait from an earlier prompt cannot finish a newer prompt", async (t) => {
+  const { ctx, rex, workdir } = setup(t);
+  const first = await launch(ctx, { worker: "codex", task: "x", workdir });
+  rex.report("done");
+  const savingScreen = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const readScreen = rex.screen.bind(rex);
+  rex.screen = async () => {
+    rex.screen = readScreen;
+    savingScreen.resolve();
+    await resume.promise;
+    return readScreen();
+  };
+
+  const waiting = wait(ctx, first.id);
+  await savingScreen.promise;
+  const second = await followUp(ctx, first.id, "next prompt");
+  resume.resolve();
+  assert.equal(second.status, "running");
+  assert.equal(second.event_seq, first.event_seq + 1);
+  assert.notEqual(second.command_id, first.command_id);
+  assert.deepEqual(await waiting, second);
+});
+
+test("cleanup keeps the pane reference and worktree after an unconfirmed close, even with force", async (t) => {
+  const { ctx, rex, workdir } = setup(t);
+  const git = (...args: string[]) => execFileSync("git", ["-C", workdir, ...args], { encoding: "utf8" });
+  git("init", "-q", "-b", "main");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "init", "--allow-empty");
+  const job = await launch(ctx, { worker: "codex", task: "x", workdir, worktree: true });
+  rex.closeWorks = false;
+  const first = await cleanup(ctx, job.id, true);
+  assert.equal(first.pane, "unconfirmed");
+  assert.equal(first.worktree, "kept");
+  assert.match(first.reason ?? "", /still listed/);
+  assert.ok(existsSync(job.workdir));
+  assert.equal(ctx.store.get(job.id).block_id, job.block_id);
+  assert.equal(ctx.store.get(job.id).branch, job.branch);
+  assert.equal(ctx.store.get(job.id).status, "running");
+  assert.ok(git("branch", "--list", job.branch!).includes(job.branch!));
+
+  rex.closeWorks = true;
+  const second = await cleanup(ctx, job.id);
+  assert.deepEqual([second.pane, second.worktree], ["closed", "removed"]);
+  assert.equal(ctx.store.get(job.id).block_id, null);
+  assert.equal(ctx.store.get(job.id).status, "cancelled");
+  assert.ok(!existsSync(job.workdir));
+});
+
+test("host schemas bind socket decisions and exclude secret answers from resolution events", () => {
+  const token = "a".repeat(64);
+  assert.ok(SocketRequest.safeParse({ op: "respond", token, id: "r1", seq: 2, decision: { kind: "approve" } }).success);
+  assert.ok(!SocketRequest.safeParse({ op: "respond", token, id: "r1", decision: { kind: "approve" } }).success);
+  assert.ok(!SocketRequest.safeParse({ op: "respond", token, id: "r1", seq: 2, decision: { kind: "cancel" } }).success);
+  assert.ok(!SocketRequest.safeParse({ op: "hello", token: "short" }).success);
+
+  const resolved = { seq: 3, at: "2026-01-01T00:00:00Z", type: "request.resolved", id: "r1", outcome: "answer", by: "cli" };
+  assert.ok(LogEvent.safeParse(resolved).success);
+  assert.ok(!LogEvent.safeParse({ ...resolved, answers: { q1: "secret" } }).success);
+  const spec = {
+    version: 1, jobId: "job", stateDir: "/state", hostDir: "/state/hosts/job", jobDir: "/state/jobs/job", workdir: "/work",
+    provider: "codex", command: "/bin/codex", model: null, effort: "low", trust: { folder: true, hooks: false, reason: "test" },
+    configHome: "/config", cliDecisions: false, scrubEnv: [],
+  };
+  assert.ok(HostSpec.safeParse(spec).success);
+  assert.ok(!HostSpec.safeParse({ ...spec, command: "codex" }).success);
+});
