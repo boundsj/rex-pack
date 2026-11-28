@@ -9,8 +9,8 @@
   },
   "files": [
     "libexec",
+    "extensions",
     "dist",
-    "vendor",
     "skills"
   ],
   "engines": {

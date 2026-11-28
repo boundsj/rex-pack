@@ -1,0 +1,124 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { send, start, waitTurn, writePath } from "../src/driver.ts";
+import { FakeClock, FakeRex } from "./fake-rex.ts";
+
+const base = { label: "w", command: "claude", args: [], anchor: "block:p", kind: "claude" as const };
+const DIR = "/work/proj";
+const trustScreen = (selected: boolean) =>
+  `Accessing workspace:\n${DIR}\nDo you trust this folder?\n${selected ? "❯ " : "  "}1. Yes, I trust this folder\n${selected ? "  " : "❯ "}2. No, exit`;
+
+test("start: waits for the input box, twice in a row", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  rex.rec = null;
+  rex.screenText = "loading…";
+  let polls = 0;
+  const orig = rex.screen.bind(rex);
+  rex.screen = async (b) => (++polls >= 3 ? "> \n? for shortcuts" : orig(b));
+  const r = await start(rex, { ...base, dir: DIR, trust: false }, clock);
+  assert.deepEqual(r, { ok: true, block: "block:w1" });
+});
+
+test("start: a trust prompt without --trust is left to the user", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  rex.screenText = trustScreen(true);
+  const r = await start(rex, { ...base, dir: DIR, trust: false }, clock);
+  assert.equal(r.ok, false);
+  assert.equal(!r.ok && r.status, "blocked");
+  assert.ok(!rex.calls.some((c) => c[0] === "key"));
+});
+
+test("start: --trust moves to the trusting option, confirms it, then waits for ready", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  rex.screenText = trustScreen(false);
+  rex.onKey = (k) => {
+    if (k === "up") rex.screenText = trustScreen(true);
+    if (k === "enter") rex.screenText = "> \n? for shortcuts";
+  };
+  const r = await start(rex, { ...base, dir: DIR, trust: true }, clock);
+  assert.equal(r.ok, true);
+  assert.deepEqual(rex.calls.filter((c) => c[0] === "key").map((c) => c[2]), ["up", "enter"]);
+});
+
+test("start: --trust never answers a prompt that names another folder", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  rex.screenText = trustScreen(true).replace(DIR, "/work");
+  const r = await start(rex, { ...base, dir: DIR, trust: true }, clock);
+  assert.equal(!r.ok && r.status, "blocked");
+  assert.ok(!rex.calls.some((c) => c[0] === "key"));
+});
+
+test("start: codex's working status at startup isn't readiness, its footer is", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  rex.rec = { state: "working", app: "codex", updated_at: new Date(clock.t).toISOString() };
+  rex.screenText = "› \n  ? for shortcuts";
+  const r = await start(rex, { ...base, kind: "codex", dir: DIR, trust: false }, clock);
+  assert.equal(r.ok, true);
+});
+
+test("send: refuses shell-escape and survey-digit prompts, and a busy worker", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  await assert.rejects(send(rex, "b", "!rm -rf /", "claude", clock), /starts with '!'/);
+  await assert.rejects(send(rex, "b", "3 things to do", "claude", clock), /digit/);
+  rex.report("working");
+  await assert.rejects(send(rex, "b", "next", "claude", clock), /is working/);
+});
+
+test("send: presses Enter only once the input box shows the text", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  rex.type = async (_b, text) => {
+    rex.typed = text; // never drawn
+  };
+  await assert.rejects(send(rex, "b", "hello there", "claude", clock), /not submitted/);
+  assert.ok(!rex.calls.some((c) => c[0] === "key"));
+});
+
+test("approve: only a plain file directly in the job folder, once, at its Yes", async () => {
+  assert.equal(writePath("claude-code", "approve Write: /jobs/x/result.md"), "/jobs/x/result.md");
+  assert.equal(writePath("antigravity", "Approve WriteFile: Write: /jobs/x/result.md"), "/jobs/x/result.md");
+  assert.equal(writePath("claude-code", "approve Bash: rm -rf /"), null);
+
+  for (const [path, approves] of [
+    ["/jobs/x/result.md", true],
+    ["/jobs/x/../y/result.md", false],
+    ["/jobs/x/.git/config", false],
+    ["/elsewhere/result.md", false],
+  ] as const) {
+    const clock = new FakeClock();
+    const rex = new FakeRex(clock);
+    const since = clock.t;
+    rex.report("blocked", { kind: "permission", msg: `approve Write: ${path}` });
+    rex.screenText = `Do you want to create ${path.split("/").pop()}?\n❯ 1. Yes\n  2. No`;
+    rex.onKey = () => rex.report("done");
+    const r = await waitTurn(rex, "b", { since, timeoutMs: 5000, approveIn: "/jobs/x" }, clock);
+    assert.equal(r.status, approves ? "done" : "blocked", path);
+  }
+});
+
+test("namesDir: rebuilds a path the agent wrapped, and never matches a parent or a longer sibling", async () => {
+  const { namesDir } = await import("../src/driver.ts");
+  const wrapped = "Accessing workspace:\n\n/private/tmp/claude-\nx/scratchpad/native-\nlive\n\nDo you trust";
+  assert.equal(namesDir(wrapped, "/private/tmp/claude-x/scratchpad/native-live"), true);
+  assert.equal(namesDir(wrapped, "/private/tmp/claude-x/scratchpad/native"), false);
+  assert.equal(namesDir(wrapped, "/private/tmp/claude-x/scratchpad"), false);
+  assert.equal(namesDir("Workspace: /work/proj\nDo you trust", "/work/proj"), true);
+  assert.equal(namesDir("Workspace: /work/project\nDo you trust", "/work/proj"), false);
+  assert.equal(namesDir("Trust /work/proj ? yes", "/work/proj"), true);
+});
+
+test("send: codex's startup 'working' isn't busy; its working line is", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  rex.report("working", { app: "codex" });
+  rex.screenText = "› Ask Codex to do anything\n  ? for shortcuts";
+  await send(rex, "b", "go", "codex", clock);
+  rex.screenText = "• Working (3s • esc to interrupt)";
+  await assert.rejects(send(rex, "b", "again", "codex", clock), /is working/);
+});

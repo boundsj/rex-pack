@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 // rex-pack CLI: launch workers, wait for them, read their results. Output is JSON unless noted.
-import { execFileSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { makeDriver } from "./driver.ts";
-import { cancel, defaultStateDir, followUp, launch, liveStatus, result, wait, type Ctx } from "./jobs.ts";
+import { cliRex } from "./rex.ts";
+import { cancel, cleanup, defaultStateDir, followUp, launch, liveStatus, result, wait, type Ctx } from "./jobs.ts";
 import { configPath, loadConfig, saveConfig, setField } from "./config.ts";
 import { listWorkers } from "./workers.ts";
 import { Store, type Job } from "./store.ts";
@@ -13,14 +12,18 @@ import { Store, type Job } from "./store.ts";
 const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
 
   rex-pack workers                           Workers you can launch, whether installed, and their model
-  rex-pack launch -w WORKER -d DIR (-t TASK | -f TASK_FILE) [-m MODEL] [-l LABEL] [--trust] [--tab NAME]
-                                             Open a worker pane, send the brief, print the job (JSON)
+  rex-pack launch -w WORKER [-d DIR] (-t TASK | -f TASK_FILE) [-m MODEL] [-l LABEL] [--trust] [--worktree]
+                                             Open a worker pane, send the brief, print the job (JSON).
+                                             DIR defaults to the current directory; workers may share it.
+                                             --worktree: run in a new worktree from DIR's checkout instead.
   rex-pack wait JOB... [--timeout 540s]      Wait for jobs in parallel; prints their jobs (JSON array)
-  rex-pack run  -w WORKER -d DIR ...         launch + wait + print result
+  rex-pack run  -w WORKER [-d DIR] ...       launch + wait + print result
   rex-pack status JOB                        Job record plus the pane's live status
   rex-pack result JOB                        The worker's complete report (Markdown)
   rex-pack send JOB TEXT                     Follow-up prompt to a finished worker, then wait again
-  rex-pack cancel JOB                        Close the worker pane (files are kept)
+  rex-pack cancel JOB                        Close the worker pane (files and any worktree are kept)
+  rex-pack cleanup [JOB...] [--force]        Close panes and remove the worktrees rex-pack made, once their
+                                             changes are in your checkout (default: this pane's jobs)
   rex-pack ls [--all]                        Jobs launched from this pane (or all)
   rex-pack config                            Show the config file and its path
   rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
@@ -33,15 +36,9 @@ Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exit
 
 function ctx(): Ctx {
   const parentBlock = process.env.REX_BLOCK;
-  if (!parentBlock) throw new Error("REX_BLOCK is not set: run inside a Rex pane (or prefix with REX_SESSION=… REX_BLOCK=…)");
-  // The driver needs REX_SESSION; Rex panes may set only REX_BLOCK, so ask Rex which session holds it.
-  if (!process.env.REX_SESSION) {
-    const who = JSON.parse(execFileSync("rex", ["whoami", "--json"], { encoding: "utf8" })) as { session_id?: string };
-    if (!who.session_id) throw new Error("could not resolve REX_SESSION from `rex whoami --json`");
-    process.env.REX_SESSION = who.session_id;
-  }
+  if (!parentBlock) throw new Error("REX_BLOCK is not set: run inside a Rex pane (or prefix with REX_BLOCK=…)");
   const stateDir = defaultStateDir();
-  return { store: new Store(join(stateDir, "jobs.sqlite")), driver: makeDriver(), stateDir, parentBlock, config: loadConfig() };
+  return { store: new Store(join(stateDir, "jobs.sqlite")), rex: cliRex(parentBlock), stateDir, parentBlock, config: loadConfig() };
 }
 
 const print = (v: unknown) => process.stdout.write(JSON.stringify(v, null, 2) + "\n");
@@ -62,7 +59,7 @@ const launchOpts = {
   model: { type: "string", short: "m" },
   label: { type: "string", short: "l" },
   trust: { type: "boolean" },
-  tab: { type: "string" },
+  worktree: { type: "boolean" },
   timeout: { type: "string" },
 } as const;
 
@@ -93,18 +90,18 @@ async function main(argv: string[]): Promise<number> {
     case "run": {
       const { values: v } = parseArgs({ args: rest, options: launchOpts });
       const worker = v.worker ?? v.provider;
-      if (!worker || !v.dir) throw new Error("launch needs -w WORKER and -d DIR (see `rex-pack workers`)");
+      if (!worker) throw new Error("launch needs -w WORKER (see `rex-pack workers`)");
       const task = v.task ?? (v["task-file"] ? readFileSync(v["task-file"], "utf8") : undefined);
       if (!task) throw new Error("launch needs -t TASK or -f TASK_FILE");
       const c = ctx();
       let job = await launch(c, {
         worker,
-        workdir: v.dir,
+        workdir: v.dir ?? process.cwd(),
         task,
         ...(v.model ? { model: v.model } : {}),
         ...(v.label ? { label: v.label } : {}),
         ...(v.trust ? { trust: true } : {}),
-        ...(v.tab ? { placement: ["--tab", v.tab] } : {}),
+        ...(v.worktree ? { worktree: true } : {}),
       });
       if (cmd === "launch") {
         print(job);
@@ -157,6 +154,18 @@ async function main(argv: string[]): Promise<number> {
       if (!id) throw new Error("cancel needs JOB");
       print(await cancel(ctx(), id));
       return 0;
+    }
+
+    case "cleanup": {
+      const { values: v, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { force: { type: "boolean" } } });
+      const c = ctx();
+      const ids = positionals.length
+        ? positionals
+        : c.store.list(c.parentBlock).filter((j) => j.block_id || j.branch).map((j) => j.id);
+      const out = [];
+      for (const id of ids) out.push(await cleanup(c, id, v.force ?? false));
+      print(out);
+      return out.some((r) => r.worktree === "kept") ? 1 : 0;
     }
 
     case "ls": {

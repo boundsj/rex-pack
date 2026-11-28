@@ -1,21 +1,26 @@
 // Core job operations: launch, wait, status, result, cancel. Plain functions so a later MCP
 // adapter can expose the same calls.
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { DriverStatus, LaunchExit, SendExit, WaitExit, type RunDriver } from "./driver.ts";
+import { closePane, realClock, send, start, waitTurn, type Clock } from "./driver.ts";
+import type { Rex, StatusRecord } from "./rex.ts";
 import type { Config } from "./config.ts";
-import { adapters, CLI_DEFAULT, resolveWorker } from "./workers.ts";
+import { adapters, CLI_DEFAULT, onPath, resolveWorker } from "./workers.ts";
 import { Store, type Job } from "./store.ts";
+import { createWorktree, integration, removeWorktree, type Worktree } from "./worktrees.ts";
 
 export interface Ctx {
   store: Store;
-  driver: RunDriver;
+  rex: Rex;
+  clock?: Clock;
   stateDir: string;
   parentBlock: string;
   config: Config;
   now?: () => Date;
+  /** Tests: don't require the worker command on PATH. */
+  skipInstallCheck?: boolean;
 }
 
 export function defaultStateDir(): string {
@@ -30,7 +35,15 @@ export const resultPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "resu
 export const briefPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "brief.md");
 export const screenPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "screen.txt");
 
-export function renderBrief(task: string, job: Pick<Job, "id" | "workdir" | "job_dir" | "provider" | "model">): string {
+export function renderBrief(task: string, job: Pick<Job, "id" | "workdir" | "job_dir" | "provider" | "model" | "branch">): string {
+  const place = job.branch
+    ? `- This directory is a git worktree made for you alone, on branch \`${job.branch}\`. When you are
+  done, commit all your changes on that branch (do not push, merge, or switch branches). The
+  requesting agent combines your commits.`
+    : `- Other agents may be working in this directory at the same time. Change only the files your task
+  covers, and if a file you need looks like it is changing under you, say so in your report.
+- Leave git state alone unless the task says otherwise: no commit, stash, reset, checkout, branch
+  switch, or rebase. The requesting agent reviews and integrates your changes.`;
   return `# rex-pack task ${job.id}
 
 You are a worker launched by another coding agent through rex-pack. Do the task below in
@@ -55,6 +68,7 @@ a line \`Model: <your exact model ID>\` (the model you are actually running on).
 ## Rules
 
 - Stay within the task and the directory above. Do not touch other repositories.
+${place}
 - Do not rename the Rex session or tab.
 - Write the report file last, then end your turn without asking follow-up questions.
 `;
@@ -75,20 +89,35 @@ export interface LaunchOptions {
   label?: string;
   /** Confirm the worker's folder-trust dialog when it names workdir (only for a directory made for the task or the user's own project). */
   trust?: boolean;
-  /** Placement passed to the driver, e.g. ["--tab", "workers"]. */
-  placement?: string[];
-  launchTimeout?: string;
+  /** Run in a new git worktree (branch rex-pack/<id>) made from workdir's checkout, instead of workdir itself. */
+  worktree?: boolean;
+  launchTimeoutMs?: number;
+}
+
+const clockOf = (ctx: Ctx) => ctx.clock ?? realClock;
+
+/** Seconds from "540s", "9m", or a plain number of seconds. */
+export function durationMs(d: string): number {
+  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(d.trim());
+  if (!m) throw new Error(`bad duration "${d}" (use e.g. 540s or 9m)`);
+  const n = Number(m[1]);
+  return n * ({ ms: 1, s: 1000, m: 60_000, h: 3_600_000 }[m[2] ?? "s"] ?? 1000);
 }
 
 /** Open a worker pane, wait until it is ready, and send it the brief. Returns the job record. */
 export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   const worker = resolveWorker(opts.worker, ctx.config, opts.model);
-  const workdir = realpathSync(resolve(opts.workdir));
-  if (!statSync(workdir).isDirectory()) throw new Error(`${workdir} is not a directory`);
+  if (!ctx.skipInstallCheck && !onPath(worker.command)) {
+    throw new Error(`${worker.adapter.label} isn't installed here: \`${worker.command}\` is not on PATH (see \`rex-pack workers\`)`);
+  }
+  const startDir = realpathSync(resolve(opts.workdir));
+  if (!statSync(startDir).isDirectory()) throw new Error(`${startDir} is not a directory`);
 
   const id = newId(ctx, worker.name);
   const jobDir = join(ctx.stateDir, "jobs", id);
   mkdirSync(jobDir, { recursive: true, mode: 0o700 });
+  const wt = opts.worktree ? createWorktree(startDir, id, join(ctx.stateDir, "worktrees")) : null;
+  const workdir = wt ? realpathSync(wt.path) : startDir;
 
   const job: Job = {
     id,
@@ -100,77 +129,116 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     workdir,
     job_dir: jobDir,
     status: "launching",
-    detail: null,
+    detail: wt?.originDirty ? `worktree made from ${wt.base.slice(0, 12)}; your uncommitted changes in ${wt.origin} are not in it` : null,
     created_at: iso(ctx),
     sent_at: null,
     finished_at: null,
+    origin_dir: wt?.origin ?? null,
+    branch: wt?.branch ?? null,
+    base_commit: wt?.base ?? null,
   };
   writeFileSync(briefPath(job), renderBrief(opts.task, job));
   ctx.store.insert(job);
 
-  const args = ["launch", "-d", workdir, "-l", job.label, "--agent", worker.command, "--kind", worker.adapter.kind, "--no-cage"];
-  if (opts.trust) args.push("--trust");
-  args.push("--timeout", opts.launchTimeout ?? "120s", ...(opts.placement ?? []), "--", ...worker.args(jobDir));
-
-  const res = await ctx.driver(args);
-  const block = res.stdout.trim().split("\n").pop()?.trim() || null;
-  writeFileSync(join(jobDir, "launch.log"), `$ ${args.join(" ")}\nexit ${res.code}\n${res.stdout}\n${res.stderr}`);
-
-  if (res.code !== LaunchExit.ready) {
-    const status = res.code === LaunchExit.dialog ? "blocked" : res.code === LaunchExit.exited ? "exited" : "error";
-    return ctx.store.update(id, { block_id: block, status, detail: `launch exit ${res.code}: ${lastLine(res.stderr)}`, finished_at: status === "blocked" ? null : iso(ctx) });
+  // Layout: you on the left, workers in one column on the right, in launch order. The lock makes
+  // parallel launches take turns, so each sees the pane opened before it.
+  const release = await layoutLock(ctx);
+  let anchor = ctx.parentBlock;
+  let split: "right" | "below" = "right";
+  try {
+    for (const j of ctx.store.list(ctx.parentBlock).reverse()) {
+      if (j.id !== id && j.block_id && (await ctx.rex.exists(j.block_id))) {
+        anchor = j.block_id;
+        split = "below";
+        break;
+      }
+    }
+  } catch (e) {
+    release();
+    throw e;
   }
-  ctx.store.update(id, { block_id: block });
-
-  const send = await ctx.driver(["send", block!, `Read ${briefPath(job)} and do what it says.`]);
-  if (send.code !== SendExit.sent) {
-    return ctx.store.update(id, { status: send.code === SendExit.exited ? "exited" : "error", detail: `send exit ${send.code}: ${lastLine(send.stderr)}` });
+  const started = await start(
+    ctx.rex,
+    {
+      dir: workdir,
+      label: job.label,
+      command: worker.command,
+      args: worker.args(jobDir),
+      ...(worker.adapter.kind ? { kind: worker.adapter.kind } : {}),
+      anchor,
+      split,
+      opened: (block) => {
+        if (block) ctx.store.update(id, { block_id: block });
+        release();
+      },
+      // A worktree rex-pack just made for this job is a folder made for the task, so trust it.
+      trust: !!(opts.trust || wt),
+      ...(opts.launchTimeoutMs ? { timeoutMs: opts.launchTimeoutMs } : {}),
+    },
+    clockOf(ctx),
+  );
+  writeFileSync(join(jobDir, "launch.log"), `${worker.command} ${worker.args(jobDir).join(" ")}\nin ${workdir}\n${JSON.stringify(started)}\n`);
+  if (!started.ok) {
+    const finished = started.status === "blocked" ? null : iso(ctx);
+    return ctx.store.update(id, { block_id: started.block, status: started.status, detail: started.detail, finished_at: finished });
   }
-  return ctx.store.update(id, { status: "running", sent_at: iso(ctx) });
+  ctx.store.update(id, { block_id: started.block });
+
+  try {
+    const at = await send(ctx.rex, started.block, `Read ${briefPath(job)} and do what it says.`, worker.adapter.kind, clockOf(ctx));
+    return ctx.store.update(id, { status: "running", sent_at: new Date(at).toISOString() }); // detail (a worktree note) is kept
+  } catch (e) {
+    return ctx.store.update(id, { status: "error", detail: (e as Error).message, finished_at: iso(ctx) });
+  }
 }
 
 /** Wait for the job's current turn. Returns when it finishes, needs a person, or the timeout passes (status stays running). */
 export async function wait(ctx: Ctx, id: string, timeout = "540s"): Promise<Job> {
   const job = ctx.store.get(id);
-  if (!["running", "blocked"].includes(job.status) || !job.block_id) return job;
-  const args = ["wait", job.block_id, "--timeout", timeout];
-  if (adapters[job.provider]?.approveWritesInJobDir) args.push("--approve-in", job.job_dir);
-  const res = await ctx.driver(args);
-  const out = (res.stdout.trim() || lastLine(res.stderr)) || null;
+  if (!["running", "blocked"].includes(job.status) || !job.block_id || !job.sent_at) return job;
+  const since = Date.parse(job.sent_at);
+  const hasResult = () => existsSync(resultPath(job)) && statSync(resultPath(job)).mtimeMs >= since - 1000;
+  const turn = await waitTurn(
+    ctx.rex,
+    job.block_id,
+    {
+      since,
+      timeoutMs: durationMs(timeout),
+      ...(adapters[job.provider]?.approveWritesInJobDir ? { approveIn: job.job_dir } : {}),
+      finished: hasResult,
+      onApproved: (path) => appendFileSync(join(job.job_dir, "approvals.log"), `${new Date().toISOString()} approved write ${path}\n`),
+    },
+    clockOf(ctx),
+  );
   await saveScreen(ctx, job);
-
-  switch (res.code) {
-    case WaitExit.done:
-      return existsSync(resultPath(job))
-        ? ctx.store.update(id, { status: "done", detail: out, finished_at: iso(ctx) })
-        : ctx.store.update(id, { status: "no_result", detail: `turn ended (${out}) without ${resultPath(job)}`, finished_at: iso(ctx) });
-    case WaitExit.blocked:
-      return ctx.store.update(id, { status: "blocked", detail: out });
-    case WaitExit.timeout:
-      return ctx.store.update(id, { status: "running", detail: out });
-    case WaitExit.exited:
-      return ctx.store.update(id, { status: existsSync(resultPath(job)) ? "done" : "exited", detail: out, finished_at: iso(ctx) });
-    default:
-      return ctx.store.update(id, { status: "error", detail: `wait exit ${res.code}: ${out}`, finished_at: iso(ctx) });
+  switch (turn.status) {
+    case "done":
+      return hasResult()
+        ? ctx.store.update(id, { status: "done", detail: turn.detail, finished_at: iso(ctx) })
+        : ctx.store.update(id, { status: "no_result", detail: `the turn ended without writing ${resultPath(job)}`, finished_at: iso(ctx) });
+    case "exited":
+      return ctx.store.update(id, { status: hasResult() ? "done" : "exited", detail: turn.detail, finished_at: iso(ctx) });
+    case "running":
+    case "blocked":
+      return ctx.store.update(id, { status: turn.status, detail: turn.detail });
+    case "error":
+      return ctx.store.update(id, { status: "error", detail: turn.detail, finished_at: iso(ctx) });
   }
 }
 
-/** Send a follow-up prompt to a finished or blocked worker and mark it running again. */
+/** Send a follow-up prompt to a finished worker and mark it running again. */
 export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job> {
   const job = ctx.store.get(id);
   if (!job.block_id) throw new Error(`job ${id} has no pane`);
-  const res = await ctx.driver(["send", job.block_id, text]);
-  if (res.code !== SendExit.sent) throw new Error(`send exit ${res.code}: ${lastLine(res.stderr)}`);
-  return ctx.store.update(id, { status: "running", sent_at: iso(ctx), finished_at: null, detail: null });
+  const at = await send(ctx.rex, job.block_id, text, adapters[job.provider]?.kind, clockOf(ctx));
+  return ctx.store.update(id, { status: "running", sent_at: new Date(at).toISOString(), finished_at: null, detail: null });
 }
 
-export async function liveStatus(ctx: Ctx, id: string): Promise<{ job: Job; pane: DriverStatus | null }> {
+export async function liveStatus(ctx: Ctx, id: string): Promise<{ job: Job; pane: (StatusRecord & { alive: boolean }) | null }> {
   const job = ctx.store.get(id);
-  if (!job.block_id) return { job, pane: null };
-  const res = await ctx.driver(["status", job.block_id]);
-  if (res.code !== 0) return { job, pane: null };
-  const parsed = DriverStatus.safeParse(JSON.parse(res.stdout));
-  return { job, pane: parsed.success ? parsed.data : null };
+  if (!job.block_id || !(await ctx.rex.exists(job.block_id))) return { job, pane: null };
+  const rec = await ctx.rex.status(job.block_id);
+  return { job, pane: { ...(rec ?? {}), alive: await ctx.rex.alive(job.block_id) } };
 }
 
 export function result(ctx: Ctx, id: string): { job: Job; text: string | null } {
@@ -179,23 +247,84 @@ export function result(ctx: Ctx, id: string): { job: Job; text: string | null } 
   return { job, text: existsSync(p) ? readFileSync(p, "utf8") : null };
 }
 
-/** Close the worker pane. The job's files stay on disk. */
+/** Close the worker pane. The job's files stay on disk. A pane Rex still lists afterwards is reported, not assumed closed. */
 export async function cancel(ctx: Ctx, id: string): Promise<Job> {
   const job = ctx.store.get(id);
+  let note: string | null = null;
   if (job.block_id) {
     await saveScreen(ctx, job);
-    await ctx.driver(["close", job.block_id]);
+    if ((await closePane(ctx.rex, job.block_id, clockOf(ctx))) === "unconfirmed") note = `asked Rex to close ${job.block_id}, but it is still listed; it may still be running`;
   }
   const terminal = ["done", "no_result", "error", "exited"].includes(job.status);
-  return ctx.store.update(id, terminal ? {} : { status: "cancelled", finished_at: iso(ctx) });
+  return ctx.store.update(id, {
+    ...(terminal ? {} : { status: "cancelled" as const, finished_at: iso(ctx) }),
+    ...(note ? { detail: note } : {}),
+  });
+}
+
+const worktreeOf = (job: Job): Worktree | null =>
+  job.branch && job.origin_dir && job.base_commit ? { path: job.workdir, branch: job.branch, base: job.base_commit, origin: job.origin_dir } : null;
+
+export interface CleanupResult {
+  id: string;
+  pane: "closed" | "none";
+  worktree: "removed" | "kept" | "none";
+  reason: string | null;
+}
+
+/**
+ * Close the job's pane and, if rex-pack made a worktree for it, remove the worktree and its branch
+ * once every change the worker committed is in the checkout it came from. Unintegrated or
+ * uncommitted work keeps the worktree (and the job stays listed) unless force is set.
+ */
+export async function cleanup(ctx: Ctx, id: string, force = false): Promise<CleanupResult> {
+  let job = ctx.store.get(id);
+  let pane: CleanupResult["pane"] = "none";
+  if (job.block_id) {
+    if (await ctx.rex.exists(job.block_id)) {
+      await cancel(ctx, id);
+      pane = "closed";
+    }
+    job = ctx.store.update(id, { block_id: null });
+  }
+  const wt = worktreeOf(job);
+  if (!wt) return { id, pane, worktree: "none", reason: null };
+  const check = integration(wt);
+  if (!check.integrated && !force) return { id, pane, worktree: "kept", reason: check.reason };
+  removeWorktree(wt, force);
+  ctx.store.update(id, { branch: null, origin_dir: null, base_commit: null });
+  return { id, pane, worktree: "removed", reason: check.integrated ? check.reason : `forced: ${check.reason}` };
+}
+
+/** A cross-process lock (a directory) around opening a pane. Stale after 30s. */
+async function layoutLock(ctx: Ctx): Promise<() => void> {
+  const dir = join(ctx.stateDir, "layout.lock");
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    try {
+      mkdirSync(dir);
+      let released = false;
+      return () => {
+        if (!released) rmSync(dir, { recursive: true, force: true });
+        released = true;
+      };
+    } catch {
+      try {
+        if (Date.now() - statSync(dir).mtimeMs > 30_000) rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // gone already
+      }
+      if (Date.now() > deadline) throw new Error(`could not take the pane layout lock ${dir}`);
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
 }
 
 async function saveScreen(ctx: Ctx, job: Job): Promise<void> {
   if (!job.block_id) return;
-  const res = await ctx.driver(["screen", job.block_id, "400"]);
-  if (res.code === 0) writeFileSync(screenPath(job), res.stdout);
-}
-
-function lastLine(s: string): string {
-  return s.trim().split("\n").filter(Boolean).pop() ?? "";
+  try {
+    writeFileSync(screenPath(job), (await ctx.rex.screen(job.block_id)).split("\n").slice(-400).join("\n"));
+  } catch {
+    // the pane is gone
+  }
 }

@@ -5,14 +5,18 @@
 // passed through untouched. What rex-pack does need per CLI is small and stable: the driver kind
 // (startup dialogs and Rex status), and how to pass a model and an extra writable folder.
 //
-// The kinds are the agents Rex reports program status for and the vendored driver knows how to
-// drive. Any wrapper script or account variant of those runs through the config file (`use`).
+// A worker must report its state to Rex (the Program Status Protocol), since that is how wait knows
+// a turn finished. claude, codex, agy, grok, and muse do natively, and the driver knows their
+// startup dialogs. pi does through an extension rex-pack ships, and runs as a generic agent (no
+// --kind). Any wrapper script or variant of these runs through the config file (`use`).
 
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { workerConfig, type Config, type WorkerConfig } from "./config.ts";
 
 export const CLAUDE_WORKER = fileURLToPath(new URL("../libexec/claude-worker", import.meta.url));
+/** Pi extension that reports Pi's state to Rex (Pi has no built-in Rex status). */
+export const PI_REX_STATUS = fileURLToPath(new URL("../extensions/pi-rex-status.ts", import.meta.url));
 
 /** The driver's --kind values. */
 export type Kind = "claude" | "codex" | "grok" | "gemini" | "muse";
@@ -21,7 +25,8 @@ export interface Adapter {
   /** Built-in worker name (the CLI it starts). */
   name: string;
   label: string;
-  kind: Kind;
+  /** Driver kind for known startup dialogs; omitted for a generic agent that reports Rex status itself. */
+  kind?: Kind;
   command: string;
   /** Flag that selects a model, when this CLI has one rex-pack knows. */
   modelFlag?: string;
@@ -82,6 +87,17 @@ export const adapters: Record<string, Adapter> = {
     args: [],
     approveWritesInJobDir: false,
     tested: false,
+  },
+  pi: {
+    name: "pi",
+    label: "Pi (any model Pi is set up for, local ones included)",
+    command: "pi",
+    modelFlag: "--model",
+    // Pi has no folder sandbox or approval prompts, so the job folder is writable as is. It also
+    // acts with your full user permissions: give it only tasks you would run yourself.
+    args: ["--extension", PI_REX_STATUS],
+    approveWritesInJobDir: false,
+    tested: true,
   },
   muse: {
     name: "muse",
@@ -174,6 +190,6 @@ export function listWorkers(config: Config): Array<{
   });
 }
 
-function onPath(cmd: string): boolean {
+export function onPath(cmd: string): boolean {
   return spawnSync("sh", ["-c", 'command -v "$1" >/dev/null', "sh", cmd]).status === 0;
 }

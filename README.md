@@ -35,23 +35,27 @@ That's it. Start a fresh agent session (skills load at startup) and try orchestr
 
 ## 🦕 Then just ask
 
-> "Use a Claude worker to write the parser and a Neon worker to write its tests, in parallel,
-> each in its own worktree. Bring back both reports and review the diffs."
+> "Use a Claude worker to write the parser and a Neon worker to write its tests, in parallel.
+> Bring back both reports and review the diffs."
 
 Your agent reads the `rex-pack` skill, writes each worker a brief, launches them in panes beside
 you, waits, and reads their reports. Then it carries on with your task.
+
+Workers work right in your current branch, side by side, each on the files its task covers. Want
+them kept apart? Add "each in its own worktree" to your request.
 
 ## 🧰 The pack
 
 Any coding agent CLI that Rex reports status for can join:
 
-| Worker | CLI | Status |
-|---|---|---|
-| `claude` | Claude Code | ✅ tested |
-| `codex` | Codex | ✅ tested |
-| `agy` (or `neon`) | Antigravity: Google Neon and other Gemini models | ✅ tested |
-| `grok` | Grok Build | 🧪 untested |
-| `muse` | Muse | 🧪 untested |
+| Worker | CLI |
+|---|---|
+| `claude` | Claude Code |
+| `codex` | Codex |
+| `agy` (or `neon`) | Antigravity: Google Neon and other Gemini models |
+| `pi` | Pi, with any model it's set up for, local ones included |
+| `grok` | Grok Build |
+| `muse` | Muse |
 
 **Models are yours.** Each worker runs on whatever model its CLI is already set up to use. Want
 something else? Just say so: "use Opus for this one" for a single job, or "make Neon high my
@@ -61,18 +65,44 @@ model the worker actually ran on.
 Settings live in `~/.config/rex-pack/config.json`. Besides default models, you can name your own
 workers there, like `opus` for Claude on Opus or `work` for a second Codex account.
 
+## 🏠 Bring your own agent: local and custom models
+
+Got a local model or a custom setup, like a shell alias that starts Pi on your own model server?
+Ask your agent to add it to the pack:
+
+```text
+Add my `pi-inkling` alias to rex-pack as a worker named `inkling`.
+Look at what the alias does, turn it into an executable wrapper script (ending in "$@") in
+~/.local/bin, then save it with `rex-pack config set inkling.use pi` and
+`rex-pack config set inkling.command <script path>`. Run one small test job and show me the report.
+```
+
+Then just ask for it: "have an inkling worker write the tests."
+
+Why a script? Workers start in a fresh pane without your shell setup, so an alias or shell
+function isn't visible there. The script also loads any keys at run time, so no secret goes into
+the config file.
+
+The same recipe works for a wrapper around any CLI in the pack, such as a second Claude account
+(`use claude`). An agent can join only if it reports its status to Rex, since that's how rex-pack
+knows a job is finished. rex-pack adds that for Pi with a small extension.
+
+> [!WARNING]
+> Pi has no approval prompts. A Pi worker acts with your full user permissions, so give it only
+> work you'd run yourself.
+
 ## ⌨️ Driving it by hand
 
 Agents do this for you, but it's all plain commands:
 
 ```sh
 rex-pack workers                                      # who's in the pack
-A=$(rex-pack launch -w claude -d ./a --trust -t "…" | jq -r .id)
-B=$(rex-pack launch -w agy    -d ./b --trust -t "…" | jq -r .id)
+A=$(rex-pack launch -w claude -t "…" | jq -r .id)       # runs in the current directory
+B=$(rex-pack launch -w agy -d ../wt-b --trust -t "…" | jq -r .id)   # or in another folder
 rex-pack wait "$A" "$B"                               # parallel wait
 rex-pack result "$A"                                  # the worker's full report
 rex-pack cancel "$A"                                  # close its pane
-rex-pack run -w codex -d ./c -t "…"                   # launch + wait + result in one go
+rex-pack run -w codex -t "…"                          # launch + wait + result in one go
 rex-pack config set claude.model claude-opus-5-5      # save a default model
 ```
 
@@ -81,7 +111,9 @@ rex-pack config set claude.model claude-opus-5-5      # save a default model
 
 ## 🛡️ Guard rails
 
-- **Each worker gets its own directory.** Two workers in one folder are refused, so use worktrees.
+- **Workers share your checkout, politely.** Each brief tells the worker other agents may be in
+  the same folder, to change only its task's files, and to leave git alone (no commits, resets,
+  or branch switches). Your agent reviews and integrates. Ask for worktrees when tasks overlap.
 - **Trust is opt-in.** `--trust` answers a worker's folder-trust prompt only when it names that
   exact folder. Use it for folders made for the task or your own projects.
 - **Hands off your permissions.** rex-pack auto-approves only a worker writing its own report.
@@ -97,7 +129,7 @@ rex-pack config set claude.model claude-opus-5-5      # save a default model
  you ↔ your agent (Rex pane)
           │  rex-pack launch / wait / result
           ▼
-   brief.md ──► worker pane (claude | codex | agy) ──► result.md
+   brief.md ──► worker pane (claude | codex | agy | pi …) ──► result.md
           ▲                                   │
           └──── Rex program status: working → done
 ```
@@ -105,32 +137,28 @@ rex-pack config set claude.model claude-opus-5-5      # save a default model
 Every job gets a folder in `~/.local/state/rex-pack/jobs/<id>/` with `brief.md`, `result.md`,
 `screen.txt`, and `launch.log`. Job metadata lives in a small SQLite file beside them.
 
-Driving the Rex panes (startup dialogs, typing at the input box, waiting on each agent's own status)
-is handled by [rex-orchestrator](https://github.com/mkltxo/rex-orchestrator), vendored unmodified
-under its MIT license in `vendor/`.
+**Where workers run.** By default, in your current directory and branch, side by side. Each brief
+tells the worker other agents may share the folder, to change only its task's files, and to leave
+git alone, so your agent stays in charge of combining and committing.
 
-| File | Job |
-|---|---|
-| `src/cli.ts` | The `rex-pack` command |
-| `src/jobs.ts` | launch, wait, status, result, send, cancel |
-| `src/workers.ts` | How to start each worker CLI |
-| `src/config.ts` | Your saved defaults and worker names |
-| `src/store.ts` | SQLite job records |
-| `skills/rex-pack/SKILL.md` | Teaches your agent to delegate |
+**Worktrees, when you ask.** With "each in its own worktree" in your request (`--worktree` by
+hand), rex-pack makes a worktree in `~/.local/state/rex-pack/worktrees/<id>/` on a new branch
+`rex-pack/<id>`, from your checkout's current commit. Uncommitted edits in your checkout aren't in
+it, and launch warns you if there are any. The worker commits on its branch, and your agent
+combines the work however it likes: merge, cherry-pick, squash, or copy.
 
-## ✅ Tested
+**Cleanup.** `rex-pack cleanup` closes the workers' panes and removes each worktree and branch
+rex-pack made, but only once every file that worker changed matches your checkout. Anything
+uncommitted or not yet combined is kept, with the reason. `--force` throws it away. rex-pack never
+touches worktrees it didn't make.
 
-Tested on macOS with Rex 0.1.0-preview.23 and Node 26. A Claude Code parent sent a task to each
-of the three tested workers and got a full report back from each, and a worker with no model
-picked ran on its CLI's own default. A mixed Claude + Neon run went in
-parallel. `npm test` runs the unit tests against a fake Rex driver.
-
-Not yet tested: Codex as the parent agent. Codex hides Rex's environment from its shell, so
-prefix calls with `REX_SESSION=… REX_BLOCK=…` (the skill explains).
+rex-pack drives the panes itself with the `rex` CLI: it opens a pane, gets past the folder-trust
+prompt when allowed, types the brief, and follows Rex's status events until the turn that brief
+started is over. Its orchestration model borrows from [T3 Code](https://github.com/pingdotgg/t3code),
+and its pane handling from [rex-orchestrator](https://github.com/mkltxo/rex-orchestrator).
 
 ## License
 
-[MIT](LICENSE). Vendored rex-orchestrator keeps its own MIT notice in
-`vendor/rex-orchestrator/LICENSE`.
+[MIT](LICENSE).
 
 Rex is a product of Superlogical. rex-pack is independent and unaffiliated.

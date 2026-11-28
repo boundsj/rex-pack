@@ -1,47 +1,243 @@
-// Thin wrapper over the vendored rex-orchestrator Bash driver, which calls only documented `rex` commands.
-import { execFile } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { z } from "zod";
+// Drive a worker's interactive app in a Rex pane: start it, get past its folder-trust prompt when
+// allowed, type a prompt, and wait for the turn that prompt started. Ideas borrowed from
+// rex-orchestrator (MIT) and T3 Code's provider rules; no code of theirs is used.
+import { homedir } from "node:os";
+import { isAbsolute, normalize, relative } from "node:path";
+import type { Kind } from "./workers.ts";
+import type { Rex, StatusRecord } from "./rex.ts";
 
-export const DEFAULT_DRIVER = fileURLToPath(new URL("../vendor/rex-orchestrator/rex-orchestrator.sh", import.meta.url));
+export interface Clock {
+  now(): number;
+  sleep(ms: number): Promise<void>;
+}
+export const realClock: Clock = { now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
 
-export interface DriverResult {
-  code: number;
-  stdout: string;
-  stderr: string;
+export type StartResult =
+  | { ok: true; block: string }
+  | { ok: false; block: string | null; status: "blocked" | "exited" | "error"; detail: string };
+
+export type TurnResult =
+  | { status: "done"; detail: string }
+  | { status: "blocked"; detail: string }
+  | { status: "error"; detail: string }
+  | { status: "exited"; detail: string }
+  | { status: "running"; detail: string };
+
+/** Footers that mean an agent's input box is up (claude, codex, agy, grok, muse, pi). */
+const READY_RE = /for shortcuts|mode on|accept edits on|bypass permissions on|⏵⏵|⏸|^ *\? for( |$)/m;
+const TRUST_QUESTION = /trust this (folder|workspace|directory)|do you trust|trust the (files|contents)|1\.? trust and continue/i;
+const TRUST_SELECTED = /(❯|>|›|⟩) ?(1\. ?)?(Yes, I trust this folder|Trust and continue|Yes, continue|Yes, proceed)/;
+const TRUST_OPTION = /Yes, I trust this folder|Trust and continue|Yes, continue|Yes, proceed/;
+const HOOKS_REVIEW = /hooks? needs? review|review hooks|trust all and continue|continue without trusting/i;
+const DIALOG = /Do you want to |Do you trust|\(y\/n\)|Esc to cancel/i;
+
+const squeeze = (s: string) => s.replace(/\s+/g, " ");
+const after = (rec: StatusRecord | null, t: number) => !!rec?.updated_at && Date.parse(rec.updated_at) > t;
+
+/**
+ * Whether the screen names exactly dir (or its ~ form), not a parent or a longer sibling. Agents in
+ * a narrow pane wrap the path themselves, so consecutive lines are joined to rebuild it.
+ */
+export function namesDir(screen: string, dir: string): boolean {
+  const home = homedir();
+  const forms = [dir, ...(dir.startsWith(home + "/") ? ["~" + dir.slice(home.length)] : [])];
+  const lines = screen.split("\n").map((l) => l.trim());
+  const ends = (s: string, f: string) => s === f || s.endsWith(" " + f) || s.endsWith(":" + f);
+  for (let i = 0; i < lines.length; i++) {
+    let acc = "";
+    for (let j = i; j < Math.min(lines.length, i + 10) && lines[j]; j++) {
+      acc += lines[j];
+      if (forms.some((f) => ends(acc, f))) return true;
+    }
+  }
+  const flat = squeeze(screen) + " ";
+  return forms.some((f) => flat.includes(` ${f} `) || flat.startsWith(`${f} `));
 }
 
-export type RunDriver = (args: string[], opts?: { timeoutMs?: number }) => Promise<DriverResult>;
-
-export function makeDriver(script = process.env.REX_PACK_DRIVER ?? DEFAULT_DRIVER): RunDriver {
-  return (args, opts = {}) =>
-    new Promise((resolve) => {
-      execFile(
-        "bash",
-        [script, ...args],
-        { timeout: opts.timeoutMs ?? 0, maxBuffer: 16 * 1024 * 1024, env: process.env },
-        (err, stdout, stderr) => {
-          const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
-          resolve({ code, stdout: stdout.toString(), stderr: stderr.toString() });
-        },
-      );
-    });
+export interface StartOptions {
+  dir: string;
+  label: string;
+  command: string;
+  args: string[];
+  kind?: Kind;
+  anchor: string;
+  split?: "right" | "below";
+  trust: boolean;
+  timeoutMs?: number;
+  /** Called as soon as the pane exists (before startup finishes). */
+  opened?: (block: string) => void;
 }
 
-/** `status BLOCK` output. */
-export const DriverStatus = z.object({
-  state: z.string().nullable().optional(),
-  kind: z.string().nullable().optional(),
-  msg: z.string().nullable().optional(),
-  title: z.string().nullable().optional(),
-  alive: z.union([z.boolean(), z.string()]).nullable().optional(),
-  cwd: z.string().nullable().optional(),
-});
-export type DriverStatus = z.infer<typeof DriverStatus>;
+/** Open the pane and wait until the agent's input box is up. Trust prompts are answered only with trust, and only when they name dir. */
+export async function start(rex: Rex, o: StartOptions, clock: Clock = realClock): Promise<StartResult> {
+  let block: string;
+  try {
+    block = await rex.open({ dir: o.dir, label: o.label, command: o.command, args: o.args, anchor: o.anchor, ...(o.split ? { split: o.split } : {}) });
+  } catch (e) {
+    o.opened?.("");
+    return { ok: false, block: null, status: "error", detail: (e as Error).message };
+  }
+  o.opened?.(block);
+  const deadline = clock.now() + (o.timeoutMs ?? 120_000);
+  let readyCount = 0;
+  let trustAnsweredAt = 0;
+  let movedAt = 0;
+  let trustSeenAt = 0;
+  while (clock.now() < deadline) {
+    if (!(await rex.alive(block))) return { ok: false, block, status: "exited", detail: `${o.command} exited during startup` };
+    const screen = await rex.screen(block);
+    const rec = await rex.status(block);
+    const tail = screen.split("\n").slice(-40).join("\n");
 
-/** Exit codes of `launch`. */
-export const LaunchExit = { ready: 0, rexFailed: 1, refused: 2, dialog: 3, exited: 12, timeout: 124 } as const;
-/** Exit codes of `wait`. */
-export const WaitExit = { done: 0, blocked: 10, error: 11, exited: 12, timeout: 124 } as const;
-/** Exit codes of `send`. */
-export const SendExit = { sent: 0, notReady: 4, exited: 12 } as const;
+    if (HOOKS_REVIEW.test(squeeze(tail))) {
+      return { ok: false, block, status: "blocked", detail: "the agent is asking you to review its hooks; answer it in the pane" };
+    }
+    if (TRUST_QUESTION.test(squeeze(tail)) && clock.now() - trustAnsweredAt > 3000) {
+      readyCount = 0;
+      if (!o.trust) return { ok: false, block, status: "blocked", detail: `the agent asks whether to trust ${o.dir}; answer it in the pane, or launch with --trust` };
+      trustSeenAt ||= clock.now();
+      if (!namesDir(tail, o.dir)) {
+        if (clock.now() - trustSeenAt > 5000) return { ok: false, block, status: "blocked", detail: `a trust prompt that doesn't name ${o.dir}; answer it in the pane` };
+      } else if (TRUST_SELECTED.test(squeeze(tail))) {
+        await rex.key(block, "enter");
+        trustAnsweredAt = clock.now();
+      } else if (TRUST_OPTION.test(tail) && clock.now() - movedAt > 2000) {
+        await rex.key(block, "up"); // the trusting option is the first one
+        movedAt = clock.now();
+      }
+      await clock.sleep(500);
+      continue;
+    }
+    const st = rec?.state ?? "";
+    // codex reports working from its start until its first turn, so only its footer counts.
+    const statusReady = o.kind !== "codex" && (st === "idle" || st === "done");
+    const ready = st !== "blocked" && !DIALOG.test(tail) && (statusReady || READY_RE.test(tail));
+    readyCount = ready ? readyCount + 1 : 0;
+    // Twice in a row: an agent can draw its input box a moment before a dialog.
+    if (readyCount >= 2) return { ok: true, block };
+    await clock.sleep(500);
+  }
+  return { ok: false, block, status: "error", detail: `not ready after ${Math.round((o.timeoutMs ?? 120_000) / 1000)}s; look at the pane` };
+}
+
+/** Type a prompt and submit it once the input box shows it. Returns when it was submitted (ms). */
+export async function send(rex: Rex, block: string, text: string, kind: Kind | undefined, clock: Clock = realClock): Promise<number> {
+  const flat = text.replace(/[\r\n\t]+/g, " ").trim();
+  if (!flat) throw new Error("empty prompt");
+  // Most agents run a prompt that starts with "!" as a shell command, without asking.
+  if (flat.startsWith("!")) throw new Error("refusing a prompt that starts with '!': the agent would run it as a shell command; reword it");
+  // Claude's session survey takes a leading digit as a rating.
+  if (kind === "claude" && /^\d/.test(flat)) throw new Error("refusing a prompt that starts with a digit (claude would take it as a survey rating); reword it");
+  if (!(await rex.alive(block))) throw new Error("the worker has exited");
+  const rec = await rex.status(block);
+  // codex reports working from its start until its first turn ends: only its working line means busy.
+  const busy =
+    rec?.state === "blocked" ||
+    (rec?.state === "working" && (kind !== "codex" || /esc to interrupt/i.test(await rex.screen(block))));
+  if (busy) throw new Error(`the worker is ${rec?.state}; wait for its turn to end first`);
+
+  await rex.type(block, flat);
+  const probe = squeeze(flat).slice(-20);
+  for (let i = 0; i < 8; i++) {
+    await clock.sleep(400);
+    const screen = squeeze(await rex.screen(block));
+    // codex shows a long paste as a placeholder.
+    if (screen.includes(probe) || /\[Pasted (Content|text)/.test(screen)) {
+      const at = clock.now();
+      await rex.key(block, "enter");
+      return at;
+    }
+  }
+  throw new Error("the prompt was typed but the input box doesn't show it, so it was not submitted; look at the pane");
+}
+
+export interface WaitOptions {
+  /** When the prompt was submitted: only status reported after this counts (never an earlier turn's). */
+  since: number;
+  timeoutMs: number;
+  /** Approve the agent's own file writes inside this folder (claude and agy ask per write). */
+  approveIn?: string;
+  /** Whether the turn's expected output exists, for agents that go idle without a done. */
+  finished?: () => boolean;
+  /** Told about each write rex-pack approved. */
+  onApproved?: (path: string) => void;
+}
+
+/** Wait for the turn started at `since` to end, follow Rex events, and wake on each change. */
+export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: Clock = realClock): Promise<TurnResult> {
+  const deadline = clock.now() + o.timeoutMs;
+  let sawWorking = false;
+  let approved = "";
+  while (true) {
+    if (!(await rex.exists(block)) || !(await rex.alive(block))) return { status: "exited", detail: "the worker's process exited" };
+    const rec = await rex.status(block);
+    if (after(rec, o.since)) {
+      const msg = rec?.msg ?? "";
+      switch (rec?.state) {
+        case "working":
+          sawWorking = true;
+          break;
+        case "done":
+          return { status: "done", detail: msg || "done" };
+        case "idle":
+          // agy and codex report idle while a prompt sits in the input box; count it only after work.
+          if (sawWorking || o.finished?.()) return { status: "done", detail: "idle" };
+          break;
+        case "error":
+          return { status: "error", detail: msg || "the worker reported an error" };
+        case "blocked": {
+          const path = o.approveIn && rec.updated_at !== approved ? await approveWrite(rex, block, rec, o.approveIn) : null;
+          if (path) {
+            approved = rec.updated_at ?? "";
+            o.onApproved?.(path);
+            break;
+          }
+          return { status: "blocked", detail: `${rec.kind ?? "blocked"}: ${msg}`.trim() };
+        }
+      }
+    }
+    const left = deadline - clock.now();
+    if (left <= 0) return { status: "running", detail: `still ${rec?.state ?? "working"}` };
+    await rex.changed(block, Math.min(left, 3000));
+  }
+}
+
+/** The file a write/edit approval prompt is about, for the agents whose prompts we know. */
+export function writePath(app: string, msg: string): string | null {
+  const m =
+    app === "claude-code"
+      ? /^approve (?:Write|Edit|Update|Create|MultiEdit): (\/.+)$/.exec(msg)
+      : app === "antigravity"
+        ? /^Approve (?:WriteFile|EditFile): Write: (\/.+)$/.exec(msg)
+        : null;
+  return m?.[1] && !m[1].endsWith("…") ? m[1] : null;
+}
+
+/** Answer Yes once to a prompt to write a plain file inside dir. Returns the path approved; anything else is left to the user. */
+async function approveWrite(rex: Rex, block: string, rec: StatusRecord, dir: string): Promise<string | null> {
+  if (rec.kind !== "permission") return null;
+  const path = writePath(rec.effective_app ?? rec.app ?? "", rec.msg ?? "");
+  if (!path || !isAbsolute(path)) return null;
+  const rel = relative(dir, normalize(path));
+  if (!rel || rel.startsWith("..") || isAbsolute(rel) || rel.split("/").some((p) => p.startsWith("."))) return null;
+  // The prompt can draw a moment after its record: look for its selected Yes for up to 2s.
+  for (let i = 0; i < 8; i++) {
+    const tail = (await rex.screen(block)).split("\n").slice(-30).join("\n");
+    if (tail.includes(path.split("/").pop()!) && /(❯|>|›) ?1\. ?Yes/.test(tail)) {
+      await rex.key(block, "enter");
+      return path;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return null;
+}
+
+/** Close the pane; "unconfirmed" if Rex still lists it afterwards. */
+export async function closePane(rex: Rex, block: string, clock: Clock = realClock): Promise<"closed" | "unconfirmed"> {
+  await rex.close(block);
+  for (let i = 0; i < 10; i++) {
+    if (!(await rex.exists(block))) return "closed";
+    await clock.sleep(200);
+  }
+  return "unconfirmed";
+}

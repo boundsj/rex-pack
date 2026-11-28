@@ -1,0 +1,131 @@
+// The Rex calls rex-pack makes, all through the documented `rex` CLI. Kept behind one interface so
+// tests can stand in a fake Rex, and so a structured transport can replace panes later.
+import { execFile, spawn } from "node:child_process";
+import { z } from "zod";
+
+export const StatusRecord = z.looseObject({
+  id: z.string().optional(),
+  state: z.string().optional(),
+  kind: z.string().optional(),
+  app: z.string().optional(),
+  effective_app: z.string().optional(),
+  msg: z.string().optional(),
+  updated_at: z.string().optional(),
+});
+export type StatusRecord = z.infer<typeof StatusRecord>;
+
+export interface OpenPane {
+  dir: string;
+  label: string;
+  command: string;
+  args: string[];
+  /** Block to split next to. */
+  anchor: string;
+  split?: "right" | "below";
+}
+
+export interface Rex {
+  open(o: OpenPane): Promise<string>;
+  /** The pane's root status record (what its program last reported), or null if none. */
+  status(block: string): Promise<StatusRecord | null>;
+  /** false once the pane's program has exited or the pane is gone. */
+  alive(block: string): Promise<boolean>;
+  /** Screen and scrollback as text, soft wraps joined. */
+  screen(block: string): Promise<string>;
+  type(block: string, text: string): Promise<void>;
+  key(block: string, key: string): Promise<void>;
+  close(block: string): Promise<void>;
+  exists(block: string): Promise<boolean>;
+  /** Resolve on the next status or exit event for block, or after ms, whichever is first. */
+  changed(block: string, ms: number): Promise<void>;
+}
+
+function run(args: string[], input?: string): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = execFile("rex", args, { maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
+      resolve({ code, stdout: stdout.toString(), stderr: stderr.toString() });
+    });
+    if (input !== undefined) child.stdin?.end(input);
+  });
+}
+
+async function ok(args: string[], input?: string): Promise<string> {
+  const r = await run(args, input);
+  if (r.code !== 0) throw new Error(`rex ${args[0]} failed: ${r.stderr.trim() || `exit ${r.code}`}`);
+  return r.stdout;
+}
+
+/** The pane's root record: no id, an app set, newest first. */
+export function rootRecord(records: StatusRecord[]): StatusRecord | null {
+  const roots = records.filter((r) => !r.id && (r.app || r.effective_app));
+  roots.sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""));
+  return roots[0] ?? null;
+}
+
+/** The real Rex, scoped to the session that holds `session` (a session or block ID). */
+export function cliRex(session: string): Rex {
+  return {
+    async open(o) {
+      const out = await ok([
+        "split", "-b", o.anchor, "--split", o.split ?? "right", "--focus=false", "--json",
+        "--label", o.label, "--cwd", o.dir, "--", o.command, ...o.args,
+      ]);
+      const id = (JSON.parse(out) as { block_ids?: string[] }).block_ids?.[0];
+      if (!id) throw new Error("rex split returned no block ID");
+      return id;
+    },
+    async status(block) {
+      const r = await run(["block", "call", "-b", block, "program_status"]);
+      if (r.code !== 0) return null;
+      const parsed = z.object({ records: z.array(StatusRecord).default([]) }).safeParse(JSON.parse(r.stdout));
+      return parsed.success ? rootRecord(parsed.data.records) : null;
+    },
+    async alive(block) {
+      const r = await run(["block", "call", "-b", block, "process"]);
+      if (r.code !== 0) return false;
+      const p = JSON.parse(r.stdout) as { last_exit?: unknown; child?: unknown };
+      return p.last_exit == null && p.child != null;
+    },
+    screen: (block) => ok(["capture", "-b", block, "--trim", "--unwrap"]),
+    // Through stdin, so text that starts with "-" is not read as an option.
+    async type(block, text) {
+      await ok(["send", "-b", block], text);
+    },
+    async key(block, key) {
+      await ok(["send-key", "-b", block, key]);
+    },
+    async close(block) {
+      await run(["block", "close", block]);
+    },
+    async exists(block) {
+      return (await run(["block", "inspect", block])).code === 0;
+    },
+    changed(block, ms) {
+      return new Promise((resolve) => {
+        const child = spawn("rex", ["events", "-s", session, "--json"], { stdio: ["ignore", "pipe", "ignore"] });
+        const done = () => {
+          clearTimeout(timer);
+          child.kill();
+          resolve();
+        };
+        const timer = setTimeout(done, ms);
+        let buf = "";
+        child.stdout.on("data", (d: Buffer) => {
+          buf += d.toString();
+          let i;
+          while ((i = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, i);
+            buf = buf.slice(i + 1);
+            if (line.includes(block) && /program_status_(changed|removed)|child_exited|block_closed/.test(line)) done();
+          }
+        });
+        child.on("error", done);
+        child.on("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    },
+  };
+}

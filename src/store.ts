@@ -28,8 +28,14 @@ export const Job = z.object({
   created_at: z.string(),
   sent_at: z.string().nullable(),
   finished_at: z.string().nullable(),
+  // Set when rex-pack made a worktree for the job (workdir is then that worktree).
+  origin_dir: z.string().nullable().default(null),
+  branch: z.string().nullable().default(null),
+  base_commit: z.string().nullable().default(null),
 });
 export type Job = z.infer<typeof Job>;
+
+const ADDED_COLUMNS = ["origin_dir", "branch", "base_commit"] as const;
 
 export class Store {
   private db: DatabaseSync;
@@ -56,13 +62,15 @@ export class Store {
         finished_at TEXT
       );
     `);
+    const have = new Set((this.db.prepare(`PRAGMA table_info(jobs)`).all() as Array<{ name: string }>).map((c) => c.name));
+    for (const col of ADDED_COLUMNS) if (!have.has(col)) this.db.exec(`ALTER TABLE jobs ADD COLUMN ${col} TEXT`);
   }
 
   insert(job: Job): void {
     this.db
       .prepare(
-        `INSERT INTO jobs (id, parent_block, block_id, provider, model, label, workdir, job_dir, status, detail, created_at, sent_at, finished_at)
-         VALUES (:id, :parent_block, :block_id, :provider, :model, :label, :workdir, :job_dir, :status, :detail, :created_at, :sent_at, :finished_at)`,
+        `INSERT INTO jobs (id, parent_block, block_id, provider, model, label, workdir, job_dir, status, detail, created_at, sent_at, finished_at, origin_dir, branch, base_commit)
+         VALUES (:id, :parent_block, :block_id, :provider, :model, :label, :workdir, :job_dir, :status, :detail, :created_at, :sent_at, :finished_at, :origin_dir, :branch, :base_commit)`,
       )
       .run(job);
   }
