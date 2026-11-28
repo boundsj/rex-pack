@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
+import { existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -59,13 +59,13 @@ async function until<T>(read: () => T | undefined | Promise<T | undefined>): Pro
 
 function fixture(t: TestContext, script: unknown, options: {
   cliDecisions?: boolean; openTimeout?: number; workdirContainsState?: boolean; deadPane?: boolean; shortPath?: boolean;
-  terminal?: boolean;
+  terminal?: boolean; nested?: boolean;
 } = {}) {
   const root = realpathSync(mkdtempSync(options.shortPath ? "/tmp/t2-" : join(tmpdir(), "rex-pack-t2-")));
   const state = join(root, "state");
   const id = `test-${randomUUID()}`;
   const jobDir = join(state, "jobs", id);
-  const workdir = options.workdirContainsState ? root : join(root, "work");
+  const workdir = options.workdirContainsState ? root : join(root, "work", ...(options.nested ? ["nested"] : []));
   mkdirSync(workdir, { recursive: true });
   mkdirSync(jobDir, { recursive: true });
   const hostDir = hostDirectory(state, id);
@@ -272,7 +272,7 @@ test("token and decision gate, blocked/running transitions, bounded stop", async
   assert.equal(await f.transport.stop(row), "closed");
   assert.equal(processInfo(group.pid), null);
   assert.doesNotMatch(f.screen(), /Press Enter to close/);
-  assert.equal((await f.wait(row)).status, "running"); // Stop is published by the row owner.
+  assert.equal((await f.wait(row)).status, "cancelled");
 });
 
 test("pane answers questions in order, then accepts approval keys for an approval", async (t) => {
@@ -427,6 +427,7 @@ test("stop remains unconfirmed while a dead host's orphan cannot be signalled", 
   const group = f.events().find((event) => event.type === "provider.spawned");
   assert(group);
   await f.killHost();
+  const path = f.events().find((event) => event.type === "host.started")?.socketPath ?? join(f.hostDir, "host.sock");
   const kill = process.kill;
   process.kill = (pid, signal) => {
     if (pid === -group.pgid && signal !== 0) throw Object.assign(new Error("permission refused"), { code: "EPERM" });
@@ -434,6 +435,7 @@ test("stop remains unconfirmed while a dead host's orphan cannot be signalled", 
   };
   try {
     assert.equal(await f.transport.stop(row), "unconfirmed");
+    assert.equal(existsSync(path), false);
     assert(processInfo(group.pid));
   } finally {
     process.kill = kill;
@@ -466,4 +468,86 @@ test("concurrent wait/send/stop observations preserve guarded rows", async (t) =
   assert.equal(cancelled.status, "cancelled");
   assert.equal(store.updateIf(second.id, { turn: outcome.turn, maxSeq: outcome.seq }, { status: outcome.status }).status, "cancelled");
   assert(f.events().some((event) => event.type === "request.resolved" && event.by === "stop"));
+});
+
+test("Codex checks the repository root for hooks before opening a nested pane", async (t) => {
+  const f = fixture(t, {}, { nested: true });
+  const repo = join(f.root, "work");
+  assert.equal(spawnSync("git", ["init", "-q", repo]).status, 0);
+  mkdirSync(join(repo, ".codex"));
+  writeFileSync(join(repo, ".codex", "config.toml"), "[[hooks.SessionStart]]\n");
+  const outcome = await f.launch();
+  assert.equal(outcome.ok, false);
+  if (!outcome.ok) assert.match(outcome.detail, /--trust-hooks/);
+  assert.equal(f.job.block_id, null);
+  assert.equal((await f.launch(true, true)).ok, true);
+});
+
+test("host screen capture publishes a new file without changing the previous inode", async (t) => {
+  const f = fixture(t, { turns: [{ report: "finished" }] });
+  assert.equal((await f.launch()).ok, true);
+  const path = join(f.jobDir, "screen.txt");
+  writeFileSync(path, "previous capture");
+  const previous = openSync(path, "r");
+  try {
+    assert.equal((await f.wait(await f.send())).status, "done");
+    assert.equal(readFileSync(previous, "utf8"), "previous capture");
+    assert.match(readFileSync(path, "utf8"), /Turn 1 completed/);
+  } finally {
+    closeSync(previous);
+  }
+});
+
+test("a pane question can be declined without interrupting the turn", async (t) => {
+  const question = {
+    ...commandRequest, kind: "question", title: "Choose",
+    questions: [{ id: "q1", text: "First?", secret: false }, { id: "q2", text: "Second?", secret: true }],
+  };
+  const f = fixture(t, { turns: [{ requests: [question], report: "{decisions}" }] });
+  assert.equal((await f.launch()).ok, true);
+  const row = await f.send();
+  await until(() => f.screen().includes("First?") ? true : undefined);
+  await f.rex.type(f.pane, "n\n");
+  await until(() => f.screen().includes("Second?") ? true : undefined);
+  await f.rex.type(f.pane, "/decline\n");
+  assert.equal((await f.wait(row)).status, "done");
+  assert.equal(f.report(1), "deny");
+  assert(f.events().some((event) => event.type === "request.resolved" && event.by === "pane" && event.outcome === "deny"));
+});
+
+test("stop removes a dead host's recorded fallback socket and preserves its replacement", async (t) => {
+  for (const replace of [false, true]) {
+    const f = fixture(t, {});
+    assert.equal((await f.launch()).ok, true);
+    const started = f.events().find((event) => event.type === "host.started");
+    assert(started?.socketPath);
+    const path = started.socketPath;
+    await f.killHost();
+    assert(existsSync(path));
+    if (!replace) {
+      assert.equal(await f.transport.stop(f.job), "closed");
+      assert.equal(existsSync(path), false);
+      continue;
+    }
+    rmSync(path);
+    const replacement = createServer();
+    replacement.listen(path);
+    await once(replacement, "listening");
+    try {
+      assert.equal(await f.transport.stop(f.job), "closed");
+      assert(statSync(path).isSocket());
+    } finally {
+      await new Promise<void>((done) => replacement.close(() => done()));
+    }
+  }
+});
+
+test("a report header that differs from the serving model produces a warning", async (t) => {
+  const report = "Model: requested-model\n\nReport body";
+  const f = fixture(t, { model: "serving-model", turns: [{ report }] });
+  assert.equal((await f.launch()).ok, true);
+  const outcome = await f.wait(await f.send());
+  assert.equal(outcome.status, "done");
+  assert.match(outcome.detail, /requested-model.*serving-model/);
+  assert.equal(f.report(1), report);
 });

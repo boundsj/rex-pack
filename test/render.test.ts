@@ -5,9 +5,9 @@ import { renderEvents, renderQuestionPrompt, renderRequest, safeText, statusOsc 
 test("the current question prompt shows its position, options and hidden input state", () => {
   const question = { id: "q", text: "Which folder?\x07", options: ["a", "b"], secret: true };
   assert.equal(renderQuestionPrompt(question, 1, 3),
-    "Question 2 of 3: Which folder?\na | b\nType your answer and press Enter. Input is hidden.\n");
+    "Question 2 of 3: Which folder?\na | b\nType your answer and press Enter. Input is hidden.\nType /decline to decline or //decline to answer with /decline.\n");
   assert.equal(renderQuestionPrompt({ ...question, secret: false }, 0, 1),
-    "Which folder?\na | b\nType your answer and press Enter.\n");
+    "Which folder?\na | b\nType your answer and press Enter.\nType /decline to decline or //decline to answer with /decline.\n");
 });
 
 test("request rendering shows scope, paths, questions and the bound ID", () => {

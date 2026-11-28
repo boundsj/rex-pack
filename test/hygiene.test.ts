@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { main } from "../src/cli.ts";
+import { createWorktree } from "../src/worktrees.ts";
 import type { Ctx } from "../src/jobs.ts";
 import { Store, type Job, type JobStatus } from "../src/store.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
@@ -87,7 +89,7 @@ test("cleanup --done preserves worktrees and active panes, and keeps the parent 
     { id: done.id, pane: "closed", worktree: "kept", reason: null });
   assert.deepEqual([...f.panes], [running.block_id, blocked.block_id, other.block_id]);
   assert.equal(readFileSync(join(done.workdir, "work.txt"), "utf8"), "worker changes");
-  assert.deepEqual(f.ctx.store.get(done.id), { ...done, block_id: null });
+  assert.deepEqual(f.ctx.store.get(done.id), { ...done, block_id: null, pending_command_id: null });
   const plain = await f.run("cleanup", running.id);
   assert.equal(plain.code, 0, plain.err);
   assert.equal(f.ctx.store.get(running.id).status, "cancelled");
@@ -103,4 +105,33 @@ test("an unconfirmed settled close preserves its pane ID and reports failure", a
   assert.equal(JSON.parse(result.out)[0].pane, "unconfirmed");
   assert.equal(f.ctx.store.get(job.id).block_id, job.block_id);
   assert.equal(f.ctx.store.get(job.id).status, "done");
+});
+
+test("automatic close keeps native panes with active work or a newer completion", async (t) => {
+  const f = fixture(t);
+  const job = f.add("done");
+  f.ctx.store.update(job.id, { finished_at: "2026-01-01T00:00:00.001Z" });
+  for (const state of ["working", "done"]) {
+    f.rex.report(state);
+    assert.equal((await f.run("cleanup", "--done", job.id)).code, 0);
+    assert(f.panes.has(job.block_id!));
+  }
+});
+
+test("bulk cleanup preserves a worktree while its pane is still opening, even with force", async (t) => {
+  const f = fixture(t);
+  const job = f.add("launching");
+  const git = (args: string[]) => execFileSync("git", args, { cwd: f.ctx.stateDir, stdio: "ignore" });
+  git(["init", "-q"]);
+  git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-qm", "base"]);
+  const wt = createWorktree(f.ctx.stateDir, job.id, join(f.ctx.stateDir, "worktrees"));
+  f.ctx.store.update(job.id, {
+    block_id: null, workdir: wt.path, origin_dir: wt.origin, branch: wt.branch, base_commit: wt.base,
+  });
+  const result = await f.run("cleanup", "--force");
+  assert.equal(result.code, 1, result.err);
+  assert.deepEqual(JSON.parse(result.out), [{
+    id: job.id, pane: "unconfirmed", worktree: "kept", reason: "the worker pane is still opening; closure is unconfirmed",
+  }]);
+  assert.equal(f.ctx.store.get(job.id).branch, wt.branch);
 });

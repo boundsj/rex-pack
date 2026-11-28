@@ -131,17 +131,24 @@ export function hostAlive(identity: ProcessIdentity): boolean {
   }
 }
 
-export async function reapGroup(identity: GroupIdentity, waitMs = 2000, owned = false): Promise<boolean> {
+export async function reapGroup(
+  identity: GroupIdentity, waitMs = 2000, owned = false, leaderExited?: () => boolean,
+): Promise<boolean> {
   const { pid, pgid, startedAt } = identity;
   if (pid !== pgid || pgid <= 1 || pid === process.pid) return false;
   try {
     if (!signal(-pgid, 0)) return true;
-    const live = processInfo(pid);
-    // A live host can identify an orphaned group that its own provider created.
-    // A new CLI process has only the logged leader identity.
-    if (live ? live.pgid !== pgid || live.startedAt !== startedAt : !owned) return false;
+    const matches = () => {
+      if (leaderExited?.()) return false;
+      const live = processInfo(pid);
+      return live?.pgid === pgid && live.startedAt === startedAt;
+    };
+    // An original parent can wait for its orphaned group to shut down.
+    // Signaling requires a live leader that matches the saved identity.
+    if (!matches()) return owned ? await groupGone(pgid, waitMs) : !signal(-pgid, 0);
     signal(-pgid, "SIGTERM");
     if (await groupGone(pgid, waitMs)) return true;
+    if (!matches()) return !signal(-pgid, 0);
     signal(-pgid, "SIGKILL");
     return await groupGone(pgid, waitMs);
   } catch {

@@ -341,3 +341,21 @@ test("unavailable lazy SDK reports the pinned install and pane commands", async 
     return true;
   });
 });
+
+test("Claude approval summarizes a WebFetch target without URL credentials or payload", async (t) => {
+  const f = fixture(t);
+  await f.session.open();
+  await f.session.startTurn(1, "fixture", randomUUID());
+  f.request(async () => ({ kind: "approve" }));
+  const url = "https://user:private@example.test/docs?token=secret#hidden";
+  const input = { url, prompt: "sensitive body" };
+  const reply = await f.options.canUseTool!("WebFetch", input, {
+    signal: new AbortController().signal, toolUseID: "fetch",
+    description: "Read the documentation",
+  });
+  assert.deepEqual(reply, { behavior: "allow", updatedInput: input });
+  const draft = f.requests[0];
+  assert.match(draft?.title ?? "", /WebFetch.*https:\/\/example\.test\/docs/);
+  assert.match(draft?.reason ?? "", /Read the documentation/);
+  assert.doesNotMatch(JSON.stringify(draft), /private|secret|hidden|sensitive body/);
+});

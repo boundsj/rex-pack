@@ -32,6 +32,7 @@ export const Job = z.object({
   transport: z.enum(["pane", "host"]).default("pane"),
   turn: z.int().positive().nullable().default(null),
   command_id: z.string().nullable().default(null),
+  pending_command_id: z.string().nullable().optional(),
   event_seq: z.int().nonnegative().default(0),
   failure: Failure.nullable().default(null),
   // Set when rex-pack made a worktree for the job (workdir is then that worktree).
@@ -48,6 +49,7 @@ const ADDED_COLUMNS = {
   transport: "TEXT NOT NULL DEFAULT 'pane'",
   turn: "INTEGER",
   command_id: "TEXT",
+  pending_command_id: "TEXT",
   event_seq: "INTEGER NOT NULL DEFAULT 0",
   failure: "TEXT",
 } as const;
@@ -57,11 +59,16 @@ interface UpdateGuard {
   turn: Job["turn"];
   maxSeq: number;
   statuses?: readonly JobStatus[];
+  pendingCommandId?: string | null;
 }
 
 function encodeFields(fields: JobFields) {
-  const { failure, ...rest } = fields;
-  return { ...rest, ...(failure !== undefined ? { failure: failure === null ? null : JSON.stringify(failure) } : {}) };
+  const { failure, pending_command_id, ...rest } = fields;
+  return {
+    ...rest,
+    ...(failure !== undefined ? { failure: failure === null ? null : JSON.stringify(failure) } : {}),
+    ...(pending_command_id !== undefined ? { pending_command_id } : {}),
+  };
 }
 
 function decodeJob(row: Record<string, unknown>): Job {
@@ -112,11 +119,11 @@ export class Store {
     this.db
       .prepare(
         `INSERT INTO jobs (id, parent_block, block_id, provider, model, label, workdir, job_dir, status, detail, created_at, sent_at, finished_at,
-                           origin_dir, branch, base_commit, transport, turn, command_id, event_seq, failure)
+                           origin_dir, branch, base_commit, transport, turn, command_id, pending_command_id, event_seq, failure)
          VALUES (:id, :parent_block, :block_id, :provider, :model, :label, :workdir, :job_dir, :status, :detail, :created_at, :sent_at, :finished_at,
-                 :origin_dir, :branch, :base_commit, :transport, :turn, :command_id, :event_seq, :failure)`,
+                 :origin_dir, :branch, :base_commit, :transport, :turn, :command_id, :pending_command_id, :event_seq, :failure)`,
       )
-      .run({ ...encodeFields(job), id: job.id });
+      .run({ ...encodeFields(job), pending_command_id: job.pending_command_id ?? null, id: job.id });
   }
 
   update(id: string, fields: JobFields): Job {
@@ -124,11 +131,12 @@ export class Store {
   }
 
   /** Compare against the current row in the UPDATE so a stale observation cannot win a race. */
-  updateIf(id: string, { turn, maxSeq, statuses }: UpdateGuard, fields: JobFields): Job {
+  updateIf(id: string, { turn, maxSeq, statuses, pendingCommandId }: UpdateGuard, fields: JobFields): Job {
     const statusGuard = statuses ? ` AND status IN (${statuses.map(() => "?").join(", ")})` : "";
+    const pendingGuard = pendingCommandId === undefined ? "" : " AND pending_command_id IS ?";
     return this.updateWhere(id, fields,
-      ` AND turn IS ? AND event_seq <= ? AND status != 'cancelled'${statusGuard}`,
-      [turn, maxSeq, ...(statuses ?? [])],
+      ` AND turn IS ? AND event_seq <= ? AND status != 'cancelled'${statusGuard}${pendingGuard}`,
+      [turn, maxSeq, ...(statuses ?? []), ...(pendingCommandId === undefined ? [] : [pendingCommandId])],
     );
   }
 

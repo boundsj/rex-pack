@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { main } from "../src/cli.ts";
 import type { Config } from "../src/config.ts";
+import { randomUUID } from "node:crypto";
+import { HostTransport } from "../src/transports/host.ts";
+import { providers } from "../src/providers/index.ts";
 import { hostDirectory, socketFor } from "../src/host/hoststate.ts";
 import { transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
 import type { OpenPane } from "../src/rex.ts";
@@ -24,7 +27,7 @@ const question = {
 };
 const failure = { class: "usage_limit", code: "fixture-limit", message: "out of turns", retryable: true };
 
-function fixture(t: TestContext, script?: unknown, cliDecisions = false) {
+function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-cli-")));
   const stateDir = join(root, "state");
   const workdir = join(root, "work");
@@ -35,7 +38,8 @@ function fixture(t: TestContext, script?: unknown, cliDecisions = false) {
   const ctx: Ctx = {
     rex, clock, stateDir, parentBlock: "parent", store: new Store(join(stateDir, "jobs.sqlite")),
     config: { workers: { codex: script ? { transport: "structured", command: process.execPath } : { transport: "pane" } } },
-    skipInstallCheck: true, hostOptions: { cliDecisions: () => cliDecisions },
+    skipInstallCheck: true,
+    ...(cliDecisions === undefined ? {} : { hostOptions: { cliDecisions: () => cliDecisions } }),
   };
 
   let host: ChildProcessWithoutNullStreams | undefined;
@@ -85,7 +89,7 @@ function fixture(t: TestContext, script?: unknown, cliDecisions = false) {
   }
   const start = (action: "launch" | "run", timeout = "5s", ...flags: string[]) =>
     run([action, "-w", "codex", "-d", workdir, "-t", "test task", "--trust", "--timeout", timeout, ...flags]);
-  return { root, ctx, rex, run, start };
+  return { root, ctx, rex, run, start, typeInHost: (text: string) => host?.stdin.write(text), endInput: () => host?.stdin.end() };
 }
 
 test("decisions require JOB and REQ; pane jobs direct the user to the pane", async (t) => {
@@ -303,5 +307,90 @@ test("workers --check calls passive commands and suppresses account output", asy
   const workers = JSON.parse(checked.out);
   for (const name of ["claude", "codex"]) {
     assert.equal(workers.find((worker: { name: string }) => worker.name === name).check.status, "signed_in");
+  }
+});
+
+test("wait and status settle a dead host after pane closure or an abandoned CLI shutdown", async (t) => {
+  for (const origin of ["pane", "eof", "cli"] as const) {
+    const f = fixture(t, { turns: [{ requests: [command], ending: "hold" }] });
+    const job: ObservedJob = JSON.parse((await f.start("run")).out);
+    assert.equal(job.status, "blocked");
+    if (origin === "pane") await f.rex.close(job.block_id!);
+    else if (origin === "eof") f.endInput();
+    else {
+      f.rex.closeWorks = false;
+      assert.equal(JSON.parse((await f.run(["cancel", job.id])).out).status, "blocked");
+      f.rex.present = false;
+    }
+    const deadline = Date.now() + 5000;
+    while (await f.rex.alive(job.block_id!)) {
+      assert(Date.now() < deadline, "host should exit");
+      await sleep(10);
+    }
+    const expected = origin === "cli" ? "cancelled" : "exited";
+    assert.equal(JSON.parse((await f.run(["status", job.id])).out).job.status, expected);
+    assert.equal(JSON.parse((await f.run(["wait", job.id])).out)[0].status, expected);
+    assert.equal(f.ctx.store.get(job.id).status, expected);
+  }
+});
+
+test("a structured prompt is durable before send and wait recovers a turn accepted before the CLI exited", async (t) => {
+  const f = fixture(t, { turns: [{ report: "first" }, { report: "second" }] });
+  const original = HostTransport.prototype.send;
+  const send = t.mock.method(HostTransport.prototype, "send", async function (this: HostTransport, job, text, id) {
+    assert.equal(f.ctx.store.get(job.id).pending_command_id, id);
+    return original.call(this, job, text, id);
+  });
+  const launch = await f.start("launch");
+  send.mock.restore();
+  const first: ObservedJob = JSON.parse(launch.out);
+  assert.equal(first.status, "running", first.detail ?? "");
+  assert.equal(JSON.parse((await f.run(["wait", first.id])).out)[0].status, "done");
+  const id = randomUUID();
+  const finished = f.ctx.store.update(first.id, { pending_command_id: id });
+  const transport = transportFor(finished, f.ctx);
+  const turn = await transport.send(finished, "orphaned CLI turn", id);
+  assert.equal((await transport.wait({ ...finished, turn: turn.turn, status: "running" }, { timeoutMs: 5000 })).status, "done");
+  assert.equal((await f.run(["result", first.id])).out, "second");
+  const recovered: ObservedJob = JSON.parse((await f.run(["wait", first.id])).out)[0];
+  assert.equal(recovered.turn, 2);
+  assert.equal(recovered.status, "done");
+  assert.equal(recovered.command_id, id);
+  assert.equal(recovered.pending_command_id, null);
+});
+
+test("bulk cleanup reconciles the latest completed structured pane turn", async (t) => {
+  const f = fixture(t, { turns: [{ report: "first" }, { report: "second" }] });
+  const row: ObservedJob = JSON.parse((await f.start("launch")).out);
+  const transport = transportFor(row, f.ctx);
+  assert.equal(transport.name, "host");
+  assert.equal((await transport.wait(row, { timeoutMs: 5000 })).status, "done");
+  f.typeInHost("second turn\n");
+  const deadline = Date.now() + 5000;
+  while (!transport.events(row).some((event) => event.type === "turn.ended" && event.turn === 2)) {
+    assert(Date.now() < deadline, "pane turn should finish");
+    await sleep(10);
+  }
+  assert.equal(f.ctx.store.get(row.id).status, "running");
+  const cleaned = await f.run(["cleanup", "--done"]);
+  assert.equal(JSON.parse(cleaned.out)[0].pane, "closed");
+  const saved = f.ctx.store.get(row.id);
+  assert.equal(saved.status, "done");
+  assert.equal(saved.turn, 2);
+  assert.equal((await f.run(["result", row.id])).out, "second");
+});
+
+test("the CLI launch spec uses the provider registry decision gate by default", async (t) => {
+  const f = fixture(t, {});
+  assert.equal(providers.codex.cliDecisions, false);
+  assert.equal(providers.claude.cliDecisions, false);
+  const restore = Object.getOwnPropertyDescriptor(providers.codex, "cliDecisions")!;
+  Object.defineProperty(providers.codex, "cliDecisions", { ...restore, value: true });
+  try {
+    const row: ObservedJob = JSON.parse((await f.start("launch")).out);
+    const path = join(hostDirectory(f.ctx.stateDir, row.id), "spec.json");
+    assert.equal(JSON.parse(readFileSync(path, "utf8")).cliDecisions, true);
+  } finally {
+    Object.defineProperty(providers.codex, "cliDecisions", restore);
   }
 });

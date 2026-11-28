@@ -1,7 +1,7 @@
 #!/usr/bin/env -S node --experimental-strip-types
 // Replay fixture replies over the app-server subprocess interface.
 import assert from "node:assert/strict";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, closeSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -81,6 +81,18 @@ for await (const line of lines) {
           write(started);
           process.exitCode = 19;
           lines.close();
+          break;
+        case "stdout-eof":
+          write(started, notify("item/agentMessage/delta", { ...context, delta: "final complete frame" }));
+          await new Promise<void>((resolve) => process.stdout.write("", () => resolve()));
+          closeSync(1);
+          // Keep the child and stderr alive even if the parent closes stdin.
+          setInterval(() => {}, 1000);
+          break;
+        case "no-accept":
+          write(started, { id: 51, method: "item/commandExecution/requestApproval", params: {
+            ...context, availableDecisions: ["acceptForSession", "decline", "cancel"],
+          } });
           break;
         case "bad-frame":
           process.stdout.write("not-json\n");

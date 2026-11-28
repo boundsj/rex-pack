@@ -1,5 +1,5 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface, type Key } from "node:readline";
@@ -11,7 +11,13 @@ import { renderQuestionPrompt, renderRequest, safeText, statusOsc } from "./rend
 import { SocketRequest, type HostSpec, type PendingRequest } from "./protocol.ts";
 import { Failure, type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks } from "./session.ts";
 
-export const SHUTDOWN_CODE = "host_shutdown";
+export const SHUTDOWN_CODE = "host_shutdown"; // CLI shutdown, also used by older hosts for any origin.
+export const PANE_SHUTDOWN_CODE = "host_pane_shutdown";
+export const socketIdentityPath = (hostDir: string): string => join(hostDir, "socket-identity");
+export function socketIdentity(path: string): string | null {
+  const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return entry?.isSocket() ? `${entry.dev}:${entry.ino}:${entry.birthtimeNs}` : null;
+}
 export const MAX_SOCKET_FRAME = 4 * 1024 * 1024;
 export const transportFailure = (message: string): Failure => ({ class: "transport", message, code: null, retryable: true });
 export const paneLockDirectory = (stateDir: string, jobId: string): string => join(stateDir, `${jobId}.pane.lock`);
@@ -78,6 +84,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   let exited = false;
   let openingExit: Extract<SessionEvent, { type: "exited" }> | undefined;
   let stopping = false;
+  let shutdownOrigin: "cli" | "pane" = "pane";
   let shutdownWork: Promise<void> | undefined;
   let nextTurn = 0;
   let nextRequest = 0;
@@ -213,6 +220,12 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
     updatePane();
   }
 
+  function shutdownFailure(): Failure {
+    return shutdownOrigin === "cli"
+      ? { ...transportFailure("interrupted by CLI shutdown"), code: SHUTDOWN_CODE }
+      : { ...transportFailure("interrupted by pane shutdown"), code: PANE_SHUTDOWN_CODE };
+  }
+
   function native(event: NativeEvent): void {
     const turn = active;
     if (!turn) return;
@@ -225,7 +238,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       case "turn.ended":
         endTurn(turn, stopping && event.status === "interrupted" ? {
           status: "interrupted",
-          failure: { ...transportFailure("interrupted by host shutdown"), code: SHUTDOWN_CODE },
+          failure: shutdownFailure(),
         } : event, stopping ? "stop" : "turn_end");
         break;
       case "text.delta":
@@ -272,7 +285,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
         const failure = transportFailure("provider process exited");
         if (active) {
           if (stopping) {
-            endTurn(active, { status: "interrupted", failure: { ...failure, code: SHUTDOWN_CODE } }, "stop");
+            endTurn(active, { status: "interrupted", failure: shutdownFailure() }, "stop");
           } else {
             endTurn(active, { status: "failed", failure }, "death");
           }
@@ -356,16 +369,17 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
 
   let finish!: () => void;
   const finished = new Promise<void>((resolve) => { finish = resolve; });
-  function shutdown(): Promise<void> {
+  function shutdown(origin: "cli" | "pane" = "pane"): Promise<void> {
     if (shutdownWork) return shutdownWork;
     stopping = true;
+    shutdownOrigin = origin;
     status("working");
     shutdownWork = (async () => {
       await interrupt().catch(() => {});
       for (const entry of pending) settle(entry, { kind: "cancel" }, "stop");
       if (active) endTurn(active, {
         status: "interrupted",
-        failure: { ...transportFailure("interrupted by host shutdown"), code: SHUTDOWN_CODE },
+        failure: shutdownFailure(),
       }, "stop");
       const provider = session;
       if (provider) await within(() => provider.close(), 5000, "provider close timed out").catch(() => {});
@@ -374,10 +388,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       process.stdin.removeListener("keypress", captureRequest);
       process.stdin.pause();
       for (const client of clients) client.end();
-      server.close(() => {
-        rmSync(socketPath, { force: true });
-        finish();
-      });
+      server.close(finish);
     })();
     return shutdownWork;
   }
@@ -414,7 +425,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
             break;
           case "shutdown":
             reply({ ok: true });
-            void shutdown();
+            void shutdown("cli");
             break;
         }
       } catch (error) {
@@ -432,6 +443,9 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   });
   // The default path is under a private directory. The fallback needs its own mode.
   chmodSync(socketPath, 0o600);
+  const identity = socketIdentity(socketPath);
+  if (!identity) throw new Error("cannot identify host socket");
+  writeFileSync(socketIdentityPath(spec.hostDir), identity, { mode: 0o600, flag: "wx" });
   log.append({
     type: "host.started", pid: process.pid, startedAt,
     ...(socketPath !== join(spec.hostDir, "host.sock") ? { socketPath } : {}),
@@ -462,7 +476,11 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       if (stopping || discardInput) return;
       if (bound?.kind === "question" && bound.questions?.length) {
         if (shown?.id !== bound.id) throw new Error(`${bound.id} is no longer displayed`);
-        answers.push(line);
+        if (line === "/decline") {
+          decide(bound.id, bound.seq, { kind: "deny" }, "pane");
+          return;
+        }
+        answers.push(/^\/{2,}decline$/.test(line) ? line.slice(1) : line);
         if (answers.length < bound.questions.length) promptQuestion();
         else decide(bound.id, bound.seq, {
           kind: "answer",

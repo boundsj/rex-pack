@@ -29,6 +29,7 @@ export function renderQuestionPrompt(question: Question, index: number, total: n
     total > 1 ? `Question ${index + 1} of ${total}: ${text}` : text,
     ...options,
     question.secret ? "Type your answer and press Enter. Input is hidden." : "Type your answer and press Enter.",
+    "Type /decline to decline or //decline to answer with /decline.",
   ].join("\n")) + "\n";
 }
 

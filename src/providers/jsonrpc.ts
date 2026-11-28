@@ -57,7 +57,7 @@ export class JsonRpc {
     readable.on("error", (error) => this.fail(error.message));
     readable.on("end", () => {
       if (this.partial) this.fail("Truncated app-server frame");
-      else this.stop(new RpcTransportError("Codex app-server closed stdout"));
+      else this.fail("Codex app-server closed stdout");
     });
     writable.on("error", (error) => this.fail(error.message));
   }

@@ -1,11 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { closePane, realClock, send, start, waitTurn, type Clock } from "../driver.ts";
-import type { Decision, Failure } from "../host/session.ts";
+import { safeText } from "../host/render.ts";
+import { Failure, type Decision } from "../host/session.ts";
 import { checkClaudeAuthStatus, checkClaudePaneSettings, claudeConfigDirEnv, claudeEnvironment } from "../providers/claude-auth.ts";
+import { readClaudeSettings } from "../providers/claude-settings.ts";
 import type { Rex, StatusRecord } from "../rex.ts";
 import type { Job } from "../store.ts";
 import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../transport.ts";
@@ -17,66 +18,44 @@ function authFailure(code: string, message: string): Failure {
   return { class: "sign_in", code, message, retryable: false };
 }
 
-function claudeSettingsFailure(configHome: string, cwd: string, args: string[]): Failure | null {
-  const flags = checkClaudePaneSettings(args, []);
-  if (flags) return flags;
-  const paths = [
-    join(configHome, "settings.json"),
-    join(cwd, ".claude", "settings.json"),
-    join(cwd, ".claude", "settings.local.json"),
-  ];
-  const toplevel = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", timeout: 5_000 });
-  const root = toplevel.status === 0 ? toplevel.stdout.trim() : cwd;
-  if (root !== cwd) paths.push(join(root, ".claude", "settings.json"), join(root, ".claude", "settings.local.json"));
-  for (const path of paths) {
-    try {
-      const failure = checkClaudePaneSettings([], [{ path, text: readFileSync(path, "utf8") }]);
-      if (failure) return failure;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        return authFailure("auth_settings_unreadable", `Could not read Claude auth settings in ${path}.`);
-      }
-    }
-  }
-  const managed = process.platform === "darwin" ? "/Library/Application Support/ClaudeCode" : "/etc/claude-code";
-  const dropIns = join(managed, "managed-settings.d");
-  const managedPaths = [join(managed, "managed-settings.json")];
+function claudePaneProbe(command: string, args: string[], env: NodeJS.ProcessEnv): Failure | null {
   try {
-    managedPaths.push(...readdirSync(dropIns).filter((name) => !name.startsWith(".") && name.endsWith(".json"))
-      .map((name) => join(dropIns, name)));
-  } catch {
-    // Only readable managed files can be inspected.
-  }
-  for (const path of managedPaths) {
-    let text: string;
-    try { text = readFileSync(path, "utf8"); } catch { continue; }
-    const failure = checkClaudePaneSettings([], [{ path, text }]);
+    const failure = checkClaudePaneSettings(args, readClaudeSettings(process.cwd(), env));
     if (failure) return failure;
+  } catch (error) {
+    return authFailure("auth_settings_unreadable", (error as Error).message);
   }
-  return null;
-}
-
-function claudePaneProbe(command: string, args: string[], cwd: string, configDirEnv: string | null): Failure | null {
-  const configHome = resolve(configDirEnv || join(homedir(), ".claude"));
-  const settingsFailure = claudeSettingsFailure(configHome, cwd, args);
-  if (settingsFailure) return settingsFailure;
-  const probe = spawnSync(command, ["auth", "status", "--json"], {
-    cwd, env: claudeEnvironment(configDirEnv, []), encoding: "utf8", timeout: 10_000,
-    killSignal: "SIGKILL", maxBuffer: 128 * 1024, stdio: ["ignore", "pipe", "pipe"],
+  const probe = spawnSync("/usr/bin/env", ["--", command, "auth", "status", "--json"], {
+    env, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
+    maxBuffer: 128 * 1024, stdio: ["ignore", "pipe", "pipe"],
   });
+  if (probe.error) return authFailure("auth_status_failed", "Could not run Claude auth status.");
   const failure = checkClaudeAuthStatus(probe.stdout ?? "");
   if (failure) return failure;
   return probe.status === 0 ? null : authFailure("auth_status_failed", "Claude auth status failed.");
 }
 
-// Rex starts panes in its own environment. Use the same config override and command lookup as the probe.
+// Run inside the Rex pane. Probe and exec share the command, cwd and environment.
 if (import.meta.main) {
-  const [configDirArg, path, command, ...args] = process.argv.slice(2);
-  if (configDirArg === undefined || path === undefined || !command) throw new Error("missing Claude pane launch arguments");
+  const [configDirArg, path, report, command, ...args] = process.argv.slice(2);
+  if (configDirArg === undefined || path === undefined || !report || !command) {
+    throw new Error("missing Claude pane launch arguments");
+  }
   const configDirEnv = JSON.parse(configDirArg) as string | null;
-  const inherited = { ...process.env, PATH: path };
-  if (!process.execve) throw new Error("Claude pane launch requires execve");
-  process.execve("/usr/bin/env", ["env", "--", command, ...args], claudeEnvironment(configDirEnv, [], inherited));
+  const env = claudeEnvironment(configDirEnv, [], { ...process.env, PATH: path });
+  const failure = claudePaneProbe(command, args, env);
+  if (failure) {
+    try {
+      writeFileSync(report, JSON.stringify(failure), { flag: "wx", mode: 0o600 });
+    } catch {
+      // The caller may have already timed out. The pane still shows the failure.
+    }
+    console.error(safeText(failure.message));
+    process.exitCode = 1;
+  } else {
+    if (!process.execve) throw new Error("Claude pane launch requires execve");
+    process.execve("/usr/bin/env", ["env", "--", command, ...args], env);
+  }
 }
 
 export class PaneTransport implements Transport {
@@ -94,27 +73,34 @@ export class PaneTransport implements Transport {
     const args = worker.args(job.job_dir);
     let command = worker.command;
     let paneArgs = args;
-    if (worker.adapter.name === "claude") {
-      const configDirEnv = claudeConfigDirEnv();
-      const failure = claudePaneProbe(command, args, job.workdir, configDirEnv);
-      if (failure) return { ok: false, block: null, status: "error", detail: failure.message, failure };
+    const preflightDir = worker.adapter.name === "claude"
+      ? mkdtempSync(join(dirname(job.job_dir), ".claude-preflight-")) : null;
+    const report = preflightDir && join(preflightDir, "failure.json");
+    if (report) {
       const entry = fileURLToPath(import.meta.url);
       paneArgs = [...(entry.endsWith(".ts") ? ["--experimental-strip-types"] : []),
-        entry, JSON.stringify(configDirEnv), process.env.PATH ?? "/usr/bin:/bin", command, ...args];
+        entry, JSON.stringify(claudeConfigDirEnv()), process.env.PATH ?? "/usr/bin:/bin", report, command, ...args];
       command = process.execPath;
     }
-    const started = await start(this.rex, {
-      dir: job.workdir,
-      label: job.label,
-      command,
-      args: paneArgs,
-      ...(worker.adapter.kind ? { kind: worker.adapter.kind } : {}),
-      anchor,
-      split,
-      opened,
-      trust,
-      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-    }, this.clock);
+    let started: LaunchOutcome;
+    try {
+      started = await start(this.rex, {
+        dir: job.workdir, label: job.label, command, args: paneArgs,
+        ...(worker.adapter.kind ? { kind: worker.adapter.kind } : {}),
+        anchor, split, opened, trust,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      }, this.clock);
+      if (!started.ok && report) {
+        try {
+          const failure = Failure.parse(JSON.parse(readFileSync(report, "utf8")));
+          started = { ...started, status: "error", detail: failure.message, failure };
+        } catch {
+          // The pane can exit or fail to start for reasons other than preflight.
+        }
+      }
+    } finally {
+      if (preflightDir) rmSync(preflightDir, { recursive: true, force: true });
+    }
     writeFileSync(join(job.job_dir, "launch.log"), `${worker.command} ${args.join(" ")}\nin ${job.workdir}\n${JSON.stringify(started)}\n`);
     const detail = [started.ok ? "" : started.detail, worker.launchDetail].filter(Boolean).join("; ");
     return detail ? { ...started, detail } : started;
@@ -167,7 +153,15 @@ export class PaneTransport implements Transport {
   private async saveScreen(job: Job, block: string): Promise<void> {
     try {
       const screen = await this.rex.screen(block);
-      writeFileSync(screenPath(job), screen.split("\n").slice(-400).join("\n"));
+      // Stage on the same filesystem, outside the worker's writable job directory.
+      const temporary = mkdtempSync(join(dirname(job.job_dir), ".screen-"));
+      try {
+        const file = join(temporary, "screen.txt");
+        writeFileSync(file, screen.split("\n").slice(-400).join("\n"), { flag: "wx", mode: 0o600 });
+        renameSync(file, screenPath(job));
+      } finally {
+        rmSync(temporary, { recursive: true, force: true });
+      }
     } catch {
       // The pane may be gone.
     }

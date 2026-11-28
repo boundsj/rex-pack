@@ -1,8 +1,9 @@
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { delimiter, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
+import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
 import { Failure, type Capabilities, type Decision, type ProviderSession, type RequestDraft, type SessionHooks } from "../host/session.ts";
 import { classifyCodexError } from "./codex-errors.ts";
@@ -72,14 +73,14 @@ function nativeRequestId(value: RpcId): string {
   return JSON.stringify(value);
 }
 
-function approvalReply(method: string, decision: Decision, canAccept = true): unknown {
+function approvalReply(method: string, decision: Decision): unknown {
   if (method === "execCommandApproval" || method === "applyPatchApproval") {
     if (decision.kind === "approve") return { decision: "approved" };
     if (decision.kind === "cancel") return { decision: "abort" };
     return { decision: { denied: { rejection: decision.kind === "deny" ? decision.message ?? "" : "" } } };
   }
   if (decision.kind === "cancel") return { decision: "cancel" };
-  return { decision: decision.kind === "approve" && canAccept ? "accept" : "decline" };
+  return { decision: decision.kind === "approve" ? "accept" : "decline" };
 }
 
 const windowSchema = z.object({ usedPercent: z.number(), resetsAt: z.number().nullish() });
@@ -95,6 +96,7 @@ export class CodexSession implements ProviderSession {
   private readonly spec: HostSpec;
   private readonly hooks: SessionHooks;
   private child: ChildProcessWithoutNullStreams | undefined;
+  private group: GroupIdentity | undefined;
   private rpc: JsonRpc | undefined;
   private threadId: string | undefined;
   private threadModel: string | undefined;
@@ -274,18 +276,18 @@ export class CodexSession implements ProviderSession {
       request: (method, params, requestId, signal) => this.request(method, params, requestId, signal),
       fault: (error) => {
         this.hooks.emit({ type: "notice", text: error.message });
-        this.closeAfterFault();
+        // Let a simultaneous child exit supply its real exit code.
+        setTimeout(() => this.closeAfterFault(), 25).unref();
       },
     });
     this.rpc = rpc;
     child.on("spawn", () => {
       if (!child.pid) return;
       try {
-        const startedAt = execFileSync("/bin/ps", ["-p", String(child.pid), "-o", "lstart="], {
-          encoding: "utf8", env: { LC_ALL: "C" }, stdio: ["ignore", "pipe", "ignore"], timeout: 1000,
-        }).trim();
-        if (!startedAt) throw new Error("Missing process start time");
-        this.hooks.emit({ type: "spawned", pid: child.pid, pgid: child.pid, startedAt });
+        const identity = processInfo(child.pid);
+        if (!identity || identity.pgid !== child.pid) throw new Error("Missing detached process identity");
+        this.group = { pid: child.pid, ...identity };
+        this.hooks.emit({ type: "spawned", ...this.group });
       } catch {
         rpc.stop(new RpcTransportError("Could not verify the Codex app-server process identity"));
         this.closeAfterFault();
@@ -300,47 +302,46 @@ export class CodexSession implements ProviderSession {
         if (!this.exited) this.closeAfterFault();
       }, 100).unref();
     });
-    child.on("close", (code, signal) => {
-      rpc.stop(new RpcTransportError("Codex app-server exited"));
-      this.exited = true;
-      // A completion delivered in the same batch as stdout EOF takes precedence over exit.
-      setImmediate(() => {
-        const emit = () => this.hooks.emit({ type: "exited", code, signal, stderrTail: this.stderrTail });
-        if (this.terminal) void this.terminal.then(emit);
-        else emit();
-      });
-    });
+    child.on("close", (code, signal) => this.finishServer(code, signal));
     return rpc;
   }
 
-  private async stopServer(): Promise<void> {
-    const pid = this.child?.pid;
-    this.rpc?.stop(new RpcTransportError("Codex app-server closed"));
-    this.child?.stdin.end();
-    if (!pid) return;
-    try {
-      process.kill(-pid, "SIGTERM");
-      if (await this.waitForGroup(pid)) return;
-      process.kill(-pid, "SIGKILL");
-      if (await this.waitForGroup(pid)) return;
-      throw new Error("Codex app-server group did not exit");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-    }
+  private finishServer(code: number | null, signal: string | null): void {
+    if (this.exited) return;
+    this.exited = true;
+    this.rpc?.stop(new RpcTransportError("Codex app-server exited"));
+    // A completion delivered in the same batch as stdout EOF takes precedence over exit.
+    setImmediate(() => {
+      const emit = () => this.hooks.emit({ type: "exited", code, signal, stderrTail: this.stderrTail });
+      if (this.terminal) void this.terminal.then(emit);
+      else emit();
+    });
   }
 
-  private async waitForGroup(pid: number): Promise<boolean> {
-    const deadline = Date.now() + 2_000;
-    while (Date.now() < deadline) {
-      try {
-        process.kill(-pid, 0);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
-        throw error;
-      }
-      await sleep(25);
+  private async stopServer(): Promise<void> {
+    const child = this.child;
+    this.rpc?.stop(new RpcTransportError("Codex app-server closed"));
+    if (!child || this.exited) return;
+    if (!child.pid) {
+      child.stdin.end();
+      return;
     }
-    return false;
+    const leaderExited = () => child.exitCode !== null || child.signalCode !== null;
+    const reaped = !leaderExited() && this.group
+      ? reapGroup(this.group, 2000, false, leaderExited) : null;
+    child.stdin.end();
+    if (reaped && await reaped) return;
+    if (!leaderExited()) await sleep(100);
+    if (this.exited) return;
+    // The old leader or its identity is gone. Stop reading inherited pipes
+    // without signaling a group whose ownership we cannot verify.
+    child.stdout.destroy();
+    child.stderr.destroy();
+    this.finishServer(child.exitCode, child.signalCode);
+    if (!leaderExited()) {
+      child.unref();
+      throw new Error("Could not confirm that the Codex app-server group stopped");
+    }
   }
 
   private async validateModel(rpc: JsonRpc, thread: z.infer<typeof threadSchema>): Promise<string[]> {
@@ -550,21 +551,26 @@ export class CodexSession implements ProviderSession {
     switch (method) {
       case "item/commandExecution/requestApproval":
       case "execCommandApproval": {
+        const available = legacy ? null : z.array(z.unknown()).nullish().parse(params.availableDecisions);
+        if (available && !available.includes("accept")) {
+          if (nativeTurnId && matches) {
+            this.hooks.policyDecision({ outcome: "deny", method, nativeId: draft.nativeId, nativeTurnId });
+            this.hooks.emit({ type: "notice", text: "Codex command declined because it offers no one-time approval." });
+          }
+          return { decision: "decline" };
+        }
         const command = legacy
           ? z.array(text).parse(params.command).map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'").join(" ")
           : optionalText.parse(params.command);
         const cwd = optionalText.parse(params.cwd);
-        const available = z.array(z.unknown()).nullish().parse(params.availableDecisions);
-        const canAccept = !available || available.includes("accept");
         const extra = [params.additionalPermissions, params.networkApprovalContext].filter((part) => part != null);
-        const title = !canAccept ? "Command request has no one-time approval"
-          : params.kind === "writeStdin" ? "Send terminal input" : "Run command";
+        const title = params.kind === "writeStdin" ? "Send terminal input" : "Run command";
         return approvalReply(method, await ask({
           kind: "command", blocking: true, title, ...why,
           ...(command == null ? {} : { command }),
           ...(cwd == null ? {} : { cwd }),
           ...(extra.length ? { reason: [reason, ...extra.map((part) => JSON.stringify(part))].filter(Boolean).join("\n") } : {}),
-        }), canAccept);
+        }));
       }
       case "item/fileChange/requestApproval":
       case "applyPatchApproval": {

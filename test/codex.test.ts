@@ -335,7 +335,8 @@ test("RPC rejects all pending requests on disconnect and times out a missing res
   const input = new PassThrough();
   const output = new PassThrough();
   const rpc = new JsonRpc(input, output, {
-    notification: () => {}, request: () => {}, fault: assert.fail,
+    notification: () => {}, request: () => {},
+    fault: (error) => assert.match(error.message, /closed stdout/),
   });
   await assert.rejects(rpc.call("timeout", {}, 5), /request timed out/);
   const a = rpc.call("first");
@@ -343,4 +344,46 @@ test("RPC rejects all pending requests on disconnect and times out a missing res
   const rejected = Promise.all([assert.rejects(a, /closed stdout/), assert.rejects(b, /closed stdout/)]);
   input.end();
   await rejected;
+});
+
+test("closing after app-server exit does not signal a recycled group", async (t) => {
+  const fake = fixture(t, { behavior: { scenario: "exit" } });
+  await fake.session.open();
+  await fake.session.startTurn(1, "fixture", "one");
+  await waitFor(() => fake.events.find((event) => event.type === "exited"));
+  const signals: unknown[][] = [];
+  const kill = process.kill;
+  process.kill = (pid, signal) => {
+    signals.push([pid, signal]);
+    throw Object.assign(new Error("fixture group is gone"), { code: "ESRCH" });
+  };
+  try {
+    await fake.session.close();
+  } finally {
+    process.kill = kill;
+  }
+  assert.ok(signals.every(([, signal]) => signal === 0), JSON.stringify(signals));
+});
+
+test("stdout EOF from a live app-server settles the host and retains complete frames", async (t) => {
+  const fake = fixture(t, { behavior: { scenario: "stdout-eof" } });
+  await fake.session.open();
+  await fake.session.startTurn(1, "fixture", "one");
+  await waitFor(() => fake.events.find((event) => event.type === "exited"));
+  assert.ok(fake.events.some((event) => event.type === "text.delta" && event.text === "final complete frame"));
+  assert.ok(fake.events.some((event) => event.type === "notice" && /closed stdout/.test(event.text)));
+  await assert.rejects(fake.session.startTurn(2, "fixture", "two"), { class: "transport" });
+});
+
+test("declines commands without a one-time accept before requesting approval", async (t) => {
+  const fake = fixture(t, { behavior: { scenario: "no-accept" }, request: async () => ({ kind: "approve" }) });
+  await fake.session.open();
+  await fake.session.startTurn(1, "fixture", "one");
+  assert.deepEqual(await waitFor(() => fake.wire().find((frame) => frame.id === 51 && "result" in frame)),
+    { id: 51, result: { decision: "decline" } });
+  assert.deepEqual(fake.drafts, []);
+  assert.deepEqual(fake.policyDecisions, [{
+    outcome: "deny", method: "item/commandExecution/requestApproval", nativeId: "51", nativeTurnId: "native-1",
+  }]);
+  assert.ok(fake.events.some((event) => event.type === "notice" && /one-time/.test(event.text)));
 });

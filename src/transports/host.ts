@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -7,11 +7,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { readEvents } from "../host/eventlog.ts";
-import { MAX_SOCKET_FRAME, SHUTDOWN_CODE, transportFailure } from "../host/host.ts";
+import { MAX_SOCKET_FRAME, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, socketIdentity, socketIdentityPath, transportFailure } from "../host/host.ts";
 import { hostAlive, hostDirectory, reapGroup, snapshot, snapshotPath, validateState, within } from "../host/hoststate.ts";
 import { HostSpec, PendingRequest, type LogEvent, type SocketRequest } from "../host/protocol.ts";
-import { renderEvents } from "../host/render.ts";
+import { renderEvents, safeText } from "../host/render.ts";
 import type { Decision } from "../host/session.ts";
+import { providers } from "../providers/index.ts";
 import type { Rex } from "../rex.ts";
 import type { Job } from "../store.ts";
 import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../transport.ts";
@@ -29,7 +30,7 @@ interface HostOptions {
   cliDecisions?: (provider: HostSpec["provider"]) => boolean;
 }
 
-class RejectedOperation extends Error {}
+export class RejectedOperation extends Error {}
 
 function optionalFile(path: string): string | undefined {
   try {
@@ -71,7 +72,7 @@ function recordsFolderTrust(provider: HostSpec["provider"], configHome: string, 
   return false;
 }
 
-function hasProjectHooks(provider: HostSpec["provider"], workdir: string): boolean {
+function hasProjectHooks(provider: HostSpec["provider"], workdir: string, configHome: string): boolean {
   try {
     if (provider === "claude") {
       return ["settings.json", "settings.local.json"].some((name) => {
@@ -79,10 +80,18 @@ function hasProjectHooks(provider: HostSpec["provider"], workdir: string): boole
         return hooks !== undefined && (typeof hooks !== "object" || hooks === null || Object.keys(hooks).length > 0);
       });
     }
-    const directory = join(workdir, ".codex");
-    if (optionalFile(join(directory, "hooks.json")) !== undefined) return true;
-    return /^\s*(?:\[\[?\s*(?:hooks|["']hooks["'])(?:\s*\.|\s*\])|(?:hooks|["']hooks["'])\s*[.=])/m
-      .test(optionalFile(join(directory, "config.toml")) ?? "");
+    // Codex can discover a project root above the nearest .git through custom markers.
+    // Check every possible project layer before starting the provider.
+    for (let layer = workdir; ; layer = dirname(layer)) {
+      const directory = join(layer, ".codex");
+      if (directory !== configHome) {
+        if (lstatSync(join(directory, "hooks.json"), { throwIfNoEntry: false })) return true;
+        const config = optionalFile(join(directory, "config.toml")) ?? "";
+        if (/^\s*(?:\[\[?\s*(?:hooks|["']hooks["'])(?:\s*\.|\s*\])|(?:hooks|["']hooks["'])\s*[.=])/m
+          .test(config)) return true;
+      }
+      if (layer === dirname(layer)) return false;
+    }
   } catch {
     // Unreadable settings cannot establish that the directory has no hooks.
     return true;
@@ -155,6 +164,8 @@ export class HostTransport implements Transport {
     if (!started) throw new Error("host has not started");
     const hostDir = this.directory(job);
     const path = started.socketPath ?? join(hostDir, "host.sock");
+    const expected = optionalFile(socketIdentityPath(hostDir));
+    if (expected && socketIdentity(path) !== expected) throw new Error("host socket identity changed");
     const token = readFileSync(join(hostDir, "token"), "utf8").trim();
     return new Promise((resolve, reject) => {
       const connection = createConnection(path);
@@ -199,7 +210,7 @@ export class HostTransport implements Transport {
       const configHome = resolve(configDirEnv || join(homedir(), provider === "codex" ? ".codex" : ".claude"));
       const folder = trust || recordsFolderTrust(provider, configHome, workdir);
       if (!folder) return { ok: false, block, status: "blocked", detail: "folder is untrusted; launch with --trust" };
-      const hooks = trustHooks || !hasProjectHooks(provider, workdir);
+      const hooks = trustHooks || !hasProjectHooks(provider, workdir, configHome);
       if (!hooks) return { ok: false, block, status: "blocked", detail: "project hooks need approval; launch with --trust-hooks" };
       const command = resolveCommand(worker.command);
       if (!command) {
@@ -212,7 +223,7 @@ export class HostTransport implements Transport {
         version: 1, jobId: job.id, stateDir, hostDir, workdir, jobDir: realpathSync(job.job_dir),
         provider, command, model: worker.model, effort: worker.effort,
         trust: { folder, hooks, reason: trust ? "explicit folder trust or rex-pack worktree" : "saved folder trust" },
-        configHome, configDirEnv, cliDecisions: this.options.cliDecisions?.(provider) ?? false,
+        configHome, configDirEnv, cliDecisions: this.options.cliDecisions?.(provider) ?? providers[provider].cliDecisions,
         scrubEnv: provider === "claude" ? [
           "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
           "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE",
@@ -294,13 +305,47 @@ export class HostTransport implements Transport {
     if (ended?.type !== "turn.ended") return;
     const base = { turn, seq: ended.seq, ...(ended.model ? { model: ended.model } : {}), requests: [] };
     if (ended.status === "completed") {
-      return ended.report
-        ? { ...base, status: "done", detail: "report saved" }
-        : { ...base, status: "no_result", detail: `the turn ended without writing a fresh ${join(job.job_dir, "result.md")}` };
+      if (!ended.report) {
+        return { ...base, status: "no_result", detail: `the turn ended without writing a fresh ${join(job.job_dir, "result.md")}` };
+      }
+      const firstLine = ended.model && optionalFile(this.reportPath(job, ended.turn))?.split("\n", 1)[0];
+      const declared = firstLine && /^Model: (.+)$/.exec(firstLine.trimEnd())?.[1];
+      const warning = ended.model && declared !== ended.model
+        ? safeText(`; warning: report names ${declared ? JSON.stringify(declared) : "no model"} but the provider served ${JSON.stringify(ended.model)}`)
+        : "";
+      return { ...base, status: "done", detail: "report saved" + warning };
     }
-    if (ended.failure?.code === SHUTDOWN_CODE) return { ...base, status: job.status, detail: job.detail ?? "" };
+    if (ended.failure?.code === SHUTDOWN_CODE || ended.failure?.code === PANE_SHUTDOWN_CODE) {
+      return { ...base, status: job.status, detail: job.detail ?? "", failure: ended.failure };
+    }
     const failure = ended.failure ?? transportFailure(ended.status === "interrupted" ? "interrupted in the pane" : "provider turn failed");
     return { ...base, status: "error", detail: failure.message, failure };
+  }
+
+  private removeDeadSocket(job: Job, events: LogEvent[]): void {
+    const started = events.find((event) => event.type === "host.started");
+    if (!started || hostAlive(started)) return;
+    const directory = this.directory(job);
+    const path = started.socketPath ?? join(directory, "host.sock");
+    const expected = optionalFile(socketIdentityPath(directory));
+    if (expected && socketIdentity(path) === expected) rmSync(path, { force: true });
+  }
+
+  private async settleShutdown(job: Job, terminal: TurnOutcome, events: LogEvent[]): Promise<TurnOutcome> {
+    const code = terminal.failure?.code;
+    if (code !== SHUTDOWN_CODE && code !== PANE_SHUTDOWN_CODE) return terminal;
+    const started = events.find((event) => event.type === "host.started");
+    const group = events.findLast((event) => event.type === "provider.spawned");
+    const { failure, ...outcome } = terminal;
+    // A CLI cancellation promises to close the pane. On input EOF the pane may still
+    // be listed, but a dead host and provider can no longer run the turn.
+    if ((!started || !hostAlive(started))
+      && (code === PANE_SHUTDOWN_CODE || job.block_id === null || !(await this.rex.exists(job.block_id)))
+      && (!group || await reapGroup(group))) {
+      this.removeDeadSocket(job, events);
+      return { ...outcome, status: code === SHUTDOWN_CODE ? "cancelled" : "exited", detail: failure?.message ?? terminal.detail };
+    }
+    return { ...outcome, seq: job.event_seq, ...(job.failure ? { failure: job.failure } : {}) };
   }
 
   async wait(job: Job, { timeoutMs }: { timeoutMs: number }): Promise<TurnOutcome> {
@@ -314,7 +359,7 @@ export class HostTransport implements Transport {
       const terminal = this.terminal(job, events);
       if (terminal) {
         await this.saveScreen(job, job.block_id);
-        return terminal;
+        return this.settleShutdown(job, terminal, events);
       }
       const alive = await this.isAlive(job, events);
       // Use the log after the liveness probe rather than a possibly stale request set.
@@ -322,12 +367,13 @@ export class HostTransport implements Transport {
       const afterProbe = this.terminal(job, events);
       if (afterProbe) {
         await this.saveScreen(job, job.block_id);
-        return afterProbe;
+        return this.settleShutdown(job, afterProbe, events);
       }
       const requests = requestsFrom(events).filter((request) => request.turn === turn);
       const seq = events.at(-1)?.seq ?? job.event_seq;
       const base = { turn, seq, requests };
       if (!alive) {
+        this.removeDeadSocket(job, events);
         const group = events.findLast((event) => event.type === "provider.spawned");
         const reaped = !group || await reapGroup(group);
         const accepted = events.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === turn);
@@ -368,22 +414,25 @@ export class HostTransport implements Transport {
         const events = this.events(job);
         const started = events.find((event) => event.type === "host.started");
         const shutdownAt = Date.now();
-        try {
-          await this.call(job, { op: "shutdown" }, events);
-          // Give the host time to settle requests before Rex sends SIGHUP on close.
-          while (started && hostAlive(started) && Date.now() - shutdownAt < 11_000) await sleep(50);
-        } catch {
-          // A dead host or broken socket still needs pane/group cleanup.
+        if (started && hostAlive(started)) {
+          try {
+            await this.call(job, { op: "shutdown" }, events);
+            // Give the host time to settle requests before Rex sends SIGHUP on close.
+            while (hostAlive(started) && Date.now() - shutdownAt < 11_000) await sleep(50);
+          } catch {
+            // A broken socket still needs pane/group cleanup.
+          }
         }
         await this.saveScreen(job, job.block_id);
         if (job.block_id !== null && await this.rex.exists(job.block_id)) await this.rex.close(job.block_id);
         const finalEvents = this.events(job);
         const group = finalEvents.findLast((event) => event.type === "provider.spawned");
         const finalHost = finalEvents.find((event) => event.type === "host.started");
-        if (finalHost && hostAlive(finalHost) && job.block_id !== null) {
+        if (finalHost && hostAlive(finalHost)) {
           while (hostAlive(finalHost) && Date.now() < Math.min(deadline - 1000, shutdownAt + 12_000)) await sleep(50);
           if (hostAlive(finalHost)) throw new Error("host is still alive");
         }
+        this.removeDeadSocket(job, finalEvents);
         if (group && !(await reapGroup(group, Math.max(0, Math.min(2000, (deadline - Date.now() - 100) / 2))))) {
           throw new Error("provider group is still alive");
         }
@@ -398,7 +447,9 @@ export class HostTransport implements Transport {
   async live(job: Job): Promise<{ alive: boolean; requests: PendingRequest[]; outcome?: TurnOutcome }> {
     const alive = await this.isAlive(job, this.events(job));
     const events = this.events(job);
-    const outcome = this.terminal(job, events);
+    if (!alive) this.removeDeadSocket(job, events);
+    const terminal = this.terminal(job, events);
+    const outcome = terminal && await this.settleShutdown(job, terminal, events);
     return { alive, requests: alive ? requestsFrom(events) : [], ...(outcome ? { outcome } : {}) };
   }
 
@@ -406,7 +457,14 @@ export class HostTransport implements Transport {
     if (!block) return;
     try {
       const screen = await within(() => this.rex.screen(block), 1500, "screen capture timed out");
-      writeFileSync(join(job.job_dir, "screen.txt"), screen.split("\n").slice(-400).join("\n"));
+      const stagingDir = mkdtempSync(join(this.directory(job), "screen-"));
+      try {
+        const path = join(stagingDir, "capture");
+        writeFileSync(path, screen.split("\n").slice(-400).join("\n"), { flag: "wx", mode: 0o600 });
+        renameSync(path, join(job.job_dir, "screen.txt"));
+      } finally {
+        rmSync(stagingDir, { recursive: true, force: true });
+      }
     } catch {
       // The pane may already be gone.
     }

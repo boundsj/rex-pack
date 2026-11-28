@@ -8,13 +8,18 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
+import { safeText } from "../host/render.ts";
 import type { Capabilities, Failure, ProviderSession, RequestDraft, SessionHooks } from "../host/session.ts";
 import { checkClaudeAccount, claudeEnvironment } from "./claude-auth.ts";
 import { ClaudeFailure, classifyClaudeFailure, missingClaudeSdk } from "./claude-errors.ts";
+import { assertClaudeWritableSettings, checkClaudeWritableSettings, claudeHome, claudeSettingsHome } from "./claude-settings.ts";
 import { allowsClaudeReportWrite, logClaudeReportWrite } from "./policy.ts";
 
 export type ClaudeQuery = (params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) =>
-  AsyncIterable<SDKMessage> & Pick<Query, "accountInfo" | "supportedModels" | "interrupt" | "close">;
+  AsyncIterable<SDKMessage> & Pick<Query, "accountInfo" | "supportedModels" | "interrupt" | "close"> & {
+    // Claude Agent SDK 0.3.332 implements this method but omits it from Query's type.
+    getSettings?(): Promise<unknown>;
+  };
 
 export interface ClaudeSessionOptions {
   query?: ClaudeQuery;
@@ -24,6 +29,18 @@ export interface ClaudeSessionOptions {
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const effortValues = ["low", "medium", "high", "xhigh", "max"] as const;
 const commandUuid = z.guid();
+const settingsObject = z.record(z.string(), z.unknown());
+const providerSettings = z.object({
+  effective: settingsObject,
+  sources: z.array(z.object({ source: z.string(), settings: settingsObject })),
+});
+
+function unverifiedSettings(): ClaudeFailure {
+  return new ClaudeFailure({
+    class: "provider", code: "claude_settings_unverified", retryable: false,
+    message: "Claude did not report its settings. Could not verify that host state is outside writable roots.",
+  });
+}
 
 type Turn = {
   interrupted: boolean;
@@ -52,6 +69,21 @@ function questionsFor(input: Record<string, unknown>): NonNullable<RequestDraft[
     questions.push({ id: `q${questions.length + 1}`, text, options, secret: false });
   }
   return questions;
+}
+
+function redactedUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    if (url.protocol === "http:" || url.protocol === "https:") return url.origin + url.pathname;
+  } catch {
+    // An invalid or non-web URL can contain arbitrary input.
+  }
+  return "[URL omitted]";
+}
+
+function approvalText(value: string): string {
+  return safeText(value.replace(/https?:\/\/[^\s"'<>]+/gi, redactedUrl))
+    .replace(/\s+/g, " ").trim().slice(0, 500);
 }
 
 export class ClaudeSession implements ProviderSession {
@@ -104,6 +136,7 @@ export class ClaudeSession implements ProviderSession {
     const permissionMode = "default";
     const settingSources: NonNullable<Options["settingSources"]> = ["user", "project", "local"];
     const additionalDirectories = [jobDir];
+    const env = claudeEnvironment(configDirEnv, scrubEnv);
     this.effective = { permissionMode, settingSources, additionalDirectories,
       ...(model !== null ? { model } : {}), ...(sdkEffort ? { effort: sdkEffort } : {}) };
 
@@ -113,7 +146,7 @@ export class ClaudeSession implements ProviderSession {
         prompt: this.promptStream(),
         options: {
           cwd: workdir, additionalDirectories, pathToClaudeCodeExecutable: command,
-          env: claudeEnvironment(configDirEnv, scrubEnv), permissionMode, settingSources,
+          env, permissionMode, settingSources,
           abortController: this.abort, includePartialMessages: true,
           ...(model !== null ? { model } : {}), ...(sdkEffort ? { effort: sdkEffort } : {}),
           canUseTool: this.canUseTool,
@@ -125,6 +158,7 @@ export class ClaudeSession implements ProviderSession {
       const account = await Promise.race([this.query.accountInfo(), failed]);
       const refusal = checkClaudeAccount(account);
       if (refusal) throw new ClaudeFailure(refusal);
+      await this.verifyLoadedSettings(this.query, failed, env);
       let resolvedModel = model;
       if (model !== null) {
         // supportedModels() is advisory. The provider gets the requested model even on a miss.
@@ -157,6 +191,30 @@ export class ClaudeSession implements ProviderSession {
     this.prompts.push({ type: "user", uuid: commandId as UUID, parent_tool_use_id: null, message: { role: "user", content: text } });
     this.wakePrompt?.();
     return { nativeTurnId: commandId, effective: this.effective };
+  }
+
+  private async verifyLoadedSettings(
+    query: ReturnType<ClaudeQuery>, failed: Promise<never>, env: NodeJS.ProcessEnv,
+  ): Promise<void> {
+    if (!query.getSettings) {
+      if (this.deps.query || this.deps.loadQuery) return;
+      throw unverifiedSettings();
+    }
+    // The child can load remote managed policy unavailable on disk before spawn.
+    const settings = query.getSettings().catch(() => { throw unverifiedSettings(); });
+    const loaded = providerSettings.safeParse(await Promise.race([settings, failed]));
+    if (!loaded.success) throw unverifiedSettings();
+    const { workdir } = this.spec;
+    const sources = loaded.data.sources.length ? loaded.data.sources : [
+      { source: "effective settings", settings: loaded.data.effective },
+    ];
+    const files = sources.map(({ source, settings }) => ({
+      path: source,
+      base: source === "userSettings" ? claudeSettingsHome(workdir, env) : workdir,
+      text: JSON.stringify(settings),
+    }));
+    const unsafe = checkClaudeWritableSettings(this.spec, claudeHome(env), files);
+    if (unsafe) throw new ClaudeFailure(unsafe);
   }
 
   async interrupt(): Promise<void> {
@@ -203,8 +261,15 @@ export class ClaudeSession implements ProviderSession {
 
   private spawnClaude(options: SpawnOptions): SpawnedProcess {
     if (this.closed || this.group) throw new Error("Claude subprocess cannot be started.");
+    const cwd = options.cwd ?? this.spec.workdir;
+    try {
+      assertClaudeWritableSettings(this.spec, cwd, options.env);
+    } catch (error) {
+      if (error instanceof ClaudeFailure) this.failStream(error);
+      throw error;
+    }
     const child = spawn(options.command, options.args, {
-      cwd: options.cwd ?? this.spec.workdir, env: options.env, signal: options.signal, detached: true,
+      cwd, env: options.env, signal: options.signal, detached: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
     // Drain stderr without exposing settings or secrets in structured events.
@@ -251,14 +316,20 @@ export class ClaudeSession implements ProviderSession {
     const command = tool === "Bash" && typeof input.command === "string" ? input.command : undefined;
     const fileTool = tool === "Write" || tool === "Edit" || tool === "MultiEdit" || tool === "NotebookEdit";
     const path = typeof target === "string" ? target
-      : typeof input.notebook_path === "string" ? input.notebook_path : options.blockedPath;
+      : typeof input.notebook_path === "string" ? input.notebook_path
+      : (tool === "Glob" || tool === "Grep") && typeof input.path === "string" ? input.path : options.blockedPath;
+    const label = approvalText(options.title ?? options.displayName ?? tool);
+    const url = tool === "WebFetch" && typeof input.url === "string" ? redactedUrl(input.url) : undefined;
+    const title = url && !label.includes(url) ? approvalText(`${label} — ${url}`) : label;
+    const reasons = [...new Set([options.description, options.decisionReason]
+      .flatMap((value) => value ? [approvalText(value)] : []).filter(Boolean))];
     const draft: RequestDraft = {
       nativeTurnId, nativeId, method: tool, blocking: true,
       kind: question ? "question" : tool === "Bash" ? "command" : fileTool ? "file_change" : "permission",
-      title: options.title ?? tool,
+      title,
       ...(command !== undefined ? { command, cwd: this.spec.workdir } : {}),
       ...(path !== undefined ? { paths: [path] } : {}),
-      ...(options.decisionReason !== undefined ? { reason: options.decisionReason } : {}),
+      ...(reasons.length ? { reason: reasons.join("\n") } : {}),
       ...(questions ? { questions } : {}),
     };
     const withdraw = () => this.hooks.emit({ type: "request.withdrawn", nativeId });

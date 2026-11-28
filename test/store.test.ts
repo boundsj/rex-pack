@@ -34,8 +34,8 @@ test("opens a pre-transport database in place and round-trips typed failures", (
   t.after(() => store.close());
   const old = store.get("old");
   assert.deepEqual(
-    [old.transport, old.turn, old.command_id, old.event_seq, old.failure],
-    ["pane", null, null, 0, null],
+    [old.transport, old.turn, old.command_id, old.pending_command_id, old.event_seq, old.failure],
+    ["pane", null, null, null, 0, null],
   );
   assert.deepEqual(
     [old.status, old.detail, old.block_id, old.origin_dir, old.branch, old.base_commit],
@@ -82,4 +82,18 @@ test("updateIf rejects mismatched turns, stale sequences, and cancelled rows acr
   const cancelled = store.updateIf("old", { turn: 1, maxSeq: 4 }, { status: "cancelled" });
   assert.equal(cancelled.status, "cancelled");
   assert.deepEqual(other.updateIf("old", { turn: 1, maxSeq: 10 }, { status: "running" }), cancelled);
+});
+
+test("pending host command IDs survive reopening and guard against stale writers", (t) => {
+  const path = oldDatabase(t);
+  const store = new Store(path);
+  t.after(() => store.close());
+  store.updateIf("old", { turn: null, maxSeq: 0, pendingCommandId: null }, { pending_command_id: "pending" });
+  const other = new Store(path);
+  t.after(() => other.close());
+  assert.equal(other.get("old").pending_command_id, "pending");
+  assert.equal(other.updateIf("old", { turn: null, maxSeq: 0, pendingCommandId: "stale" },
+    { pending_command_id: null }).pending_command_id, "pending");
+  assert.equal(other.updateIf("old", { turn: null, maxSeq: 0, pendingCommandId: "pending" },
+    { pending_command_id: null }).pending_command_id, null);
 });
