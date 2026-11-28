@@ -1,0 +1,31 @@
+{
+  "name": "rex-pack",
+  "version": "0.1.0",
+  "description": "Delegate bounded tasks to Codex, Claude Code, and Google Neon (agy) workers in Rex panes, and collect their complete results.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "rex-pack": "dist/cli.js"
+  },
+  "files": [
+    "libexec",
+    "dist",
+    "vendor",
+    "skills"
+  ],
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node --test --experimental-strip-types test/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run Claude Code on its claude.ai plan sign-in, never an inherited API key (mirrors the user's shell alias).
+unset ANTHROPIC_API_KEY
+exec claude "$@"
