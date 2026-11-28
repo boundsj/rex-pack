@@ -1,0 +1,29 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig, saveConfig, setField } from "../src/config.ts";
+
+const tmp = () => join(mkdtempSync(join(tmpdir(), "rex-pack-config-")), "config.json");
+
+test("config set/unset round-trips through the file", () => {
+  const path = tmp();
+  assert.deepEqual(loadConfig(path), {});
+  let c = setField({}, "claude.model", "claude-opus-5-5");
+  c = setField(c, "work.use", "codex");
+  c = setField(c, "work.args", '["--search"]');
+  saveConfig(c, path);
+  assert.deepEqual(loadConfig(path), { workers: { claude: { model: "claude-opus-5-5" }, work: { use: "codex", args: ["--search"] } } });
+
+  c = setField(c, "claude.model", undefined);
+  c = setField(c, "work", undefined);
+  assert.deepEqual(c, { workers: {} });
+});
+
+test("config rejects unknown fields and bad files", () => {
+  assert.throws(() => setField({}, "claude.modle", "x"), /unknown field "modle"/);
+  const path = tmp();
+  writeFileSync(path, JSON.stringify({ workers: { claude: { modle: "x" } } }));
+  assert.throws(() => loadConfig(path), /modle/);
+});

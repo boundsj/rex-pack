@@ -1,0 +1,179 @@
+// Workers: which agent CLI to start in a Rex pane, and how.
+//
+// rex-pack does not keep a list of models. A worker runs on its CLI's own default model unless the
+// user picks one (per launch with -m, or as a saved default in the config file), and the model ID is
+// passed through untouched. What rex-pack does need per CLI is small and stable: the driver kind
+// (startup dialogs and Rex status), and how to pass a model and an extra writable folder.
+//
+// The kinds are the agents Rex reports program status for and the vendored driver knows how to
+// drive. Any wrapper script or account variant of those runs through the config file (`use`).
+
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { workerConfig, type Config, type WorkerConfig } from "./config.ts";
+
+export const CLAUDE_WORKER = fileURLToPath(new URL("../libexec/claude-worker", import.meta.url));
+
+/** The driver's --kind values. */
+export type Kind = "claude" | "codex" | "grok" | "gemini" | "muse";
+
+export interface Adapter {
+  /** Built-in worker name (the CLI it starts). */
+  name: string;
+  label: string;
+  kind: Kind;
+  command: string;
+  /** Flag that selects a model, when this CLI has one rex-pack knows. */
+  modelFlag?: string;
+  /** Args that make the job folder writable, so the worker can write its report there. */
+  jobDirArgs?: (jobDir: string) => string[];
+  /** Fixed args for every launch. */
+  args: string[];
+  /** Whether wait may approve the worker's own writes inside the job folder (the driver knows claude and agy prompts). */
+  approveWritesInJobDir: boolean;
+  /** Has a live round trip been run with this CLI? */
+  tested: boolean;
+}
+
+export const adapters: Record<string, Adapter> = {
+  claude: {
+    name: "claude",
+    label: "Claude Code",
+    kind: "claude",
+    // Wrapper unsets ANTHROPIC_API_KEY so the worker uses the Claude plan sign-in.
+    command: CLAUDE_WORKER,
+    modelFlag: "--model",
+    jobDirArgs: (d) => ["--add-dir", d],
+    // Default permission mode: writes prompt, and wait approves only those inside the job folder.
+    args: [],
+    approveWritesInJobDir: true,
+    tested: true,
+  },
+  codex: {
+    name: "codex",
+    label: "Codex",
+    kind: "codex",
+    command: "codex",
+    modelFlag: "-m",
+    jobDirArgs: (d) => ["--add-dir", d],
+    // workspace-write lets codex write in its cwd and the job folder without asking; anything else
+    // escalates through on-request approval and surfaces as `blocked`.
+    args: ["-s", "workspace-write", "-a", "on-request"],
+    approveWritesInJobDir: false,
+    tested: true,
+  },
+  agy: {
+    name: "agy",
+    label: "Antigravity (Google Neon and other Gemini models)",
+    kind: "gemini",
+    command: "agy",
+    modelFlag: "--model",
+    jobDirArgs: (d) => ["--add-dir", d],
+    args: [],
+    approveWritesInJobDir: true,
+    tested: true,
+  },
+  grok: {
+    name: "grok",
+    label: "Grok Build",
+    kind: "grok",
+    command: "grok",
+    // Model and extra-folder flags not verified: set modelFlag/args in the config file if needed.
+    args: [],
+    approveWritesInJobDir: false,
+    tested: false,
+  },
+  muse: {
+    name: "muse",
+    label: "Muse",
+    kind: "muse",
+    command: "muse",
+    args: [],
+    approveWritesInJobDir: false,
+    tested: false,
+  },
+};
+
+const aliases: Record<string, string> = {
+  "claude-code": "claude",
+  neon: "agy",
+  gemini: "agy",
+  antigravity: "agy",
+};
+
+/** The model a worker runs when none is picked: whatever its CLI is set up to use. */
+export const CLI_DEFAULT = "cli-default";
+
+export interface Worker {
+  /** Name the user asked for (built-in or from the config file). */
+  name: string;
+  adapter: Adapter;
+  command: string;
+  /** Picked model, or null for the CLI's own default. */
+  model: string | null;
+  /** Args after `--` for the driver. */
+  args: (jobDir: string) => string[];
+}
+
+function adapterFor(name: string): Adapter | undefined {
+  return adapters[aliases[name] ?? name];
+}
+
+/** Resolve a worker name to what to launch. Model precedence: explicit, then the config default, then the CLI's own. */
+export function resolveWorker(name: string, config: Config, model?: string): Worker {
+  const key = name.toLowerCase();
+  const own: WorkerConfig = workerConfig(config, key) ?? {};
+  const base = own.use ? adapterFor(own.use) : adapterFor(key);
+  if (!base) {
+    const known = [...Object.keys(adapters), ...Object.keys(config.workers ?? {})].join(", ");
+    throw new Error(
+      own.use
+        ? `worker "${name}" uses "${own.use}", which is not a worker kind rex-pack can drive (${Object.keys(adapters).join(", ")})`
+        : `unknown worker "${name}" (known: ${known}). Add it with \`rex-pack config set ${key}.use <kind>\` if it is a wrapper for one of those.`,
+    );
+  }
+  // The config default only applies to the worker it was set on, or a built-in's default to its aliases.
+  const picked = model ?? own.model ?? (own.use ? undefined : workerConfig(config, base.name)?.model);
+  const modelFlag = own.modelFlag ?? base.modelFlag;
+  if (picked && !modelFlag) {
+    throw new Error(
+      `rex-pack doesn't know how ${base.label} selects a model. Set it once with \`rex-pack config set ${key}.modelFlag <flag>\`, or launch without a model to use its default.`,
+    );
+  }
+  return {
+    name: key,
+    adapter: base,
+    command: own.command ?? base.command,
+    model: picked ?? null,
+    args: (jobDir) => [
+      ...(picked && modelFlag ? [modelFlag, picked] : []),
+      ...base.args,
+      ...(base.jobDirArgs?.(jobDir) ?? []),
+      ...(own.args ?? []),
+    ],
+  };
+}
+
+/** Every worker name a launch can use: built-ins plus config entries. */
+export function listWorkers(config: Config): Array<{
+  name: string;
+  label: string;
+  command: string;
+  installed: boolean;
+  model: string;
+  tested: boolean;
+}> {
+  const names = [...Object.keys(adapters), ...Object.keys(config.workers ?? {}).filter((n) => !adapters[n])];
+  return names.flatMap((n) => {
+    try {
+      const w = resolveWorker(n, config);
+      return [{ name: n, label: w.adapter.label, command: w.command, installed: onPath(w.command), model: w.model ?? CLI_DEFAULT, tested: w.adapter.tested }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+function onPath(cmd: string): boolean {
+  return spawnSync("sh", ["-c", 'command -v "$1" >/dev/null', "sh", cmd]).status === 0;
+}

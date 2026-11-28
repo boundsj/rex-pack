@@ -5,7 +5,8 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileS
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DriverStatus, LaunchExit, SendExit, WaitExit, type RunDriver } from "./driver.ts";
-import { resolveProvider } from "./providers.ts";
+import type { Config } from "./config.ts";
+import { adapters, CLI_DEFAULT, resolveWorker } from "./workers.ts";
 import { Store, type Job } from "./store.ts";
 
 export interface Ctx {
@@ -13,6 +14,7 @@ export interface Ctx {
   driver: RunDriver;
   stateDir: string;
   parentBlock: string;
+  config: Config;
   now?: () => Date;
 }
 
@@ -48,7 +50,7 @@ this exact absolute path:
 Put everything the requesting agent needs in that file: the answer or summary of what you did,
 files you changed, commands you ran and their outcomes, and anything left unresolved. The file
 is the only thing returned to the requester; your terminal screen is not. Start the report with
-a line \`Model: <your exact model ID>\`.
+a line \`Model: <your exact model ID>\` (the model you are actually running on).
 
 ## Rules
 
@@ -64,9 +66,11 @@ function newId(ctx: Ctx, provider: string): string {
 }
 
 export interface LaunchOptions {
-  provider: string;
+  /** Worker name: a built-in (claude, codex, agy, grok, muse) or one from the config file. */
+  worker: string;
   task: string;
   workdir: string;
+  /** Model ID to pass through. Omit to use the config default, else the CLI's own default. */
   model?: string;
   label?: string;
   /** Confirm the worker's folder-trust dialog when it names workdir (only for a directory made for the task or the user's own project). */
@@ -78,12 +82,11 @@ export interface LaunchOptions {
 
 /** Open a worker pane, wait until it is ready, and send it the brief. Returns the job record. */
 export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
-  const provider = resolveProvider(opts.provider);
-  const model = opts.model ?? provider.defaultModel;
+  const worker = resolveWorker(opts.worker, ctx.config, opts.model);
   const workdir = realpathSync(resolve(opts.workdir));
   if (!statSync(workdir).isDirectory()) throw new Error(`${workdir} is not a directory`);
 
-  const id = newId(ctx, provider.id);
+  const id = newId(ctx, worker.name);
   const jobDir = join(ctx.stateDir, "jobs", id);
   mkdirSync(jobDir, { recursive: true, mode: 0o700 });
 
@@ -91,8 +94,8 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     id,
     parent_block: ctx.parentBlock,
     block_id: null,
-    provider: provider.id,
-    model,
+    provider: worker.adapter.name,
+    model: worker.model ?? CLI_DEFAULT,
     label: opts.label ?? id,
     workdir,
     job_dir: jobDir,
@@ -105,10 +108,9 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   writeFileSync(briefPath(job), renderBrief(opts.task, job));
   ctx.store.insert(job);
 
-  const spec = provider.launch({ model, jobDir });
-  const args = ["launch", "-d", workdir, "-l", job.label, "--agent", spec.agent, "--kind", spec.kind, "--no-cage"];
+  const args = ["launch", "-d", workdir, "-l", job.label, "--agent", worker.command, "--kind", worker.adapter.kind, "--no-cage"];
   if (opts.trust) args.push("--trust");
-  args.push("--timeout", opts.launchTimeout ?? "120s", ...(opts.placement ?? []), "--", ...spec.args);
+  args.push("--timeout", opts.launchTimeout ?? "120s", ...(opts.placement ?? []), "--", ...worker.args(jobDir));
 
   const res = await ctx.driver(args);
   const block = res.stdout.trim().split("\n").pop()?.trim() || null;
@@ -131,10 +133,8 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
 export async function wait(ctx: Ctx, id: string, timeout = "540s"): Promise<Job> {
   const job = ctx.store.get(id);
   if (!["running", "blocked"].includes(job.status) || !job.block_id) return job;
-  const spec = resolveProvider(job.provider).launch({ model: job.model, jobDir: job.job_dir });
-
   const args = ["wait", job.block_id, "--timeout", timeout];
-  if (spec.approveWritesInJobDir) args.push("--approve-in", job.job_dir);
+  if (adapters[job.provider]?.approveWritesInJobDir) args.push("--approve-in", job.job_dir);
   const res = await ctx.driver(args);
   const out = (res.stdout.trim() || lastLine(res.stderr)) || null;
   await saveScreen(ctx, job);

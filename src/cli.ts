@@ -6,23 +6,29 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { makeDriver } from "./driver.ts";
 import { cancel, defaultStateDir, followUp, launch, liveStatus, result, wait, type Ctx } from "./jobs.ts";
-import { providers } from "./providers.ts";
+import { configPath, loadConfig, saveConfig, setField } from "./config.ts";
+import { listWorkers } from "./workers.ts";
 import { Store, type Job } from "./store.ts";
 
-const USAGE = `rex-pack: delegate bounded tasks to Codex, Claude Code, and Google Neon workers in Rex panes.
+const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
 
-  rex-pack providers                         Providers and default models
-  rex-pack launch -p PROVIDER -d DIR (-t TASK | -f TASK_FILE) [-m MODEL] [-l LABEL] [--trust] [--tab NAME]
+  rex-pack workers                           Workers you can launch, whether installed, and their model
+  rex-pack launch -w WORKER -d DIR (-t TASK | -f TASK_FILE) [-m MODEL] [-l LABEL] [--trust] [--tab NAME]
                                              Open a worker pane, send the brief, print the job (JSON)
   rex-pack wait JOB... [--timeout 540s]      Wait for jobs in parallel; prints their jobs (JSON array)
-  rex-pack run  -p PROVIDER -d DIR ...       launch + wait + print result
+  rex-pack run  -w WORKER -d DIR ...         launch + wait + print result
   rex-pack status JOB                        Job record plus the pane's live status
   rex-pack result JOB                        The worker's complete report (Markdown)
   rex-pack send JOB TEXT                     Follow-up prompt to a finished worker, then wait again
   rex-pack cancel JOB                        Close the worker pane (files are kept)
   rex-pack ls [--all]                        Jobs launched from this pane (or all)
+  rex-pack config                            Show the config file and its path
+  rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
+  rex-pack config unset WORKER[.FIELD]       Remove a setting (or a whole worker entry)
 
-Providers: claude, codex, neon (agy). Run inside a Rex pane (REX_BLOCK set).
+Workers run on their CLI's own default model unless -m or a saved default picks one.
+Fields: model, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array).
+Run inside a Rex pane (REX_BLOCK set).
 Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited, 124 any still running.`;
 
 function ctx(): Ctx {
@@ -35,7 +41,7 @@ function ctx(): Ctx {
     process.env.REX_SESSION = who.session_id;
   }
   const stateDir = defaultStateDir();
-  return { store: new Store(join(stateDir, "jobs.sqlite")), driver: makeDriver(), stateDir, parentBlock };
+  return { store: new Store(join(stateDir, "jobs.sqlite")), driver: makeDriver(), stateDir, parentBlock, config: loadConfig() };
 }
 
 const print = (v: unknown) => process.stdout.write(JSON.stringify(v, null, 2) + "\n");
@@ -48,7 +54,8 @@ function exitFor(jobs: Job[]): number {
 }
 
 const launchOpts = {
-  provider: { type: "string", short: "p" },
+  worker: { type: "string", short: "w" },
+  provider: { type: "string", short: "p" }, // older name for --worker
   dir: { type: "string", short: "d" },
   task: { type: "string", short: "t" },
   "task-file": { type: "string", short: "f" },
@@ -62,19 +69,36 @@ const launchOpts = {
 async function main(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
   switch (cmd) {
+    case "workers":
     case "providers":
-      print(Object.values(providers).map((p) => ({ id: p.id, label: p.label, defaultModel: p.defaultModel })));
+      print(listWorkers(loadConfig()));
       return 0;
+
+    case "config": {
+      const [sub, key, ...value] = rest;
+      if (sub === undefined) {
+        print({ path: configPath(), config: loadConfig() });
+        return 0;
+      }
+      if ((sub !== "set" && sub !== "unset") || !key || (sub === "set" ? !value.length : value.length)) {
+        throw new Error("usage: rex-pack config [set WORKER.FIELD VALUE | unset WORKER[.FIELD]]");
+      }
+      const next = setField(loadConfig(), key, sub === "set" ? value.join(" ") : undefined);
+      saveConfig(next);
+      print({ path: configPath(), config: next });
+      return 0;
+    }
 
     case "launch":
     case "run": {
       const { values: v } = parseArgs({ args: rest, options: launchOpts });
-      if (!v.provider || !v.dir) throw new Error("launch needs -p PROVIDER and -d DIR");
+      const worker = v.worker ?? v.provider;
+      if (!worker || !v.dir) throw new Error("launch needs -w WORKER and -d DIR (see `rex-pack workers`)");
       const task = v.task ?? (v["task-file"] ? readFileSync(v["task-file"], "utf8") : undefined);
       if (!task) throw new Error("launch needs -t TASK or -f TASK_FILE");
       const c = ctx();
       let job = await launch(c, {
-        provider: v.provider,
+        worker,
         workdir: v.dir,
         task,
         ...(v.model ? { model: v.model } : {}),

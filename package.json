@@ -1,7 +1,7 @@
 {
   "name": "rex-pack",
   "version": "0.1.0",
-  "description": "Delegate bounded tasks to Codex, Claude Code, and Google Neon (agy) workers in Rex panes, and collect their complete results.",
+  "description": "Delegate bounded tasks to other coding agents (Claude Code, Codex, Antigravity agy, and more) in Rex panes, and collect their complete results.",
   "type": "module",
   "license": "MIT",
   "bin": {

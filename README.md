@@ -4,12 +4,8 @@
 
 # rex-pack 🦖
 
-**One agent, a whole pack.** From the coding agent you're already talking to in
-[Rex](https://www.superlogical.com/rex), hand tasks to **Claude Code**, **Codex**, and **Google Neon**
-(via Antigravity `agy`). Each worker gets its own Rex pane and runs in parallel on its own existing
-sign-in. Their reports come back to your conversation.
-
-No servers, no API keys, no extra dashboards. Just Rex panes and the CLIs you already use.
+**Orchestrate subagents, in Rex.** From the coding agent you're already talking to in
+[Rex](https://www.superlogical.com/rex), delegate to other agents in their own harnesses including **Claude Code**, **Codex**, **Google Neon**, and more. Each worker gets its own Rex pane and runs in parallel on its own existing sign-in. Their results are folded into the main conversation automatically. All with the Rex setup, agent harnesses, and subscriptions you already use.
 
 > [!NOTE]
 > rex-pack is an independent project. It is not made by, affiliated with, or endorsed by
@@ -17,16 +13,16 @@ No servers, no API keys, no extra dashboards. Just Rex panes and the CLIs you al
 
 ## 🚀 Set it up: paste this to your agent
 
-Open your coding agent (Claude Code, Codex, anything with a shell) **inside a Rex terminal** and paste:
+Open your coding agent (Claude Code, Codex, or similar) **inside a Rex terminal** and paste:
 
 ```text
-Set up rex-pack (https://github.com/boundsj/rex-pack) on this Mac for me.
+Set up rex-pack (https://github.com/boundsj/rex-pack) for me.
 
 1. Check prerequisites and tell me what's missing before installing anything:
    - macOS, and you are running inside a Rex pane: `rex whoami --json` works and REX_BLOCK is set
    - Node 26 or newer (`node --version`) and `jq`
    - At least one worker CLI installed and signed in:
-     `claude auth status`, `codex login status`, `agy models` (look for gemini-4-neon-*)
+     `claude auth status`, `codex login status`, `agy models`
 2. Clone the repo to ~/Developer/rex-pack (or wherever I keep code), then run
    `npm install && npm run build && npm test && npm link`.
 3. Install the skill for all my agents by symlinking the repo's skills/rex-pack folder into
@@ -35,7 +31,7 @@ Set up rex-pack (https://github.com/boundsj/rex-pack) on this Mac for me.
 5. Ask me before running a live test job, since it uses that provider's quota.
 ```
 
-That's it. Start a fresh agent session (skills load at startup) and ask for a pack.
+That's it. Start a fresh agent session (skills load at startup) and try orchestration.
 
 ## 🦕 Then just ask
 
@@ -47,24 +43,37 @@ you, waits, and reads their reports. Then it carries on with your task.
 
 ## 🧰 The pack
 
-| Worker | CLI | Default model | Pick another with |
-|---|---|---|---|
-| `claude` | `claude` | `claude-sonnet-5-5` | `-m claude-opus-5-5` |
-| `codex` | `codex` | `gpt-6.1-terra` | `-m` any ID from `codex debug models` |
-| `neon` | `agy` | `gemini-4-neon-medium` | `-m` any ID from `agy models` |
+Any coding agent CLI that Rex reports status for can join:
+
+| Worker | CLI | Status |
+|---|---|---|
+| `claude` | Claude Code | ✅ tested |
+| `codex` | Codex | ✅ tested |
+| `agy` (or `neon`) | Antigravity: Google Neon and other Gemini models | ✅ tested |
+| `grok` | Grok Build | 🧪 untested |
+| `muse` | Muse | 🧪 untested |
+
+**Models are yours.** Each worker runs on whatever model its CLI is already set up to use. Want
+something else? Just say so: "use Opus for this one" for a single job, or "make Neon high my
+default agy worker" to save it. Your agent handles the rest, and every report starts with the
+model the worker actually ran on.
+
+Settings live in `~/.config/rex-pack/config.json`. Besides default models, you can name your own
+workers there, like `opus` for Claude on Opus or `work` for a second Codex account.
 
 ## ⌨️ Driving it by hand
 
 Agents do this for you, but it's all plain commands:
 
 ```sh
-rex-pack providers                                    # who's in the pack
-A=$(rex-pack launch -p claude -d ./a --trust -t "…" | jq -r .id)
-B=$(rex-pack launch -p neon   -d ./b --trust -t "…" | jq -r .id)
+rex-pack workers                                      # who's in the pack
+A=$(rex-pack launch -w claude -d ./a --trust -t "…" | jq -r .id)
+B=$(rex-pack launch -w agy    -d ./b --trust -t "…" | jq -r .id)
 rex-pack wait "$A" "$B"                               # parallel wait
 rex-pack result "$A"                                  # the worker's full report
 rex-pack cancel "$A"                                  # close its pane
-rex-pack run -p codex -d ./c -t "…"                   # launch + wait + result in one go
+rex-pack run -w codex -d ./c -t "…"                   # launch + wait + result in one go
+rex-pack config set claude.model claude-opus-5-5      # save a default model
 ```
 
 `wait` exits **0** when everything is done, **10** if a worker needs you, **11** if one failed, and
@@ -104,14 +113,16 @@ under its MIT license in `vendor/`.
 |---|---|
 | `src/cli.ts` | The `rex-pack` command |
 | `src/jobs.ts` | launch, wait, status, result, send, cancel |
-| `src/providers.ts` | How to start each worker CLI |
+| `src/workers.ts` | How to start each worker CLI |
+| `src/config.ts` | Your saved defaults and worker names |
 | `src/store.ts` | SQLite job records |
 | `skills/rex-pack/SKILL.md` | Teaches your agent to delegate |
 
 ## ✅ Tested
 
 Tested on macOS with Rex 0.1.0-preview.23 and Node 26. A Claude Code parent sent a task to each
-of the three workers and got a full report back from each. A mixed Claude + Neon run went in
+of the three tested workers and got a full report back from each, and a worker with no model
+picked ran on its CLI's own default. A mixed Claude + Neon run went in
 parallel. `npm test` runs the unit tests against a fake Rex driver.
 
 Not yet tested: Codex as the parent agent. Codex hides Rex's environment from its shell, so
