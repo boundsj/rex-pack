@@ -1,4 +1,4 @@
-// Codex uses LF-delimited JSON-RPC messages without a version field.
+// Codex omits the version field. ACP uses standard JSON-RPC 2.0 envelopes.
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 
@@ -39,38 +39,45 @@ const maxFrameLength = 32 * 1024 * 1024;
 export class JsonRpc {
   private readonly writable: Writable;
   private readonly handlers: Handlers;
+  private readonly versioned: boolean;
+  private readonly label: string;
   private nextId = 0;
   private partial = "";
   private stopped: Error | undefined;
   private readonly pending = new Map<RpcId, {
     resolve: (result: unknown) => void;
     reject: (error: Error) => void;
-    timer: NodeJS.Timeout;
+    timer?: NodeJS.Timeout;
   }>();
   private readonly incoming = new Map<RpcId, AbortController>();
 
-  constructor(readable: Readable, writable: Writable, handlers: Handlers) {
+  constructor(readable: Readable, writable: Writable, handlers: Handlers, options?: {
+    versioned: boolean;
+    label: string;
+  }) {
     this.writable = writable;
     this.handlers = handlers;
+    this.versioned = options?.versioned ?? false;
+    this.label = options?.label ?? "Codex app-server";
     readable.setEncoding("utf8");
     readable.on("data", (chunk: string) => this.read(chunk));
     readable.on("error", (error) => this.fail(error.message));
     readable.on("end", () => {
-      if (this.partial) this.fail("Truncated app-server frame");
-      else this.fail("Codex app-server closed stdout");
+      if (this.partial) this.fail(`Truncated ${this.label} frame`);
+      else this.fail(`${this.label} closed stdout`);
     });
     writable.on("error", (error) => this.fail(error.message));
   }
 
-  call(method: string, params?: unknown, timeoutMs = 15_000): Promise<unknown> {
+  call(method: string, params?: unknown, timeoutMs: number | null = 15_000): Promise<unknown> {
     if (this.stopped) return Promise.reject(this.stopped);
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = timeoutMs === null ? undefined : setTimeout(() => {
         this.pending.delete(id);
-        reject(new RpcTransportError(`Codex app-server request timed out (${method})`));
+        reject(new RpcTransportError(`${this.label} request timed out (${method})`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, ...(timer ? { timer } : {}) });
       this.write({ id, method, params });
     });
   }
@@ -109,7 +116,7 @@ export class JsonRpc {
 
   private write(frame: Record<string, unknown>): void {
     if (this.stopped) return;
-    this.writable.write(JSON.stringify(frame) + "\n");
+    this.writable.write(JSON.stringify(this.versioned ? { jsonrpc: "2.0", ...frame } : frame) + "\n");
   }
 
   private read(chunk: string): void {
@@ -118,7 +125,7 @@ export class JsonRpc {
       const lf = chunk.indexOf("\n", offset);
       this.partial += chunk.slice(offset, lf === -1 ? undefined : lf);
       if (this.partial.length > maxFrameLength) {
-        this.fail("Codex app-server frame exceeds the size limit");
+        this.fail(`${this.label} frame exceeds the size limit`);
         return;
       }
       if (lf === -1) return;
@@ -129,7 +136,7 @@ export class JsonRpc {
       try {
         this.dispatch(JSON.parse(line));
       } catch {
-        this.fail("Invalid Codex app-server frame");
+        this.fail(`Invalid ${this.label} frame`);
       }
     }
   }
@@ -172,7 +179,7 @@ export class JsonRpc {
       (error: unknown) => this.reply(id, controller, {
         error: error instanceof RpcError
           ? { code: error.code, message: error.message }
-          : { code: -32603, message: "Could not handle Codex app-server request" },
+          : { code: -32603, message: `Could not handle ${this.label} request` },
       }),
     );
   }

@@ -1,0 +1,407 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { delimiter, dirname } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { z } from "zod";
+import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
+import type { HostSpec } from "../host/protocol.ts";
+import { Failure, transportFailure, type Capabilities, type ProviderSession, type SessionHooks } from "../host/session.ts";
+import { JsonRpc, RpcError, RpcTransportError, type RpcId } from "./jsonrpc.ts";
+import { isCanonicalReportPath, logReportWrite } from "./policy.ts";
+
+export interface AcpAgent {
+  args: readonly string[];
+  cachedAuthMethod?: string;
+  reportWriteTarget?: (input: Record<string, unknown>) => unknown;
+}
+
+type SessionSpec = Pick<HostSpec, "command" | "workdir" | "jobDir" | "model" | "effort">;
+
+const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string };
+const id = z.string().min(1);
+const record = z.record(z.string(), z.unknown());
+const initialization = z.object({
+  protocolVersion: z.number(),
+  authMethods: z.array(z.object({ id })).default([]),
+});
+const selectValue = z.object({ value: id });
+const selectOption = z.object({
+  id,
+  category: id.optional(),
+  type: z.literal("select"),
+  currentValue: id,
+  options: z.array(z.union([selectValue, z.object({ options: z.array(selectValue) })])),
+});
+const configOptions = z.array(z.unknown()).default([]);
+const newSession = z.object({
+  sessionId: id,
+  configOptions,
+  models: z.object({ currentModelId: id }).nullish(),
+});
+const updateSchema = z.object({ sessionId: id, update: record });
+const chunkSchema = z.object({ type: z.literal("text"), text: z.string() });
+const toolSchema = z.object({
+  toolCallId: id,
+  title: z.string().nullish(),
+  kind: z.string().nullish(),
+  status: z.string().nullish(),
+  locations: z.array(z.object({ path: id })).nullish(),
+  rawInput: z.unknown().optional(),
+});
+const permissionSchema = z.object({
+  sessionId: id,
+  toolCall: toolSchema,
+  options: z.array(z.object({ optionId: id, kind: id })),
+});
+const stopReasonSchema = z.object({ stopReason: id });
+const cancelled = { outcome: { outcome: "cancelled" } };
+const permissionMethod = "session/request_permission";
+
+interface ActiveTurn {
+  id: string;
+  cancel: AbortController;
+  finished: Promise<void>;
+  message: string;
+  tools: Map<string, string>;
+}
+
+function checked<T>(schema: z.ZodType<T>, value: unknown, method: string): T {
+  const result = schema.safeParse(value);
+  if (!result.success) throw new RpcTransportError(`Invalid ACP payload (${method})`);
+  return result.data;
+}
+
+function classify(error: unknown, fallback: Failure["class"] = "provider"): Failure {
+  const parsed = Failure.safeParse(error);
+  if (parsed.success) return parsed.data;
+  if (error instanceof RpcTransportError) return transportFailure(error.message);
+  if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+    return { class: "not_installed", message: "ACP agent is not installed", code: "ENOENT", retryable: false };
+  }
+  const code = error instanceof RpcError ? String(error.code) : null;
+  const message = error instanceof Error ? error.message : "ACP agent failed";
+  if (fallback === "sign_in" || code === "-32000" || /auth.required|not (?:logged|signed) in|unauthenticated|unauthorized/i.test(message)) {
+    return { class: "sign_in", message: "ACP sign-in is required. Sign in with the worker CLI.", code, retryable: false };
+  }
+  return { class: fallback, message, code, retryable: false };
+}
+
+function options(value: unknown[]): z.infer<typeof selectOption>[] {
+  return value.flatMap((entry) => {
+    const parsed = selectOption.safeParse(entry);
+    return parsed.success ? [parsed.data] : [];
+  });
+}
+
+export class AcpSession implements ProviderSession {
+  private readonly spec: SessionSpec;
+  private readonly hooks: SessionHooks;
+  private readonly agent: AcpAgent;
+  private child: ChildProcessWithoutNullStreams | undefined;
+  private rpc: JsonRpc | undefined;
+  private group: GroupIdentity | undefined;
+  private sessionId: string | undefined;
+  private active: ActiveTurn | undefined;
+  private closing: Promise<void> | undefined;
+  private stderrTail = "";
+  private exited = false;
+  private modelList: Capabilities["modelList"] = "none";
+
+  constructor(spec: SessionSpec, hooks: SessionHooks, agent: AcpAgent) {
+    this.spec = spec;
+    this.hooks = hooks;
+    this.agent = agent;
+  }
+
+  get capabilities(): Capabilities {
+    return { approvals: true, questions: false, interrupt: true, modelList: this.modelList };
+  }
+
+  private async connect(authOnly = false): Promise<{ rpc: JsonRpc; authenticated: boolean }> {
+    if (this.child || this.closing) throw new RpcTransportError("ACP session can only be opened once");
+    const rpc = this.spawnAgent();
+    const timeout = authOnly ? 4_000 : undefined;
+    const init = checked(initialization, await rpc.call("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: "rex-pack", version },
+    }, timeout), "initialize");
+    if (init.protocolVersion !== 1) throw new RpcTransportError(`Unsupported ACP version ${init.protocolVersion}`);
+    const methodId = this.agent.cachedAuthMethod;
+    if (!methodId) return { rpc, authenticated: false };
+    if (!init.authMethods.some((method) => method.id === methodId)) {
+      throw classify(new Error("Cached authentication is unavailable"), "sign_in");
+    }
+    try {
+      await rpc.call("authenticate", { methodId }, timeout);
+    } catch (error) {
+      throw classify(error, error instanceof RpcError ? "sign_in" : "provider");
+    }
+    return { rpc, authenticated: true };
+  }
+
+  async checkAuth(): Promise<"signed_in" | "signed_out" | "unverified"> {
+    try {
+      return (await this.connect(true)).authenticated ? "signed_in" : "unverified";
+    } catch (error) {
+      return classify(error).class === "sign_in" ? "signed_out" : "unverified";
+    } finally {
+      await this.close().catch(() => {});
+    }
+  }
+
+  async open(): Promise<{ model: string | null; account: null; effective: Record<string, unknown> }> {
+    try {
+      const { rpc } = await this.connect();
+      const ready = checked(newSession, await rpc.call("session/new", {
+        cwd: this.spec.workdir, mcpServers: [],
+      }), "session/new");
+      let config = options(ready.configOptions);
+      this.modelList = config.some((option) => option.category === "model" || option.id === "model") ? "authoritative" : "none";
+      for (const { category, configId, value } of [
+        { category: "model", configId: "model", value: this.spec.model },
+        { category: "thought_level", configId: "reasoning_effort", value: this.spec.effort },
+      ]) {
+        if (value === null) continue;
+        const option = config.find((entry) => entry.category === category || entry.id === configId);
+        const choices = option?.options.flatMap((entry) => "options" in entry ? entry.options : [entry]);
+        if (!option || !choices?.some((entry) => entry.value === value)) {
+          throw {
+            class: "model_unavailable",
+            message: `ACP does not offer ${configId} ${value}${choices?.length ? ` (available: ${choices.map((entry) => entry.value).join(", ")})` : ""}`,
+            code: null, retryable: false,
+          } satisfies Failure;
+        }
+        const response = await rpc.call("session/set_config_option", {
+          sessionId: ready.sessionId, configId: option.id, value,
+        }).catch((error: unknown) => {
+          throw classify(error, "model_unavailable");
+        });
+        config = options(checked(z.object({ configOptions }), response, "session/set_config_option").configOptions);
+        if (config.find((entry) => entry.id === option.id)?.currentValue !== value) {
+          throw { class: "model_unavailable", message: `ACP did not select ${configId} ${value}`, code: null, retryable: false } satisfies Failure;
+        }
+      }
+      this.sessionId = ready.sessionId;
+      return {
+        model: config.find((option) => option.category === "model" || option.id === "model")?.currentValue
+          ?? ready.models?.currentModelId ?? null,
+        account: null,
+        effective: {
+          protocolVersion: 1, cwd: this.spec.workdir,
+          reasoningEffort: config.find((option) => option.category === "thought_level" || option.id === "reasoning_effort")?.currentValue ?? null,
+        },
+      };
+    } catch (error) {
+      this.closeAfterFault();
+      throw classify(error);
+    }
+  }
+
+  async startTurn(turn: number, text: string, _commandId: string): Promise<{
+    nativeTurnId: string;
+    effective: Record<string, unknown>;
+  }> {
+    if (!this.rpc || !this.sessionId || this.exited || this.closing) throw transportFailure("ACP session is closed");
+    if (this.active) throw classify(new Error("An ACP turn is already active"));
+    // ACP identifies the session and correlates each prompt response by RPC ID. The host
+    // needs a distinct event ID for each successive turn, so use its monotonic turn number.
+    const active: ActiveTurn = {
+      id: `${this.sessionId}:${turn}`, cancel: new AbortController(), finished: Promise.resolve(),
+      message: "", tools: new Map(),
+    };
+    this.active = active;
+    const prompt = this.rpc.call("session/prompt", {
+      sessionId: this.sessionId, prompt: [{ type: "text", text }],
+    }, null);
+    active.finished = this.finishTurn(active, prompt);
+    return { nativeTurnId: active.id, effective: {} };
+  }
+
+  async interrupt(): Promise<void> {
+    const turn = this.active;
+    if (!turn) return;
+    if (!turn.cancel.signal.aborted) {
+      this.rpc?.notify("session/cancel", { sessionId: this.sessionId });
+      turn.cancel.abort();
+    }
+    await turn.finished;
+  }
+
+  close(): Promise<void> {
+    this.closing ??= this.stopAgent();
+    return this.closing;
+  }
+
+  private async finishTurn(turn: ActiveTurn, prompt: Promise<unknown>): Promise<void> {
+    let status: "completed" | "interrupted" | "failed";
+    let failure: Failure | undefined;
+    try {
+      const { stopReason } = checked(stopReasonSchema, await prompt, "session/prompt");
+      if (stopReason === "end_turn") status = "completed";
+      else if (stopReason === "cancelled") status = "interrupted";
+      else {
+        status = "failed";
+        const messages: Record<string, string> = {
+          refusal: "ACP agent refused the task",
+          max_tokens: "ACP agent reached its turn token limit",
+          max_turn_requests: "ACP agent reached its request limit for the turn",
+        };
+        failure = { class: "provider", message: messages[stopReason] ?? `ACP stopped the turn (${stopReason})`, code: stopReason, retryable: false };
+      }
+    } catch (error) {
+      status = "failed";
+      failure = classify(error);
+    }
+    if (this.active !== turn) return;
+    this.flushMessage(turn);
+    this.active = undefined;
+    this.hooks.emit({
+      type: "turn.ended", nativeTurnId: turn.id, status, ...(failure === undefined ? {} : { failure }),
+    });
+  }
+
+  private spawnAgent(): JsonRpc {
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (key.startsWith("REX_PACK_")) delete env[key];
+    }
+    env.PATH = [env.PATH, dirname(process.execPath)].filter(Boolean).join(delimiter);
+    const child = spawn(this.spec.command, this.agent.args, {
+      cwd: this.spec.workdir, env, detached: true, stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.child = child;
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-4096);
+    });
+    const rpc = new JsonRpc(child.stdout, child.stdin, {
+      notification: (method, value) => this.notification(method, value),
+      request: (method, value, requestId, signal) => this.request(method, value, requestId, signal),
+      fault: () => this.closeAfterFault(),
+    }, { versioned: true, label: "ACP agent" });
+    this.rpc = rpc;
+    child.once("spawn", () => {
+      if (!child.pid) return;
+      try {
+        const identity = processInfo(child.pid);
+        if (!identity || identity.pgid !== child.pid) throw new Error("Missing detached process identity");
+        this.group = { pid: child.pid, ...identity };
+        this.hooks.emit({ type: "spawned", ...this.group });
+      } catch {
+        this.hooks.emit({ type: "spawn.unverified" });
+        rpc.stop(new RpcTransportError("Could not verify the ACP agent process identity"));
+        // This child is still owned by this process even if the group could not be verified.
+        child.kill();
+        this.closeAfterFault();
+      }
+    });
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      rpc.stop(error.code === "ENOENT" ? error : new RpcTransportError(error.message));
+    });
+    child.once("exit", () => {
+      // A descendant can retain the child's pipes past the leader's exit.
+      setTimeout(() => { if (!this.exited) this.closeAfterFault(); }, 100).unref();
+    });
+    child.once("close", (code, signal) => {
+      this.exited = true;
+      rpc.stop(new RpcTransportError("ACP agent exited"));
+      // Let the in-flight prompt emit its terminal event before reporting the process exit.
+      setImmediate(() => this.hooks.emit({ type: "exited", code, signal, stderrTail: this.stderrTail }));
+    });
+    return rpc;
+  }
+
+  private closeAfterFault(): void {
+    void this.close().catch(() => {
+      this.hooks.emit({ type: "notice", text: "Could not confirm that the ACP agent process group stopped" });
+    });
+  }
+
+  private async stopAgent(): Promise<void> {
+    const child = this.child;
+    this.rpc?.stop(new RpcTransportError("ACP agent closed"));
+    if (!child || this.exited) return;
+    const leaderExited = () => child.exitCode !== null || child.signalCode !== null;
+    const reaped = this.group && !leaderExited() ? reapGroup(this.group, 2000, false, leaderExited) : null;
+    child.stdin.end();
+    if (reaped && await reaped) return;
+    if (!leaderExited() && child.pid) await sleep(100);
+    if (this.exited || !child.pid) return;
+    if (!leaderExited()) throw new Error("Could not confirm that the ACP agent process group stopped");
+    child.stdout.destroy();
+    child.stderr.destroy();
+  }
+
+  private flushMessage(turn: ActiveTurn): void {
+    if (!turn.message) return;
+    this.hooks.emit({ type: "message", nativeTurnId: turn.id, text: turn.message });
+    turn.message = "";
+  }
+
+  private notification(method: string, value: unknown): void {
+    const turn = this.active;
+    if (method !== "session/update" || !turn) return;
+    const params = updateSchema.safeParse(value);
+    if (!params.success || params.data.sessionId !== this.sessionId) return;
+    const { update } = params.data;
+    if (update.sessionUpdate === "agent_message_chunk") {
+      const content = chunkSchema.safeParse(update.content);
+      if (!content.success) return;
+      turn.message += content.data.text;
+      this.hooks.emit({ type: "text.delta", nativeTurnId: turn.id, text: content.data.text });
+    } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      const tool = toolSchema.safeParse(update);
+      if (!tool.success) return;
+      const { toolCallId, title, status } = tool.data;
+      if (title) turn.tools.set(toolCallId, title);
+      const terminal = status === "completed" || status === "failed";
+      if (update.sessionUpdate === "tool_call" || terminal) {
+        this.flushMessage(turn);
+        this.hooks.emit({
+          type: "tool", nativeTurnId: turn.id, id: toolCallId,
+          status: terminal ? status : "started", title: turn.tools.get(toolCallId) ?? toolCallId,
+        });
+      }
+      if (terminal) turn.tools.delete(toolCallId);
+    }
+  }
+
+  private async request(method: string, value: unknown, requestId: RpcId, signal: AbortSignal): Promise<unknown> {
+    if (method !== permissionMethod) {
+      throw new RpcError(-32601, "Method not supported by rex-pack");
+    }
+    const parsed = permissionSchema.safeParse(value);
+    if (!parsed.success) throw new RpcError(-32602, "Invalid ACP permission request");
+    const turn = this.active;
+    if (!turn || turn.cancel.signal.aborted || parsed.data.sessionId !== this.sessionId) return cancelled;
+    const { toolCall, options: choices } = parsed.data;
+    const nativeId = JSON.stringify(requestId);
+    const nativeTurnId = turn.id;
+    const allow = choices.find((option) => option.kind === "allow_once");
+    const deny = choices.find((option) => option.kind === "reject_once");
+    const selected = (option: typeof allow) => option ? {
+      outcome: { outcome: "selected", optionId: option.optionId },
+    } : cancelled;
+    const paths = toolCall.locations?.map(({ path }) => path) ?? [];
+    const [target] = paths;
+    const input = record.safeParse(toolCall.rawInput).data ?? {};
+    if (allow && toolCall.kind === "edit" && paths.length === 1 && this.agent.reportWriteTarget?.(input) === target
+      && isCanonicalReportPath(this.spec.jobDir, target)
+      && logReportWrite(this.spec.jobDir, target)) {
+      this.hooks.policyDecision({ outcome: "approve", method, nativeId, nativeTurnId });
+      return selected(allow);
+    }
+    const command = input.command;
+    const withdrawn = AbortSignal.any([signal, turn.cancel.signal]);
+    const decision = await this.hooks.request({
+      method, nativeId, nativeTurnId, blocking: true, scope: "call",
+      kind: toolCall.kind === "execute" ? "command" : toolCall.kind === "edit" ? "file_change" : "permission",
+      title: toolCall.title ?? toolCall.toolCallId,
+      ...(typeof command === "string" ? { command, cwd: this.spec.workdir } : {}),
+      ...(paths.length ? { paths } : {}),
+    }, withdrawn);
+    if (withdrawn.aborted || this.active !== turn) return cancelled;
+    return selected(decision.kind === "approve" ? allow : decision.kind === "deny" ? deny : undefined);
+  }
+}

@@ -110,11 +110,13 @@ export class HostTransport implements Transport {
   async launch(job: Job, { worker, anchor, split, opened, trust, trustHooks, timeoutMs }: LaunchSpec): Promise<LaunchOutcome> {
     let block: string | null = null;
     try {
-      const provider = z.enum(["codex", "claude"]).parse(worker.adapter.name);
+      const provider = worker.adapter.structured;
+      if (!provider) throw new Error(`${worker.adapter.label} has no structured transport`);
+      const { configVariable, configDirectory } = providers[provider];
       const workdir = realpathSync(job.workdir);
-      const configDir = process.env[provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"];
+      const configDir = process.env[configVariable];
       const configDirEnv = configDir ? resolve(configDir) : configDir ?? null;
-      const configHome = resolve(configDirEnv || join(homedir(), provider === "codex" ? ".codex" : ".claude"));
+      const configHome = resolve(configDirEnv || join(homedir(), configDirectory));
       const folder = trust || recordsFolderTrust(provider, configHome, workdir);
       if (!folder) return { ok: false, block, status: "blocked", detail: "folder is untrusted; launch with --trust" };
       const hooks = trustHooks || !hasProjectHooks(provider, workdir, configHome);

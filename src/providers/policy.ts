@@ -2,7 +2,10 @@ import { appendFileSync, closeSync, constants, fstatSync, lstatSync, openSync, r
 import { dirname, isAbsolute, join } from "node:path";
 
 export function allowsClaudeReportWrite(jobDir: string, tool: string, target: unknown): target is string {
-  if (tool !== "Write" && tool !== "Edit") return false;
+  return (tool === "Write" || tool === "Edit") && isCanonicalReportPath(jobDir, target);
+}
+
+export function isCanonicalReportPath(jobDir: string, target: unknown): target is string {
   if (typeof target !== "string" || !isAbsolute(target) || target !== join(jobDir, "result.md")) return false;
   try {
     const parent = dirname(target);
@@ -15,7 +18,7 @@ export function allowsClaudeReportWrite(jobDir: string, tool: string, target: un
   }
 }
 
-export function logClaudeReportWrite(jobDir: string, target: string): boolean {
+export function logReportWrite(jobDir: string, target: string): boolean {
   try {
     const fd = openSync(join(jobDir, "approvals.log"),
       constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
