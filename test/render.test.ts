@@ -1,6 +1,47 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { renderEvents, renderQuestionPrompt, renderRequest, safeText, statusOsc } from "../src/host/render.ts";
+import { displayWidth, type RenderOptions } from "../src/host/format.ts";
+import { LogEvent, type PendingRequest } from "../src/host/protocol.ts";
+import {
+  createViewState,
+  reduceEvent,
+  renderAction,
+  renderCommit,
+  renderEvents,
+  renderFinishCard,
+  renderHeader,
+  renderLiveFooter,
+  renderNarration,
+  renderQuestionPrompt,
+  renderRequest,
+  renderRequestCard,
+  renderTranscript,
+  safeText,
+  statusOsc,
+  type HeaderInfo,
+} from "../src/host/render.ts";
+
+const SGR_RE = /\x1b\[[0-9;]*m/;
+const NON_ASCII_RE = /[^\x20-\x7e\n]/;
+
+const SAMPLE_HEADER: HeaderInfo = {
+  worker: "codex-high",
+  label: "tui-reskin",
+  provider: "codex",
+  model: "gpt-5.4",
+  effort: "high",
+  approvals: "ask",
+  workdir: "/Users/jesse/Developer/rex-pack",
+  branch: "feat/tui-reskin",
+};
+
+function assertMaxWidth(text: string, width: number, label: string): void {
+  for (const line of text.split("\n")) {
+    const w = displayWidth(line);
+    assert(w <= width, `${label} exceeded width ${width} (got ${w}): ${JSON.stringify(line)}`);
+  }
+}
 
 test("the current question prompt shows its position, options and hidden input state", () => {
   const question = { id: "q", text: "Which folder?\x07", options: ["a", "b"], secret: true };
@@ -31,4 +72,764 @@ test("replayed events escape terminal controls and show turn, model and position
   assert(!/[\x07\x1b]/.test(rendered));
   assert.equal(safeText("Hello\ra\n\x00World"), "Helloa\nWorld");
   assert.equal(statusOsc("blocked"), "\x1b]7501;state=blocked:app=rex-pack\x1b\\");
+});
+
+test("renderEvents output is byte-identical before and after adding optional tool metadata", () => {
+  const approvalRequest: PendingRequest = {
+    id: "r1",
+    turn: 1,
+    seq: 5,
+    nativeId: "req-1",
+    nativeTurnId: "nt-1",
+    kind: "command",
+    blocking: true,
+    method: "item/commandExecution/requestApproval",
+    title: "Run npm test",
+    command: "npm test",
+    cwd: "/work",
+  };
+
+  type ToolLogEvent = Extract<LogEvent, { type: "tool" }>;
+  const cmdStarted: ToolLogEvent = {
+    seq: 1,
+    at: "2026-11-28T14:00:00.000Z",
+    type: "tool",
+    nativeTurnId: "nt-1",
+    id: "cmd-1",
+    status: "started",
+    title: "npm test -- --token PRIVATE_MARKER",
+  };
+  const cmdCompleted: ToolLogEvent = {
+    seq: 2,
+    at: "2026-11-28T14:00:02.000Z",
+    type: "tool",
+    nativeTurnId: "nt-1",
+    id: "cmd-1",
+    status: "completed",
+    title: "npm test -- --token PRIVATE_MARKER",
+  };
+  const clStarted: ToolLogEvent = {
+    seq: 3,
+    at: "2026-11-28T14:00:03.000Z",
+    type: "tool",
+    nativeTurnId: "nt-1",
+    id: "cl-1",
+    status: "started",
+    title: "Edit",
+  };
+  const clCompleted: ToolLogEvent = {
+    seq: 4,
+    at: "2026-11-28T14:00:04.000Z",
+    type: "tool",
+    nativeTurnId: "nt-1",
+    id: "cl-1",
+    status: "completed",
+    title: "Edit",
+  };
+  const openedEvent: LogEvent = {
+    seq: 5,
+    at: "2026-11-28T14:00:05.000Z",
+    type: "request.opened",
+    request: approvalRequest,
+  };
+
+  const baseline: LogEvent[] = [cmdStarted, cmdCompleted, clStarted, clCompleted, openedEvent];
+
+  const enriched: LogEvent[] = [
+    {
+      ...cmdStarted,
+      kind: "test",
+      summary: "npm test",
+      progress: { current: 1, total: 3, label: "testing" },
+    },
+    {
+      ...cmdCompleted,
+      kind: "test",
+      summary: "npm test",
+      exitCode: 1,
+      durationMs: 2000,
+      tests: { passed: 4, failed: 1, total: 5 },
+    },
+    {
+      ...clStarted,
+      kind: "edit",
+      summary: "/work/src/a.ts",
+      paths: ["/work/src/a.ts"],
+    },
+    {
+      ...clCompleted,
+      kind: "edit",
+      summary: "/work/src/a.ts",
+      paths: ["/work/src/a.ts"],
+      lines: { added: 10, removed: 2 },
+    },
+    openedEvent,
+  ];
+
+  assert.equal(renderEvents(enriched), renderEvents(baseline));
+});
+
+test("reduceEvent tracks starting phase, hostStartedAtMs, repeated started updates, duplicate terminal frames, and multi-turn resets", () => {
+  const opts: RenderOptions = { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir };
+  let state = createViewState(SAMPLE_HEADER);
+  assert.equal(state.phase, "starting");
+
+  // host.started records hostStartedAtMs and runs starting footer
+  let res = reduceEvent(state, {
+    seq: 1,
+    at: "2026-11-28T14:00:00.000Z",
+    type: "host.started",
+    pid: 123,
+    startedAt: "2026-11-28T14:00:00.000Z",
+  });
+  state = res.state;
+  assert.equal(res.commit.length, 0);
+  assert.equal(state.phase, "starting");
+  assert.equal(state.hostStartedAtMs, Date.parse("2026-11-28T14:00:00.000Z"));
+
+  const startingFooter = renderLiveFooter(state, 0, Date.parse("2026-11-28T14:00:02.500Z"), opts);
+  assert(startingFooter !== null);
+  assert(startingFooter.includes("starting codex-high"), startingFooter);
+  assert(startingFooter.includes("2.5s"), startingFooter);
+
+  // session.ready emits header once and ends starting footer
+  res = reduceEvent(state, {
+    seq: 2,
+    at: "2026-11-28T14:00:03.000Z",
+    type: "session.ready",
+    model: "gpt-5.4-turbo",
+    account: null,
+    effective: {},
+  });
+  state = res.state;
+  assert.equal(state.phase, "ready");
+  assert.equal(state.header.model, "gpt-5.4-turbo");
+  assert.equal(res.commit.length, 1);
+  assert.equal(res.commit[0]?.kind, "header");
+  assert.equal(renderLiveFooter(state, 0, Date.parse("2026-11-28T14:00:03.500Z"), opts), null);
+
+  // Turn 1
+  res = reduceEvent(state, {
+    seq: 3,
+    at: "2026-11-28T14:00:04.000Z",
+    type: "turn.accepted",
+    turn: 1,
+    commandId: "c1",
+    by: "cli",
+  });
+  state = res.state;
+  assert.equal(state.phase, "working");
+  assert.equal(state.turn, 1);
+  assert.equal(state.lastActionLabel, null);
+
+  // Action A starts with progress, then updates progress (retaining first startedAtMs)
+  res = reduceEvent(state, {
+    seq: 4,
+    at: "2026-11-28T14:00:05.000Z",
+    type: "tool",
+    nativeTurnId: "nt-1",
+    id: "a1",
+    status: "started",
+    title: "raw-a1",
+    kind: "test",
+    summary: "pytest",
+    progress: { current: 1, total: 4, label: "testing" },
+  });
+  state = res.state;
+  assert.equal(res.commit.length, 0);
+
+  // Action B starts concurrently without progress
+  res = reduceEvent(state, {
+    seq: 5,
+    at: "2026-11-28T14:00:05.500Z",
+    type: "tool",
+    nativeTurnId: "nt-1",
+    id: "b1",
+    status: "started",
+    title: "raw-b1",
+    kind: "read",
+    summary: "/Users/jesse/Developer/rex-pack/src/a.ts",
+  });
+  state = res.state;
+
+  // Repeated started update on A retains original startedAtMs (14:00:05.000Z)
+  res = reduceEvent(state, {
+    seq: 6,
+    at: "2026-11-28T14:00:07.000Z",
+    type: "tool",
+    nativeTurnId: "nt-1",
+    id: "a1",
+    status: "started",
+    title: "raw-a1",
+    progress: { current: 3, total: 4, label: "testing" },
+  });
+  state = res.state;
+  assert.equal(state.inProgress.get("a1")?.startedAtMs, Date.parse("2026-11-28T14:00:05.000Z"));
+  const footerWithProgress = renderLiveFooter(state, 1, Date.parse("2026-11-28T14:00:07.500Z"), opts);
+  assert(footerWithProgress !== null);
+  assert(footerWithProgress.includes("testing 3/4"), footerWithProgress);
+  assert(footerWithProgress.includes("(+1)"), footerWithProgress);
+
+  // Action A completes -> duration uses first startedAtMs (3000ms), progress does NOT leak onto B
+  res = reduceEvent(state, {
+    seq: 7,
+    at: "2026-11-28T14:00:08.000Z",
+    type: "tool",
+    nativeTurnId: "nt-1",
+    id: "a1",
+    status: "completed",
+    title: "raw-a1",
+    exitCode: 0,
+  });
+  state = res.state;
+  assert.equal(res.commit.length, 1);
+  assert.equal(res.commit[0]?.kind, "action");
+  if (res.commit[0]?.kind === "action") {
+    assert.equal(res.commit[0].action.durationMs, 3000);
+    assert.equal(res.commit[0].action.failed, false);
+  }
+  const footerAfterA = renderLiveFooter(state, 2, Date.parse("2026-11-28T14:00:08.500Z"), opts);
+  assert(footerAfterA !== null);
+  assert(footerAfterA.includes("Reading src/a.ts"), footerAfterA);
+  assert(!footerAfterA.includes("3/4"), footerAfterA);
+  assert(!footerAfterA.includes("▰"), footerAfterA);
+
+  // Duplicate terminal frame for a1 is ignored
+  res = reduceEvent(state, {
+    seq: 8,
+    at: "2026-11-28T14:00:08.600Z",
+    type: "tool",
+    nativeTurnId: "nt-1",
+    id: "a1",
+    status: "completed",
+    title: "raw-a1",
+  });
+  assert.equal(res.commit.length, 0);
+  assert.equal(res.state.actionCount, 1);
+
+  // Turn 1 ends, then Turn 2 starts -> lastActionLabel is cleared and same id "a1" works in turn 2
+  state = reduceEvent(state, {
+    seq: 9,
+    at: "2026-11-28T14:00:10.000Z",
+    type: "turn.ended",
+    turn: 1,
+    status: "completed",
+    report: null,
+  }).state;
+  assert.equal(state.phase, "done");
+  assert(state.lastActionLabel !== null);
+
+  res = reduceEvent(state, {
+    seq: 10,
+    at: "2026-11-28T14:00:12.000Z",
+    type: "turn.accepted",
+    turn: 2,
+    commandId: "c2",
+    by: "pane",
+  });
+  state = res.state;
+  assert.equal(state.turn, 2);
+  assert.equal(state.lastActionLabel, null);
+  assert.equal(state.actionCount, 0);
+
+  // Same id "a1" in Turn 2 is accepted cleanly
+  res = reduceEvent(state, {
+    seq: 11,
+    at: "2026-11-28T14:00:13.000Z",
+    type: "tool",
+    nativeTurnId: "nt-2",
+    id: "a1",
+    status: "completed",
+    title: "raw-turn2",
+    kind: "run",
+    summary: "git status",
+  });
+  assert.equal(res.commit.length, 1);
+  assert.equal(res.state.actionCount, 1);
+});
+
+test("reduceEvent handles request.opened, policy-only request.resolved, nonblocking questions, and session.failed", () => {
+  let state = createViewState(SAMPLE_HEADER);
+  state = reduceEvent(state, {
+    seq: 1,
+    at: "2026-11-28T14:00:00.000Z",
+    type: "session.ready",
+    model: "gpt-5.4",
+    account: null,
+    effective: {},
+  }).state;
+  state = reduceEvent(state, {
+    seq: 2,
+    at: "2026-11-28T14:00:01.000Z",
+    type: "turn.accepted",
+    turn: 1,
+    commandId: "c1",
+    by: "cli",
+  }).state;
+
+  // Policy-only request.resolved without request.opened leaves phase unchanged and emits nothing
+  let res = reduceEvent(state, {
+    seq: 3,
+    at: "2026-11-28T14:00:02.000Z",
+    type: "request.resolved",
+    id: "r99",
+    outcome: "approve",
+    by: "policy",
+  });
+  assert.equal(res.state.phase, "working");
+  assert.equal(res.commit.length, 0);
+
+  // Nonblocking question does not set phase = "blocked" and emits nothing to commit
+  res = reduceEvent(state, {
+    seq: 4,
+    at: "2026-11-28T14:00:03.000Z",
+    type: "request.opened",
+    request: {
+      id: "r1",
+      turn: 1,
+      seq: 4,
+      nativeTurnId: "nt-1",
+      nativeId: "nq-1",
+      method: "item/tool/requestUserInput",
+      kind: "question",
+      blocking: false,
+      title: "Optional note",
+      questions: [],
+    },
+  });
+  state = res.state;
+  assert.equal(state.phase, "working");
+  assert.equal(res.commit.length, 0);
+
+  // Blocking approval sets phase = "blocked" without emitting commit
+  res = reduceEvent(state, {
+    seq: 5,
+    at: "2026-11-28T14:00:04.000Z",
+    type: "request.opened",
+    request: {
+      id: "r2",
+      turn: 1,
+      seq: 5,
+      nativeTurnId: "nt-1",
+      nativeId: "ap-1",
+      method: "item/commandExecution/requestApproval",
+      kind: "command",
+      blocking: true,
+      title: "Run command",
+    },
+  });
+  state = res.state;
+  assert.equal(state.phase, "blocked");
+  assert.equal(res.commit.length, 0);
+
+  // Resolving r2 restores phase = "working" and emits resolved commit
+  res = reduceEvent(state, {
+    seq: 6,
+    at: "2026-11-28T14:00:05.000Z",
+    type: "request.resolved",
+    id: "r2",
+    outcome: "approve",
+    by: "pane",
+  });
+  state = res.state;
+  assert.equal(state.phase, "working");
+  assert.deepEqual(res.commit, [{ kind: "resolved", id: "r2", outcome: "approve", by: "pane" }]);
+
+  // session.failed before session.ready emits header first, then finish
+  const fresh = createViewState(SAMPLE_HEADER);
+  const failedRes = reduceEvent(fresh, {
+    seq: 1,
+    at: "2026-11-28T14:00:00.000Z",
+    type: "session.failed",
+    failure: { class: "sign_in", message: "Please sign in", code: "auth", retryable: false },
+  });
+  assert.equal(failedRes.state.phase, "failed");
+  assert.equal(failedRes.commit.length, 2);
+  assert.equal(failedRes.commit[0]?.kind, "header");
+  assert.equal(failedRes.commit[1]?.kind, "finish");
+});
+
+test("renderRequestCard distinguishes empty questions vs questionFollows, preserves full wrapped grants, and never mutates request", () => {
+  const opts: RenderOptions = { width: 42, color: false, utf8: true };
+
+  // Real empty questions: [] -> shows "n [reason] to decline"
+  const emptyQuestionReq: PendingRequest = {
+    id: "r1",
+    turn: 1,
+    seq: 1,
+    nativeTurnId: "nt-1",
+    nativeId: "n1",
+    method: "item/tool/requestUserInput",
+    kind: "question",
+    blocking: true,
+    title: "Confirm choice",
+    questions: [],
+  };
+  const emptyCard = renderRequestCard(emptyQuestionReq, opts);
+  assert(emptyCard.includes("n [reason] to decline"), emptyCard);
+  assert(!emptyCard.includes("y to approve"), emptyCard);
+
+  // Stepped question with { questionFollows: true } omits inline questions and footer; prompt adds /decline
+  const steppedReq: PendingRequest = {
+    id: "r2",
+    turn: 1,
+    seq: 2,
+    nativeTurnId: "nt-1",
+    nativeId: "n2",
+    method: "item/tool/requestUserInput",
+    kind: "question",
+    blocking: true,
+    title: "Need credentials",
+    questions: [{ id: "q1", text: "API key?", secret: true }],
+  };
+  const steppedCard = renderRequestCard(steppedReq, { ...opts, questionFollows: true });
+  assert(!steppedCard.includes("API key?"), steppedCard);
+  assert(!steppedCard.includes("n [reason] to decline"), steppedCard);
+  assert(!steppedCard.includes("y to approve"), steppedCard);
+  assert.equal(steppedReq.questions?.length, 1); // original request never mutated
+  const prompt = renderQuestionPrompt(steppedReq.questions![0]!, 0, 1);
+  assert(prompt.includes("/decline"), prompt);
+
+  // Codex permission grant with long path + tab at narrow width wraps completely without truncation
+  const longGrantPath = "/Users/jesse/Developer/rex-pack-reskin/deep/nested/permission-grant-target.json";
+  const permReq: PendingRequest = {
+    id: "r3",
+    turn: 1,
+    seq: 3,
+    nativeTurnId: "nt-1",
+    nativeId: "n3",
+    method: "item/permissions/requestApproval",
+    kind: "permission",
+    scope: "turn",
+    blocking: true,
+    title: `Allow write\t${longGrantPath}`,
+    reason: "Line 1\nLine 2 with\ttab",
+  };
+  const narrowPerm = renderRequestCard(permReq, { width: 32, color: false, utf8: true });
+  assertMaxWidth(narrowPerm, 32, "narrow permission card");
+  assert(!narrowPerm.includes("\t"), "tabs must be expanded");
+  const strippedPerm = narrowPerm.replace(/[╭╮╰╯│─\n ]/g, "");
+  assert(strippedPerm.includes(longGrantPath), "full grant path must not be truncated");
+  assert(narrowPerm.includes("For the rest of this turn."), narrowPerm);
+  assert(narrowPerm.includes("y to approve"), narrowPerm);
+
+  // Claude WebFetch approval wraps complete URL from title without truncation
+  const fetchUrl = "https://docs.example.org/api/v2/reference/authentication-and-tokens?view=full";
+  const webFetchReq: PendingRequest = {
+    id: "r4",
+    turn: 1,
+    seq: 4,
+    nativeTurnId: "nt-1",
+    nativeId: "n4",
+    method: "canUseTool",
+    kind: "permission",
+    scope: "call",
+    blocking: true,
+    title: `WebFetch ${fetchUrl}`,
+  };
+  const fetchCard = renderRequestCard(webFetchReq, { width: 36, color: false, utf8: true });
+  assertMaxWidth(fetchCard, 36, "WebFetch card");
+  const strippedFetch = fetchCard.replace(/[╭╮╰╯│─\n ]/g, "");
+  assert(strippedFetch.includes(fetchUrl), "full WebFetch URL must be visible without truncation");
+});
+
+test("width invariant holds across widths 80, 42, 20, 12, 8 for actions, narration, request cards, header, finish, and live footer", () => {
+  const richAction = {
+    id: "act-1",
+    kind: "edit" as const,
+    summary: "/Users/jesse/Developer/rex-pack/src/host/render.ts",
+    paths: ["/Users/jesse/Developer/rex-pack/src/host/render.ts"],
+    failed: true,
+    exitCode: 2,
+    durationMs: 3100,
+    lines: { added: 12, removed: 3 },
+  };
+  const narration = "First paragraph explaining a fairly long sentence with multiple words.\n\nSecond paragraph with\ta tab and /very/long/unbroken/path/segment.";
+  const request: PendingRequest = {
+    id: "r5",
+    turn: 1,
+    seq: 5,
+    nativeTurnId: "nt-1",
+    nativeId: "n5",
+    method: "item/permissions/requestApproval",
+    kind: "permission",
+    blocking: true,
+    title: "Grant\t/Users/jesse/path/to/file.ts",
+    command: "npm test -- --reporter=spec",
+    cwd: "/Users/jesse/Developer/rex-pack",
+    paths: ["/Users/jesse/path/to/file.ts"],
+    reason: "verify\talignment",
+  };
+
+  for (const width of [80, 42, 20, 12, 8]) {
+    const opts: RenderOptions = {
+      width,
+      color: true,
+      utf8: true,
+      workdir: SAMPLE_HEADER.workdir,
+      home: "/Users/jesse",
+    };
+
+    const actionLine = renderAction(richAction, opts);
+    assert(!actionLine.includes("\n"), `action must be 1 physical row at width ${width}`);
+    assertMaxWidth(actionLine, width, `renderAction(${width})`);
+
+    const narrationBlock = renderNarration(narration, opts);
+    assertMaxWidth(narrationBlock, width, `renderNarration(${width})`);
+    assert(narrationBlock.includes("\n\n"), `paragraph break preserved at width ${width}`);
+
+    const reqCard = renderRequestCard(request, opts);
+    assertMaxWidth(reqCard, width, `renderRequestCard(${width})`);
+
+    const headerCard = renderHeader(SAMPLE_HEADER, opts);
+    assertMaxWidth(headerCard, width, `renderHeader(${width})`);
+
+    const finishCard = renderFinishCard({
+      status: "failed",
+      reportSaved: false,
+      durationMs: 1200,
+      failure: {
+        class: "usage_limit",
+        message: "Rate limit exceeded for current billing window",
+        code: "429",
+        retryable: true,
+        resetAt: "2026-11-28T15:00:00Z",
+      },
+    }, opts);
+    assertMaxWidth(finishCard, width, `renderFinishCard(${width})`);
+
+    let state = createViewState(SAMPLE_HEADER);
+    state = reduceEvent(state, {
+      seq: 1,
+      at: "2026-11-28T14:00:00.000Z",
+      type: "turn.accepted",
+      turn: 1,
+      commandId: "c1",
+      by: "cli",
+    }).state;
+    const footer = renderLiveFooter(state, 3, Date.parse("2026-11-28T14:00:04.200Z"), opts);
+    if (width < 20) {
+      assert.equal(footer, null);
+    } else {
+      assert(footer !== null);
+      assert(!footer.includes("\n"));
+      assert(displayWidth(footer) <= width - 1, `footer exceeded width-1 at ${width}: ${footer}`);
+    }
+  }
+
+  // Verify exact metric drop priority in renderAction: diff first, then duration, keeping exit N last
+  const baseOpts: RenderOptions = { color: false, utf8: true, workdir: SAMPLE_HEADER.workdir };
+  const wide = renderAction(richAction, { ...baseOpts, width: 80 });
+  assert(wide.includes("+12 −3"), wide);
+  assert(wide.includes("exit 2"), wide);
+  assert(wide.includes("3.1s"), wide);
+
+  // At width 28: minLeft(12) + 2 + "+12 −3  exit 2  3.1s"(20) = 34 > 28 (drops diff);
+  // minLeft(12) + 2 + "exit 2  3.1s"(12) = 26 <= 28 (keeps exit 2 and 3.1s!)
+  const mid = renderAction(richAction, { ...baseOpts, width: 28 });
+  assert(!mid.includes("+12"), mid);
+  assert(mid.includes("exit 2"), mid);
+  assert(mid.includes("3.1s"), mid);
+
+  // At width 22: minLeft(12) + 2 + "exit 2  3.1s"(12) = 26 > 22 (drops duration too);
+  // minLeft(12) + 2 + "exit 2"(6) = 20 <= 22 (keeps exit 2!)
+  const narrow = renderAction(richAction, { ...baseOpts, width: 22 });
+  assert(!narrow.includes("+12"), narrow);
+  assert(!narrow.includes("3.1s"), narrow);
+  assert(narrow.includes("exit 2"), narrow);
+
+  // At width 18: even exit 2 cannot fit alongside minLeft(12) + 2 -> drops all right-hand metrics
+  const tiny = renderAction(richAction, { ...baseOpts, width: 18 });
+  assert(!tiny.includes("exit 2"), tiny);
+  assert(displayWidth(tiny) <= 18);
+
+  // Verify narration indentation tiers: >=24 indented 6 cols, 12..23 compact 3-col prefix with 0 hanging indent, <12 no prefix
+  const n24 = renderNarration("alpha beta gamma delta epsilon", { width: 24, color: false, utf8: true }).split("\n");
+  assert(n24[0]?.startsWith("   💬 "), n24[0]);
+  assert(n24[1]?.startsWith("      "), n24[1]);
+
+  const n16 = renderNarration("alpha beta gamma delta epsilon", { width: 16, color: false, utf8: true }).split("\n");
+  assert(n16[0]?.startsWith("💬 "), n16[0]);
+  assert(n16[1] !== undefined && !n16[1].startsWith(" "), n16[1]);
+
+  const n10 = renderNarration("alpha beta gamma", { width: 10, color: false, utf8: true }).split("\n");
+  assert(!n10[0]?.includes("💬"), n10[0]);
+});
+
+test("legacy tool events without kind never leak raw title in live commits or renderTranscript while renderEvents preserves it", () => {
+  const sentinel = "PRIVATE_MARKER";
+  const events: LogEvent[] = [
+    {
+      seq: 1,
+      at: "2026-11-28T14:00:00.000Z",
+      type: "session.ready",
+      model: "gpt-5.4",
+      account: null,
+      effective: {},
+    },
+    {
+      seq: 2,
+      at: "2026-11-28T14:00:01.000Z",
+      type: "turn.accepted",
+      turn: 1,
+      commandId: "c1",
+      by: "cli",
+    },
+    {
+      seq: 3,
+      at: "2026-11-28T14:00:02.000Z",
+      type: "tool",
+      nativeTurnId: "nt-1",
+      id: "legacy-1",
+      status: "started",
+      title: `npm test -- --token ${sentinel}`,
+    },
+    {
+      seq: 4,
+      at: "2026-11-28T14:00:03.000Z",
+      type: "tool",
+      nativeTurnId: "nt-1",
+      id: "legacy-1",
+      status: "completed",
+      title: `npm test -- --token ${sentinel}`,
+    },
+  ];
+
+  // Live reducer + renderCommit + renderLiveFooter
+  const opts: RenderOptions = { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir };
+  let state = createViewState(SAMPLE_HEADER);
+  const liveChunks: string[] = [];
+  for (const ev of events) {
+    const res = reduceEvent(state, ev);
+    state = res.state;
+    if (ev.seq === 3) {
+      const footer = renderLiveFooter(state, 0, Date.parse("2026-11-28T14:00:02.500Z"), opts);
+      assert(footer !== null);
+      assert(footer.includes("Running tool"), footer);
+      assert(!footer.includes(sentinel), footer);
+    }
+    for (const item of res.commit) {
+      liveChunks.push(renderCommit(item, opts));
+    }
+  }
+  const liveOutput = liveChunks.join("");
+  assert(liveOutput.includes("Ran tool"), liveOutput);
+  assert(!liveOutput.includes(sentinel), liveOutput);
+
+  // Offline replay via renderTranscript
+  const transcript = renderTranscript(SAMPLE_HEADER, events, opts);
+  assert(transcript.includes("Ran tool"), transcript);
+  assert(!transcript.includes(sentinel), transcript);
+
+  // CLI renderEvents preserves legacy title unchanged
+  const cliTranscript = renderEvents(events);
+  assert(cliTranscript.includes(`[completed] npm test -- --token ${sentinel}`), cliTranscript);
+});
+
+test("finish cards render completed, failed with resetAt, and interrupted states in UTF-8 and ASCII", () => {
+  const utf8Opts: RenderOptions = { width: 70, color: false, utf8: true };
+  const asciiOpts: RenderOptions = { width: 70, color: false, utf8: false };
+
+  const doneSaved = renderFinishCard({ status: "completed", reportSaved: true, durationMs: 4200 }, utf8Opts);
+  assert(doneSaved.includes("🎉 Done · report saved · 4.2s"), doneSaved);
+
+  const doneNoReport = renderFinishCard({ status: "completed", reportSaved: false, durationMs: 900 }, asciiOpts);
+  assert(doneNoReport.includes("DONE | no report | 0.9s"), doneNoReport);
+  assert(!NON_ASCII_RE.test(doneNoReport), doneNoReport);
+
+  const failed = renderFinishCard({
+    status: "failed",
+    reportSaved: false,
+    durationMs: null,
+    failure: {
+      class: "usage_limit",
+      message: "Daily quota reached",
+      code: null,
+      retryable: true,
+      resetAt: "2026-11-29T00:00:00Z",
+    },
+  }, utf8Opts);
+  assert(failed.includes("💥 Failed · usage_limit · Daily quota reached"), failed);
+  assert(failed.includes("Resets at 2026-11-29T00:00:00Z"), failed);
+
+  const interrupted = renderFinishCard({ status: "interrupted", reportSaved: false, durationMs: 1500 }, utf8Opts);
+  assert(interrupted.includes("⏹ Interrupted · 1.5s"), interrupted);
+});
+
+test("sample-events.jsonl fixture parses strictly and replays cleanly across widths and ASCII/color modes", () => {
+  const raw = readFileSync(new URL("./fixtures/tui/sample-events.jsonl", import.meta.url), "utf8").trim();
+  const events = raw.split("\n").map((line, index) => {
+    const parsed = LogEvent.parse(JSON.parse(line));
+    assert.equal(parsed.seq, index + 1);
+    return parsed;
+  });
+  assert(events.length >= 20);
+
+  // Replay across 80 (color/UTF-8), 42 (narrow), 12 (boxed min), 11 (unboxed), 8 (ultra-narrow)
+  for (const width of [80, 42, 12, 11, 8]) {
+    const rendered = renderTranscript(SAMPLE_HEADER, events, {
+      width,
+      color: width === 80,
+      utf8: true,
+      workdir: SAMPLE_HEADER.workdir,
+      home: "/Users/jesse",
+      timeZone: "UTC",
+    });
+    assertMaxWidth(rendered, width, `sample fixture width=${width}`);
+    if (width >= 12) {
+      assert(rendered.includes("╭"), `expected boxed cards at width ${width}`);
+      assert(rendered.includes("╰"), `expected boxed cards at width ${width}`);
+    } else {
+      assert(!/[╭╮╰╯│─]/.test(rendered), `expected unboxed fallback at width ${width}`);
+    }
+  }
+
+  // 80-col UTF-8 content checks
+  const rich80 = renderTranscript(SAMPLE_HEADER, events, {
+    width: 80,
+    color: false,
+    utf8: true,
+    workdir: SAMPLE_HEADER.workdir,
+    home: "/Users/jesse",
+    timeZone: "UTC",
+  });
+  assert(rich80.includes("Turn 1 · 14:05"), rich80);
+  assert(rich80.includes("Read src/host/render.ts"), rich80);
+  assert(rich80.includes("Searched in src/host"), rich80);
+  assert(rich80.includes("Edited src/host/format.ts"), rich80);
+  assert(rich80.includes("+42 −7"), rich80);
+  assert(rich80.includes("Ran tests · node --test · 2 failed, 10 passed"), rich80);
+  assert(rich80.includes("exit 1"), rich80);
+  assert(rich80.includes("Fetched https://nodejs.org"), rich80);
+  assert(rich80.includes("Ran tests · node --test · 12 passed"), rich80);
+  assert(rich80.includes("🎉 Done · report saved · 11.0s"), rich80);
+
+  // Full approval grant path preserved without truncation across wrapped lines at 42 cols
+  const narrow42 = renderTranscript(SAMPLE_HEADER, events, {
+    width: 42,
+    color: false,
+    utf8: true,
+    workdir: SAMPLE_HEADER.workdir,
+    home: "/Users/jesse",
+    timeZone: "UTC",
+  });
+  const stripped42 = narrow42.replace(/[╭╮╰╯│─\n ]/g, "");
+  assert(
+    stripped42.includes("/Users/jesse/Developer/rex-pack/test/fixtures/tui/very-long-snapshot-name-for-narrow-wrapping.json"),
+    "full approval grant path must be preserved at 42 cols",
+  );
+
+  // 80-col ASCII / NO_COLOR: zero SGR escapes, strictly 7-bit ASCII on ASCII fixture
+  const ascii80 = renderTranscript(SAMPLE_HEADER, events, {
+    width: 80,
+    color: false,
+    utf8: false,
+    workdir: SAMPLE_HEADER.workdir,
+    home: "/Users/jesse",
+    timeZone: "UTC",
+  });
+  assertMaxWidth(ascii80, 80, "sample fixture ascii80");
+  assert(!SGR_RE.test(ascii80), "ASCII/no-color mode must emit zero SGR escapes");
+  assert(!NON_ASCII_RE.test(ascii80), "ASCII mode chrome must be strictly 7-bit ASCII");
+  assert(ascii80.includes("DONE | report saved | 11.0s"), ascii80);
 });
