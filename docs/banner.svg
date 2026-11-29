@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-labelledby="t d">
   <title id="t">rex-pack</title>
-  <desc id="d">A big friendly T-rex conductor in a bow tie waves a baton at a pack of three smaller dinosaur agents, Claude, Codex and Neon, each working in its own terminal pane. Tasks flow out from the baton and reports flow back. Tagline: one agent, a whole pack.</desc>
+  <desc id="d">A big friendly T-rex conductor in a bow tie waves a baton at a pack of three smaller dinosaur agents, Claude, Codex and Neon, each working in its own terminal pane. Tasks flow out from the baton and reports flow back. Tagline: Orchestrate agents, in Rex.</desc>
   <style>
     text { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace; }
     .flow { fill: none; stroke-width: 2.4; stroke-linecap: round; stroke-dasharray: 2 9; animation: flow 1.1s linear infinite; }
@@ -92,9 +92,9 @@
     <path d="M79 83l6 5-6 5" fill="none" stroke="#FF9C3A" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
     <text x="94" y="92.5" font-size="12.5" font-weight="600" letter-spacing="1.6" fill="#cfc4f5">AGENT SKILL + CLI FOR REX</text>
     <text x="61" y="192" font-size="80" font-weight="800" letter-spacing="-2"><tspan fill="url(#gTitle)">rex</tspan><tspan fill="#fff7f0">-pack</tspan></text>
-    <text x="64" y="242" font-size="25" font-weight="600" fill="#f1eaff">one agent, a whole pack.</text>
-    <text x="64" y="284" font-size="14.5" fill="#a99ed6">hand tasks to Claude, Codex &amp; Neon,</text>
-    <text x="64" y="306" font-size="14.5" fill="#a99ed6">each in its own Rex pane, in parallel.</text>
+    <text x="64" y="242" font-size="25" font-weight="600" fill="#f1eaff">Orchestrate agents, in Rex.</text>
+    <text x="64" y="284" font-size="14.5" fill="#a99ed6">Delegate to Claude, Codex, Neon, Grok, Muse,</text>
+    <text x="64" y="306" font-size="14.5" fill="#a99ed6">through each agent's own protocol, in parallel.</text>
   </g>
   <g>
     <path d="M726.2 125.8C801.2 125.8 812 80 878 80" class="base" stroke="url(#gTask)"/>
@@ -164,7 +164,7 @@
     <circle cx="547.4" cy="35" r="4" fill="#FF6B6B"/>
     <circle cx="560.4" cy="35" r="4" fill="#FFC542"/>
     <circle cx="573.4" cy="35" r="4" fill="#5EE38B"/>
-    <text x="587.4" y="39" font-size="11.5" fill="#fff" fill-opacity=".62">pane 1 · lead</text>
+    <text x="587.4" y="39" font-size="11.5" fill="#fff" fill-opacity=".62">your agent</text>
   </g>
   <g><path d="M482 77Q482 86 491 86Q482 86 482 95Q482 86 473 86Q482 86 482 77Z" fill="#FFE27A" opacity="1"/><path d="M500 59Q500 64 505 64Q500 64 500 69Q500 64 495 64Q500 64 500 59Z" fill="#FF8FB0" opacity="0.85"/><path d="M748 45Q748 52 755 52Q748 52 748 59Q748 52 741 52Q748 52 748 45Z" fill="#7CF7FF" opacity="0.9"/><path d="M456 330Q456 336 462 336Q456 336 456 342Q456 336 450 336Q456 336 456 330Z" fill="#C98BFF" opacity="0.8"/><path d="M708.8 149.3Q708.8 157.3 716.8 157.3Q708.8 157.3 708.8 165.3Q708.8 157.3 700.8 157.3Q708.8 157.3 708.8 149.3Z" fill="#FFE27A" opacity="1"/></g>
   <g>
@@ -192,7 +192,7 @@
     </g>
     <rect x="976" y="67" width="71.6" height="22" rx="11" fill="url(#gClaudeH)"/>
     <text x="986" y="82.5" font-size="14" font-weight="700" fill="#1a0f3d">Claude</text>
-    <text x="1057.6" y="82.5" font-size="11.5" fill="#9d92c9">claude code</text>
+    <text x="1057.6" y="82.5" font-size="11.5" fill="#9d92c9">agent sdk</text>
     <path d="M977 97.5l4.5 4-4.5 4" fill="none" stroke="#FFA04A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
     <text x="988" y="106" font-size="13" fill="#e6ddff">write the parser</text>
     <rect x="976" y="116" width="242" height="5" rx="2.5" fill="#fff" fill-opacity=".10"/>
@@ -216,7 +216,7 @@
     </g>
     <rect x="976" y="185" width="63" height="22" rx="11" fill="url(#gCodexH)"/>
     <text x="986" y="200.5" font-size="14" font-weight="700" fill="#1a0f3d">Codex</text>
-    <text x="1049" y="200.5" font-size="11.5" fill="#9d92c9">codex cli</text>
+    <text x="1049" y="200.5" font-size="11.5" fill="#9d92c9">app-server</text>
     <path d="M977 215.5l4.5 4-4.5 4" fill="none" stroke="#6FC3FF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
     <text x="988" y="224" font-size="13" fill="#e6ddff">review the diff</text>
     <rect x="976" y="234" width="242" height="5" rx="2.5" fill="#fff" fill-opacity=".10"/>
