@@ -1,14 +1,27 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Key } from "node:readline";
 import { Writable } from "node:stream";
 import { serveControl } from "./control.ts";
 import { EventLog } from "./eventlog.ts";
-import { paneLockDirectory, processInfo, reapGroup, snapshot, socketFor, within, type GroupIdentity } from "./hoststate.ts";
-import { renderQuestionPrompt, renderRequest, safeText, statusOsc } from "./render.ts";
-import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type HostSpec, type PendingRequest } from "./protocol.ts";
+import { detectRenderOptions, type RenderOptions } from "./format.ts";
+import { gitBranch, paneLockDirectory, processInfo, reapGroup, snapshot, socketFor, within, type GroupIdentity } from "./hoststate.ts";
+import {
+  createViewState,
+  reduceEvent,
+  renderCommit,
+  renderLiveFooter,
+  renderQuestionPrompt,
+  renderRequestCard,
+  safeText,
+  statusOsc,
+  type HeaderInfo,
+} from "./render.ts";
+import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type HostSpec, type LogEvent, type PendingRequest } from "./protocol.ts";
 import { Failure, transportFailure, type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks } from "./session.ts";
+import { PaneWriter } from "./tty.ts";
 
 type Source = "cli" | "pane" | "policy" | "provider" | "turn_end" | "stop" | "death";
 type Terminal = Extract<SessionEvent, { type: "turn.ended" }>;
@@ -23,7 +36,6 @@ interface ActiveTurn extends Acceptance {
   nativeId?: string;
   model: string | null;
   early: NativeEvent[];
-  streamed: boolean;
   interruptPending: boolean;
 }
 interface RequestEntry {
@@ -65,8 +77,31 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   const pending = new Set<RequestEntry>();
   const shownRequests = new Map<string, RequestEntry>();
   const resolved = new Map<string, Source>();
-  const output = (text: string) => process.stdout.write(text);
-  const status = (state: Parameters<typeof statusOsc>[0]) => output(statusOsc(state));
+  const rawOutput = (text: string) => process.stdout.write(text);
+  const status = (state: Parameters<typeof statusOsc>[0]) => rawOutput(statusOsc(state));
+
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const renderOpts: RenderOptions = {
+    ...detectRenderOptions(process.env, process.stdout, homedir()),
+    workdir: spec.workdir,
+    timeZone,
+  };
+  const header: HeaderInfo = {
+    worker: spec.worker ?? spec.provider,
+    ...(spec.label ? { label: spec.label } : {}),
+    provider: spec.provider,
+    model: spec.model,
+    effort: spec.effort,
+    approvals: spec.approvals,
+    workdir: spec.workdir,
+    branch: spec.branch ?? gitBranch(spec.workdir),
+  };
+  const pane = new PaneWriter(process.stdout, {
+    isTTY: process.stdout.isTTY,
+    columns: renderOpts.width,
+    utf8: renderOpts.utf8,
+  });
+  let viewState = createViewState(header);
 
   let open = false;
   let exited = false;
@@ -85,6 +120,11 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   let answers: string[] = [];
   let input: { request: PendingRequest | null; secret: boolean } | undefined;
   let discardInput = false;
+  let lineBroken = false;
+  let spinnerFrame = 0;
+  let spinnerTimer: NodeJS.Timeout | undefined;
+  const deferredCommits: string[] = [];
+
   const questions = () => shown?.kind === "question" ? shown.questions : undefined;
   const secretInput = () => input?.secret ?? questions()?.[answers.length]?.secret ?? false;
   // Provider output bypasses this stream. Suppress readline echo and redraws for a secret line.
@@ -97,36 +137,138 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   Object.defineProperty(echo, "columns", { get: () => process.stdout.columns });
   const terminal = process.stdin.isTTY ?? false;
   const rl = createInterface({ input: process.stdin, output: echo, terminal, historySize: 0 });
-  // Bind a line being typed to the request visible when typing began.
+  const editingInput = () => input !== undefined || (terminal && rl.line.length > 0);
+  const inputOwned = () => shown !== null || editingInput();
+
+  function stopSpinner(): void {
+    if (spinnerTimer !== undefined) {
+      clearInterval(spinnerTimer);
+      spinnerTimer = undefined;
+    }
+  }
+
+  function pauseLiveFooter(): void {
+    stopSpinner();
+    pane.pauseLive();
+  }
+
+  function syncLiveFooter(): void {
+    const shouldRun = (viewState.phase === "starting" || viewState.phase === "working")
+      && !stopping && !exited && !inputOwned();
+    if (!shouldRun) {
+      stopSpinner();
+      if (inputOwned()) pane.pauseLive();
+      else pane.clearLive();
+      return;
+    }
+    if (!pane.isTTY) return;
+    const line = renderLiveFooter(viewState, spinnerFrame, Date.now(), renderOpts);
+    if (line === null) {
+      stopSpinner();
+      pane.clearLive();
+      return;
+    }
+    pane.updateLive([line]);
+    pane.resumeLive();
+    if (spinnerTimer === undefined) {
+      spinnerTimer = setInterval(() => {
+        if (stopping || exited || inputOwned()) {
+          pauseLiveFooter();
+          return;
+        }
+        spinnerFrame += 1;
+        const next = renderLiveFooter(viewState, spinnerFrame, Date.now(), renderOpts);
+        if (next === null) {
+          stopSpinner();
+          pane.clearLive();
+          return;
+        }
+        pane.updateLive([next]);
+      }, 100);
+      spinnerTimer.unref();
+    }
+  }
+
+  function commitPane(text: string): void {
+    if (text.length === 0) return;
+    if (inputOwned()) {
+      deferredCommits.push(text);
+      return;
+    }
+    if (deferredCommits.length > 0) {
+      const queued = deferredCommits.join("");
+      deferredCommits.length = 0;
+      pane.commit(queued + text);
+      return;
+    }
+    pane.commit(text);
+  }
+
+  function flushDeferred(force = false): void {
+    if (deferredCommits.length === 0) return;
+    if (!force && inputOwned()) return;
+    const prefix = force && !lineBroken && terminal && (editingInput() || secretInput()) ? "\n" : "";
+    if (prefix) lineBroken = true;
+    const queued = deferredCommits.join("");
+    deferredCommits.length = 0;
+    pane.commit(prefix + queued);
+  }
+
+  function applyEvent(event: LogEvent): void {
+    const res = reduceEvent(viewState, event);
+    viewState = res.state;
+    if (viewState.phase !== "starting" && viewState.phase !== "working") {
+      stopSpinner();
+      pane.clearLive();
+    }
+    for (const item of res.commit) {
+      commitPane(renderCommit(item, renderOpts));
+    }
+  }
+
+  // Pause live footer before readline echoes or moves cursor, and bind a line to the visible request.
   process.stdin.prependListener("keypress", captureRequest);
   function captureRequest(_text: string, key: Key): void {
+    pauseLiveFooter();
     if (!input && key?.name !== "return" && key?.name !== "enter") input = { request: shown, secret: secretInput() };
   }
+
+  const onResize = () => {
+    const cols = typeof process.stdout.columns === "number" && Number.isFinite(process.stdout.columns) && process.stdout.columns > 0
+      ? Math.floor(process.stdout.columns)
+      : undefined;
+    renderOpts.width = cols;
+    pane.resize(cols);
+    syncLiveFooter();
+  };
+  if (process.stdout.isTTY) process.stdout.on("resize", onResize);
 
   function promptQuestion(): void {
     const list = questions();
     const question = list?.[answers.length];
-    if (list && question) output(renderQuestionPrompt(question, answers.length, list.length));
+    if (list && question) pane.commit(renderQuestionPrompt(question, answers.length, list.length));
   }
 
   function updatePane(): void {
-    const request = [...shownRequests.values()][0]?.visible ?? null;
-    if (shown?.id !== request?.id) {
-      shown = request;
-      answers = [];
-      if (request) {
-        if (questions()?.length) {
-          output(renderRequest({ ...request, questions: [] }));
-          promptQuestion();
-        } else {
-          output(renderRequest(request));
-          output(request.kind === "question" ? "n [reason] to decline\n" : "y to approve / n [reason] to decline\n");
-        }
-      }
-    }
     if (!stopping && !exited) {
       const blocked = [...shownRequests.values()].some((entry) => entry.visible?.blocking);
       status(blocked ? "blocked" : active || !open ? "working" : idleStatus);
+    }
+    if (editingInput()) return;
+    if (shown === null) flushDeferred();
+    const next = [...shownRequests.values()][0]?.visible ?? null;
+    if (shown?.id !== next?.id) {
+      shown = next;
+      answers = [];
+      if (next) {
+        pauseLiveFooter();
+        if (questions()?.length) {
+          pane.commit(renderRequestCard(next, { ...renderOpts, questionFollows: true }));
+          promptQuestion();
+        } else {
+          pane.commit(renderRequestCard(next, renderOpts));
+        }
+      }
     }
   }
 
@@ -137,24 +279,31 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
     if (request) {
       shownRequests.delete(request.id);
       resolved.set(request.id, by);
-      log.append({ type: "request.resolved", id: request.id, outcome: withdrawn ? "withdrawn" : decision.kind, by });
-      output(`${request.id} ${withdrawn ? "withdrawn" : decision.kind} (${by})\n`);
+      if (shown?.id === request.id) {
+        shown = null;
+        answers = [];
+      }
+      applyEvent(log.append({
+        type: "request.resolved", id: request.id, outcome: withdrawn ? "withdrawn" : decision.kind, by,
+      }));
     }
     entry.resolve(decision);
     updatePane();
+    syncLiveFooter();
   }
 
   function reveal(entry: RequestEntry): void {
     const { draft, turn } = entry;
     const request: PendingRequest = { ...draft, turn, id: `r${++nextRequest}`, seq: log.nextSeq };
-    log.append({ type: "request.opened", request });
+    applyEvent(log.append({ type: "request.opened", request }));
     entry.visible = request;
     if (request.kind === "elicitation") {
-      output("Provider elicitation declined by policy.\n");
+      commitPane(renderCommit({ kind: "notice", text: "Provider elicitation declined by policy." }, renderOpts));
       settle(entry, { kind: "deny" }, "policy");
     } else {
       shownRequests.set(request.id, entry);
       updatePane();
+      syncLiveFooter();
     }
   }
 
@@ -198,15 +347,16 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
     } catch {
       ended = { status: "failed", failure: transportFailure(`could not snapshot report for turn ${turn.turn}`) };
     }
-    log.append({
+    const endedEvent = log.append({
       type: "turn.ended", turn: turn.turn, status: ended.status, report,
       ...(ended.failure ? { failure: ended.failure } : {}),
       ...(turn.model ? { model: turn.model } : {}),
     });
-    output(safeText(`\nTurn ${turn.turn} ${ended.status}${turn.model ? ` · ${turn.model}` : ""}${ended.failure ? ` · ${ended.failure.message}` : ""}\n`));
     active = null;
     idleStatus = ended.status === "completed" ? "done" : "error";
+    applyEvent(endedEvent);
     updatePane();
+    syncLiveFooter();
   }
 
   function shutdownFailure(): Failure {
@@ -231,35 +381,42 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
         } : event, stopping ? "stop" : "turn_end");
         break;
       case "text.delta":
-        turn.streamed = true;
-        output(safeText(event.text));
+        if (!viewState.responding) {
+          viewState = { ...viewState, responding: true };
+          syncLiveFooter();
+        }
         break;
       case "message":
-        log.append(event);
-        if (!turn.streamed) output(safeText(event.text) + "\n");
-        turn.streamed = false;
+        applyEvent(log.append(event));
+        syncLiveFooter();
         break;
       case "tool":
-        log.append(event);
-        output(safeText(`\n[${event.status}] ${event.title}\n`));
+        applyEvent(log.append(event));
+        syncLiveFooter();
         break;
       case "model":
         turn.model = event.model;
         sessionModel = event.model;
-        log.append(event);
+        applyEvent(log.append(event));
         break;
     }
   }
 
   function showExit(code: number | null, signal: string | null): void {
+    stopSpinner();
+    flushDeferred(true);
+    pane.stop();
+    process.stdout.off("resize", onResize);
     status("error");
     const detail = signal ? ` (signal ${safeText(signal)})` : code === null ? "" : ` (exit ${code})`;
-    output(`Provider exited${detail}. Press Enter to close.\n`);
+    const prefix = !lineBroken && terminal && (editingInput() || secretInput()) ? "\n" : "";
+    if (prefix) lineBroken = true;
+    rawOutput(`${prefix}Provider exited${detail}. Press Enter to close.\n`);
   }
 
   function logProviderExit(event: Extract<SessionEvent, { type: "exited" }>): void {
     if (providerExitLogged) return;
-    log.append({ type: "session.exited", code: event.code, stderrTail: event.stderrTail });
+    applyEvent(log.append({ type: "session.exited", code: event.code, stderrTail: event.stderrTail }));
     providerExitLogged = true;
   }
 
@@ -267,10 +424,10 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
     switch (event.type) {
       case "spawned":
         group = { pid: event.pid, pgid: event.pgid, startedAt: event.startedAt };
-        log.append({ ...group, type: "provider.spawned" });
+        applyEvent(log.append({ ...group, type: "provider.spawned" }));
         break;
       case "spawn.unverified":
-        log.append({ type: "provider.spawn_unverified" });
+        applyEvent(log.append({ type: "provider.spawn_unverified" }));
         break;
       case "exited": {
         if (!open && !stopping && !exited) {
@@ -305,7 +462,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
         }
         break;
       case "notice":
-        output(safeText(event.text) + "\n");
+        commitPane(renderCommit({ kind: "notice", text: event.text }, renderOpts));
         break;
       default:
         native(event);
@@ -321,18 +478,20 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
     const provider = session;
     const sentAt = Date.now();
     const accepted = { turn: ++nextTurn, sentAt };
-    log.append({ type: "turn.accepted", turn: accepted.turn, commandId, by }, new Date(sentAt).toISOString());
+    const acceptedEvent = log.append({ type: "turn.accepted", turn: accepted.turn, commandId, by }, new Date(sentAt).toISOString());
     commands.set(commandId, accepted);
-    const turn: ActiveTurn = { ...accepted, early: [], model: sessionModel, streamed: false, interruptPending: false };
+    const turn: ActiveTurn = { ...accepted, early: [], model: sessionModel, interruptPending: false };
     active = turn;
+    applyEvent(acceptedEvent);
     updatePane();
+    syncLiveFooter();
     void Promise.resolve().then(() => {
       if (active !== turn || stopping) return;
       return provider.startTurn(turn.turn, text, commandId);
     }).then((started) => {
       if (active !== turn || !started) return;
       turn.nativeId = started.nativeTurnId;
-      log.append({ type: "turn.started", turn: turn.turn, ...started });
+      applyEvent(log.append({ type: "turn.started", turn: turn.turn, ...started }));
       for (const entry of pending) {
         if (entry.turn !== turn.turn || entry.visible) continue;
         if (entry.draft.nativeTurnId === turn.nativeId) reveal(entry);
@@ -374,6 +533,8 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
     if (shutdownWork) return shutdownWork;
     stopping = true;
     shutdownOrigin = origin;
+    stopSpinner();
+    pane.clearLive();
     status("working");
     shutdownWork = (async () => {
       await interrupt().catch(() => {});
@@ -382,6 +543,9 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
         status: "interrupted",
         failure: shutdownFailure(),
       }, "stop");
+      flushDeferred(true);
+      pane.stop();
+      process.stdout.off("resize", onResize);
       const provider = session;
       if (provider) await within(() => provider.close(), 5000, "provider close timed out").catch(() => {});
       if (group && !(await reapGroup(group, 2000, true))) process.exitCode = 1;
@@ -411,10 +575,10 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
         return;
     }
   });
-  log.append({
+  applyEvent(log.append({
     type: "host.started", pid: process.pid, startedAt,
     ...(socketPath !== join(spec.hostDir, "host.sock") ? { socketPath } : {}),
-  });
+  }));
   const stopSignal = () => { void shutdown(); };
   const ctrlC = () => {
     if (terminal && rl.line) {
@@ -423,9 +587,12 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       discardInput = false;
     }
     input = undefined;
+    if (shown === null) flushDeferred();
+    updatePane();
+    syncLiveFooter();
     if (!active) return;
     if (active.nativeId === undefined) { active.interruptPending = true; return; }
-    void interrupt().catch((error: unknown) => output(safeText(String(error)) + "\n"));
+    void interrupt().catch((error: unknown) => commitPane(safeText(String(error)) + "\n"));
   };
   process.on("SIGHUP", stopSignal);
   process.on("SIGTERM", stopSignal);
@@ -434,13 +601,14 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   rl.on("close", stopSignal);
   rl.on("line", (line) => {
     const bound = input ? input.request : shown;
-    if (terminal && secretInput()) output("\n");
+    const wasSecret = secretInput();
+    if (terminal && wasSecret) pane.commit("\n");
     input = undefined;
     const trimmed = line.trim();
     try {
       if (stopping || discardInput) return;
       if (bound?.kind === "question" && bound.questions?.length) {
-        if (shown?.id !== bound.id) throw new Error(`${bound.id} is no longer displayed`);
+        if (shown?.id !== bound.id || !shownRequests.has(bound.id)) throw new Error(`${bound.id} is no longer displayed`);
         if (line === "/decline") {
           decide(bound.id, bound.seq, { kind: "deny" }, "pane");
           return;
@@ -459,25 +627,33 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
         else if (/^n(?:\s|$)/i.test(trimmed)) {
           const message = trimmed.slice(1).trim();
           decide(bound.id, bound.seq, { kind: "deny", ...(message ? { message } : {}) }, "pane");
-        } else output("Use y or n for the displayed request. Ctrl-C interrupts.\n");
+        } else pane.commit("Use y or n for the displayed request. Ctrl-C interrupts.\n");
         return;
       }
-      if (active) { output("A turn is running. Ctrl-C interrupts.\n"); return; }
-      if (/^[yn]$/i.test(trimmed)) { output("No request is displayed.\n"); return; }
+      if (active) { pane.commit("A turn is running. Ctrl-C interrupts.\n"); return; }
+      if (/^[yn]$/i.test(trimmed)) { pane.commit("No request is displayed.\n"); return; }
       if (trimmed) acceptFromPane(line);
     } catch (error) {
-      output(safeText((error as Error).message) + "\n");
+      pane.commit(safeText((error as Error).message) + "\n");
+    } finally {
+      if (!stopping && !discardInput) {
+        if (shown === null) flushDeferred();
+        updatePane();
+        syncLiveFooter();
+      }
     }
   });
 
   status("working");
+  syncLiveFooter();
   void (async () => {
     try {
       const provider = factory(spec, {
         emit,
         request,
-        policyDecision: ({ outcome, ...native }) =>
-          log.append({ type: "request.resolved", id: `r${++nextRequest}`, outcome, by: "policy", native }),
+        policyDecision: ({ outcome, ...native }) => {
+          applyEvent(log.append({ type: "request.resolved", id: `r${++nextRequest}`, outcome, by: "policy", native }));
+        },
       });
       session = provider;
       const ready = await within(() => provider.open(), options.openTimeoutMs ?? 60_000, "provider open timed out");
@@ -485,22 +661,23 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       if (openingExit) throw transportFailure("provider process exited before it was ready");
       open = true;
       sessionModel = ready.model;
-      log.append({ type: "session.ready", ...ready });
-      output(safeText(`Ready${ready.model ? ` · ${ready.model}` : ""}\n`));
+      applyEvent(log.append({ type: "session.ready", ...ready }));
       updatePane();
+      syncLiveFooter();
     } catch (error) {
       if (stopping || exited) return;
       exited = true;
       const failure = failureOf(error, "transport");
       for (const entry of pending) settle(entry, { kind: "cancel" }, "death");
-      log.append({ type: "session.failed", failure });
+      applyEvent(log.append({ type: "session.failed", failure }));
       if (openingExit) logProviderExit(openingExit);
-      output(safeText(failure.message) + "\n");
       if (openingExit) {
         showExit(openingExit.code, openingExit.signal);
         if (session) await within(() => session!.close(), 5000, "provider close timed out").catch(() => {});
         if (group) await reapGroup(group, 2000, true);
       } else {
+        flushDeferred(true);
+        syncLiveFooter();
         status("error");
         void shutdown();
       }
@@ -510,6 +687,9 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   try {
     await finished;
   } finally {
+    stopSpinner();
+    pane.stop();
+    process.stdout.off("resize", onResize);
     process.off("SIGHUP", stopSignal);
     process.off("SIGTERM", stopSignal);
     process.off("SIGINT", ctrlC);

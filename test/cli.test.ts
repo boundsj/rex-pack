@@ -502,3 +502,66 @@ test("the CLI launch spec uses the provider registry decision gate by default", 
     Object.defineProperty(providers.codex, "cliDecisions", restore);
   }
 });
+
+test("status --events transcript is identical before and after tool enrichment for command, Claude tool, and approval", async (t) => {
+  const baselineTools = [
+    { id: "cmd-1", status: "started", title: "npm test -- --token PRIVATE_MARKER" },
+    { id: "cmd-1", status: "completed", title: "npm test -- --token PRIVATE_MARKER" },
+    { id: "cl-1", status: "started", title: "Edit" },
+    { id: "cl-1", status: "completed", title: "Edit" },
+  ];
+  const enrichedTools = [
+    {
+      id: "cmd-1", status: "started", title: "npm test -- --token PRIVATE_MARKER",
+      kind: "test", summary: "npm test", progress: { current: 1, total: 2, label: "testing" },
+    },
+    {
+      id: "cmd-1", status: "completed", title: "npm test -- --token PRIVATE_MARKER",
+      kind: "test", summary: "npm test", exitCode: 1, durationMs: 1200,
+      tests: { passed: 3, failed: 1, total: 4 },
+    },
+    {
+      id: "cl-1", status: "started", title: "Edit",
+      kind: "edit", summary: "src/host/render.ts", paths: ["src/host/render.ts"],
+    },
+    {
+      id: "cl-1", status: "completed", title: "Edit",
+      kind: "edit", summary: "src/host/render.ts", paths: ["src/host/render.ts"],
+      lines: { added: 12, removed: 3 }, durationMs: 400,
+    },
+  ];
+
+  async function runScenario(tools: object[]) {
+    const f = fixture(t, { turns: [{ tools, requests: [command], report: "{decisions}" }] }, true);
+    const started = await f.start("run", "5s", "--keep");
+    assert.equal(started.code, 10, `${started.out}\n${started.err}`);
+    const job: ObservedJob = JSON.parse(started.out);
+    const req = job.requests?.[0]!;
+    assert(req);
+    assert.equal((await f.run(["approve", job.id, req.id, "--seq", String(req.seq)])).code, 0);
+    assert.equal((await f.run(["wait", job.id])).code, 0);
+    const events = await f.run(["status", "--events", job.id]);
+    assert.equal(events.code, 0, events.err);
+    const rawLog = readFileSync(join(hostDirectory(f.ctx.stateDir, job.id), "events.jsonl"), "utf8");
+    return { transcript: events.out, rawLog };
+  }
+
+  const normalize = (transcript: string) =>
+    transcript
+      .replace(/^(\d+) \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z /gm, "$1 <TS> ")
+      .replace(/\(pid \d+\)/g, "(pid <PID>)");
+
+  const baseline = await runScenario(baselineTools);
+  const enriched = await runScenario(enrichedTools);
+
+  assert.equal(normalize(enriched.transcript), normalize(baseline.transcript));
+  assert(enriched.transcript.includes("[started] npm test -- --token PRIVATE_MARKER"), enriched.transcript);
+  assert(enriched.transcript.includes("[completed] npm test -- --token PRIVATE_MARKER"), enriched.transcript);
+  assert(enriched.transcript.includes("[started] Edit"), enriched.transcript);
+  assert(enriched.transcript.includes("[completed] Edit"), enriched.transcript);
+  assert(enriched.transcript.includes("┌ r1 Run command"), enriched.transcript);
+  assert(enriched.transcript.includes("r1 approve (cli)"), enriched.transcript);
+  assert(enriched.rawLog.includes('"kind":"test"'), enriched.rawLog);
+  assert(enriched.rawLog.includes('"lines":{"added":12,"removed":3}'), enriched.rawLog);
+  assert(enriched.rawLog.includes('"tests":{"passed":3,"failed":1,"total":4}'), enriched.rawLog);
+});

@@ -187,3 +187,23 @@ export async function within<T>(work: () => Promise<T>, ms: number, message: str
     clearTimeout(timer);
   }
 }
+
+export function gitBranch(workdir: string): string | null {
+  try {
+    const branch = execFileSync("git", ["-C", workdir, "symbolic-ref", "--short", "HEAD"], {
+      encoding: "utf8", timeout: 500, stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (branch) return branch;
+  } catch {
+    // Detached HEAD, unborn branch, or not a git repository.
+  }
+  try {
+    const rev = execFileSync("git", ["-C", workdir, "rev-parse", "--short", "HEAD"], {
+      encoding: "utf8", timeout: 500, stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (rev) return rev;
+  } catch {
+    // Outside git, unborn HEAD, or git unavailable.
+  }
+  return null;
+}

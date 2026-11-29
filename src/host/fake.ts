@@ -6,7 +6,18 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { processInfo } from "./hoststate.ts";
 import type { HostSpec } from "./protocol.ts";
-import { Failure, RequestDraft, type Decision, type ProviderSession, type SessionHooks } from "./session.ts";
+import {
+  Failure, PolicyDecision, RequestDraft, ToolOptionalFields,
+  type Decision, type ProviderSession, type SessionHooks,
+} from "./session.ts";
+
+const FakeTool = z.strictObject({
+  id: z.string(),
+  status: z.enum(["started", "completed", "failed"]),
+  title: z.string(),
+  delayMs: z.int().nonnegative().exactOptional(),
+  ...ToolOptionalFields,
+});
 
 const Script = z.strictObject({
   model: z.string().nullable().default("fake-model"),
@@ -18,6 +29,11 @@ const Script = z.strictObject({
     delayMs: z.int().nonnegative().default(0),
     report: z.string().optional(),
     echo: z.boolean().optional(),
+    deltas: z.array(z.string()).default([]),
+    messages: z.array(z.string()).default([]),
+    tools: z.array(FakeTool).default([]),
+    policyDecisions: z.array(PolicyDecision.omit({ nativeTurnId: true })).default([]),
+    ignoreInterrupt: z.boolean().default(false),
     startFailure: Failure.optional(),
     requests: z.array(RequestDraft.omit({ nativeTurnId: true }).extend({
       withdrawMs: z.int().nonnegative().optional(),
@@ -32,10 +48,12 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
   let child: ChildProcess | undefined;
   let childExit: Promise<void> | undefined;
   let active: string | null = null;
+  let activeStep: z.infer<typeof Script>["turns"][number] | undefined;
   let closed = false;
   const completion = (nativeTurnId: string, status: "completed" | "interrupted") => {
     if (active !== nativeTurnId) return;
     active = null;
+    activeStep = undefined;
     hooks.emit({ type: "turn.ended", nativeTurnId, status });
   };
   return {
@@ -69,6 +87,7 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       if (step?.startFailure) throw step.startFailure;
       const nativeTurnId = `fake-${turn}`;
       active = nativeTurnId;
+      activeStep = step;
       const requests = (step?.requests ?? []).map(({ withdrawMs, ...draft }) => {
         const withdrawn = new AbortController();
         const timeout = withdrawMs === undefined ? undefined : setTimeout(() => {
@@ -77,12 +96,31 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         }, withdrawMs).unref();
         return hooks.request({ ...draft, nativeTurnId }, withdrawn.signal).finally(() => clearTimeout(timeout));
       });
+      const toolsWork = (async () => {
+        for (const { delayMs, ...tool } of step?.tools ?? []) {
+          if (delayMs) await sleep(delayMs, undefined, { ref: false });
+          if (closed || active !== nativeTurnId) return;
+          hooks.emit({ type: "tool", nativeTurnId, ...tool });
+        }
+      })();
 
       void (async () => {
         if (step?.delayMs) await sleep(step.delayMs, undefined, { ref: false });
-        const decisions: Decision[] = step?.waitForRequests === false ? [] : await Promise.all(requests);
+        const [decisions] = await Promise.all([
+          step?.waitForRequests === false ? Promise.resolve<Decision[]>([]) : Promise.all(requests),
+          toolsWork,
+        ]);
         if (closed || active !== nativeTurnId) return;
+        for (const decision of step?.policyDecisions ?? []) {
+          hooks.policyDecision({ ...decision, nativeTurnId });
+        }
         if (step?.model) hooks.emit({ type: "model", nativeTurnId, model: step.model });
+        for (const delta of step?.deltas ?? []) {
+          hooks.emit({ type: "text.delta", nativeTurnId, text: delta });
+        }
+        for (const message of step?.messages ?? []) {
+          hooks.emit({ type: "message", nativeTurnId, text: message });
+        }
         if (step?.echo) {
           hooks.emit({ type: "text.delta", nativeTurnId, text });
           hooks.emit({ type: "message", nativeTurnId, text });
@@ -92,7 +130,16 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
           await sleep(2);
           if (closed || active !== nativeTurnId) return;
           const summary = decisions.map((decision) => decision.kind).join(",");
-          writeFileSync(join(spec.jobDir, "result.md"), step.report.replaceAll("{text}", () => text).replaceAll("{decisions}", summary));
+          const answersSummary = decisions
+            .map((decision) => decision.kind === "answer" ? JSON.stringify(decision.answers) : decision.kind)
+            .join(",");
+          writeFileSync(
+            join(spec.jobDir, "result.md"),
+            step.report
+              .replaceAll("{text}", () => text)
+              .replaceAll("{decisions}", () => summary)
+              .replaceAll("{answers}", () => answersSummary),
+          );
         }
         if (step?.ending === "exited") {
           if (child) child.kill("SIGKILL");
@@ -107,7 +154,7 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       return { nativeTurnId, effective: { fake: true } };
     },
     async interrupt() {
-      if (active) completion(active, "interrupted");
+      if (active && !activeStep?.ignoreInterrupt) completion(active, "interrupted");
     },
     async close() {
       closed = true;

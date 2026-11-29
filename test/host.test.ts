@@ -4,11 +4,12 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { hostDirectory, paneLockDirectory, processInfo, socketFor } from "../src/host/hoststate.ts";
+import { gitBranch, hostDirectory, paneLockDirectory, processInfo, socketFor } from "../src/host/hoststate.ts";
+import { renderTranscript, type HeaderInfo } from "../src/host/render.ts";
 import { Store, type Job } from "../src/store.ts";
 import type { OpenPane, Rex } from "../src/rex.ts";
 import { HostTransport } from "../src/transports/host.ts";
@@ -21,8 +22,11 @@ const commandRequest = {
 const transportFailure = { class: "usage_limit", code: "fake-limit", message: "out of turns", retryable: true };
 
 const ptyBridge = `
-import errno, os, pty, select, subprocess, sys
+import errno, fcntl, os, pty, select, struct, subprocess, sys, termios
 master, slave = pty.openpty()
+cols = int(os.environ.pop("REX_PACK_TEST_PTY_COLS", "0"))
+if cols > 0:
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, cols, 0, 0))
 child = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave)
 os.close(slave)
 while True:
@@ -58,7 +62,7 @@ async function until<T>(read: () => T | undefined | Promise<T | undefined>): Pro
 
 function fixture(t: TestContext, script: unknown, options: {
   cliDecisions?: boolean; openTimeout?: number; workdirContainsState?: boolean; deadPane?: boolean; shortPath?: boolean;
-  terminal?: boolean; nested?: boolean;
+  terminal?: boolean; nested?: boolean; cols?: number; env?: Record<string, string>; label?: string; branch?: string | null;
 } = {}) {
   const root = realpathSync(mkdtempSync(options.shortPath ? "/tmp/t2-" : join(tmpdir(), "rex-pack-t2-")));
   const state = join(root, "state");
@@ -71,10 +75,10 @@ function fixture(t: TestContext, script: unknown, options: {
   const scriptPath = join(root, "fake.json");
   writeFileSync(scriptPath, JSON.stringify(script));
   const job: Job = {
-    id, job_dir: jobDir, workdir, label: id, provider: "codex", parent_block: "parent", block_id: null,
+    id, job_dir: jobDir, workdir, label: options.label ?? id, provider: "codex", parent_block: "parent", block_id: null,
     model: "cli-default", status: "launching", detail: null, created_at: new Date().toISOString(), sent_at: null,
     finished_at: null, transport: "host", turn: null, command_id: null, event_seq: 0, failure: null,
-    origin_dir: null, branch: null, base_commit: null,
+    origin_dir: null, branch: options.branch ?? null, base_commit: null,
   };
   const pane = "test-pane";
   let child: ChildProcessWithoutNullStreams | undefined;
@@ -96,6 +100,8 @@ function fixture(t: TestContext, script: unknown, options: {
           PATH: process.env.PATH ?? "",
           REX_PACK_FAKE_PROVIDER: scriptPath,
           ...(options.openTimeout ? { REX_PACK_FAKE_OPEN_TIMEOUT_MS: String(options.openTimeout) } : {}),
+          ...(options.cols ? { REX_PACK_TEST_PTY_COLS: String(options.cols) } : {}),
+          ...(options.env ?? {}),
         },
       });
       child.stdout.on("data", (data: Buffer) => { screen += data.toString(); });
@@ -536,4 +542,360 @@ test("stop removes a dead host's recorded fallback socket and preserves its repl
       await new Promise<void>((done) => replacement.close(() => done()));
     }
   }
+});
+
+const hasPty = () => spawnSync("python3", ["-c", "import pty, fcntl, struct, termios"]).status === 0;
+
+test("gitBranch, HostSpec header metadata, and statusOsc under NO_COLOR and non-TTY", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-gitbranch-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const nonGit = join(root, "plain");
+  const repo = join(root, "repo");
+  mkdirSync(nonGit);
+  mkdirSync(repo);
+  assert.equal(gitBranch(nonGit), null);
+
+  const git = (...args: string[]) => spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+  assert.equal(git("init", "-q", "-b", "feat/reskin").status, 0);
+  assert.equal(git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "init", "--allow-empty").status, 0);
+  assert.equal(gitBranch(repo), "feat/reskin");
+  assert.equal(git("checkout", "-q", "--detach", "HEAD").status, 0);
+  const detached = gitBranch(repo);
+  assert(detached !== null && /^[0-9a-f]{7,}$/.test(detached), String(detached));
+
+  const f = fixture(t, { turns: [{ report: "ok" }] }, {
+    label: "reskin-label",
+    branch: "feat/reskin",
+    env: { NO_COLOR: "1", LC_ALL: "C" },
+  });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const spec = JSON.parse(readFileSync(join(f.hostDir, "spec.json"), "utf8"));
+  assert.equal(spec.worker, "codex");
+  assert.equal(spec.label, "reskin-label");
+  assert.equal(spec.branch, "feat/reskin");
+
+  const row = await f.send();
+  assert.equal((await f.wait(row)).status, "done");
+  const screen = f.screen();
+  assert(screen.includes("codex"), screen);
+  assert(screen.includes("(reskin-label)"), screen);
+  assert(screen.includes("feat/reskin"), screen);
+  assert(screen.includes("7501;state=idle:app=rex-pack"), screen);
+  assert(screen.includes("7501;state=done:app=rex-pack"), screen);
+  assert(!/\x1b\[[0-9;]*m/.test(screen), "NO_COLOR must suppress SGR escapes");
+});
+
+test("delayed startup shows the starting live footer and clears it on session.ready", async (t) => {
+  if (!hasPty()) { t.skip("Python 3 PTY unavailable"); return; }
+  const f = fixture(t, { openDelayMs: 300 }, { terminal: true, cols: 80, env: { LC_ALL: "en_US.UTF-8" } });
+  const launching = f.launch();
+  await until(() => f.screen().includes("starting codex") ? true : undefined);
+  assert.equal((await launching).ok, true, f.screen());
+
+  const screen = f.screen();
+  const startIdx = screen.indexOf("starting codex");
+  const headerIdx = screen.indexOf("╭");
+  assert(startIdx !== -1 && headerIdx > startIdx, screen);
+  assert(screen.slice(startIdx, headerIdx).includes("\r\x1b[2K"), "starting footer must be erased before header card");
+  assert(screen.includes("fake-model"), screen);
+});
+
+test("header card, finish card, single action line per tool across two turns, and finish card before Press Enter", async (t) => {
+  const terminal = hasPty();
+  const f = fixture(t, {
+    turns: [
+      {
+        tools: [
+          { id: "t1", status: "started", title: "Read", kind: "read", summary: "src/a.ts", paths: ["src/a.ts"] },
+          { id: "t1", status: "completed", title: "Read", kind: "read", summary: "src/a.ts", paths: ["src/a.ts"], durationMs: 200 },
+          { id: "t2", status: "started", title: "Edit", kind: "edit", summary: "src/b.ts", paths: ["src/b.ts"] },
+          { id: "t2", status: "completed", title: "Edit", kind: "edit", summary: "src/b.ts", paths: ["src/b.ts"], lines: { added: 7, removed: 2 }, durationMs: 300 },
+          { id: "t3", status: "started", title: "npm test", kind: "test", summary: "npm test" },
+          { id: "t3", status: "completed", title: "npm test", kind: "test", summary: "npm test", exitCode: 0, tests: { passed: 4, failed: 0, total: 4 }, durationMs: 500 },
+        ],
+        report: "turn-1",
+      },
+      {
+        delayMs: 300,
+        report: "turn-2",
+      },
+    ],
+  }, { terminal, ...(terminal ? { cols: 80 } : {}), env: { LC_ALL: "en_US.UTF-8" } });
+
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const first = await f.send("first");
+  assert.equal((await f.wait(first)).status, "done");
+
+  const turn1Screen = f.screen();
+  assert(turn1Screen.includes("Turn 1"), turn1Screen);
+  assert(turn1Screen.includes("Read src/a.ts"), turn1Screen);
+  assert(turn1Screen.includes("Edited src/b.ts"), turn1Screen);
+  assert(turn1Screen.includes("+7"), turn1Screen);
+  assert(turn1Screen.includes("Ran tests · npm test · 4 passed"), turn1Screen);
+  assert(turn1Screen.includes("Done"), turn1Screen);
+  assert(turn1Screen.includes("report saved"), turn1Screen);
+  assert(!turn1Screen.includes("[started]"), turn1Screen);
+  assert(!turn1Screen.includes("[completed]"), turn1Screen);
+
+  const beforeTurn2 = f.screen().length;
+  const second = await f.send("second");
+  if (terminal) {
+    await until(() => f.screen().slice(beforeTurn2).includes("working") ? true : undefined);
+  }
+  assert.equal((await f.wait(second)).status, "done");
+  const turn2Screen = f.screen().slice(beforeTurn2);
+  assert(turn2Screen.includes("Turn 2"), turn2Screen);
+  assert(turn2Screen.includes("Done"), turn2Screen);
+  assert(!turn2Screen.includes("Ran tests"), "turn 2 must clear turn 1 lastActionLabel");
+
+  // Finish card must appear before Press Enter to close on crash exit.
+  const crashed = fixture(t, { turns: [{ delayMs: 10, ending: "exited" }] });
+  assert.equal((await crashed.launch()).ok, true, crashed.screen());
+  const row = await crashed.send();
+  assert.equal((await crashed.wait(row)).status, "error");
+  const crashScreen = crashed.screen();
+  const finishIdx = crashScreen.indexOf("FAILED");
+  const exitIdx = crashScreen.indexOf("Provider exited");
+  const enterIdx = crashScreen.indexOf("Press Enter to close");
+  assert(finishIdx !== -1 && exitIdx !== -1 && enterIdx !== -1, crashScreen);
+  assert(finishIdx < exitIdx && exitIdx < enterIdx, "finish card must show before Press Enter to close");
+});
+
+test("sequential request ownership, empty vs stepped questions, nonblocking question, and policy-only resolution", async (t) => {
+  const emptyQ = {
+    nativeId: "empty-q", method: "item/tool/requestUserInput", kind: "question",
+    blocking: true, title: "Empty question request", questions: [],
+  };
+  const steppedQ = {
+    nativeId: "stepped-q", method: "item/tool/requestUserInput", kind: "question",
+    blocking: true, title: "Stepped question request",
+    questions: [{ id: "q1", text: "Pick one?", secret: false }],
+  };
+  const nonblockQ = {
+    nativeId: "nb-q", method: "item/tool/requestUserInput", kind: "question",
+    blocking: false, title: "Optional nonblocking",
+    questions: [{ id: "q2", text: "Optional?", secret: false }],
+  };
+  const f = fixture(t, {
+    turns: [{
+      requests: [emptyQ, steppedQ, nonblockQ],
+      policyDecisions: [{ outcome: "approve", method: "item/commandExecution/requestApproval", nativeId: "pol-1" }],
+      report: "{decisions}",
+    }],
+  });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+
+  await until(() => f.screen().includes("Empty question request") ? true : undefined);
+  assert(!f.screen().includes("Stepped question request"), "second request must not appear before first settles");
+  assert(f.screen().includes("n [reason] to decline"), f.screen());
+  assert(!f.screen().includes("y to approve"), f.screen());
+  assert(!f.screen().includes("/decline"), f.screen());
+
+  const beforeStepped = f.screen().length;
+  await f.rex.type(f.pane, "n cannot answer\n");
+  await until(() => f.screen().slice(beforeStepped).includes("Pick one?") ? true : undefined);
+  const steppedSlice = f.screen().slice(beforeStepped);
+  assert(steppedSlice.includes("Stepped question request"), steppedSlice);
+  assert(steppedSlice.includes("/decline"), steppedSlice);
+  assert(!steppedSlice.includes("n [reason] to decline"), steppedSlice);
+  assert(!steppedSlice.includes("y to approve"), steppedSlice);
+
+  await f.rex.type(f.pane, "option-a\n");
+  await until(() => f.screen().includes("Optional?") ? true : undefined);
+  assert.equal((await f.wait(row, 0)).status, "running");
+  const states = [...f.screen().matchAll(/7501;state=(\w+):app=rex-pack/g)].map((m) => m[1]);
+  assert.equal(states.at(-1), "working");
+
+  await f.rex.type(f.pane, "optional-ok\n");
+  assert.equal((await f.wait(row)).status, "done");
+  assert.equal(f.report(1), "deny,answer,answer");
+
+  const policyEvent = f.events().find((e) => e.type === "request.resolved" && e.by === "policy");
+  assert(policyEvent?.type === "request.resolved");
+  assert(!f.screen().includes(`${policyEvent.id} approve (policy)`), "policy-only resolution must not print on pane");
+});
+
+test("interruption after text.delta produces permanent narration identical to renderTranscript replay", async (t) => {
+  const f = fixture(t, {
+    turns: [{ deltas: ["streaming partial delta that must never commit"], ending: "hold" }],
+  }, { env: { LC_ALL: "en_US.UTF-8", NO_COLOR: "1", TZ: "UTC", HOME: homedir() } });
+
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  await until(() => f.events().some((e) => e.type === "turn.started") ? true : undefined);
+  await sleep(80);
+  await f.rpc({ op: "interrupt" });
+  assert.equal((await f.wait(row)).status, "error");
+
+  const cleanScreen = f.screen().replace(/\x1b\]7501;[^\x1b]*\x1b\\/g, "");
+  assert(!cleanScreen.includes("streaming partial delta"), cleanScreen);
+  const header: HeaderInfo = {
+    worker: "codex",
+    provider: "codex",
+    model: null,
+    effort: null,
+    approvals: "auto",
+    workdir: f.job.workdir,
+    branch: null,
+  };
+  const expected = renderTranscript(header, f.events(), {
+    width: 80,
+    color: false,
+    utf8: true,
+    workdir: f.job.workdir,
+    home: homedir(),
+    timeZone: "UTC",
+  });
+  assert.equal(cleanScreen, expected);
+});
+
+test("PTY: Enter on an empty line pauses and clears the live footer before readline advances", async (t) => {
+  if (!hasPty()) { t.skip("Python 3 PTY unavailable"); return; }
+  const f = fixture(t, { turns: [{ ending: "hold" }] }, {
+    terminal: true,
+    cols: 80,
+    env: { LC_ALL: "en_US.UTF-8" },
+  });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  await f.send();
+  await until(() => f.screen().includes("working") ? true : undefined);
+
+  const offset = f.screen().length;
+  await f.rex.type(f.pane, "\r");
+  await until(() => f.screen().slice(offset).includes("A turn is running. Ctrl-C interrupts.") ? true : undefined);
+
+  const afterEnter = f.screen().slice(offset);
+  const eraseIdx = afterEnter.indexOf("\r\x1b[2K");
+  const newlineIdx = afterEnter.indexOf("\n");
+  const msgIdx = afterEnter.indexOf("A turn is running");
+  assert(eraseIdx !== -1, `expected live footer erase on Enter: ${JSON.stringify(afterEnter)}`);
+  assert(newlineIdx !== -1 && eraseIdx < newlineIdx, `expected erase before readline newline: ${JSON.stringify(afterEnter)}`);
+  assert(eraseIdx < msgIdx, `expected erase before message: ${JSON.stringify(afterEnter)}`);
+});
+
+test("PTY: 45-char wrapped answer at 20 cols buffers tool completion and spinner ticks without cursor-up erasure", async (t) => {
+  if (!hasPty()) { t.skip("Python 3 PTY unavailable"); return; }
+  const f = fixture(t, {
+    turns: [{
+      requests: [{
+        nativeId: "wrap-q", method: "item/tool/requestUserInput", kind: "question",
+        blocking: true, title: "Long answer",
+        questions: [{ id: "q1", text: "Enter value:", secret: false }],
+      }],
+      tools: [
+        { id: "bg-1", status: "started", title: "Edit", kind: "edit", summary: "src/buffered.ts", paths: ["src/buffered.ts"], delayMs: 20 },
+        { id: "bg-1", status: "completed", title: "Edit", kind: "edit", summary: "src/buffered.ts", paths: ["src/buffered.ts"], delayMs: 300 },
+      ],
+      report: "{answers}",
+    }],
+  }, { terminal: true, cols: 20, env: { LC_ALL: "en_US.UTF-8" } });
+
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  await until(() => f.screen().includes("Enter value:") ? true : undefined);
+  await sleep(40);
+
+  const beforeTyping = f.screen().length;
+  // 45 chars wraps across 3 rows at 20 cols (45 % 20 === 5); moving left 3 stays on row 3.
+  await f.rex.type(f.pane, "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHI");
+  await f.rex.type(f.pane, "\x1b[D\x1b[D\x1b[D");
+
+  await until(() => f.events().some((e) => e.type === "tool" && e.id === "bg-1" && e.status === "completed") ? true : undefined);
+  await sleep(150);
+
+  const duringEdit = f.screen().slice(beforeTyping);
+  assert(!duringEdit.includes("\x1b[1A"), `must not emit cursor-up during editing: ${JSON.stringify(duringEdit)}`);
+  assert(!duringEdit.includes("\x1b[2K"), `must not erase rows during editing: ${JSON.stringify(duringEdit)}`);
+  assert(!duringEdit.includes("Edited"), `tool completion must be buffered while editing: ${JSON.stringify(duringEdit)}`);
+  assert(!duringEdit.includes("working"), `live footer must not redraw while editing: ${JSON.stringify(duringEdit)}`);
+
+  await f.rex.type(f.pane, "Z\r");
+  assert.equal((await f.wait(row)).status, "done");
+  assert.equal(f.report(1), JSON.stringify({ q1: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFZGHI" }));
+  assert(f.screen().slice(beforeTyping).includes("Edited"), "buffered tool completion must flush after submit");
+});
+
+test("PTY: public-to-secret withdrawal race buffers next secret prompt until bound line settles via submit or Ctrl+C", async (t) => {
+  if (!hasPty()) { t.skip("Python 3 PTY unavailable"); return; }
+  for (const settleBy of ["submit", "ctrl-c"] as const) {
+    const secret = `ultra-secret-race-${settleBy}-999`;
+    const f = fixture(t, {
+      turns: [{
+        ignoreInterrupt: settleBy === "ctrl-c",
+        requests: [
+          { nativeId: "pub", method: "fake/command", kind: "command", blocking: true, title: "Public approval", command: "ls", withdrawMs: 400 },
+          { nativeId: "sec", method: "item/tool/requestUserInput", kind: "question", blocking: true, title: "Secret prompt", questions: [{ id: "s1", text: "Enter secret token:", secret: true }] },
+        ],
+        report: "{decisions}",
+      }],
+    }, { terminal: true, cols: 80, env: { LC_ALL: "en_US.UTF-8" } });
+
+    assert.equal((await f.launch()).ok, true, f.screen());
+    const row = await f.send();
+    await until(() => f.screen().includes("y to approve") ? true : undefined);
+
+    // Begin typing on the public request (bound with secret: false).
+    await f.rex.type(f.pane, "partial-public");
+    await until(() => f.events().some((e) => e.type === "request.resolved" && e.outcome === "withdrawn") ? true : undefined);
+    await sleep(50);
+
+    // Next secret prompt and withdrawal line must stay buffered until the bound public line settles.
+    assert(!f.screen().includes("Enter secret token:"), `secret prompt printed early (${settleBy})`);
+    assert(!f.screen().includes("Input is hidden."), `secret hint printed early (${settleBy})`);
+    assert(!f.screen().includes("withdrawn (provider)"), `withdrawal printed during active input (${settleBy})`);
+
+    await f.rex.type(f.pane, settleBy === "submit" ? "\r" : "\x03");
+    await until(() => f.screen().includes("Enter secret token:") && f.screen().includes("Input is hidden.") ? true : undefined);
+    assert(f.screen().includes("withdrawn (provider)"), f.screen());
+
+    await f.rex.type(f.pane, `${secret}\r`);
+    assert.equal((await f.wait(row)).status, "done");
+    assert.equal(f.report(1), "cancel,answer");
+    assert(!f.screen().includes(secret), `secret leaked to pane (${settleBy})`);
+    assert(!readFileSync(join(f.hostDir, "events.jsonl"), "utf8").includes(secret), `secret leaked to events (${settleBy})`);
+    assert(!readFileSync(join(f.jobDir, "screen.txt"), "utf8").includes(secret), `secret leaked to screen.txt (${settleBy})`);
+  }
+});
+
+test("PTY: tool-argument sentinels stay absent from pane output and screen.txt outside explicit approval cards", async (t) => {
+  const terminal = hasPty();
+  const sentinelEnriched = "PRIVATE_MARKER_ENRICHED";
+  const sentinelLegacy = "PRIVATE_MARKER_LEGACY";
+  const approvalCmd = "echo EXPLICIT_APPROVAL_CMD";
+  const f = fixture(t, {
+    turns: [{
+      tools: [
+        { id: "s1", status: "started", title: `npm test -- --token ${sentinelEnriched}`, kind: "test", summary: "npm test" },
+        { id: "s1", status: "completed", title: `npm test -- --token ${sentinelEnriched}`, kind: "test", summary: "npm test", exitCode: 0 },
+        { id: "s2", status: "started", title: `npm test -- --token ${sentinelLegacy}` },
+        { id: "s2", status: "completed", title: `npm test -- --token ${sentinelLegacy}` },
+      ],
+      requests: [{
+        nativeId: "ap1", method: "fake/command", kind: "command", blocking: true,
+        title: "Approve explicit command", command: approvalCmd,
+      }],
+      report: "ok",
+    }],
+  }, { terminal, ...(terminal ? { cols: 80 } : {}), env: { LC_ALL: "en_US.UTF-8" } });
+
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  await until(() => f.screen().includes(approvalCmd) ? true : undefined);
+  await f.rex.type(f.pane, terminal ? "y\r" : "y\n");
+  assert.equal((await f.wait(row)).status, "done");
+
+  const screen = f.screen();
+  const savedScreen = readFileSync(join(f.jobDir, "screen.txt"), "utf8");
+  assert(screen.includes("Ran tests"), screen);
+  assert(screen.includes("Ran tool"), screen);
+  assert(screen.includes(approvalCmd), screen);
+  assert(!screen.includes(sentinelEnriched), screen);
+  assert(!screen.includes(sentinelLegacy), screen);
+  assert(!savedScreen.includes(sentinelEnriched), savedScreen);
+  assert(!savedScreen.includes(sentinelLegacy), savedScreen);
+
+  const cliTranscript = f.transport.transcript(f.job);
+  assert(cliTranscript.includes(sentinelEnriched), cliTranscript);
+  assert(cliTranscript.includes(sentinelLegacy), cliTranscript);
 });
