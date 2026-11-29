@@ -262,6 +262,15 @@ test("run captures the report and closes by default, with --keep available for f
   assert.equal((await kept.run(["result", open.id])).out, "Model: fake-model\n\nnext");
 });
 
+test("a structured worker receives the brief text as its first turn", async (t) => {
+  const f = fixture(t, { turns: [{ report: "{text}" }] });
+  const run = await f.start("run");
+  assert.equal(run.code, 0, run.err);
+  const [job] = f.ctx.store.list();
+  assert(job);
+  assert.equal(splitRun(run.out).text, "Model: fake-model\n\n" + readFileSync(briefPath(job), "utf8"));
+});
+
 test("result closes a settled host pane unless --keep, and leaves a blocked job's pane alone", async (t) => {
   const f = fixture(t, { turns: [{ report: "first" }, { report: "next" }] });
   const { id } = JSON.parse((await f.start("launch")).out);
