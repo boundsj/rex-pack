@@ -89,10 +89,9 @@ have no approval prompts and act with the user's full permissions.
    124 still running (run `wait` again). Read `failure.class` and `detail` before deciding whether
    to retry or ask the user to sign in.
 5. **Read each report** with `$RP result JOB` and continue the user's task. Verify claimed changes
-   on disk (diff, tests) before integrating; a report is not proof. Once you've read a worker's
-   report and plan no follow-up, close its pane with `$RP wait JOB --close` or `$RP cleanup JOB`.
-   This keeps only active workers visible. Use `$RP cleanup --done` to close settled panes in bulk
-   and keep their worktrees.
+   on disk (diff, tests) before integrating; a report is not proof. `result` closes a finished
+   worker's pane; use `result JOB --keep` when you plan a follow-up `send`. `$RP cleanup --done`
+   closes settled panes in bulk and keeps their worktrees.
 6. **Clean up** once you've combined the results: `$RP cleanup` closes this pane's workers and
    removes each worktree and branch rex-pack made, but only when every file the worker changed
    matches your checkout (merged, cherry-picked, squashed, or copied all count). Anything not yet

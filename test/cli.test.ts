@@ -167,7 +167,7 @@ test("decisions use the displayed sequence and explain modern Codex denial text"
   assert.match(JSON.parse(denied.out).note, /does not carry denial text/);
   assert.doesNotMatch(denied.out, /test denial/);
   assert.equal((await f.run(["wait", job.id])).code, 0);
-  assert.equal((await f.run(["result", job.id])).out, "Model: fake-model\n\ndeny");
+  assert.equal((await f.run(["result", job.id, "--keep"])).out, "Model: fake-model\n\ndeny");
   const duplicate = await f.run(["approve", job.id, request.id]);
   assert.equal(duplicate.code, 2);
   assert.match(duplicate.err, /already resolved by cli/);
@@ -260,6 +260,35 @@ test("run captures the report and closes by default, with --keep available for f
   assert.equal((await kept.run(["wait", open.id, "--close"])).code, 0);
   assert.equal(kept.rex.present, false);
   assert.equal((await kept.run(["result", open.id])).out, "Model: fake-model\n\nnext");
+});
+
+test("result closes a settled host pane unless --keep, and leaves a blocked job's pane alone", async (t) => {
+  const f = fixture(t, { turns: [{ report: "first" }, { report: "next" }] });
+  const { id } = JSON.parse((await f.start("launch")).out);
+  assert.equal((await f.run(["wait", id])).code, 0);
+  const kept = await f.run(["result", id, "--keep"]);
+  assert.equal(kept.out, "Model: fake-model\n\nfirst");
+  assert(f.ctx.store.get(id).block_id);
+  assert.equal(f.rex.present, true);
+  assert.equal((await f.run(["send", id, "next"])).code, 0);
+  assert.equal((await f.run(["wait", id])).code, 0);
+  const closed = await f.run(["result", id]);
+  assert.equal(closed.code, 0, closed.err);
+  assert.equal(closed.out, "Model: fake-model\n\nnext");
+  assert.equal(f.ctx.store.get(id).block_id, null);
+  assert.equal(f.rex.present, false);
+  assert.equal((await f.run(["result", id])).out, closed.out);
+
+  const blocked = fixture(t, { turns: [{ requests: [command], report: "later" }] });
+  const run = await blocked.start("run");
+  assert.equal(run.code, 10, run.out);
+  const job: ObservedJob = JSON.parse(run.out);
+  const none = await blocked.run(["result", job.id]);
+  assert.equal(none.code, 1);
+  assert.equal(none.out, "");
+  assert.match(none.err, /no result yet .* \(status blocked\)/);
+  assert.equal(blocked.ctx.store.get(job.id).block_id, job.block_id);
+  assert.equal(blocked.rex.present, true);
 });
 
 test("run reads its exact report even when a CLI follow-up advances the row before wait returns", async (t) => {

@@ -29,7 +29,8 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack approve JOB REQ [--seq N]         Approve the displayed request once
   rex-pack deny JOB REQ [--seq N] [--message TEXT]
   rex-pack answer JOB REQ [--seq N] (TEXT | --json '{"qid":"text"}')
-  rex-pack result JOB                        The worker's complete report (Markdown)
+  rex-pack result JOB [--keep]               The worker's complete report (Markdown). Closes a finished
+                                             worker's pane; --keep leaves it open for a follow-up send.
   rex-pack send JOB TEXT                     Follow-up prompt to a finished worker, then wait again
   rex-pack cancel JOB                        Close the worker pane (files and any worktree are kept)
   rex-pack cleanup [JOB...] [--force]        Close panes and remove the worktrees rex-pack made, once their
@@ -266,14 +267,19 @@ async function dispatch(
     }
 
     case "result": {
-      const id = rest[0];
+      const { values: v, positionals: [id] } = parseArgs({
+        args: rest, allowPositionals: true, options: { keep: { type: "boolean" } },
+      });
       if (!id) throw new Error("result needs JOB");
-      const r = result(context(), id);
+      const c = context();
+      const r = result(c, id);
       if (r.text === null) {
         stderr.write(`rex-pack: no result yet for ${id} (status ${r.job.status})\n`);
         return 1;
       }
       stdout.write(r.text);
+      // The report is already out. A pane that will not close must not change this command's outcome.
+      if (!v.keep) await closeSettledPane(c, r.job).catch(() => undefined);
       return 0;
     }
 

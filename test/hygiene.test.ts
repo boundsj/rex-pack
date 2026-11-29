@@ -78,6 +78,40 @@ test("wait --close closes only done, no_result, error and exited panes", async (
   assert.equal(readFileSync(join(jobs[0]!.workdir, "work.txt"), "utf8"), "worker changes");
 });
 
+test("result closes a settled pane after printing, and never one that is still active", async (t) => {
+  const f = fixture(t);
+  const done = f.add("done", { worktree: true });
+  const active = (["running", "blocked", "launching"] as const).map((status) => f.add(status));
+  const printed = await f.run("result", done.id);
+  assert.equal(printed.code, 0, printed.err);
+  assert.equal(printed.out, "report for done");
+  assert.equal(f.ctx.store.get(done.id).block_id, null);
+  assert.deepEqual([...f.panes], active.map(({ block_id }) => block_id));
+  assert.equal(readFileSync(join(done.workdir, "work.txt"), "utf8"), "worker changes");
+  assert.equal(readFileSync(join(done.job_dir, "result.md"), "utf8"), "report for done");
+  assert.equal((await f.run("result", done.id)).out, "report for done");
+  for (const job of active) {
+    await f.run("result", job.id);
+    assert.equal(f.ctx.store.get(job.id).block_id, job.block_id);
+  }
+  assert.equal(f.panes.size, active.length);
+});
+
+test("result --keep keeps the pane, and an unconfirmed close does not change the output or exit code", async (t) => {
+  const f = fixture(t);
+  const kept = f.add("done", { id: "kept" });
+  const stuck = f.add("exited", { id: "stuck" });
+  const keep = await f.run("result", "--keep", kept.id);
+  assert.deepEqual([keep.code, keep.out, keep.err], [0, "report for kept", ""]);
+  assert.equal(f.ctx.store.get(kept.id).block_id, kept.block_id);
+  assert(f.panes.has(kept.block_id!));
+  f.rex.closeWorks = false;
+  const unconfirmed = await f.run("result", stuck.id);
+  assert.deepEqual([unconfirmed.code, unconfirmed.out, unconfirmed.err], [0, "report for stuck", ""]);
+  assert.equal(f.ctx.store.get(stuck.id).block_id, stuck.block_id);
+  assert(f.panes.has(stuck.block_id!));
+});
+
 test("cleanup --done preserves worktrees and active panes, and keeps the parent scope", async (t) => {
   const f = fixture(t);
   const done = f.add("done", { worktree: true });
