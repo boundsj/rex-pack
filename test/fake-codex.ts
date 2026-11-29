@@ -47,7 +47,7 @@ for await (const line of lines) {
       reply(spec.signedOut ? { account: null, requiresOpenaiAuth: true } : fixture[method]);
       break;
     case "thread/start":
-      reply({ ...fixture[method], ...spec.thread });
+      reply({ ...fixture[method], approvalsReviewer: params.approvalsReviewer, ...spec.thread });
       break;
     case "model/list":
       reply(fixture[method][params.cursor ? 1 : 0]);

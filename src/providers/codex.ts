@@ -122,17 +122,18 @@ export class CodexSession implements ProviderSession {
           code: "unauthorized", retryable: false,
         } satisfies Failure;
       }
+      const approvalsReviewer = this.spec.approvals === "ask" ? "user" : "auto_review";
       const thread = checked(threadSchema, await rpc.call("thread/start", {
         cwd: this.spec.workdir,
         ...(this.spec.model === null ? {} : { model: this.spec.model }),
         approvalPolicy: "on-request",
-        approvalsReviewer: "user",
+        approvalsReviewer,
         sandbox: "workspace-write",
       }), "thread/start");
-      if (thread.approvalPolicy !== "on-request" || thread.approvalsReviewer !== "user"
+      if (thread.approvalPolicy !== "on-request" || thread.approvalsReviewer !== approvalsReviewer
         || thread.sandbox.type !== "workspaceWrite" || thread.sandbox.networkAccess !== false) {
         throw {
-          class: "provider", message: "Codex did not enable on-request user approval with workspace-write sandboxing.",
+          class: "provider", message: `Codex did not enable on-request approval with reviewer ${approvalsReviewer} and workspace-write sandboxing.`,
           code: null, retryable: false,
         } satisfies Failure;
       }

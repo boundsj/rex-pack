@@ -117,7 +117,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   saveConfig({ workers: { opus: { use: "claude", command, args: ["--effort", "high"] } } }, f.configFile);
   f.ctx.config = loadConfig(f.configFile);
   f.startHost(() => {
-    saveConfig({ workers: { opus: { use: "claude", command: "/edited", effort: "low" } } }, f.configFile);
+    saveConfig({ workers: { opus: { use: "claude", command: "/edited", effort: "low", approvals: "ask" } } }, f.configFile);
   });
   const worker = resolveWorker("opus", f.ctx.config);
   assert.match(worker.launchDetail ?? "", /rex-pack config set opus\.effort high && rex-pack config unset opus\.args/);
@@ -126,13 +126,14 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.equal(job.transport, "host");
   const dir = hostDirectory(f.ctx.stateDir, job.id);
   const spec = HostSpec.parse(JSON.parse(readFileSync(join(dir, "spec.json"), "utf8")));
-  assert.deepEqual([spec.command, spec.configHome, spec.configDirEnv, spec.effort, spec.cliDecisions],
-    [command, f.configHome, f.configHome, "high", false]);
+  assert.deepEqual([spec.command, spec.configHome, spec.configDirEnv, spec.effort, spec.approvals, spec.cliDecisions],
+    [command, f.configHome, f.configHome, "high", "auto", false]);
   assert.equal(loadConfig(f.configFile).workers?.opus?.command, "/edited");
   const args: string[] = JSON.parse(readFileSync(wire, "utf8"));
   assert.equal((await wait(f.ctx, job.id, "3s")).status, "done");
   assert.ok(args.includes("--effort=high"), JSON.stringify(args));
   const events = readEvents(dir);
+  assert.equal(events.find((event) => event.type === "session.ready")?.effective.permissionMode, "auto");
   assert.equal(events.some((event) => event.type === "request.opened"), false);
   const policy = events.find((event) => event.type === "request.resolved" && event.by === "policy");
   assert.equal(policy?.type, "request.resolved");
@@ -207,7 +208,7 @@ fi
   const pane = f.rex.opened[0]!;
   assert.equal(execFileSync(pane.command, pane.args, { cwd: pane.dir, encoding: "utf8",
     env: { PATH: "/usr/bin:/bin", CLAUDE_CONFIG_DIR: "/other", ANTHROPIC_API_KEY: "fixture" },
-  }), `--add-dir\n${job.job_dir}\n--verbose\n--effort\nhigh\n`);
+  }), `--permission-mode\nauto\n--add-dir\n${job.job_dir}\n--verbose\n--effort\nhigh\n`);
 
   mkdirSync(join(f.workdir, ".claude"));
   writeFileSync(join(f.workdir, ".claude", "settings.local.json"), '{"env":{"ANTHROPIC_AUTH_TOKEN":"fixture"}}');

@@ -24,7 +24,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
   const spec: HostSpec = {
     version: 1, jobId: "test", stateDir: "/state", hostDir: "/state/test",
     jobDir, workdir: "/work", provider: "claude", command: "/fixture/claude",
-    model: null, effort: null, trust: { folder: true, hooks: false, reason: "test" },
+    model: null, effort: null, approvals: "auto", trust: { folder: true, hooks: false, reason: "test" },
     configHome: "/chosen", configDirEnv: "/chosen", cliDecisions: false, ...overrides,
   };
   const output = new Readable({ objectMode: true, read() {} });
@@ -91,7 +91,7 @@ test("SDK setup checks the account before emitting any prompt", async (t) => {
   assert.equal(f.options.pathToClaudeCodeExecutable, "/fixture/claude");
   assert.equal(f.options.env?.CLAUDE_CONFIG_DIR, "/chosen");
   assert.deepEqual(f.options.additionalDirectories, [f.spec.jobDir]);
-  assert.equal(f.options.permissionMode, "default");
+  assert.equal(f.options.permissionMode, "auto");
   assert.deepEqual(f.options.settingSources, ["user", "project", "local"]);
   assert.equal(f.options.includePartialMessages, true);
   assert.equal(typeof f.options.spawnClaudeCodeProcess, "function");
@@ -112,6 +112,12 @@ test("SDK setup leaves the config override unset for the default home", async (t
   const f = fixture(t, plan, { configDirEnv: null });
   await f.session.open();
   assert.equal(Object.hasOwn(f.options.env!, "CLAUDE_CONFIG_DIR"), false);
+});
+
+test("ask-first Claude launches use the SDK default permission mode", async (t) => {
+  const f = fixture(t, plan, { approvals: "ask" });
+  await f.session.open();
+  assert.equal(f.options.permissionMode, "default");
 });
 
 test("a refused account closes the prompt iterator with zero sends", async (t) => {

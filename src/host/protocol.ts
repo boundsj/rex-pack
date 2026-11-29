@@ -1,6 +1,7 @@
 // Shared schema for the immutable host spec, control requests and event log.
 import { isAbsolute } from "node:path";
 import { z } from "zod";
+import { Approvals } from "../config.ts";
 import { CallerDecision, Failure, PolicyDecision, RequestDraft } from "./session.ts";
 
 export const SHUTDOWN_CODE = "host_shutdown"; // Set by the CLI's shutdown.
@@ -24,6 +25,8 @@ export const HostSpec = z.strictObject({
   command: absolutePath,
   model: z.string().nullable(),
   effort: z.string().nullable(),
+  // Before this field, hosts always used ask-first approval.
+  approvals: Approvals.default("ask"),
   trust: z.strictObject({ folder: z.boolean(), hooks: z.boolean(), reason: z.string() }),
   configHome: absolutePath,
   configDirEnv: z.union([absolutePath, z.literal("")]).nullable(),

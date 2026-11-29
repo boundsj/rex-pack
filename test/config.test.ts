@@ -12,9 +12,12 @@ test("config set/unset round-trips through the file", () => {
   assert.deepEqual(loadConfig(path), {});
   let c = setField({}, "claude.model", "claude-opus-5-5");
   c = setField(c, "work.use", "codex");
+  c = setField(c, "work.approvals", "ask");
   c = setField(c, "work.args", '["--search"]');
   saveConfig(c, path);
-  assert.deepEqual(loadConfig(path), { workers: { claude: { model: "claude-opus-5-5" }, work: { use: "codex", args: ["--search"] } } });
+  assert.deepEqual(loadConfig(path), { workers: {
+    claude: { model: "claude-opus-5-5" }, work: { use: "codex", approvals: "ask", args: ["--search"] },
+  } });
 
   c = setField(c, "claude.model", undefined);
   c = setField(c, "work", undefined);
@@ -23,6 +26,7 @@ test("config set/unset round-trips through the file", () => {
 
 test("config rejects unknown fields and bad files", () => {
   assert.throws(() => setField({}, "claude.modle", "x"), /unknown field "modle"/);
+  assert.throws(() => setField({}, "claude.approvals", "invalid"), /auto.*ask/);
   const path = tmp();
   writeFileSync(path, JSON.stringify({ workers: { claude: { modle: "x" } } }));
   assert.throws(() => loadConfig(path), /modle/);

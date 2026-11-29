@@ -5,6 +5,9 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 
+export const Approvals = z.enum(["auto", "ask"]);
+export type Approvals = z.infer<typeof Approvals>;
+
 export const WorkerConfig = z.strictObject({
   /** Built-in worker this one is a variant of (for a wrapper script or a second account). */
   use: z.string().optional(),
@@ -14,6 +17,8 @@ export const WorkerConfig = z.strictObject({
   model: z.string().optional(),
   /** Default reasoning effort for this worker. */
   effort: z.string().min(1).optional(),
+  /** Use the agent's automatic reviewer or ask a person first. */
+  approvals: Approvals.optional(),
   /** Select the pane or structured transport. */
   transport: z.enum(["pane", "structured"]).optional(),
   /** Flag that selects a model, for a CLI rex-pack doesn't know one for. */
@@ -28,7 +33,7 @@ export const Config = z.strictObject({
 });
 export type Config = z.infer<typeof Config>;
 
-const FIELDS = ["use", "command", "model", "effort", "transport", "modelFlag", "args"] as const;
+const FIELDS = ["use", "command", "model", "effort", "approvals", "transport", "modelFlag", "args"] as const;
 
 export function configPath(): string {
   return process.env.REX_PACK_CONFIG ?? join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "rex-pack", "config.json");

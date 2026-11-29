@@ -46,7 +46,7 @@ test("effort saved by field or legacy pair follows alias and variant precedence"
   } };
   assert.equal(resolveWorker("claude", config).effort, "medium");
   assert.equal(resolveWorker("claude-code", config).effort, "medium");
-  assert.deepEqual(resolveWorker("claude-code", config).args("/j"), ["--add-dir", "/j", "--effort", "medium"]);
+  assert.deepEqual(resolveWorker("claude-code", config).args("/j"), ["--permission-mode", "auto", "--add-dir", "/j", "--effort", "medium"]);
   assert.equal(resolveWorker("opus", config).effort, "max");
   assert.equal(resolveWorker("secondary", config).effort, null);
   assert.equal(resolveWorker("claude-code", config, undefined, "low").effort, "low");
@@ -58,6 +58,39 @@ test("effort saved by field or legacy pair follows alias and variant precedence"
   for (const worker of Object.keys(adapters)) {
     assert.equal(resolveWorker(worker, {}).transport, ["claude", "codex"].includes(worker) ? "structured" : "pane");
   }
+});
+
+test("approval precedence is the launch flag, worker config, and then automatic review", () => {
+  const config: Config = { workers: { claude: { approvals: "ask" }, opus: { use: "claude" } } };
+  assert.equal(resolveWorker("claude", {}).approvals, "auto");
+  assert.equal(resolveWorker("claude", config).approvals, "ask");
+  assert.equal(resolveWorker("claude-code", config).approvals, "ask");
+  assert.equal(resolveWorker("opus", config).approvals, "auto");
+  assert.equal(resolveWorker("claude", config, undefined, undefined, "auto").approvals, "auto");
+});
+
+test("pane approval flags match the posture and respect arguments supplied by the user", () => {
+  const jobDir = ["--add-dir", "/j"];
+  const sandbox = ["-s", "workspace-write"];
+  const codexPolicy = ["-a", "on-request"];
+  for (const { worker, auto, ask, explicit } of [
+    { worker: "claude", auto: ["--permission-mode", "auto", ...jobDir], ask: jobDir,
+      explicit: ["--permission-mode=default"] },
+    { worker: "codex", auto: [...sandbox, ...codexPolicy, "--approve-for-me", ...jobDir], ask: [...sandbox, ...codexPolicy, ...jobDir],
+      explicit: ["--approve-for-me"] },
+    { worker: "agy", auto: ["--mode", "auto", ...jobDir], ask: jobDir,
+      explicit: ["--mode", "manual"] },
+  ]) {
+    const config: Config = { workers: { [worker]: { transport: "pane" } } };
+    assert.deepEqual(resolveWorker(worker, config).args("/j"), auto);
+    assert.deepEqual(resolveWorker(worker, config, undefined, undefined, "ask").args("/j"), ask);
+    assert.deepEqual(resolveWorker(worker, { workers: { [worker]: { args: explicit } } }).args("/j"), [...ask, ...explicit]);
+  }
+  for (const args of [["-a", "on-request"], ["--ask-for-approval=on-request"], ["-c", 'approval_policy="on-request"']]) {
+    assert.deepEqual(resolveWorker("codex", { workers: { codex: { args } } }).args("/j"), [...sandbox, ...jobDir, ...args]);
+  }
+  const args = ['--config=approvals_reviewer="user"'];
+  assert.deepEqual(resolveWorker("codex", { workers: { codex: { args } } }).args("/j"), [...sandbox, ...codexPolicy, ...jobDir, ...args]);
 });
 
 test("pane launch emits one resolved Claude or Codex effort argument and preserves other args", async (t) => {
@@ -77,7 +110,7 @@ test("pane launch emits one resolved Claude or Codex effort argument and preserv
   const codex = await launch(ctx, { worker: "codex", task: "x", workdir, effort: "low" });
   assert.equal(codex.transport, "pane");
   assert.deepEqual(rex.opened[1]?.args, [
-    "-s", "workspace-write", "-a", "on-request", "--add-dir", codex.job_dir,
+    "-s", "workspace-write", "-a", "on-request", "--approve-for-me", "--add-dir", codex.job_dir,
     "-c", "other=true", "-c", "model_reasoning_effort=low",
   ]);
   await assert.rejects(transportFor(codex, ctx).respond(codex, "r1", { kind: "approve" }, 1), /answer it in the pane/);
@@ -169,7 +202,7 @@ test("host schemas bind socket decisions and exclude secret answers from resolut
   assert.ok(!HostSpec.safeParse({ ...spec, command: "codex" }).success);
 });
 
-test("host specs round-trip the effective home and the provider override separately", () => {
+test("host specs round-trip the approval posture and config paths", () => {
   const base = {
     version: 1, jobId: "job", stateDir: "/state", hostDir: "/state/hosts/job", jobDir: "/state/jobs/job", workdir: "/work",
     command: "/bin/worker", model: null, effort: null, trust: { folder: true, hooks: true, reason: "test" },
@@ -177,9 +210,13 @@ test("host specs round-trip the effective home and the provider override separat
   };
   for (const provider of ["claude", "codex"]) {
     for (const configDirEnv of [null, "/config", ""]) {
-      const spec = { ...base, provider, configDirEnv };
-      assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(spec))), spec);
+      for (const approvals of ["auto", "ask"]) {
+        const spec = { ...base, provider, configDirEnv, approvals };
+        assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(spec))), spec);
+      }
     }
+    assert.equal(HostSpec.parse({ ...base, provider, configDirEnv: null }).approvals, "ask");
+    assert.equal(HostSpec.safeParse({ ...base, provider, configDirEnv: null, approvals: "invalid" }).success, false);
     assert.equal(HostSpec.safeParse({ ...base, provider }).success, false);
     assert.equal(HostSpec.safeParse({ ...base, provider, configDirEnv: "relative" }).success, false);
   }

@@ -128,9 +128,11 @@ test("decisions require JOB and REQ; pane jobs direct the user to the pane", asy
 
 test("blocked run and wait expose the same request as status; the host owns the decision gate", async (t) => {
   const f = fixture(t, { turns: [{ requests: [command], report: "approved report" }] });
-  const run = await f.start("run");
+  const run = await f.start("run", "5s", "--approvals", "ask");
   assert.equal(run.code, 10, `${run.out}\n${run.err}\n${f.rex.screenText}`);
   const job: ObservedJob = JSON.parse(run.out);
+  const spec = join(hostDirectory(f.ctx.stateDir, job.id), "spec.json");
+  assert.equal(JSON.parse(readFileSync(spec, "utf8")).approvals, "ask");
   const request = job.requests?.[0]!;
   assert.equal(request.id, "r1");
   assert.equal(request.command, "pwd");
@@ -487,9 +489,12 @@ test("the CLI launch spec uses the provider registry decision gate by default", 
   const restore = Object.getOwnPropertyDescriptor(providers.codex, "cliDecisions")!;
   Object.defineProperty(providers.codex, "cliDecisions", { ...restore, value: true });
   try {
-    const row: ObservedJob = JSON.parse((await f.start("launch")).out);
+    f.ctx.config = { workers: { codex: { ...f.ctx.config.workers?.codex, approvals: "ask" } } };
+    const row: ObservedJob = JSON.parse((await f.start("launch", "5s", "--approvals", "auto")).out);
     const path = join(hostDirectory(f.ctx.stateDir, row.id), "spec.json");
-    assert.equal(JSON.parse(readFileSync(path, "utf8")).cliDecisions, true);
+    const spec = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(spec.cliDecisions, true);
+    assert.equal(spec.approvals, "auto");
   } finally {
     Object.defineProperty(providers.codex, "cliDecisions", restore);
   }

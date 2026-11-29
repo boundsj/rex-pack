@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import { cliRex } from "./rex.ts";
 import { cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type ObservedJob } from "./jobs.ts";
-import { configPath, loadConfig, saveConfig, setField } from "./config.ts";
+import { Approvals, configPath, loadConfig, saveConfig, setField } from "./config.ts";
 import type { Decision } from "./host/session.ts";
 import { checkClaudeAuthStatus, claudeConfigDirEnv, claudeEnvironment } from "./providers/claude-auth.ts";
 import { listWorkers, resolveWorker } from "./workers.ts";
@@ -17,13 +17,13 @@ import { Store, type Job } from "./store.ts";
 const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
 
   rex-pack workers [--check]                 List workers and models. --check probes sign-in without starting a turn.
-  rex-pack launch -w WORKER [-d DIR] (-t TASK | -f TASK_FILE) [-m MODEL] [-e EFFORT] [-l LABEL] [--trust] [--trust-hooks] [--worktree]
+  rex-pack launch -w WORKER [-d DIR] (-t TASK | -f TASK_FILE) [-m MODEL] [-e EFFORT] [--approvals auto|ask] [-l LABEL] [--trust] [--trust-hooks] [--worktree]
                                              Open a worker pane, send the brief, print the job (JSON).
                                              DIR defaults to the current directory; workers may share it.
                                              --worktree: run in a new worktree from DIR's checkout instead.
   rex-pack wait JOB... [--timeout 540s] [--close]
                                              Wait in parallel and optionally close settled panes
-  rex-pack run  -w WORKER [-d DIR] ... [--keep]
+  rex-pack run  -w WORKER [-d DIR] ... [--approvals auto|ask] [--keep]
                                              Launch, wait, print the result, and close the settled pane
   rex-pack status JOB [--events]             Job record and live status, or the structured transcript
   rex-pack approve JOB REQ [--seq N]         Approve the displayed request once
@@ -42,7 +42,8 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack config unset WORKER[.FIELD]       Remove a setting (or a whole worker entry)
 
 Workers run on their CLI's own default model unless -m or a saved default picks one.
-Fields: model, effort, transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array).
+Workers use automatic approval review where supported. Use --approvals ask to ask a person first.
+Fields: model, effort, approvals (auto or ask), transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array).
 Run inside a Rex pane (REX_BLOCK set).
 Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited/cancelled, 124 any still running.`;
 
@@ -78,6 +79,7 @@ const launchOpts = {
   "task-file": { type: "string", short: "f" },
   model: { type: "string", short: "m" },
   effort: { type: "string", short: "e" },
+  approvals: { type: "string" },
   label: { type: "string", short: "l" },
   trust: { type: "boolean" },
   "trust-hooks": { type: "boolean" },
@@ -177,6 +179,8 @@ async function dispatch(
       if (!worker) throw new Error("launch needs -w WORKER (see `rex-pack workers`)");
       const task = v.task ?? (v["task-file"] ? readFileSync(v["task-file"], "utf8") : undefined);
       if (!task) throw new Error("launch needs -t TASK or -f TASK_FILE");
+      const approvals = Approvals.optional().safeParse(v.approvals);
+      if (!approvals.success) throw new Error("--approvals must be auto or ask");
       const c = context();
       const job = await launch(c, {
         worker,
@@ -184,6 +188,7 @@ async function dispatch(
         task,
         ...(v.model ? { model: v.model } : {}),
         ...(v.effort !== undefined ? { effort: v.effort } : {}),
+        ...(approvals.data !== undefined ? { approvals: approvals.data } : {}),
         ...(v.label ? { label: v.label } : {}),
         ...(v.trust ? { trust: true } : {}),
         ...(v["trust-hooks"] ? { trustHooks: true } : {}),
