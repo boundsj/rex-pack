@@ -6,6 +6,19 @@ Put git worktrees in `.worktrees/` at the repo root, for example
 `git worktree add .worktrees/<name> -b <branch>`. The folder is git-ignored. Don't create worktrees
 beside the repo or anywhere else.
 
+## Scratch files
+
+Use `.agent-artifacts/` at the repo root as a scratchpad for anything that helps the current
+work but doesn't belong in the repo. The folder is git-ignored. For example:
+
+- A Markdown summary of a change you just made, with screenshots or GIFs that show it.
+- Temporary tests, scripts, and experiments to try before committing to an approach.
+- Notes, logs, and captured output you want to refer back to.
+
+Give each workstream its own subfolder, such as `.agent-artifacts/<branch-or-task>/`. Never
+commit these files; if something there turns out to be worth keeping, move it into the repo
+properly.
+
 ## Project tracking
 
 If a task came from a ticket in a project tracker (such as Notion, Linear, or GitHub Issues),
