@@ -112,15 +112,15 @@ export function transportFor(job: Pick<Job, "transport">, ctx: Ctx): PaneTranspo
     : new PaneTransport(ctx.rex, ctx.clock);
 }
 
-const activeTurn = ["running", "blocked"] as const;
-const nonTerminal = ["launching", ...activeTurn] as const;
+export const activeTurn = ["running", "blocked"] as const;
+export const nonTerminal = ["launching", ...activeTurn] as const;
 
-/** Seconds from "540s", "9m", or a plain number of seconds. */
+/** Milliseconds from "540s", "9m", "30d", or a plain number of seconds. */
 export function durationMs(d: string): number {
-  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(d.trim());
-  if (!m) throw new Error(`bad duration "${d}" (use e.g. 540s or 9m)`);
+  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)?$/.exec(d.trim());
+  if (!m) throw new Error(`bad duration "${d}" (use e.g. 540s, 9m, or 30d)`);
   const n = Number(m[1]);
-  return n * ({ ms: 1, s: 1000, m: 60_000, h: 3_600_000 }[m[2] ?? "s"] ?? 1000);
+  return n * ({ ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2] ?? "s"] ?? 1000);
 }
 
 /** Open a worker pane, wait until it is ready, and send it the brief. Returns the job record. */
@@ -446,7 +446,7 @@ async function stopJob(ctx: Ctx, job: Job): Promise<{ job: Job; stop: "closed" |
   return { job: current, stop, note: null };
 }
 
-const worktreeOf = (job: Job): Worktree | null =>
+export const worktreeOf = (job: Job): Worktree | null =>
   job.branch && job.origin_dir && job.base_commit ? { path: job.workdir, branch: job.branch, base: job.base_commit, origin: job.origin_dir } : null;
 
 export interface CleanupResult {

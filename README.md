@@ -161,6 +161,8 @@ rex-pack result "$A"                                  # the worker's full report
 rex-pack cancel "$A"                                  # close its pane
 rex-pack run -w codex -e high -t "…"                  # launch + wait + result in one go
 rex-pack config set claude.model claude-opus-5-5      # save a default model
+rex-pack prune --dry-run                              # finished jobs older than 30 days, and the space they use
+rex-pack prune --older-than 30d                       # delete them (open panes and unmerged worktrees stay)
 ```
 
 `wait` exits **0** when everything is done, **10** if a worker needs you, **11** if one failed, and

@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { cliRex } from "./rex.ts";
-import { cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type ObservedJob } from "./jobs.ts";
+import { DEFAULT_PRUNE_AGE, prune, pruneHint } from "./prune.ts";
+import { cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, durationMs, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type ObservedJob } from "./jobs.ts";
 import { Approvals, configPath, loadConfig, saveConfig, setField } from "./config.ts";
 import type { Decision } from "./host/session.ts";
 import { AcpSession } from "./providers/acp.ts";
@@ -38,6 +39,10 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
                                              changes are in your checkout (default: this pane's jobs)
   rex-pack cleanup [JOB...] --done           Close settled panes and keep their worktrees
   rex-pack ls [--all]                        Jobs launched from this pane (or all)
+  rex-pack prune [--older-than 30d] [--dry-run]
+                                             Delete finished jobs older than the cutoff (job folder, host
+                                             folder, database row), then VACUUM. Keeps running or blocked
+                                             jobs, open panes, and worktrees cleanup kept. --dry-run lists them.
   rex-pack config                            Show the config file and its path
   rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
   rex-pack config unset WORKER[.FIELD]       Remove a setting (or a whole worker entry)
@@ -209,6 +214,12 @@ async function dispatch(
       });
       if (cmd === "launch") {
         print(job);
+        try {
+          const hint = pruneHint(c.stateDir);
+          if (hint) stderr.write(hint + "\n");
+        } catch {
+          // A hint is never worth failing a launch over.
+        }
         return exitFor([job]) === 124 ? 0 : exitFor([job]);
       }
       const observed = await wait(c, job, v.timeout);
@@ -332,6 +343,16 @@ async function dispatch(
       for (const id of ids) out.push(await cleanup(c, id, v.force ?? false));
       print(out);
       return out.some((r) => r.worktree === "kept") ? 1 : 0;
+    }
+
+    case "prune": {
+      const { values: v } = parseArgs({
+        args: rest, options: { "older-than": { type: "string" }, "dry-run": { type: "boolean" } },
+      });
+      const olderThanMs = durationMs(v["older-than"] ?? DEFAULT_PRUNE_AGE);
+      const report = await prune(context(), { olderThanMs, dryRun: v["dry-run"] ?? false });
+      print(report);
+      return report.errors.length ? 1 : 0;
     }
 
     case "ls": {

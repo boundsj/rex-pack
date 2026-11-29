@@ -163,6 +163,16 @@ export class Store {
     return rows.map(decodeJob);
   }
 
+  delete(id: string): void {
+    this.db.prepare(`DELETE FROM jobs WHERE id = ?`).run(id);
+  }
+
+  /** Rebuild the file so deleted rows give back disk space, then fold the WAL into it. */
+  vacuum(): void {
+    this.db.exec("VACUUM");
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  }
+
   close(): void {
     this.db.close();
   }

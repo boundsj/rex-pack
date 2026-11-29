@@ -129,6 +129,18 @@ have no approval prompts and act with the user's full permissions.
 - **Each worker spends its own quota.** Ask before launching several large jobs.
 - Codex as the parent strips `REX_*` from its shell: prefix calls with `REX_BLOCK=…` (your pane's ID).
 
+## Clean up rex-pack
+
+When the user asks to clean up rex-pack (old jobs, its state folder, disk space), not a single
+job's worktree:
+
+1. Run `$RP prune --dry-run` (default `--older-than 30d`; pass another age if the user names one).
+   Show the user how many jobs would go, `size`, and anything in `kept` with its reason.
+2. Run `$RP prune` with the same `--older-than` only after the user says OK.
+
+Prune never removes running or blocked jobs, open panes, or worktrees `cleanup` kept. If `launch`
+prints that the state is large, mention it to the user; don't prune on your own.
+
 Job files live in `~/.local/state/rex-pack/jobs/<id>/` (`brief.md`, `result.md`, `screen.txt`,
 `launch.log`); metadata is in `jobs.sqlite` beside them. Settings are in
 `~/.config/rex-pack/config.json` (`$RP config` shows it).
