@@ -10,7 +10,7 @@ import { readEvents } from "../host/eventlog.ts";
 import { MAX_SOCKET_FRAME, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, socketIdentity, socketIdentityPath, transportFailure } from "../host/host.ts";
 import { hostAlive, hostDirectory, reapGroup, snapshot, snapshotPath, validateState, within } from "../host/hoststate.ts";
 import { HostSpec, PendingRequest, type LogEvent, type SocketRequest } from "../host/protocol.ts";
-import { renderEvents, safeText } from "../host/render.ts";
+import { renderEvents } from "../host/render.ts";
 import type { Decision } from "../host/session.ts";
 import { providers } from "../providers/index.ts";
 import type { Rex } from "../rex.ts";
@@ -313,12 +313,7 @@ export class HostTransport implements Transport {
       if (!ended.report) {
         return { ...base, status: "no_result", detail: `the turn ended without writing a fresh ${join(job.job_dir, "result.md")}` };
       }
-      const firstLine = ended.model && optionalFile(this.reportPath(job, ended.turn))?.split("\n", 1)[0];
-      const declared = firstLine && /^Model: (.+)$/.exec(firstLine.trimEnd())?.[1];
-      const warning = ended.model && declared !== ended.model
-        ? safeText(`; warning: report names ${declared ? JSON.stringify(declared) : "no model"} but the provider served ${JSON.stringify(ended.model)}`)
-        : "";
-      return { ...base, status: "done", detail: "report saved" + warning };
+      return { ...base, status: "done", detail: "report saved" };
     }
     if (ended.failure?.code === SHUTDOWN_CODE || ended.failure?.code === PANE_SHUTDOWN_CODE) {
       return { ...base, status: job.status, detail: job.detail ?? "", failure: ended.failure };

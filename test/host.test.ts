@@ -559,12 +559,12 @@ test("stop removes a dead host's recorded fallback socket and preserves its repl
   }
 });
 
-test("a report header that differs from the serving model produces a warning", async (t) => {
+test("a worker model header leaves host completion detail and the saved report intact", async (t) => {
   const report = "Model: requested-model\n\nReport body";
   const f = fixture(t, { model: "serving-model", turns: [{ report }] });
   assert.equal((await f.launch()).ok, true);
   const outcome = await f.wait(await f.send());
   assert.equal(outcome.status, "done");
-  assert.match(outcome.detail, /requested-model.*serving-model/);
+  assert.equal(outcome.detail, "report saved");
   assert.equal(f.report(1), report);
 });

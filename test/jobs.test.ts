@@ -56,6 +56,7 @@ test("launch opens a pane beside the parent with the worker's args and sends the
   const brief = readFileSync(briefPath(job), "utf8");
   assert.match(brief, /Say hi\./);
   assert.ok(brief.includes(resultPath(job)));
+  assert.ok(brief.includes("Start the report with\na line `Model: <your exact model ID>` (the model you are actually running on)."));
 });
 
 test("layout: first worker to the right of the parent, the rest stacked below in order", async (t) => {

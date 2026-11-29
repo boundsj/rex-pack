@@ -43,7 +43,9 @@ export const resultPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "resu
 export const briefPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "brief.md");
 export { screenPath } from "./transports/pane.ts";
 
-export function renderBrief(task: string, job: Pick<Job, "id" | "workdir" | "job_dir" | "provider" | "model" | "branch">): string {
+export function renderBrief(task: string, job: Pick<Job, "id" | "workdir" | "job_dir" | "transport" | "branch">): string {
+  const modelInstruction = job.transport === "pane" ? ` Start the report with
+a line \`Model: <your exact model ID>\` (the model you are actually running on).` : "";
   const place = job.branch
     ? `- This directory is a git worktree made for you alone, on branch \`${job.branch}\`. When you are
   done, commit all your changes on that branch (do not push, merge, or switch branches). The
@@ -70,8 +72,7 @@ this exact absolute path:
 
 Put everything the requesting agent needs in that file: the answer or summary of what you did,
 files you changed, commands you ran and their outcomes, and anything left unresolved. The file
-is the only thing returned to the requester; your terminal screen is not. Start the report with
-a line \`Model: <your exact model ID>\` (the model you are actually running on).
+is the only thing returned to the requester; your terminal screen is not.${modelInstruction}
 
 ## Rules
 
@@ -410,7 +411,14 @@ export function result(ctx: Ctx, target: string | Job): { job: Job; text: string
   if (transport.name === "host" && job.turn === null) return { job, text: null };
   const p = transport.name === "host" && job.turn !== null ? transport.reportPath(job, job.turn) : resultPath(job);
   try {
-    return { job, text: readFileSync(p, "utf8") };
+    const text = readFileSync(p, "utf8");
+    if (transport.name === "pane") return { job, text };
+    const events = transport.events(job);
+    const ended = events.find((event) => event.type === "turn.ended" && event.turn === job.turn);
+    const ready = events.find((event) => event.type === "session.ready");
+    const model = (ended?.type === "turn.ended" && ended.model) || ready?.model || "unknown";
+    const body = text.replace(/^\uFEFF?Model:[^\r\n]*(?:\r?\n(?:[ \t]*\r?\n)?|$)/, "");
+    return { job, text: `Model: ${model}\n\n${body}` };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return { job, text: null };

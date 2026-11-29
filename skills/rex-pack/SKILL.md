@@ -30,8 +30,8 @@ mean `agy`. Use `$RP workers --check` to check Claude and Codex sign-in without 
   $RP config set claude.model claude-opus-5-5
   $RP config unset claude.model            # back to the CLI's own default
   ```
-- The first report line is `Model: …`, the model the worker actually ran on. Mention it if it
-  differs from what the user asked for.
+- The displayed `Model: …` line comes from the provider for host jobs (`unknown` if unavailable)
+  and from the worker's report for pane jobs. Mention it if it differs from what the user asked for.
 - Use `-e EFFORT` on `launch` or `run` when the user specifies reasoning effort. To save a
   default at their request, use `$RP config set WORKER.effort EFFORT`. A launch flag takes
   precedence over the saved value.

@@ -9,11 +9,12 @@ import type { HostSpec } from "./protocol.ts";
 import { Failure, RequestDraft, type Decision, type ProviderSession, type SessionHooks } from "./session.ts";
 
 const Script = z.strictObject({
-  model: z.string().default("fake-model"),
+  model: z.string().nullable().default("fake-model"),
   openDelayMs: z.int().nonnegative().default(0),
   openFailure: Failure.optional(),
   child: z.enum(["normal", "ignore-term"]).optional(),
   turns: z.array(z.strictObject({
+    model: z.string().optional(),
     delayMs: z.int().nonnegative().default(0),
     report: z.string().optional(),
     echo: z.boolean().optional(),
@@ -81,6 +82,7 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         if (step?.delayMs) await sleep(step.delayMs, undefined, { ref: false });
         const decisions: Decision[] = step?.waitForRequests === false ? [] : await Promise.all(requests);
         if (closed || active !== nativeTurnId) return;
+        if (step?.model) hooks.emit({ type: "model", nativeTurnId, model: step.model });
         if (step?.echo) {
           hooks.emit({ type: "text.delta", nativeTurnId, text });
           hooks.emit({ type: "message", nativeTurnId, text });
