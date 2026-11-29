@@ -63,7 +63,12 @@ them kept apart? Add "each in its own worktree" to your request.
 **Models are yours.** Each worker runs on whatever model its CLI is already set up to use. Want
 something else? Just say so: "use Opus for this one" for a single job, or "make Neon high my
 default agy worker" to save it. You can set reasoning effort the same way ("run Sol at high").
-Every report starts with the model the worker actually ran on.
+Want it faster instead? Ask for a faster service tier with `--speed` or `config set WORKER.speed ...`
+(Codex `priority`, Claude `fast`). It's separate from reasoning effort.
+Every report starts with the model the worker actually ran on. In structured mode rex-pack verifies
+the speed before sending the prompt, and the report and `status` show the provider-reported speed
+(for Codex, the thread's applied `serviceTier`). In pane mode it maps the CLI flag and records
+`requested_speed`, with no provider-side verification.
 
 Settings live in `~/.config/rex-pack/config.json`. Besides default models and effort, you can name
 your own workers there, like `opus` for Claude on Opus or `work` for a second Codex account.

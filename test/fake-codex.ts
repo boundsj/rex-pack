@@ -47,10 +47,11 @@ for await (const line of lines) {
       reply(spec.signedOut ? { account: null, requiresOpenaiAuth: true } : fixture[method]);
       break;
     case "thread/start":
-      reply({ ...fixture[method], approvalsReviewer: params.approvalsReviewer, ...spec.thread });
+      write({ id, result: { ...fixture[method], approvalsReviewer: params.approvalsReviewer, ...spec.thread } },
+        ...(spec.startupSettings ?? []).map((settings: unknown) => notify("thread/settings/updated", settings)));
       break;
     case "model/list":
-      reply(fixture[method][params.cursor ? 1 : 0]);
+      reply(spec.models ? { data: spec.models, nextCursor: null } : fixture[method][params.cursor ? 1 : 0]);
       break;
     case "turn/start": {
       const turnId = `native-${++turns}`;
@@ -65,6 +66,14 @@ for await (const line of lines) {
           }), ...requests, started);
           break;
         }
+        case "settings-mid-turn":
+          write(started, ...(spec.settings ?? []).map((settings: unknown) => notify("thread/settings/updated", settings)),
+            completion(turnId));
+          break;
+        case "settings-after-turn":
+          write(started, completion(turnId),
+            ...(spec.settings ?? []).map((settings: unknown) => notify("thread/settings/updated", settings)));
+          break;
         case "withdraw":
           write(started, { id: 41, method: "item/commandExecution/requestApproval", params: { ...context } },
             notify("serverRequest/resolved", { threadId: "fixture-thread", requestId: 41 }));

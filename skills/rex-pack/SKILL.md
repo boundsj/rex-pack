@@ -35,6 +35,22 @@ sign-in without sending a prompt.
 - Use `-e EFFORT` on `launch` or `run` when the user specifies reasoning effort. To save a
   default at their request, use `$RP config set WORKER.effort EFFORT`. A launch flag takes
   precedence over the saved value.
+- Use `--speed SPEED` on `launch` or `run` when the user asks for a faster service tier. To save
+  a default at their request, use `$RP config set WORKER.speed SPEED`. Speed is separate from
+  `effort`: it picks a "fast" service tier, not less reasoning. Precedence: `--speed` flag, then
+  the worker's saved speed, then its base worker's saved speed (including `use:` variants).
+- Codex passes along any service tier its CLI and API accept (such as `priority`, its alias
+  `fast`, `flex`, or `ultrafast` where offered). Claude accepts `fast` only (fast mode). `agy`,
+  `grok`, `pi`, and `muse` have no speed option and fail with an error.
+- In structured (host) mode, rex-pack checks that the provider applied the requested speed
+  before sending the prompt, and fails rather than silently downgrading. The report and `status`
+  show the provider-reported `Speed: …` line next to `Model:` and `Effort:`. Mention it if it
+  differs from what the user asked for. Codex reports the thread-level applied `serviceTier` (the
+  thread setting when the turn started), not a per-request serving tier; `Effort` stays the
+  resolved request.
+- In pane mode there is no provider-side check. rex-pack maps the CLI flag (`-c
+  service_tier="..."` for Codex, `--settings '{"fastMode":true}'` for Claude) and records
+  `requested_speed`.
 - Workers use their agent's automatic approval mode by default where supported. Set
   `approvals: ask` for a worker with `$RP config set WORKER.approvals ask`, or pass
   `--approvals ask` on `launch` or `run`, to ask a person first. A launch flag takes

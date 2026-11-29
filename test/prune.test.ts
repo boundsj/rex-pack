@@ -61,7 +61,8 @@ function fixture(t: TestContext) {
       provider: "codex", model: "cli-default", label: id, created_at: at, sent_at: at, detail: null,
       finished_at: ["launching", "running", "blocked"].includes(status) ? null : at,
       transport: options.host ? "host" : "pane", turn: 1, command_id: null, pending_command_id: null, event_seq: 1,
-      failure: null, origin_dir: null, branch: null, base_commit: null, ...options.worktree,
+      failure: null, origin_dir: null, branch: null, base_commit: null,
+      effort: null, requested_speed: null, speed: null, speed_note: null, ...options.worktree,
     };
     store.insert(job);
     if (options.pane) panes.add(job.block_id!);

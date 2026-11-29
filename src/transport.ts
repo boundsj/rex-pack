@@ -40,4 +40,7 @@ export interface TurnOutcome {
   failure?: Failure;
   requests?: PendingRequest[];
   model?: string;
+  /** Provider-observed speed for the turn. null clears it; omitted leaves it unchanged. */
+  speed?: string | null;
+  speedNote?: string | null;
 }

@@ -103,6 +103,10 @@ export interface LaunchOptions {
   /** Model ID to pass through. Omit to use the config default, else the CLI's own default. */
   model?: string;
   effort?: string;
+  /** Speed (service tier) to pass through. Omit to use the saved default. */
+  speed?: string;
+  /** Receives advice about saved settings, such as args that should move to a config field. */
+  notice?: (message: string) => void;
   approvals?: Approvals;
   label?: string;
   /** Confirm the worker's folder-trust dialog when it names workdir (only for a directory made for the task or the user's own project). */
@@ -132,7 +136,8 @@ export function durationMs(d: string): number {
 
 /** Open a worker pane, wait until it is ready, and send it the brief. Returns the job record. */
 export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
-  const worker = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort, opts.approvals);
+  const worker = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort, opts.approvals, opts.speed);
+  if (worker.migration) opts.notice?.(worker.migration);
   const transport = transportFor({ transport: worker.transport === "structured" ? "host" : "pane" }, ctx);
   if (transport.name === "pane" && !ctx.skipInstallCheck && !onPath(worker.command)) {
     throw new Error(`${worker.adapter.label} isn't installed here: \`${worker.command}\` is not on PATH (see \`rex-pack workers\`)`);
@@ -169,6 +174,10 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     branch: wt?.branch ?? null,
     base_commit: wt?.base ?? null,
     pending_command_id: null,
+    effort: worker.effort,
+    requested_speed: worker.speed,
+    speed: null,
+    speed_note: null,
   };
   writeFileSync(briefPath(job), renderBrief(opts.task, job));
   ctx.store.insert(job);
@@ -255,6 +264,8 @@ function outcomeFields(ctx: Ctx, outcome: TurnOutcome) {
     finished_at: waiting ? null : iso(ctx),
     event_seq: outcome.seq,
     ...(outcome.model !== undefined ? { model: outcome.model } : {}),
+    ...(outcome.speed !== undefined ? { speed: outcome.speed } : {}),
+    ...(outcome.speedNote !== undefined ? { speed_note: outcome.speedNote } : {}),
   };
 }
 
@@ -271,6 +282,7 @@ function recordAcceptance(ctx: Ctx, job: Job, accepted: AcceptedEvent): Job {
     pending_command_id: job.pending_command_id === accepted.commandId ? null : job.pending_command_id,
     event_seq: accepted.seq, sent_at: accepted.at,
     finished_at: null, failure: null, detail: job.turn === null ? job.detail : null,
+    speed: null, speed_note: null,
   });
 }
 
@@ -352,6 +364,7 @@ async function submit(ctx: Ctx, transport: ReturnType<typeof transportFor>, job:
   return ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: job.event_seq }, {
     status: "running", turn, command_id: commandId, event_seq: job.event_seq + 1,
     sent_at: new Date(sentAt).toISOString(), finished_at: null, failure: null, detail,
+    speed: null, speed_note: null,
   });
 }
 

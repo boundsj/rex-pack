@@ -12,6 +12,8 @@ import { randomUUID } from "node:crypto";
 import { HostTransport } from "../src/transports/host.ts";
 import { providers } from "../src/providers/index.ts";
 import { hostDirectory, socketFor } from "../src/host/hoststate.ts";
+import { readEvents } from "../src/host/eventlog.ts";
+import { HostSpec } from "../src/host/protocol.ts";
 import { briefPath, resultPath, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
 import type { OpenPane } from "../src/rex.ts";
 import { Store } from "../src/store.ts";
@@ -564,4 +566,95 @@ test("status --events transcript is identical before and after tool enrichment f
   assert(enriched.rawLog.includes('"kind":"test"'), enriched.rawLog);
   assert(enriched.rawLog.includes('"lines":{"added":12,"removed":3}'), enriched.rawLog);
   assert(enriched.rawLog.includes('"tests":{"passed":3,"failed":1,"total":4}'), enriched.rawLog);
+});
+
+test("--speed is a long flag only, is refused for workers without it, and migration advice reaches stderr on launch and run", async (t) => {
+  const f = fixture(t);
+  const refused = await f.run(["launch", "-w", "agy", "-t", "x", "--speed", "fast", "--trust-hooks"]);
+  assert.equal(refused.code, 2);
+  assert.match(refused.err, /doesn't know how .* selects speed/);
+  const empty = await f.run(["launch", "-w", "codex", "-t", "x", "--speed", ""]);
+  assert.match(empty.err, /speed must not be empty/);
+  const claude = await f.run(["launch", "-w", "claude", "-t", "x", "--speed", "priority"]);
+  assert.match(claude.err, /Claude speed must be fast/);
+  const config: Config = { workers: { codex: { transport: "pane", args: ["-c", "service_tier=priority"] } } };
+  f.ctx.config = config;
+  for (const action of ["launch", "run"] as const) {
+    const reply = await f.start(action, "0ms");
+    const notes = reply.err.split("\n").filter((line) => line.includes("were read as speed priority"));
+    assert.equal(notes.length, 1, `${action}: ${reply.err}`);
+    assert.match(notes[0]!, /rex-pack config set codex\.speed priority && rex-pack config unset codex\.args/);
+  }
+  assert.match((await f.run(["help"])).out, /--speed SPEED/);
+});
+
+test("fake host round trip: speed is requested, confirmed per turn, cleared on follow-up, and reported", async (t) => {
+  const f = fixture(t, {
+    readySpeed: "priority",
+    turns: [
+      { report: "first", speed: "priority", speedNote: "cooldown mid-turn" },
+      { delayMs: 400, report: "second", speed: "priority" },
+      { report: "third", speed: null },
+    ],
+  });
+  const run = await f.start("launch", "5s", "--speed", "priority");
+  assert.equal(run.code, 0, run.err);
+  const [launched] = f.ctx.store.list();
+  assert(launched);
+  assert.deepEqual([launched.requested_speed, launched.speed, launched.speed_note, launched.effort], ["priority", null, null, null]);
+  const spec = HostSpec.parse(JSON.parse(readFileSync(join(hostDirectory(f.ctx.stateDir, launched.id), "spec.json"), "utf8")));
+  assert.equal(spec.speed, "priority");
+  const ready = readEvents(hostDirectory(f.ctx.stateDir, launched.id)).find((event) => event.type === "session.ready");
+  assert.equal(ready?.type === "session.ready" && ready.speed, "priority");
+
+  assert.equal((await f.run(["wait", launched.id])).code, 0);
+  let job = f.ctx.store.get(launched.id);
+  assert.deepEqual([job.requested_speed, job.speed, job.speed_note], ["priority", "priority", "cooldown mid-turn"]);
+  const status = JSON.parse((await f.run(["status", launched.id])).out);
+  assert.deepEqual([status.job.requested_speed, status.job.speed, status.job.speed_note, status.job.effort],
+    ["priority", "priority", "cooldown mid-turn", null]);
+  assert.equal((await f.run(["result", launched.id, "--keep"])).out,
+    "Model: fake-model\nSpeed: priority (cooldown mid-turn)\n\nfirst");
+
+  // A follow-up clears the previous turn's speed until its own turn ends.
+  assert.equal((await f.run(["send", launched.id, "again"])).code, 0);
+  job = f.ctx.store.get(launched.id);
+  assert.deepEqual([job.speed, job.speed_note, job.requested_speed], [null, null, "priority"]);
+  assert.equal((await f.run(["wait", launched.id])).code, 0);
+  job = f.ctx.store.get(launched.id);
+  assert.deepEqual([job.speed, job.speed_note], ["priority", null]);
+
+  // An explicit null from the provider clears speed and reports it as unverified only with a note.
+  assert.equal((await f.run(["send", launched.id, "third"])).code, 0);
+  assert.equal((await f.run(["wait", launched.id])).code, 0);
+  job = f.ctx.store.get(launched.id);
+  assert.deepEqual([job.speed, job.speed_note, job.requested_speed], [null, null, "priority"]);
+  assert.equal((await f.run(["result", launched.id, "--keep"])).out, "Model: fake-model\n\nthird");
+  const events = (await f.run(["status", launched.id, "--events"])).out;
+  assert.match(events, /Ready · fake-model · speed priority/);
+  assert.match(events, /Turn 1 completed · fake-model · speed priority · cooldown mid-turn/);
+});
+
+test("fake host report shows Effort and an unverified speed note, and stays byte-identical without either", async (t) => {
+  const f = fixture(t, { turns: [{ report: "body", speedNote: "downgraded" }] });
+  const run = await f.start("run", "5s", "--effort", "high", "--keep");
+  assert.equal(run.code, 0, run.err);
+  assert.equal(splitRun(run.out).text, "Model: fake-model\nEffort: high\nSpeed: unverified (downgraded)\n\nbody");
+  const [job] = f.ctx.store.list();
+  assert.deepEqual([job!.effort, job!.speed, job!.speed_note], ["high", null, "downgraded"]);
+  const plain = fixture(t, { turns: [{ report: "body" }] });
+  assert.equal(splitRun((await plain.start("run")).out).text, "Model: fake-model\n\nbody");
+});
+
+test("a ready speed is not copied onto a turn that reported none", async (t) => {
+  const f = fixture(t, { readySpeed: "fast", turns: [{ report: "body" }] });
+  const run = await f.start("run", "5s", "--speed", "fast", "--keep");
+  assert.equal(run.code, 0, run.err);
+  const [job] = f.ctx.store.list();
+  assert(job);
+  const ended = readEvents(hostDirectory(f.ctx.stateDir, job.id)).find((event) => event.type === "turn.ended");
+  assert(ended);
+  assert.equal("speed" in ended || "speed_note" in ended, false);
+  assert.deepEqual([job.requested_speed, job.speed, job.speed_note], ["fast", null, null]);
+  assert.equal(splitRun(run.out).text, "Model: fake-model\n\nbody");
 });

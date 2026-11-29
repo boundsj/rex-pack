@@ -21,11 +21,14 @@ const FakeTool = z.strictObject({
 
 const Script = z.strictObject({
   model: z.string().nullable().default("fake-model"),
+  readySpeed: z.string().nullable().optional(),
   openDelayMs: z.int().nonnegative().default(0),
   openFailure: Failure.optional(),
   child: z.enum(["normal", "ignore-term"]).optional(),
   turns: z.array(z.strictObject({
     model: z.string().optional(),
+    speed: z.string().nullable().optional(),
+    speedNote: z.string().nullable().optional(),
     delayMs: z.int().nonnegative().default(0),
     report: z.string().optional(),
     echo: z.boolean().optional(),
@@ -52,9 +55,14 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
   let closed = false;
   const completion = (nativeTurnId: string, status: "completed" | "interrupted") => {
     if (active !== nativeTurnId) return;
+    const step = activeStep;
     active = null;
     activeStep = undefined;
-    hooks.emit({ type: "turn.ended", nativeTurnId, status });
+    hooks.emit({
+      type: "turn.ended", nativeTurnId, status,
+      ...(step?.speed !== undefined ? { speed: step.speed } : {}),
+      ...(step?.speedNote !== undefined ? { speedNote: step.speedNote } : {}),
+    });
   };
   return {
     capabilities: { approvals: true, questions: true, interrupt: true, modelList: "none" },
@@ -80,7 +88,10 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       }
       if (script.openDelayMs) await sleep(script.openDelayMs, undefined, { ref: false });
       if (script.openFailure) throw script.openFailure;
-      return { model: script.model, account: null, effective: { fake: true } };
+      return {
+        model: script.model, account: null, effective: { fake: true },
+        ...(script.readySpeed !== undefined ? { speed: script.readySpeed } : {}),
+      };
     },
     async startTurn(turn, text) {
       const step = script.turns[turn - 1];

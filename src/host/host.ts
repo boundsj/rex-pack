@@ -112,6 +112,7 @@ async function runClaimed(
     provider: spec.provider,
     model: spec.model,
     effort: spec.effort,
+    ...(spec.speed ? { speed: spec.speed, speedPending: true } : {}),
     approvals: spec.approvals,
     workdir: spec.workdir,
     branch: spec.branch ?? gitBranch(spec.workdir),
@@ -410,7 +411,7 @@ async function runClaimed(
     return request;
   }
 
-  function endTurn(turn: ActiveTurn, ended: Pick<Terminal, "status" | "failure">, by: "turn_end" | "stop" | "death"): void {
+  function endTurn(turn: ActiveTurn, ended: Pick<Terminal, "status" | "failure" | "speed" | "speedNote">, by: "turn_end" | "stop" | "death"): void {
     if (active !== turn) return;
     for (const entry of pending) if (entry.turn === turn.turn) settle(entry, { kind: "cancel" }, by);
     let report = null;
@@ -423,6 +424,8 @@ async function runClaimed(
       type: "turn.ended", turn: turn.turn, status: ended.status, report,
       ...(ended.failure ? { failure: ended.failure } : {}),
       ...(turn.model ? { model: turn.model } : {}),
+      ...(ended.speed !== undefined ? { speed: ended.speed } : {}),
+      ...(ended.speedNote !== undefined ? { speed_note: ended.speedNote } : {}),
     });
     active = null;
     idleStatus = ended.status === "completed" ? "done" : "error";
@@ -766,7 +769,10 @@ async function runClaimed(
       if (openingExit) throw transportFailure("provider process exited before it was ready");
       open = true;
       sessionModel = ready.model;
-      applyEvent(log.append({ type: "session.ready", ...ready }));
+      applyEvent(log.append({
+        type: "session.ready", model: ready.model, account: ready.account, effective: ready.effective,
+        ...(ready.speed !== undefined ? { speed: ready.speed } : {}),
+      }));
       updatePane();
       syncLiveFooter();
     } catch (error) {

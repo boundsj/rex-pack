@@ -42,6 +42,7 @@ function fixture(t: TestContext) {
       detail: null, finished_at: null, transport: "pane", turn: null, command_id: null, event_seq: 1,
       failure: null, branch: options.worktree ? "worker-branch" : null, origin_dir: options.worktree ? root : null,
       base_commit: options.worktree ? "test-base" : null,
+      effort: null, requested_speed: null, speed: null, speed_note: null,
     };
     ctx.store.insert(job);
     panes.add(job.block_id!);

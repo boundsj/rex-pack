@@ -24,6 +24,8 @@ import { allowsClaudeReportWrite, logReportWrite } from "./policy.ts";
 
 export type ClaudeQuery = (params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) =>
   AsyncIterable<SDKMessage> & Pick<Query, "accountInfo" | "supportedModels" | "interrupt" | "close"> & {
+    // Only called when a speed is requested.
+    initializationResult?(): Promise<{ fast_mode_state?: string; fast_mode_disabled_reason?: string }>;
     // Claude Agent SDK 0.3.332 implements this method but omits it from Query's type.
     getSettings?(): Promise<unknown>;
   };
@@ -55,7 +57,45 @@ type ActiveTurn = {
   error?: string;
   rejectedResetAt?: number;
   model?: string;
+  // Why fast mode degraded during this turn, when a notification said so.
+  speedFallback?: string;
+  // Every per-response usage.speed seen this turn.
+  usageSpeeds: Set<string>;
 };
+
+// The SDK has no typed fast-mode fallback frame. The CLI reports it as a generic text notification.
+// Only fallback, downgrade, cooldown, or credit notices count. "Fast mode is on" is informational.
+const fastNotice = new RegExp(
+  "(?=.*\\bfast[\\s_-]*mode\\b)(?=.*(?:fallback|fell back|falling back|downgrad|standard|cooldown|cool-down|disabled|unavailable|rate[\\s_-]*limit|credit|extra[\\s_-]*usage|exhaust|turned off|no longer))",
+  "is",
+);
+
+// Recovery notices ("Fast limit reset · now using fast mode") are not downgrades.
+const fastRecoveryKey = /cooldown[\s_-]*expired|resumed|re-?enabled/i;
+const fastDowngradeKey = /^fast[\s_-]*mode[\s_-]*(?:cooldown|cool-down|disabled|fallback|paused|off|unavailable)$/i;
+const fastRecoveryText = /\bcooldown[\s_-]*expired\b|\blimit\s+reset\b|\bnow\s+using\s+fast\b|\bresumed\b|\bre-?enabled\b/i;
+
+function isFastDowngradeNotice(frame: { key: string; text: string }): boolean {
+  if (fastRecoveryKey.test(frame.key)) return false;
+  if (fastDowngradeKey.test(frame.key)) return true;
+  if (fastRecoveryText.test(frame.text)) return false;
+  return fastNotice.test(frame.key) || fastNotice.test(frame.text);
+}
+
+function speedFailure(failure: Failure): ClaudeFailure {
+  return new ClaudeFailure(failure);
+}
+
+function disabledReasonMessage(reason: string): { message: string; retryable: boolean } {
+  switch (reason) {
+    case "extra_usage_disabled": return { message: "Claude fast mode needs extra usage enabled on this plan.", retryable: false };
+    case "free": return { message: "Claude fast mode is not available on this plan.", retryable: false };
+    case "pending": return { message: "Claude fast mode: the organization or account check is still pending. Try again shortly.", retryable: true };
+    case "model_not_allowed": return { message: "Claude fast mode is not offered for this model.", retryable: false };
+    case "network_error": return { message: "Claude fast mode could not be checked (network_error).", retryable: true };
+    default: return { message: `Claude fast mode is unavailable (${reason}).`, retryable: false };
+  }
+}
 
 function sentIds(frame: { user_message_uuids?: string[]; user_message_uuid?: string }): string[] {
   return frame.user_message_uuids ?? (frame.user_message_uuid ? [frame.user_message_uuid] : []);
@@ -117,6 +157,9 @@ export class ClaudeSession implements ProviderSession {
   private group?: GroupIdentity;
   private exit = { code: null as number | null, signal: null as string | null };
   private effective: Record<string, unknown> = {};
+  private fast = false;
+  // A known speed refusal. Later turns are refused without sending a prompt.
+  private speedRefused?: Failure;
 
   constructor(spec: HostSpec, hooks: SessionHooks, deps: ClaudeSessionOptions = {}) {
     this.spec = spec;
@@ -128,6 +171,7 @@ export class ClaudeSession implements ProviderSession {
     if (this.opening || this.closed) throw new Error("Claude session cannot be opened twice.");
     this.opening = true;
     const { workdir, jobDir, command, configDirEnv, model, effort } = this.spec;
+    const requestedSpeed = this.spec.speed ?? null;
     const sdkEffort = effortValues.find((value) => value === effort);
     if (effort !== null && sdkEffort === undefined) {
       throw new ClaudeFailure({
@@ -135,6 +179,13 @@ export class ClaudeSession implements ProviderSession {
         message: `Claude effort must be one of ${effortValues.join(", ")}.`,
       });
     }
+    if (requestedSpeed !== null && requestedSpeed !== "fast") {
+      throw new ClaudeFailure({
+        class: "provider", code: "invalid_speed", retryable: false,
+        message: "Claude speed must be fast (Claude offers fast mode only).",
+      });
+    }
+    this.fast = requestedSpeed === "fast";
     let sdkQuery: ClaudeQuery;
     try {
       sdkQuery = this.deps.query ?? await (this.deps.loadQuery
@@ -148,7 +199,8 @@ export class ClaudeSession implements ProviderSession {
     const additionalDirectories = [jobDir];
     const env = claudeEnvironment(configDirEnv);
     this.effective = { permissionMode, settingSources, additionalDirectories,
-      ...(model !== null ? { model } : {}), ...(sdkEffort ? { effort: sdkEffort } : {}) };
+      ...(model !== null ? { model } : {}), ...(sdkEffort ? { effort: sdkEffort } : {}),
+      ...(this.fast ? { fastMode: true } : {}) };
 
     try {
       if (this.closed) throw new Error("Claude session closed during launch.");
@@ -159,6 +211,7 @@ export class ClaudeSession implements ProviderSession {
           env, permissionMode, settingSources,
           abortController: this.abort, includePartialMessages: true,
           ...(model !== null ? { model } : {}), ...(sdkEffort ? { effort: sdkEffort } : {}),
+          ...(this.fast ? { settings: { fastMode: true } } : {}),
           canUseTool: this.canUseTool,
           spawnClaudeCodeProcess: (options) => this.spawnClaude(options),
         },
@@ -170,18 +223,24 @@ export class ClaudeSession implements ProviderSession {
       if (refusal) throw new ClaudeFailure(refusal);
       await this.verifyLoadedSettings(this.query, failed, env);
       let resolvedModel: string | null = null;
+      let models: Awaited<ReturnType<typeof this.query.supportedModels>> | undefined;
+      let match: NonNullable<typeof models>[number] | undefined;
       if (model !== null) {
         // supportedModels() is advisory. The provider gets the requested model even on a miss.
-        const models = await Promise.race([this.query.supportedModels(), failed]);
-        const match = models.find((entry) => entry.value === model || entry.resolvedModel === model);
+        models = await Promise.race([this.query.supportedModels(), failed]);
+        match = models.find((entry) => entry.value === model || entry.resolvedModel === model);
         if (match) resolvedModel = match.resolvedModel ?? match.value;
         else this.hooks.emit({ type: "notice", text: `Claude's advisory model list omits ${model}.` });
       }
+      if (this.fast) await this.verifyFastMode(this.query, failed, model, resolvedModel, match);
       if (this.failure || this.closed) {
         throw new ClaudeFailure(this.failure ?? classifyClaudeFailure({ transport: true }));
       }
       this.ready = true;
-      return { model: resolvedModel, account: account.subscriptionType ?? null, effective: this.effective };
+      return {
+        model: resolvedModel, account: account.subscriptionType ?? null, effective: this.effective,
+        ...(this.fast ? { speed: "fast" } : {}),
+      };
     } catch (error) {
       await this.close().catch(() => {});
       if (error instanceof ClaudeFailure) throw error;
@@ -197,10 +256,43 @@ export class ClaudeSession implements ProviderSession {
       });
     }
     if (this.active) throw new Error("Claude turn is already active.");
-    this.active = { id: commandId, interrupted: false };
+    if (this.fast && this.speedRefused) throw new ClaudeFailure(this.speedRefused);
+    this.active = { id: commandId, interrupted: false, usageSpeeds: new Set() };
     this.prompts.push({ type: "user", uuid: commandId as UUID, parent_tool_use_id: null, message: { role: "user", content: text } });
     this.wakePrompt?.();
     return { nativeTurnId: commandId, effective: this.effective };
+  }
+
+  private async verifyFastMode(
+    query: ReturnType<ClaudeQuery>, failed: Promise<never>, model: string | null,
+    resolvedModel: string | null, match: { supportsFastMode?: boolean } | undefined,
+  ): Promise<void> {
+    if (!query.initializationResult) {
+      throw speedFailure({
+        class: "model_unavailable", code: "speed_unavailable", retryable: false,
+        message: "Claude could not confirm fast mode: the SDK does not report initialization state.",
+      });
+    }
+    const init = await Promise.race([query.initializationResult(), failed]);
+    const state = init.fast_mode_state;
+    if (state === "on") return;
+    const reason = init.fast_mode_disabled_reason;
+    let message: string;
+    let retryable = false;
+    if (reason !== undefined) {
+      ({ message, retryable } = disabledReasonMessage(reason));
+    } else if (state === "cooldown") {
+      message = "Claude fast mode is cooling down after a rate limit. Try again later.";
+      retryable = true;
+    } else if (match !== undefined || model === null) {
+      const known = match?.supportsFastMode === true;
+      const name = resolvedModel ?? model;
+      if (model !== null && !known) message = `Claude model ${name} does not offer fast mode.`;
+      else message = `Claude fast mode is not on (fast_mode_state: ${state ?? "missing"})${model === null ? " for the configured default model" : ""}.`;
+    } else {
+      message = `Claude model ${model} does not offer fast mode (not in the advisory model list; fast_mode_state: ${state ?? "missing"}).`;
+    }
+    throw speedFailure({ class: "model_unavailable", code: "speed_unavailable", retryable, message });
   }
 
   private async verifyLoadedSettings(
@@ -395,6 +487,14 @@ export class ClaudeSession implements ProviderSession {
       this.receiveResult(frame);
       return;
     }
+    if (this.fast && frame.type === "system" && frame.subtype === "notification" && !this.active
+      && isFastDowngradeNotice(frame)) {
+      const text = safeText(frame.text).replace(/\s+/g, " ").trim().slice(0, 200) || frame.key;
+      this.speedRefused = {
+        class: "model_unavailable", code: "speed_downgraded", retryable: false,
+        message: `Claude fast mode was downgraded between turns: ${text}.`,
+      };
+    }
     const ids = ("user_message_uuids" in frame || "user_message_uuid" in frame) ? sentIds(frame) : [];
     const turn = this.active;
     if (ids.length) this.echoed = turn && ids.includes(turn.id) ? turn.id : ids.at(-1)!;
@@ -405,6 +505,14 @@ export class ClaudeSession implements ProviderSession {
       && frame.event.delta.type === "text_delta") {
       this.hooks.emit({ type: "text.delta", nativeTurnId, text: frame.event.delta.text });
     }
+    if (this.fast && frame.type === "system" && frame.subtype === "notification" && isFastDowngradeNotice(frame)) {
+      const text = safeText(frame.text).replace(/\s+/g, " ").trim().slice(0, 200) || frame.key;
+      turn.speedFallback ??= text;
+      this.speedRefused ??= {
+        class: "model_unavailable", code: "speed_downgraded", retryable: false,
+        message: `Claude fast mode fallback reported: ${text}.`,
+      };
+    }
     if (frame.type === "rate_limit_event" && frame.rate_limit_info.status === "rejected") {
       const reset = frame.rate_limit_info.resetsAt;
       if (reset !== undefined) turn.rejectedResetAt = reset;
@@ -413,6 +521,10 @@ export class ClaudeSession implements ProviderSession {
       if (frame.parent_tool_use_id === null) {
         if (frame.error) turn.error = frame.error;
         this.emitModel(turn, frame.message.model);
+        if (this.fast) {
+          const speed = asRecord(frame.message.usage)?.speed;
+          if (typeof speed === "string" && speed !== "") turn.usageSpeeds.add(speed);
+        }
       }
       for (const block of frame.message.content) {
         if (block.type === "text") this.hooks.emit({ type: "message", nativeTurnId, text: block.text });
@@ -470,6 +582,16 @@ export class ClaudeSession implements ProviderSession {
     const status = "api_error_status" in frame && typeof frame.api_error_status === "number" ? frame.api_error_status : undefined;
     const interrupted = frame.terminal_reason === "aborted_streaming" || frame.terminal_reason === "aborted_tools"
       || (turn.interrupted && hasEcho && frame.is_error && code === undefined && status === undefined);
+    if (this.fast && ((frame.fast_mode_state !== undefined && frame.fast_mode_state !== "on")
+      || frame.fast_mode_disabled_reason)) {
+      const st = frame.fast_mode_state;
+      const rs = frame.fast_mode_disabled_reason;
+      this.speedRefused = {
+        class: "model_unavailable", code: "speed_downgraded",
+        retryable: st === "cooldown" || rs === "pending" || rs === "network_error",
+        message: `Claude fast mode is not available: fast_mode_state ${st ?? "unknown"}${rs ? `: ${rs}` : ""}.`,
+      };
+    }
     if (hasEcho && interrupted) {
       this.finishTurn("interrupted");
     } else if (!hasEcho || frame.is_error || frame.subtype !== "success") {
@@ -479,18 +601,57 @@ export class ClaudeSession implements ProviderSession {
         ...(rateReset !== undefined ? { rejectedResetAt: rateReset } : {}),
       });
       this.finishTurn("failed", failure);
+    } else if (this.fast) {
+      const state = frame.fast_mode_state;
+      const reason = frame.fast_mode_disabled_reason;
+      const resultSpeed = asRecord(frame.usage)?.speed;
+      if (typeof resultSpeed === "string" && resultSpeed !== "") turn.usageSpeeds.add(resultSpeed);
+      const nonFastUsages = [...turn.usageSpeeds].filter((s) => s !== "fast");
+      const hasFastUsage = turn.usageSpeeds.has("fast");
+      if (turn.speedFallback === undefined && state === "on" && reason === undefined && nonFastUsages.length === 0) {
+        this.finishTurn("completed", undefined, { speed: "fast" });
+      } else {
+        const missing = state === undefined && reason === undefined && turn.speedFallback === undefined
+          && nonFastUsages.length === 0;
+        const reportedSpeed = turn.usageSpeeds.size === 1 && turn.usageSpeeds.has("standard") ? "standard" : null;
+        const stateReason = reason
+          ? (state !== undefined ? `${state}: ${reason}` : `unavailable: ${reason}`)
+          : (state !== undefined && state !== "on" ? state : undefined);
+        let speedNote: string;
+        if (missing) speedNote = "fast_mode_state missing on result";
+        else if (hasFastUsage && nonFastUsages.length > 0) {
+          speedNote = [`mixed response speeds (${[...turn.usageSpeeds].join(", ")})`,
+            stateReason ? `fast mode ${stateReason}` : undefined, turn.speedFallback]
+            .filter((x) => x !== undefined).join("; ");
+        } else if (reportedSpeed === "standard") {
+          speedNote = `fast mode fell back to standard speed (${stateReason ?? turn.speedFallback ?? "usage speed standard"})`;
+        } else if (nonFastUsages.length > 0) {
+          speedNote = `unexpected response speed (${nonFastUsages.join(", ")})${stateReason ? `; fast mode ${stateReason}` : ""}`;
+        } else if (stateReason) speedNote = `fast mode ${stateReason}`;
+        else speedNote = `fast mode fallback reported (${turn.speedFallback})`;
+        const failure: Failure = {
+          class: "model_unavailable", code: missing ? "speed_unavailable" : "speed_downgraded",
+          retryable: state === "cooldown" || reason === "pending" || reason === "network_error",
+          message: `Claude fast mode was not held for the whole turn: ${speedNote}.`,
+        };
+        this.speedRefused = failure;
+        this.finishTurn("failed", failure, { speed: reportedSpeed, speedNote });
+      }
     } else {
       this.finishTurn("completed");
     }
   }
 
-  private finishTurn(status: "completed" | "failed" | "interrupted", failure?: Failure): void {
+  private finishTurn(
+    status: "completed" | "failed" | "interrupted", failure?: Failure,
+    speed?: { speed: string | null; speedNote?: string },
+  ): void {
     const turn = this.active;
     if (!turn) return;
     delete this.active;
     delete this.echoed;
     this.tools.clear();
-    this.hooks.emit({ type: "turn.ended", nativeTurnId: turn.id, status, ...(failure ? { failure } : {}) });
+    this.hooks.emit({ type: "turn.ended", nativeTurnId: turn.id, status, ...(failure ? { failure } : {}), ...(speed ?? {}) });
   }
 }
 

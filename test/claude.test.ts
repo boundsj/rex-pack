@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -20,7 +20,10 @@ const plan: AccountInfo = { apiProvider: "firstParty", subscriptionType: "max" }
 
 function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = plan, overrides: Partial<HostSpec> = {}, models: ModelInfo[] = [{
   value: "opus", resolvedModel: "claude-opus", displayName: "Opus", description: "Test model",
-}]) {
+}], extra: {
+  init?: () => Promise<{ fast_mode_state?: string; fast_mode_disabled_reason?: string }>;
+  getSettings?: () => Promise<unknown>;
+} = {}) {
   const jobDir = mkdtempSync(join(realpathSync(tmpdir()), "rex-claude-"));
   const spec: HostSpec = {
     version: 1, jobId: "test", stateDir: "/state", hostDir: "/state/test",
@@ -38,6 +41,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
   let onRequest: (draft: RequestDraft, signal: AbortSignal) => Promise<Decision> = async () => ({ kind: "cancel" });
   let onEmit: ((event: SessionEvent) => void) | undefined;
   let interrupts = 0;
+  let initCalls = 0;
   const query: ClaudeQuery = (params) => {
     options = params.options;
     inputDone = (async () => {
@@ -49,6 +53,8 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
       supportedModels: async () => models,
       interrupt: async () => { interrupts++; return undefined; },
       close: () => { output.push(null); },
+      ...(extra.init ? { initializationResult: async () => { initCalls++; return extra.init!(); } } : {}),
+      ...(extra.getSettings ? { getSettings: extra.getSettings } : {}),
     };
   };
   const session = new ClaudeSession(spec, {
@@ -71,6 +77,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
     spec, session, events, prompts, requests, policyDecisions,
     get options() { return options; },
     get interrupts() { return interrupts; },
+    get initCalls() { return initCalls; },
     inputDone: () => inputDone,
     onEmit: (fn: (event: SessionEvent) => void) => { onEmit = fn; },
     request: (fn: typeof onRequest) => { onRequest = fn; },
@@ -893,4 +900,387 @@ test("Claude sets noMatches only for confirmed zero-match search results (R11) a
   assert.equal(done("bash-exit1")?.exitCode, 1);
   assert.equal(done("bash-exit1")?.noMatches, undefined);
   assert.deepEqual(done("node-fail")?.tests, { passed: 0, failed: 1, skipped: 0, total: 1 });
+});
+
+const fastModels: ModelInfo[] = [{ value: "opus", resolvedModel: "claude-opus", displayName: "Opus", description: "t", supportsFastMode: true }];
+const fastOn = async () => ({ fast_mode_state: "on" });
+
+test("ordinary launches pass no settings and never call initializationResult", async (t) => {
+  const f = fixture(t, plan, {}, undefined, { init: fastOn });
+  const ready = await f.session.open();
+  assert.equal(Object.hasOwn(f.options, "settings"), false);
+  assert.equal(f.initCalls, 0);
+  assert.equal(Object.hasOwn(ready, "speed"), false);
+  assert.equal(Object.hasOwn(f.spec, "speed"), false);
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "off" });
+  await setImmediate();
+  assert.deepEqual(f.endings().at(-1), { type: "turn.ended", nativeTurnId: id, status: "completed" });
+});
+
+test("explicit null speed behaves like no speed", async (t) => {
+  const f = fixture(t, plan, { speed: undefined }, undefined, { init: fastOn });
+  await f.session.open();
+  assert.equal(Object.hasOwn(f.options, "settings"), false);
+  assert.equal(f.initCalls, 0);
+});
+
+test("fast speed passes flag settings, verifies init and confirms on the result", async (t) => {
+  const f = fixture(t, plan, { speed: "fast", model: "opus" }, fastModels, { init: fastOn });
+  const ready = await f.session.open();
+  assert.deepEqual(f.options.settings, { fastMode: true });
+  assert.equal(f.initCalls, 1);
+  assert.equal(ready.speed, "fast");
+  const id = randomUUID();
+  const started = await f.session.startTurn(1, "x", id);
+  assert.equal(started.effective.fastMode, true);
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "on" });
+  await setImmediate();
+  assert.deepEqual(f.endings().at(-1), { type: "turn.ended", nativeTurnId: id, status: "completed", speed: "fast" });
+});
+
+test("any speed other than fast is invalid", async (t) => {
+  const f = fixture(t, plan, { speed: "priority" }, undefined, { init: fastOn });
+  await assert.rejects(f.session.open(), (error) => rejectsAs(error, "invalid_speed"));
+  assert.equal(f.initCalls, 0);
+  assert.deepEqual(f.prompts, []);
+});
+
+test("fast mode that is not on fails before any prompt", async (t) => {
+  const cases: [Parameters<typeof fixture>[3], { fast_mode_state?: string; fast_mode_disabled_reason?: string }, RegExp, boolean, Partial<HostSpec>?][] = [
+    [fastModels, { fast_mode_state: "off", fast_mode_disabled_reason: "extra_usage_disabled" }, /extra usage/, false],
+    [fastModels, { fast_mode_state: "off", fast_mode_disabled_reason: "sdk_opt_in_required" }, /sdk_opt_in_required/, false],
+    [fastModels, { fast_mode_state: "off", fast_mode_disabled_reason: "free" }, /not available on this plan/, false],
+    [fastModels, { fast_mode_state: "off", fast_mode_disabled_reason: "pending" }, /pending/, true],
+    [fastModels, { fast_mode_state: "cooldown" }, /cooling down/, true],
+    [[{ value: "opus", resolvedModel: "claude-opus", displayName: "O", description: "t", supportsFastMode: true }],
+      { fast_mode_state: "off", fast_mode_disabled_reason: "model_not_allowed" }, /not offered/, false],
+    // An explicit account reason wins over advisory model support.
+    [[{ value: "opus", resolvedModel: "claude-opus", displayName: "O", description: "t", supportsFastMode: false }],
+      { fast_mode_state: "off", fast_mode_disabled_reason: "extra_usage_disabled" }, /extra usage/, false],
+    [[{ value: "opus", resolvedModel: "claude-opus", displayName: "O", description: "t", supportsFastMode: false }],
+      { fast_mode_state: "off" }, /claude-opus does not offer fast mode/, false],
+    [fastModels, {}, /missing/, false],
+  ];
+  for (const [models, init, pattern, retryable] of cases) {
+    const f = fixture(t, plan, { speed: "fast", model: "opus" }, models, { init: async () => init });
+    await assert.rejects(f.session.open(), (error) => {
+      const failure = Failure.parse(error);
+      return failure.class === "model_unavailable" && failure.code === "speed_unavailable"
+        && failure.retryable === retryable && pattern.test(failure.message);
+    }, JSON.stringify(init));
+    await f.inputDone();
+    assert.deepEqual(f.prompts, []);
+  }
+});
+
+test("a stream failure settles a pending initializationResult", async (t) => {
+  const never = new Promise<{ fast_mode_state?: string }>(() => {});
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: () => never });
+  const opening = f.session.open();
+  await setImmediate();
+  f.fail();
+  await assert.rejects(opening, (error) => Failure.safeParse(error).data?.class === "transport");
+  assert.deepEqual(f.prompts, []);
+});
+
+test("fast flag settings pass the writable check but unsafe roots still fail", async (t) => {
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "rex-state-"));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const paths = { stateDir: state, hostDir: join(state, "host") };
+  mkdirSync(paths.hostDir);
+  const safe = { fastMode: true };
+  const withSources = (...sources: { source: string; settings: Record<string, unknown> }[]) =>
+    async () => ({ effective: {}, sources });
+  const ok = fixture(t, plan, { speed: "fast", ...paths }, undefined, {
+    init: fastOn, getSettings: withSources({ source: "flagSettings", settings: safe }),
+  });
+  assert.equal((await ok.session.open()).speed, "fast");
+  for (const source of ["flagSettings", "policySettings"]) {
+    const bad = fixture(t, plan, { speed: "fast", ...paths }, undefined, {
+      init: fastOn,
+      getSettings: withSources(
+        { source: "flagSettings", settings: safe },
+        { source, settings: { permissions: { additionalDirectories: [state] } } },
+      ),
+    });
+    await assert.rejects(bad.session.open(), (error) => rejectsAs(error, "claude_host_state_writable"), source);
+    assert.deepEqual(bad.prompts, []);
+  }
+});
+
+test("a fallback notification or non-on result state does not claim fast", async (t) => {
+  const run = async (frames: unknown[], result: Record<string, unknown>) => {
+    // A known refusal blocks follow-up turns, so each case gets its own session.
+    const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+    await f.session.open();
+    const id = randomUUID();
+    await f.session.startTurn(1, "x", id);
+    for (const frame of frames) f.push(frame);
+    f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, ...result });
+    await setImmediate();
+    return f.endings().at(-1)!;
+  };
+  const note = { type: "system", subtype: "notification", key: "fast-mode-fallback", text: "Fast mode credits exhausted, using standard speed", priority: "high", uuid: randomUUID(), session_id: "s" };
+  const unrelated = { ...note, key: "other", text: "hello" };
+  const a = await run([note], { fast_mode_state: "on" });
+  assert.equal(a.status, "failed");
+  assert.equal(a.speed, null);
+  assert.match(a.speedNote ?? "", /fast mode fallback reported \(Fast mode credits exhausted/);
+  assert.equal(a.failure?.code, "speed_downgraded");
+  assert.equal(a.failure?.class, "model_unavailable");
+  const b = await run([], { fast_mode_state: "cooldown" });
+  assert.equal(b.speed, null);
+  assert.match(b.speedNote ?? "", /cooldown/);
+  assert.equal(b.failure?.retryable, true);
+  const c = await run([], { fast_mode_state: "off" });
+  assert.equal(c.speed, null);
+  assert.equal(c.failure?.retryable, false);
+  const d = await run([], {});
+  assert.equal(d.speed, null);
+  assert.equal(d.failure?.code, "speed_unavailable");
+  assert.match(d.speedNote ?? "", /missing/);
+  // Fallback tracking is per turn, and unrelated notifications are ignored.
+  const e = await run([unrelated], { fast_mode_state: "on" });
+  assert.equal(e.status, "completed");
+  assert.equal(e.speed, "fast");
+});
+
+test("mixed response speeds fail as downgraded with no confirmed speed", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "assistant", parent_tool_use_id: null, user_message_uuid: id, uuid: randomUUID(), session_id: "s",
+    message: { model: "claude-opus", content: [], usage: { speed: "standard" } } });
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "on", usage: { speed: "fast" } });
+  await setImmediate();
+  const end = f.endings().at(-1)!;
+  assert.equal(end.status, "failed");
+  assert.equal(end.failure?.code, "speed_downgraded");
+  assert.equal(end.speed, null);
+  assert.match(end.speedNote ?? "", /mixed response speeds \(standard, fast\)/);
+});
+
+test("confirmed standard usage with a disabled reason reports standard and names the reason", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "assistant", parent_tool_use_id: null, user_message_uuid: id, uuid: randomUUID(), session_id: "s",
+    message: { model: "claude-opus", content: [], usage: { speed: "standard" } } });
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "off",
+    fast_mode_disabled_reason: "extra_usage_disabled", usage: { speed: "standard" } });
+  await setImmediate();
+  const end = f.endings().at(-1)!;
+  assert.equal(end.failure?.code, "speed_downgraded");
+  assert.equal(end.speed, "standard");
+  assert.match(end.speedNote ?? "", /extra_usage_disabled/);
+  assert.match(end.failure?.message ?? "", /extra_usage_disabled/);
+});
+
+test("a benign fast mode notification does not fail a confirmed fast turn", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "system", subtype: "notification", key: "fast-mode", text: "Fast mode is on", priority: "low", uuid: randomUUID(), session_id: "s" });
+  f.push({ type: "system", subtype: "notification", key: "fast-mode-enabled", text: "Fast mode enabled", priority: "low", uuid: randomUUID(), session_id: "s" });
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "on" });
+  await setImmediate();
+  const end = f.endings().at(-1)!;
+  assert.equal(end.status, "completed");
+  assert.equal(end.speed, "fast");
+});
+
+test("missing usage speed with fast_mode_state on still completes as fast", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "assistant", parent_tool_use_id: null, user_message_uuid: id, uuid: randomUUID(), session_id: "s",
+    message: { model: "claude-opus", content: [] } });
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "on" });
+  await setImmediate();
+  const end = f.endings().at(-1)!;
+  assert.equal(end.status, "completed");
+  assert.equal(end.speed, "fast");
+});
+
+test("a follow-up turn after a speed refusal is refused before any prompt is sent", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "off",
+    fast_mode_disabled_reason: "extra_usage_disabled" });
+  await setImmediate();
+  assert.equal(f.endings().at(-1)?.failure?.code, "speed_downgraded");
+  assert.equal(f.prompts.length, 1);
+  await assert.rejects(f.session.startTurn(2, "y", randomUUID()), (error) => rejectsAs(error, "speed_downgraded"));
+  await setImmediate();
+  assert.equal(f.prompts.length, 1);
+});
+
+const notice = (key: string, text: string) => ({ type: "system", subtype: "notification", key, text, priority: "high", uuid: randomUUID(), session_id: "s" });
+
+test("fast-mode refusal on an interrupted or API-error result still blocks the next turn", async (t) => {
+  const cases: [Record<string, unknown>, string][] = [
+    [{ subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_streaming" }, "interrupted"],
+    [{ subtype: "success", is_error: true, api_error_status: 429 }, "failed"],
+  ];
+  for (const [extra, status] of cases) {
+    const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+    await f.session.open();
+    const id = randomUUID();
+    await f.session.startTurn(1, "x", id);
+    f.push({ type: "result", user_message_uuid: id, fast_mode_state: "off", fast_mode_disabled_reason: "extra_usage_disabled", ...extra });
+    await setImmediate();
+    assert.equal(f.endings().at(-1)?.status, status);
+    assert.equal(f.prompts.length, 1);
+    await assert.rejects(f.session.startTurn(2, "y", randomUUID()), (error) => rejectsAs(error, "speed_downgraded"));
+    await setImmediate();
+    assert.equal(f.prompts.length, 1);
+  }
+});
+
+test("an idle fast-mode downgrade notice refuses the next turn, a recovery notice does not", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  f.push(notice("fast-mode-cooldown-expired", "Fast limit reset · now using fast mode"));
+  await setImmediate();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "on" });
+  await setImmediate();
+  assert.equal(f.endings().at(-1)?.status, "completed");
+  f.push(notice("fast-mode-disabled", "Fast mode credits exhausted"));
+  await setImmediate();
+  await assert.rejects(f.session.startTurn(2, "y", randomUUID()), (error) => rejectsAs(error, "speed_downgraded"));
+  await setImmediate();
+  assert.equal(f.prompts.length, 1);
+});
+
+test("a cooldown recovery notice keeps the turn fast and does not block follow-ups", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push(notice("fast-mode-cooldown-expired", "Fast limit reset · now using fast mode"));
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "on" });
+  await setImmediate();
+  const end = f.endings().at(-1)!;
+  assert.equal(end.status, "completed");
+  assert.equal(end.speed, "fast");
+  await f.session.startTurn(2, "y", randomUUID());
+  await setImmediate();
+  assert.equal(f.prompts.length, 2);
+});
+
+test("a paused cooldown notice fails the turn and blocks follow-ups", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push(notice("fast-mode-cooldown", "Fast mode paused, credits exhausted"));
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "on" });
+  await setImmediate();
+  assert.equal(f.endings().at(-1)?.failure?.code, "speed_downgraded");
+  await assert.rejects(f.session.startTurn(2, "y", randomUUID()), (error) => rejectsAs(error, "speed_downgraded"));
+});
+
+test("speedNote does not claim standard speed when usage was fast, and names mixed speeds directly", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "assistant", parent_tool_use_id: null, user_message_uuid: id, uuid: randomUUID(), session_id: "s",
+    message: { model: "claude-opus", content: [], usage: { speed: "fast" } } });
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "cooldown", usage: { speed: "fast" } });
+  await setImmediate();
+  const end = f.endings().at(-1)!;
+  assert.equal(end.speed, null);
+  assert.match(end.speedNote ?? "", /fast mode cooldown/);
+  assert.doesNotMatch(end.speedNote ?? "", /standard/);
+  assert.doesNotMatch(end.failure?.message ?? "", /standard/);
+
+  const g = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await g.session.open();
+  const id2 = randomUUID();
+  await g.session.startTurn(1, "x", id2);
+  g.push({ type: "assistant", parent_tool_use_id: null, user_message_uuid: id2, uuid: randomUUID(), session_id: "s",
+    message: { model: "claude-opus", content: [], usage: { speed: "standard" } } });
+  g.push({ type: "result", subtype: "success", user_message_uuid: id2, is_error: false, fast_mode_state: "on", usage: { speed: "fast" } });
+  await setImmediate();
+  const mixed = g.endings().at(-1)!;
+  assert.match(mixed.speedNote ?? "", /^mixed response speeds \(standard, fast\)/);
+  assert.doesNotMatch(mixed.speedNote ?? "", /fell back/);
+});
+
+test("active downgrade notice blocks follow-ups even when the turn ends as error or interrupted without speed fields", async (t) => {
+  for (const kind of ["interrupted", "error"] as const) {
+    const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+    await f.session.open();
+    const id = randomUUID();
+    await f.session.startTurn(1, "x", id);
+    f.push(notice("fast-mode-disabled", "Fast mode disabled"));
+    if (kind === "interrupted") {
+      f.push({ type: "result", subtype: "error_during_execution", user_message_uuid: id, is_error: true, terminal_reason: "aborted_streaming" });
+    } else {
+      f.push({ type: "result", subtype: "error_during_execution", user_message_uuid: id, is_error: true, api_error_status: 429 });
+    }
+    await setImmediate();
+    assert.equal(f.endings().at(-1)!.status, kind === "interrupted" ? "interrupted" : "failed");
+    await assert.rejects(f.session.startTurn(2, "again", randomUUID()), (error) => rejectsAs(error, "speed_downgraded"));
+    assert.equal(f.prompts.length, 1);
+  }
+});
+
+test("cooldown pause mentioning rate limit resets is still a downgrade, and disabled reason without off state does not claim fast or off", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push(notice("fast-mode-cooldown", "Fast mode paused until the rate limit resets"));
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "on", usage: { speed: "fast" } });
+  await setImmediate();
+  assert.equal(f.endings().at(-1)!.status, "failed");
+  assert.equal(f.endings().at(-1)!.failure?.code, "speed_downgraded");
+
+  const g = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await g.session.open();
+  const id2 = randomUUID();
+  await g.session.startTurn(1, "x", id2);
+  g.push({ type: "result", subtype: "success", user_message_uuid: id2, is_error: false, fast_mode_state: "on", fast_mode_disabled_reason: "extra_usage_disabled" });
+  await setImmediate();
+  assert.equal(g.endings().at(-1)!.status, "failed");
+  assert.match(g.endings().at(-1)!.speedNote ?? "", /extra_usage_disabled/);
+
+  const h = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await h.session.open();
+  const id3 = randomUUID();
+  await h.session.startTurn(1, "x", id3);
+  h.push({ type: "result", subtype: "success", user_message_uuid: id3, is_error: false, fast_mode_disabled_reason: "extra_usage_disabled" });
+  await setImmediate();
+  assert.equal(h.endings().at(-1)!.status, "failed");
+  assert.doesNotMatch(h.endings().at(-1)!.speedNote ?? "", /\boff\b/);
+  assert.match(h.endings().at(-1)!.speedNote ?? "", /unavailable: extra_usage_disabled/);
+
+  const k = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await k.session.open();
+  const id4 = randomUUID();
+  await k.session.startTurn(1, "x", id4);
+  k.push(notice("fast-mode", "Fast mode cooldown expired"));
+  k.push({ type: "result", subtype: "success", user_message_uuid: id4, is_error: false, fast_mode_state: "on", usage: { speed: "fast" } });
+  await setImmediate();
+  assert.equal(k.endings().at(-1)!.status, "completed");
+  assert.equal(k.endings().at(-1)!.speed, "fast");
+  k.push(notice("fast-mode", "Fast mode cooldown expired"));
+  const id5 = randomUUID();
+  await k.session.startTurn(2, "y", id5);
+  k.push({ type: "result", subtype: "success", user_message_uuid: id5, is_error: false, fast_mode_state: "on", usage: { speed: "fast" } });
+  await setImmediate();
+  assert.equal(k.endings().at(-1)!.status, "completed");
+  assert.equal(k.endings().at(-1)!.speed, "fast");
 });

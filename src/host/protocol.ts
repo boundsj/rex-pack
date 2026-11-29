@@ -25,6 +25,8 @@ export const HostSpec = z.strictObject({
   command: absolutePath,
   model: z.string().nullable(),
   effort: z.string().nullable(),
+  // Absent in specs written before speed existed, and when no speed was requested.
+  speed: z.string().min(1).exactOptional(),
   // Before this field, hosts always used ask-first approval.
   approvals: Approvals.default("ask"),
   trust: z.strictObject({ folder: z.boolean(), hooks: z.boolean(), reason: z.string() }),
@@ -60,7 +62,7 @@ export const LogEvent = z.discriminatedUnion("type", [
   event.extend({ type: z.literal("host.started"), ...processIdentity, socketPath: absolutePath.exactOptional() }),
   event.extend({ type: z.literal("provider.spawned"), ...processIdentity, pgid: z.int().positive() }),
   event.extend({ type: z.literal("provider.spawn_unverified") }),
-  event.extend({ type: z.literal("session.ready"), model: z.string().nullable(), account: z.string().nullable(), effective }),
+  event.extend({ type: z.literal("session.ready"), model: z.string().nullable(), account: z.string().nullable(), effective, speed: z.string().nullable().exactOptional() }),
   event.extend({ type: z.literal("session.failed"), failure: Failure }),
   event.extend({ type: z.literal("turn.accepted"), turn: turnNumber, commandId: z.string(), by: z.enum(["cli", "pane"]) }),
   event.extend({ type: z.literal("turn.started"), turn: turnNumber, nativeTurnId: z.string(), effective }),
@@ -88,6 +90,8 @@ export const LogEvent = z.discriminatedUnion("type", [
     status: z.enum(["completed", "interrupted", "failed"]),
     failure: Failure.exactOptional(),
     model: z.string().exactOptional(),
+    speed: z.string().nullable().exactOptional(),
+    speed_note: z.string().nullable().exactOptional(),
     report: z.strictObject({ sha256: hash, mtime: z.number() }).nullable(),
   }),
   event.extend({ type: z.literal("session.exited"), code: z.int().nullable(), stderrTail: z.string() }),

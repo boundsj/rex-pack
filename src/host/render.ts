@@ -67,12 +67,12 @@ export function renderEvent(event: LogEvent): string {
     case "host.started": return `Host started (pid ${event.pid})`;
     case "provider.spawned": return `Provider started (pid ${event.pid})`;
     case "provider.spawn_unverified": return "Provider process identity could not be verified";
-    case "session.ready": return `Ready${event.model ? ` · ${event.model}` : ""}`;
+    case "session.ready": return `Ready${event.model ? ` · ${event.model}` : ""}${event.speed ? ` · speed ${event.speed}` : ""}`;
     case "session.failed": return event.failure.message;
     case "session.exited": return `Provider exited${event.code === null ? "" : ` (${event.code})`}`;
     case "turn.accepted": return `Turn ${event.turn} accepted (${event.by})`;
     case "turn.started": return `Turn ${event.turn} started`;
-    case "turn.ended": return `Turn ${event.turn} ${event.status}${event.model ? ` · ${event.model}` : ""}${event.failure ? ` · ${event.failure.message}` : ""}`;
+    case "turn.ended": return `Turn ${event.turn} ${event.status}${event.model ? ` · ${event.model}` : ""}${event.speed ? ` · speed ${event.speed}` : ""}${event.speed_note ? ` · ${event.speed_note}` : ""}${event.failure ? ` · ${event.failure.message}` : ""}`;
     case "message": return event.text;
     case "tool": return `[${event.status}] ${event.title}`;
     case "model": return `Serving model: ${event.model}`;
@@ -97,6 +97,9 @@ export interface HeaderInfo {
   provider: string;
   model: string | null;
   effort: string | null;
+  /** Requested speed while speedPending, else the provider-confirmed speed. */
+  speed?: string | null | undefined;
+  speedPending?: boolean | undefined;
   approvals: Approvals;
   workdir: string;
   branch: string | null;
@@ -367,6 +370,8 @@ export function reduceEvent(
       const header: HeaderInfo = {
         ...state.header,
         model: event.model ?? state.header.model,
+        speed: event.speed ?? null,
+        speedPending: false,
       };
       const commit: CommitItem[] = state.headerPrinted ? [] : [{ kind: "header", header }];
       return {
@@ -626,6 +631,7 @@ export function renderHeader(header: HeaderInfo, opts: RenderOptions): string {
   const prov = providerLabel(header.provider);
   const model = header.model ? singleLine(header.model) : null;
   const effort = header.effort ? singleLine(header.effort) : null;
+  const speed = header.speed ? singleLine(header.speed) : null;
   const dir = singleLine(shortenPath(header.workdir, undefined, opts.home));
   const branch = header.branch ? singleLine(header.branch) : null;
 
@@ -634,6 +640,7 @@ export function renderHeader(header: HeaderInfo, opts: RenderOptions): string {
     `${prov}${model ? ` ${cyan(model, opts.color)}` : ""}`,
   ];
   if (effort) line1Parts.push(`${opts.utf8 ? "🧠 " : ""}${effort}`);
+  if (speed) line1Parts.push(`${opts.utf8 ? "⚡ " : ""}${speed}${header.speedPending ? " (requested)" : ""}`);
   line1Parts.push(`${opts.utf8 ? "🛡️ " : ""}${header.approvals} approvals`);
 
   // Keep the branch visible: drop leading folder segments before the line gets truncated.
