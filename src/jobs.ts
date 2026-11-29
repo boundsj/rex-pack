@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Clock } from "./driver.ts";
 import type { Rex } from "./rex.ts";
-import type { Config } from "./config.ts";
+import type { Approvals, Config } from "./config.ts";
 import { RejectedOperation } from "./host/control.ts";
 import { paneLockDirectory } from "./host/hoststate.ts";
 import type { LogEvent, PendingRequest } from "./host/protocol.ts";
@@ -96,6 +96,7 @@ export interface LaunchOptions {
   /** Model ID to pass through. Omit to use the config default, else the CLI's own default. */
   model?: string;
   effort?: string;
+  approvals?: Approvals;
   label?: string;
   /** Confirm the worker's folder-trust dialog when it names workdir (only for a directory made for the task or the user's own project). */
   trust?: boolean;
@@ -124,7 +125,7 @@ export function durationMs(d: string): number {
 
 /** Open a worker pane, wait until it is ready, and send it the brief. Returns the job record. */
 export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
-  const worker = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort);
+  const worker = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort, opts.approvals);
   const transport = transportFor({ transport: worker.transport === "structured" ? "host" : "pane" }, ctx);
   if (transport.name === "pane" && !ctx.skipInstallCheck && !onPath(worker.command)) {
     throw new Error(`${worker.adapter.label} isn't installed here: \`${worker.command}\` is not on PATH (see \`rex-pack workers\`)`);

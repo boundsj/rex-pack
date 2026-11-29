@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { workerConfig, type Config, type WorkerConfig } from "./config.ts";
+import { workerConfig, type Approvals, type Config, type WorkerConfig } from "./config.ts";
 
 export const CLAUDE_WORKER = fileURLToPath(new URL("../libexec/claude-worker", import.meta.url));
 /** Pi extension that reports Pi's state to Rex (Pi has no built-in Rex status). */
@@ -34,6 +34,8 @@ export interface Adapter {
   modelFlag?: string;
   /** Map the selected effort to pane arguments. */
   effortArgs?: (effort: string) => string[];
+  /** Map the approval setting to pane arguments, honoring explicit native arguments. */
+  approvalArgs?: (approvals: Approvals, args: string[]) => string[];
   /** Args that make the job folder writable, so the worker can write its report there. */
   jobDirArgs?: (jobDir: string) => string[];
   /** Fixed args for every launch. */
@@ -42,6 +44,21 @@ export interface Adapter {
   approveWritesInJobDir: boolean;
   /** Has a live round trip been run with this CLI? */
   tested: boolean;
+}
+
+function hasFlag(args: string[], ...flags: string[]): boolean {
+  return args.some((arg) => flags.some((flag) => arg === flag || arg.startsWith(`${flag}=`)));
+}
+
+function codexApprovalArgs(approvals: Approvals, args: string[]): string[] {
+  const policySet = hasFlag(args, "--ask-for-approval") || args.some((arg) => /^-a/.test(arg))
+    || args.some((arg, i) => /^(?:-c|--config)\s*=?\s*approval_policy\s*=/.test(`${arg} ${args[i + 1] ?? ""}`));
+  const reviewerSet = hasFlag(args, "--approve-for-me")
+    || args.some((arg, i) => /^(?:-c|--config)\s*=?\s*approvals_reviewer\s*=/.test(`${arg} ${args[i + 1] ?? ""}`));
+  return [
+    ...(policySet ? [] : ["-a", "on-request"]),
+    ...(approvals === "auto" && !policySet && !reviewerSet ? ["--approve-for-me"] : []),
+  ];
 }
 
 export const adapters: Record<string, Adapter> = {
@@ -53,8 +70,9 @@ export const adapters: Record<string, Adapter> = {
     command: CLAUDE_WORKER,
     modelFlag: "--model",
     effortArgs: (effort) => ["--effort", effort],
+    approvalArgs: (approvals, args) => approvals === "auto" && !hasFlag(args, "--permission-mode")
+      ? ["--permission-mode", "auto"] : [],
     jobDirArgs: (d) => ["--add-dir", d],
-    // Default permission mode: writes prompt, and wait approves only those inside the job folder.
     args: [],
     approveWritesInJobDir: true,
     tested: true,
@@ -66,10 +84,11 @@ export const adapters: Record<string, Adapter> = {
     command: "codex",
     modelFlag: "-m",
     effortArgs: (effort) => ["-c", `model_reasoning_effort=${effort}`],
+    approvalArgs: codexApprovalArgs,
     jobDirArgs: (d) => ["--add-dir", d],
     // workspace-write lets codex write in its cwd and the job folder without asking; anything else
-    // escalates through on-request approval and surfaces as `blocked`.
-    args: ["-s", "workspace-write", "-a", "on-request"],
+    // goes through on-request approval.
+    args: ["-s", "workspace-write"],
     approveWritesInJobDir: false,
     tested: true,
   },
@@ -79,6 +98,7 @@ export const adapters: Record<string, Adapter> = {
     kind: "gemini",
     command: "agy",
     modelFlag: "--model",
+    approvalArgs: (approvals, args) => approvals === "auto" && !hasFlag(args, "--mode") ? ["--mode", "auto"] : [],
     jobDirArgs: (d) => ["--add-dir", d],
     args: [],
     approveWritesInJobDir: true,
@@ -89,7 +109,12 @@ export const adapters: Record<string, Adapter> = {
     label: "Grok Build",
     kind: "grok",
     command: "grok",
-    // Model and extra-folder flags not verified: set modelFlag/args in the config file if needed.
+    // Flags from grok 1.0.92 --help.
+    modelFlag: "-m",
+    effortArgs: (effort) => ["--reasoning-effort", effort],
+    approvalArgs: (approvals, args) => approvals === "auto" && !hasFlag(args, "--permission-mode", "--always-approve")
+      ? ["--permission-mode", "auto"] : [],
+    jobDirArgs: (d) => ["--add-dir", d],
     args: [],
     approveWritesInJobDir: false,
     tested: false,
@@ -111,6 +136,7 @@ export const adapters: Record<string, Adapter> = {
     label: "Muse",
     kind: "muse",
     command: "muse",
+    // Muse is not installed here, so its approval flags are unknown.
     args: [],
     approveWritesInJobDir: false,
     tested: false,
@@ -135,6 +161,7 @@ export interface Worker {
   /** Picked model, or null for the CLI's own default. */
   model: string | null;
   effort: string | null;
+  approvals: Approvals;
   transport: "pane" | "structured";
   launchDetail: string | null;
   /** Args after `--` for the driver. */
@@ -170,8 +197,8 @@ function configuredEffort(name: string, provider: string, config?: WorkerConfig)
   return { effort, args: remaining, pairs };
 }
 
-/** Explicit model and effort take precedence over the saved defaults. */
-export function resolveWorker(name: string, config: Config, model?: string, effort?: string): Worker {
+/** Explicit model, effort and approvals take precedence over the saved defaults. */
+export function resolveWorker(name: string, config: Config, model?: string, effort?: string, approvals?: Approvals): Worker {
   const key = name.toLowerCase();
   const own: WorkerConfig = workerConfig(config, key) ?? {};
   const base = own.use ? adapterFor(own.use) : adapterFor(key);
@@ -189,6 +216,7 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
   const saved = configuredEffort(key, base.name, own);
   const inheritedEffort = configuredEffort(base.name, base.name, inherited);
   const pickedEffort = effort ?? saved.effort ?? inheritedEffort.effort;
+  const pickedApprovals = approvals ?? own.approvals ?? inherited?.approvals ?? "auto";
   const supportsStructured = base.name === "claude" || base.name === "codex";
   const requested = own.transport ?? inherited?.transport ?? (supportsStructured ? "structured" : "pane");
   if (!supportsStructured && requested === "structured") {
@@ -228,11 +256,13 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
     command: own.command ?? base.command,
     model: picked ?? null,
     effort: pickedEffort ?? null,
+    approvals: pickedApprovals,
     transport,
     launchDetail: detail.join("; ") || null,
     args: (jobDir) => [
       ...(picked && modelFlag ? [modelFlag, picked] : []),
       ...base.args,
+      ...(base.approvalArgs?.(pickedApprovals, saved.args) ?? []),
       ...(base.jobDirArgs?.(jobDir) ?? []),
       ...saved.args,
       ...(pickedEffort && effortArgs ? effortArgs(pickedEffort) : []),

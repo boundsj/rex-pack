@@ -128,7 +128,7 @@ export class HostTransport implements Transport {
       const hostDir = hostDirectory(stateDir, job.id);
       const spec = HostSpec.parse({
         version: 1, jobId: job.id, stateDir, hostDir, workdir, jobDir: realpathSync(job.job_dir),
-        provider, command, model: worker.model, effort: worker.effort,
+        provider, command, model: worker.model, effort: worker.effort, approvals: worker.approvals,
         trust: { folder, hooks, reason: trust ? "explicit folder trust or rex-pack worktree" : "saved folder trust" },
         configHome, configDirEnv, cliDecisions: this.options.cliDecisions?.(provider) ?? providers[provider].cliDecisions,
       });

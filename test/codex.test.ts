@@ -34,7 +34,7 @@ function fixture(t: TestContext, options: {
   writeFileSync(join(dir, "fake.json"), JSON.stringify(options.behavior ?? {}));
   const spec: HostSpec = {
     version: 1, jobId: "codex-test", stateDir: dir, hostDir: dir, jobDir: dir,
-    workdir: dir, provider: "codex", command, model: null, effort: null,
+    workdir: dir, provider: "codex", command, model: null, effort: null, approvals: "auto",
     trust: { folder: true, hooks: false, reason: "fixture" },
     configHome: dir, configDirEnv: dir, cliDecisions: false, ...options.host,
   };
@@ -79,7 +79,7 @@ test("opens with the exact handshake, filtered environment and reported policy",
   assert.equal(ready.model, "resolved-model");
   assert.equal(ready.account, "pro");
   assert.equal(ready.effective.approvalPolicy, "on-request");
-  assert.equal(ready.effective.approvalsReviewer, "user");
+  assert.equal(ready.effective.approvalsReviewer, "auto_review");
   assert.match(String(ready.effective.userAgent), /0\.172\.0/);
   assert.deepEqual(fake.methods(), ["initialize", "initialized", "account/read", "thread/start"]);
   const [environment, initialize, initialized, account, thread] = fake.wire();
@@ -94,7 +94,7 @@ test("opens with the exact handshake, filtered environment and reported policy",
   assert.deepEqual(initialized, { method: "initialized" });
   assert.deepEqual(account.params, { refreshToken: false });
   assert.deepEqual(thread.params, {
-    cwd: fake.spec.workdir, approvalPolicy: "on-request", approvalsReviewer: "user", sandbox: "workspace-write",
+    cwd: fake.spec.workdir, approvalPolicy: "on-request", approvalsReviewer: "auto_review", sandbox: "workspace-write",
   });
   const child = fake.events.find((event) => event.type === "spawned");
   assert.ok(child?.startedAt);
@@ -158,8 +158,15 @@ test("refuses a signed-out account before thread/start", async (t) => {
   assert.deepEqual(fake.methods(), ["initialize", "initialized", "account/read"]);
 });
 
-test("requires reported on-request, user review and workspace-write", async (t) => {
-  const fake = fixture(t, { behavior: { thread: { approvalsReviewer: "auto_review" } } });
+test("ask-first Codex launches request and accept the user reviewer", async (t) => {
+  const fake = fixture(t, { host: { approvals: "ask" } });
+  const ready = await fake.session.open();
+  assert.equal(fake.wire().find((frame) => frame.method === "thread/start").params.approvalsReviewer, "user");
+  assert.equal(ready.effective.approvalsReviewer, "user");
+});
+
+test("refuses a Codex thread that reports a different reviewer", async (t) => {
+  const fake = fixture(t, { behavior: { thread: { approvalsReviewer: "user" } } });
   await assert.rejects(fake.session.open(), { class: "provider" });
   assert.ok(!fake.methods().includes("turn/start"));
 });

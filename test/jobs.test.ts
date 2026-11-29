@@ -49,7 +49,7 @@ test("launch opens a pane beside the parent with the worker's args and sends the
   assert.equal(job.provider, "agy");
   const o = rex.opened[0]!;
   assert.deepEqual([o.command, o.dir, o.anchor], ["agy", workdir, "block:parent"]);
-  assert.deepEqual(argsAfter(o), ["--model", "gemini-4-neon-medium", "--add-dir", job.job_dir]);
+  assert.deepEqual(argsAfter(o), ["--model", "gemini-4-neon-medium", "--mode", "auto", "--add-dir", job.job_dir]);
   assert.equal(rex.typed, `Read ${briefPath(job)} and do what it says.`);
   assert.deepEqual(rex.calls.at(-1), ["key", "block:w1", "enter"]);
   const brief = readFileSync(briefPath(job), "utf8");
@@ -141,7 +141,7 @@ test("no model picked: the CLI's own default, no model flag", async (t) => {
   const { ctx, rex, workdir } = setup(t);
   const job = await launch(ctx, { worker: "codex", task: "x", workdir });
   assert.equal(job.model, "cli-default");
-  assert.deepEqual(rex.opened[0]!.args, ["-s", "workspace-write", "-a", "on-request", "--add-dir", job.job_dir]);
+  assert.deepEqual(rex.opened[0]!.args, ["-s", "workspace-write", "-a", "on-request", "--approve-for-me", "--add-dir", job.job_dir]);
 });
 
 test("model precedence: -m, then the saved default, then the CLI default", () => {
@@ -159,7 +159,7 @@ test("config worker: a named variant of a built-in with its own command, model, 
   const opus = await launch(ctx, { worker: "opus", task: "x", workdir });
   assert.equal(opus.provider, "claude");
   assert.ok(opus.id.startsWith("opus-"));
-  assert.deepEqual(rex.opened[0]!.args.slice(-4), ["--model", "claude-opus-5-5", "--add-dir", opus.job_dir]);
+  assert.deepEqual(rex.opened[0]!.args.slice(-6), ["--model", "claude-opus-5-5", "--permission-mode", "auto", "--add-dir", opus.job_dir]);
   const w = resolveWorker("work", config);
   assert.equal(w.command, "codex-work");
   assert.equal(w.adapter.kind, "codex");
@@ -168,8 +168,8 @@ test("config worker: a named variant of a built-in with its own command, model, 
 
 test("unknown worker and unknown model flag fail with a fix", () => {
   assert.throws(() => resolveWorker("aider", {}), /unknown worker "aider".*config set aider\.use/);
-  assert.throws(() => resolveWorker("grok", {}, "grok-5"), /config set grok\.modelFlag/);
-  assert.deepEqual(resolveWorker("grok", { workers: { grok: { modelFlag: "--model" } } }, "grok-5").args("/j"), ["--model", "grok-5"]);
+  assert.throws(() => resolveWorker("muse", {}, "muse-1"), /config set muse\.modelFlag/);
+  assert.deepEqual(resolveWorker("muse", { workers: { muse: { modelFlag: "--model" } } }, "muse-1").args("/j"), ["--model", "muse-1"]);
 });
 
 test("pi: a generic agent with the Rex status extension", async (t) => {

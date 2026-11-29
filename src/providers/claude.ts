@@ -136,7 +136,7 @@ export class ClaudeSession implements ProviderSession {
     } catch {
       throw new ClaudeFailure(missingClaudeSdk(root));
     }
-    const permissionMode = "default";
+    const permissionMode = this.spec.approvals === "ask" ? "default" : "auto";
     const settingSources: NonNullable<Options["settingSources"]> = ["user", "project", "local"];
     const additionalDirectories = [jobDir];
     const env = claudeEnvironment(configDirEnv);

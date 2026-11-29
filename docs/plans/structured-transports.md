@@ -259,6 +259,10 @@ Other rules for requests:
 
 ### 2.5 Typed failures
 
+The ask-first defaults in §2.4 changed to each supported agent's automatic review mode so
+routine requests need less manual input. `approvals: ask` or `--approvals ask` restores the prior
+mode. Requests that reach a person still use the same request flow.
+
 Each provider has a pure classifier with table tests.
 
 | Class | Codex | Claude |
