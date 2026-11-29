@@ -26,6 +26,8 @@ export interface BoxOptions {
   borderColor?: BoxColor | undefined;
   wrap?: boolean | undefined;
   preserveSpaces?: boolean | undefined;
+  /** Size the box to its widest line instead of the full width, so a later pane shrink rarely reflows it. */
+  fit?: boolean | undefined;
 }
 
 export const MIN_LIVE_WIDTH = 20;
@@ -37,6 +39,7 @@ export const SPINNER_ASCII = ["|", "/", "-", "\\"] as const;
 
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const SAFE_CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+const AMBIGUOUS_UNICODE_SPACE_RE = /[\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/g;
 const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
 const ANSI_TOKEN_RE = /(\x1b\[[0-9;]*m)/g;
 
@@ -116,6 +119,36 @@ export function sanitizeMultiline(text: string): string {
     .replace(/[\u0085\u2028\u2029]/g, "\n")
     .replace(/\t/g, "  ");
   return stripUnsafeControls(normalized);
+}
+
+/**
+ * Visibly encode ambiguous whitespace, hard line breaks, and literal backslashes in approval grant
+ * fields so box wrapping and right-padding never collapse distinct grants to identical cards.
+ */
+export function encodeGrantText(text: string): string {
+  const escaped = text
+    .replace(/\\/g, "\\\\")
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n")
+    .replace(/\t/g, "\\t")
+    .replace(/\x0b/g, "\\x0b")
+    .replace(/\x0c/g, "\\x0c")
+    .replace(AMBIGUOUS_UNICODE_SPACE_RE, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return stripUnsafeControls(escaped).replace(/^ +| +$| {2,}/g, (run) => "\\x20".repeat(run.length));
+}
+
+export function trimDuplicateLeadingBlank(trailingNewlines: number, chunk: string): string {
+  return trailingNewlines >= 2 && chunk.startsWith("\n") ? chunk.slice(1) : chunk;
+}
+
+export function countTrailingNewlines(prevTrailing: number, text: string): number {
+  let count = prevTrailing;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 10) count += 1;
+    else if (code !== 13) count = 0;
+  }
+  return count;
 }
 
 function graphemeWidth(grapheme: string): number {
@@ -507,7 +540,10 @@ export function renderBox(lines: ReadonlyArray<string>, opts: BoxOptions): strin
     return out.join("\n");
   }
 
-  const boxWidth = Math.min(Math.floor(width), MAX_CONTENT_WIDTH);
+  const maxBoxWidth = Math.min(Math.floor(width), MAX_CONTENT_WIDTH);
+  const boxWidth = opts.fit && !opts.title
+    ? Math.min(maxBoxWidth, Math.max(...lines.map((line) => displayWidth(line))) + 4)
+    : maxBoxWidth;
   const innerWidth = boxWidth - 4;
   const tl = opts.utf8 ? "╭" : "+";
   const tr = opts.utf8 ? "╮" : "+";

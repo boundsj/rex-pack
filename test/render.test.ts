@@ -6,6 +6,7 @@ import { LogEvent, type PendingRequest } from "../src/host/protocol.ts";
 import {
   createViewState,
   reduceEvent,
+  reduceNotice,
   renderAction,
   renderCommit,
   renderEvents,
@@ -21,6 +22,7 @@ import {
   statusOsc,
   type HeaderInfo,
 } from "../src/host/render.ts";
+import { PaneWriter } from "../src/host/tty.ts";
 
 const SGR_RE = /\x1b\[[0-9;]*m/;
 const NON_ASCII_RE = /[^\x20-\x7e\n]/;
@@ -890,6 +892,87 @@ test("renderRequestCard preserves significant whitespace in approval commands, t
   }
 });
 
+test("header formats Grok and Muse provider labels explicitly", () => {
+  const grokCard = renderHeader({ ...SAMPLE_HEADER, worker: "grok", provider: "grok", model: "grok-code" }, {
+    width: 80, color: false, utf8: true,
+  });
+  assert(grokCard.includes("Grok grok-code"), grokCard);
+
+  const museCard = renderHeader({ ...SAMPLE_HEADER, worker: "muse", provider: "muse", model: "muse-1" }, {
+    width: 80, color: false, utf8: false,
+  });
+  assert(museCard.includes("Muse muse-1"), museCard);
+});
+
+test("renderRequestCard distinguishes trailing-space paths, space-only wrapped rows, hard line breaks, and literal escapes on finished cards", () => {
+  const fileReq: PendingRequest = {
+    id: "r1",
+    turn: 1,
+    seq: 1,
+    nativeTurnId: "nt-1",
+    nativeId: "n1",
+    method: "item/fileChange/requestApproval",
+    kind: "file_change",
+    blocking: true,
+    title: "Approve file change",
+  };
+  for (const width of [80, 20, 12, 11]) {
+    for (const utf8 of [true, false]) {
+      const opts: RenderOptions = { width, color: false, utf8 };
+      const variants = [
+        renderRequestCard({ ...fileReq, paths: ["notes"] }, opts),
+        renderRequestCard({ ...fileReq, paths: ["notes "] }, opts),
+        renderRequestCard({ ...fileReq, paths: ["notes  "] }, opts),
+        renderRequestCard({ ...fileReq, paths: ["notes\\x20"] }, opts),
+      ];
+      for (let i = 0; i < variants.length; i++) {
+        assertMaxWidth(variants[i]!, width, `file_change variant ${i} width=${width} utf8=${utf8}`);
+        if (!utf8) assert(!NON_ASCII_RE.test(variants[i]!), variants[i]);
+        for (let j = i + 1; j < variants.length; j++) {
+          assert.notEqual(variants[i], variants[j], `cards ${i} and ${j} collided at width=${width} utf8=${utf8}`);
+        }
+      }
+    }
+  }
+
+  // Quoted command arguments with 15 vs 16 spaces before a wide character stay distinct at 20 cols in ASCII and UTF-8.
+  const cmdReq: PendingRequest = {
+    id: "r2",
+    turn: 1,
+    seq: 2,
+    nativeTurnId: "nt-1",
+    nativeId: "n2",
+    method: "item/commandExecution/requestApproval",
+    kind: "command",
+    blocking: true,
+    title: "Run command",
+  };
+  for (const utf8 of [false, true]) {
+    const opts: RenderOptions = { width: 20, color: false, utf8 };
+    const card15 = renderRequestCard({ ...cmdReq, command: `cat 'a${" ".repeat(15)}界.txt'` }, opts);
+    const card16 = renderRequestCard({ ...cmdReq, command: `cat 'a${" ".repeat(16)}界.txt'` }, opts);
+    assert.notEqual(card15, card16, `15 vs 16 spaces collided (utf8=${utf8})`);
+    assertMaxWidth(card15, 20, `card15 utf8=${utf8}`);
+    assertMaxWidth(card16, 20, `card16 utf8=${utf8}`);
+  }
+
+  // Hard line break vs soft wrap at column boundary and embedded newline vs separate paths stay distinct.
+  const ascii20: RenderOptions = { width: 20, color: false, utf8: false };
+  const hardBreak = renderRequestCard({ ...fileReq, paths: ["0123456789abcdef\ng"] }, ascii20);
+  const softWrap = renderRequestCard({ ...fileReq, paths: ["0123456789abcdefg"] }, ascii20);
+  const literalBreak = renderRequestCard({ ...fileReq, paths: ["0123456789abcdef\\ng"] }, ascii20);
+  assert.notEqual(hardBreak, softWrap);
+  assert.notEqual(hardBreak, literalBreak);
+  assert.notEqual(softWrap, literalBreak);
+
+  const singleWithNewline = renderRequestCard({ ...fileReq, paths: ["a\nb"] }, ascii20);
+  const twoPaths = renderRequestCard({ ...fileReq, paths: ["a", "b"] }, ascii20);
+  const literalNewline = renderRequestCard({ ...fileReq, paths: ["a\\nb"] }, ascii20);
+  assert.notEqual(singleWithNewline, twoPaths);
+  assert.notEqual(singleWithNewline, literalNewline);
+  assert.notEqual(twoPaths, literalNewline);
+});
+
 test("renderAction hides durations under 100 ms and shows durations >= 100 ms", () => {
   const opts: RenderOptions = { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir };
   const base = {
@@ -939,13 +1022,13 @@ test("renderAction hides durations under 100 ms and shows durations >= 100 ms", 
   }
 });
 
-test("search action with exitCode 1 renders as neutral success with dim no matches instead of failed exit 1", () => {
+test("search action renders neutral no matches only when noMatches is true and otherwise renders failure", () => {
   const utf8Color: RenderOptions = { width: 80, color: true, utf8: true, workdir: SAMPLE_HEADER.workdir };
   const utf8Plain: RenderOptions = { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir };
   const asciiPlain: RenderOptions = { width: 80, color: false, utf8: false, workdir: SAMPLE_HEADER.workdir };
   const asciiColor: RenderOptions = { width: 80, color: true, utf8: false, workdir: SAMPLE_HEADER.workdir };
 
-  // Via reduceEvent for both completed and failed provider statuses
+  // Via reduceEvent with noMatches: true for both completed and failed provider statuses (with and without exitCode)
   for (const status of ["completed", "failed"] as const) {
     let state = createViewState(SAMPLE_HEADER);
     const res = reduceEvent(state, {
@@ -960,11 +1043,13 @@ test("search action with exitCode 1 renders as neutral success with dim no match
       summary: "in /Users/jesse/Developer/rex-pack/src/host",
       paths: ["/Users/jesse/Developer/rex-pack/src/host"],
       exitCode: 1,
+      noMatches: true,
       durationMs: 250,
     });
     assert.equal(res.commit[0]?.kind, "action");
     if (res.commit[0]?.kind === "action") {
       assert.equal(res.commit[0].action.failed, false);
+      assert.equal(res.commit[0].action.noMatches, true);
 
       const lineColor = renderAction(res.commit[0].action, utf8Color);
       assert(lineColor.includes("✅"), lineColor);
@@ -986,16 +1071,80 @@ test("search action with exitCode 1 renders as neutral success with dim no match
     }
   }
 
-  // Direct renderAction call even when action.failed is true still treats search exitCode 1 as no matches
-  const direct = renderAction({
+  // Claude Grep with zero matches (completed, no exitCode, noMatches: true)
+  const claudeNoMatches = reduceEvent(createViewState(SAMPLE_HEADER), {
+    seq: 1,
+    at: "2026-11-28T14:00:01.000Z",
+    type: "tool",
+    nativeTurnId: "nt-1",
+    id: "claude-grep-empty",
+    status: "completed",
+    title: "Grep",
+    kind: "search",
+    summary: "in src/host",
+    noMatches: true,
+    durationMs: 40,
+  });
+  assert.equal(claudeNoMatches.commit[0]?.kind, "action");
+  if (claudeNoMatches.commit[0]?.kind === "action") {
+    assert.equal(renderAction(claudeNoMatches.commit[0].action, utf8Plain), "   ✅ 🔎 Searched in src/host · no matches");
+  }
+
+  // Search action with exitCode 1 WITHOUT noMatches (e.g. listFiles on a missing directory or mixed command) MUST fail
+  for (const status of ["failed", "completed"] as const) {
+    const failedSearch = reduceEvent(createViewState(SAMPLE_HEADER), {
+      seq: 1,
+      at: "2026-11-28T14:00:01.000Z",
+      type: "tool",
+      nativeTurnId: "nt-1",
+      id: `list-missing-${status}`,
+      status,
+      title: "ls missing-dir",
+      kind: "search",
+      summary: "files in missing-dir",
+      exitCode: 1,
+      durationMs: 250,
+    });
+    assert.equal(failedSearch.commit[0]?.kind, "action");
+    if (failedSearch.commit[0]?.kind === "action") {
+      assert.equal(failedSearch.commit[0].action.failed, true);
+      assert.equal(failedSearch.commit[0].action.noMatches, undefined);
+
+      const lineUtf8 = renderAction(failedSearch.commit[0].action, utf8Plain);
+      assert(lineUtf8.includes("❌"), lineUtf8);
+      assert(lineUtf8.includes("exit 1"), lineUtf8);
+      assert(!lineUtf8.includes("no matches"), lineUtf8);
+
+      const lineAscii = renderAction(failedSearch.commit[0].action, asciiPlain);
+      assert(lineAscii.includes("[fail]"), lineAscii);
+      assert(lineAscii.includes("exit 1"), lineAscii);
+      assert(!lineAscii.includes("no matches"), lineAscii);
+    }
+  }
+
+  // Direct renderAction respects noMatches === true and keeps exitCode 1 without noMatches as failure
+  const directNoMatches = renderAction({
     id: "s-direct",
     kind: "search",
     summary: "in src/host",
     failed: true,
+    noMatches: true,
     exitCode: 1,
     durationMs: 40,
   }, utf8Plain);
-  assert.equal(direct, "   ✅ 🔎 Searched in src/host · no matches");
+  assert.equal(directNoMatches, "   ✅ 🔎 Searched in src/host · no matches");
+
+  const directSearchFail = renderAction({
+    id: "s-direct-fail",
+    kind: "search",
+    summary: "files in missing-dir",
+    failed: true,
+    exitCode: 1,
+    durationMs: 200,
+  }, utf8Plain);
+  assert(directSearchFail.includes("❌"), directSearchFail);
+  assert(directSearchFail.includes("exit 1"), directSearchFail);
+  assert(!directSearchFail.includes("no matches"), directSearchFail);
 
   // Search exitCode 2 and non-search exitCode 1 remain real failures
   const searchErr = renderAction({
@@ -1029,6 +1178,7 @@ test("search action with exitCode 1 renders as neutral success with dim no match
       kind: "search",
       summary: "in src/host",
       failed: false,
+      noMatches: true,
       exitCode: 1,
       durationMs: 250,
     }, { width, color: true, utf8: true });
@@ -1136,4 +1286,67 @@ test("pane spacing puts one blank line after narration before non-narration line
   assert.equal(aLines[aIdxAction + 1], "", actionBeforeCard);
   assert.equal(aIdxResolved - aIdxCardBot, 2, actionBeforeCard);
   assert.equal(aLines[aIdxCardBot + 1], "", actionBeforeCard);
+});
+
+test("live PaneWriter commits match replay for trailing-newline narration and narration followed by notice and action", () => {
+  const opts: RenderOptions = { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" };
+  const events: LogEvent[] = [
+    { seq: 1, at: "2026-11-28T14:00:00.000Z", type: "session.ready", model: "gpt-5.4", account: null, effective: {} },
+    { seq: 2, at: "2026-11-28T14:00:01.000Z", type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" },
+    { seq: 3, at: "2026-11-28T14:00:02.000Z", type: "message", nativeTurnId: "nt-1", text: "Trailing newline narration.\n" },
+    { seq: 4, at: "2026-11-28T14:00:02.200Z", type: "tool", nativeTurnId: "nt-1", id: "t1", status: "completed", title: "Read", kind: "read", summary: "src/a.ts" },
+    { seq: 5, at: "2026-11-28T14:00:03.000Z", type: "turn.ended", turn: 1, status: "completed", report: null },
+  ];
+
+  let liveOut = "";
+  const writer = new PaneWriter({ isTTY: false, columns: 80, write(chunk) { liveOut += chunk; } });
+  let state = createViewState(SAMPLE_HEADER);
+  for (const ev of events) {
+    const res = reduceEvent(state, ev);
+    state = res.state;
+    for (const item of res.commit) writer.commit(renderCommit(item, opts));
+  }
+  const replay = renderTranscript(SAMPLE_HEADER, events, opts);
+  assert.equal(liveOut, replay);
+  assert(!liveOut.includes("\n\n\n"), JSON.stringify(liveOut));
+
+  // Narration (both plain and trailing-newline) -> notice -> action puts one blank line before notice and none before action.
+  for (const narrationText of ["Inspecting next.", "Inspecting next.\n"]) {
+    let out = "";
+    const pane = new PaneWriter({ isTTY: false, columns: 80, write(chunk) { out += chunk; } });
+    let s = createViewState(SAMPLE_HEADER);
+    const step1 = reduceEvent(s, { seq: 1, at: "2026-11-28T14:00:00.000Z", type: "message", nativeTurnId: "nt-1", text: narrationText });
+    s = step1.state;
+    for (const item of step1.commit) pane.commit(renderCommit(item, opts));
+
+    const step2 = reduceNotice(s, "Advisory notice");
+    s = step2.state;
+    assert.equal(s.afterNarration, false);
+    for (const item of step2.commit) pane.commit(renderCommit(item, opts));
+
+    const step3 = reduceEvent(s, { seq: 2, at: "2026-11-28T14:00:01.000Z", type: "tool", nativeTurnId: "nt-1", id: "t2", status: "completed", title: "Edit", kind: "edit", summary: "src/b.ts" });
+    s = step3.state;
+    for (const item of step3.commit) pane.commit(renderCommit(item, opts));
+
+    assert(!out.includes("\n\n\n"), JSON.stringify(out));
+    const lines = out.split("\n");
+    const idxMsg = lines.findIndex((l) => l.includes("Inspecting next."));
+    const idxNotice = lines.findIndex((l) => l.includes("Advisory notice"));
+    const idxAction = lines.findIndex((l) => l.includes("Edited src/b.ts"));
+    assert.equal(idxNotice - idxMsg, 2, out);
+    assert.equal(lines[idxMsg + 1], "", out);
+    assert.equal(idxAction - idxNotice, 1, out);
+  }
+});
+
+test("header and finish cards fit their content so a narrower pane does not reflow them", () => {
+  const opts: RenderOptions = { width: 100, color: false, utf8: true };
+  const done = renderFinishCard({ status: "completed", reportSaved: true, durationMs: 20_700 }, opts);
+  const top = done.split("\n").find((line) => line.length > 0)!;
+  assert(displayWidth(top) < 40, done);
+  assert.match(done, /Done/);
+  for (const card of [done, renderHeader(SAMPLE_HEADER, opts)]) {
+    const widths = new Set(card.split("\n").filter((l) => l.length > 0).map((l) => displayWidth(l)));
+    assert.equal(widths.size, 1, card);
+  }
 });

@@ -5,9 +5,11 @@ import {
   SPINNER_ASCII,
   SPINNER_UTF8,
   bold,
+  countTrailingNewlines,
   cyan,
   dim,
   displayWidth,
+  encodeGrantText,
   formatClock,
   formatDuration,
   green,
@@ -15,6 +17,7 @@ import {
   renderBox,
   renderProgressBar,
   singleLine,
+  trimDuplicateLeadingBlank,
   truncateWidth,
   wrapWidth,
   wrapWidthWithFirstLine,
@@ -113,6 +116,7 @@ export interface FinishedAction {
   kind?: ToolKind | undefined;
   summary?: string | undefined;
   failed: boolean;
+  noMatches?: boolean | undefined;
   paths?: string[] | undefined;
   exitCode?: number | undefined;
   durationMs?: number | undefined;
@@ -182,6 +186,8 @@ function providerLabel(provider: string): string {
   const clean = singleLine(provider);
   if (clean === "codex") return "Codex";
   if (clean === "claude") return "Claude";
+  if (clean === "grok") return "Grok";
+  if (clean === "muse") return "Muse";
   return clean.length > 0 ? clean[0]!.toUpperCase() + clean.slice(1) : "Provider";
 }
 
@@ -480,8 +486,8 @@ export function reduceEvent(
       const durationMs = event.durationMs
         ?? (prev !== undefined && !Number.isNaN(atMs) ? Math.max(0, atMs - prev.startedAtMs) : undefined);
       const kind = event.kind ?? prev?.kind;
-      const searchNoMatches = kind === "search" && event.exitCode === 1;
-      const failed = !searchNoMatches && (event.status === "failed" || (event.exitCode !== undefined && event.exitCode !== 0));
+      const noMatches = event.noMatches === true;
+      const failed = !noMatches && (event.status === "failed" || (event.exitCode !== undefined && event.exitCode !== 0));
       const summary = event.summary ?? prev?.summary;
       const paths = event.paths ?? prev?.paths;
 
@@ -489,6 +495,7 @@ export function reduceEvent(
       if (kind !== undefined) action.kind = kind;
       if (summary !== undefined) action.summary = summary;
       if (paths !== undefined) action.paths = paths;
+      if (noMatches) action.noMatches = true;
       if (event.exitCode !== undefined) action.exitCode = event.exitCode;
       if (durationMs !== undefined) action.durationMs = durationMs;
       if (event.lines !== undefined) action.lines = event.lines;
@@ -599,6 +606,19 @@ export function reduceEvent(
   }
 }
 
+export function reduceNotice(
+  state: ViewState,
+  text: string,
+): { state: ViewState; commit: CommitItem[] } {
+  const notice: CommitItem = state.afterNarration
+    ? { kind: "notice", text, leadingBlank: true }
+    : { kind: "notice", text };
+  return {
+    state: state.afterNarration ? { ...state, afterNarration: false } : state,
+    commit: [notice],
+  };
+}
+
 export function renderHeader(header: HeaderInfo, opts: RenderOptions): string {
   const sep = opts.utf8 ? "  ·  " : " | ";
   const worker = singleLine(header.worker);
@@ -629,6 +649,7 @@ export function renderHeader(header: HeaderInfo, opts: RenderOptions): string {
     color: opts.color,
     borderColor: "dim",
     wrap: false,
+    fit: true,
   });
 }
 
@@ -692,8 +713,8 @@ function formatDiffMetric(lines: ToolLines, opts: RenderOptions): string {
 export function renderAction(action: FinishedAction, opts: RenderOptions): string {
   const contentWidth = contentWidthOf(opts);
   const indent = contentWidth >= 24 ? "   " : "";
-  const searchNoMatches = action.kind === "search" && action.exitCode === 1;
-  const failed = searchNoMatches ? false : action.failed;
+  const noMatches = action.noMatches === true;
+  const failed = noMatches ? false : action.failed;
   const statusBadge = opts.utf8
     ? (failed ? "❌" : "✅")
     : (failed ? red("[fail]", opts.color) : green("[ok]", opts.color));
@@ -705,11 +726,11 @@ export function renderAction(action: FinishedAction, opts: RenderOptions): strin
     ? shortenSummaryPaths(action.kind, action.summary, action.paths, opts.workdir, opts.home)
     : undefined;
   const phrase = completedVerbPhrase(action.kind, shortSummary, action.tests, sep);
-  const noMatchesSuffix = searchNoMatches ? dim(`${sep}no matches`, opts.color) : "";
+  const noMatchesSuffix = noMatches ? dim(`${sep}no matches`, opts.color) : "";
   const left = `${indent}${statusBadge} ${kindPrefix}${phrase}${noMatchesSuffix}`;
 
   const diffPart = action.lines !== undefined ? formatDiffMetric(action.lines, opts) : undefined;
-  const exitPart = !searchNoMatches && action.exitCode !== undefined && action.exitCode !== 0
+  const exitPart = !noMatches && action.exitCode !== undefined && action.exitCode !== 0
     ? red(`exit ${action.exitCode}`, opts.color)
     : undefined;
   const durPart = action.durationMs !== undefined && action.durationMs >= 100
@@ -751,11 +772,11 @@ export function renderRequestCard(
   const sep = opts.utf8 ? " · " : " | ";
   const title = `${icon}${isQuestion ? "Question" : "Approval needed"}${sep}${singleLine(request.id)}`;
 
-  const body: string[] = [request.title];
-  if (request.command) body.push(`${opts.utf8 ? "⚡ " : "$ "}${request.command}`);
-  if (request.cwd) body.push(`${opts.utf8 ? "📁 " : "cwd: "}${request.cwd}`);
-  if (request.paths?.length) body.push(...request.paths);
-  if (request.reason) body.push(`${opts.utf8 ? "💡 " : "reason: "}${request.reason}`);
+  const body: string[] = [encodeGrantText(request.title)];
+  if (request.command) body.push(`${opts.utf8 ? "⚡ " : "$ "}${encodeGrantText(request.command)}`);
+  if (request.cwd) body.push(`${opts.utf8 ? "📁 " : "cwd: "}${encodeGrantText(request.cwd)}`);
+  if (request.paths?.length) body.push(...request.paths.map(encodeGrantText));
+  if (request.reason) body.push(`${opts.utf8 ? "💡 " : "reason: "}${encodeGrantText(request.reason)}`);
   if (request.scope === "call") body.push("For this tool call only.");
   if (request.scope === "turn") body.push("For the rest of this turn.");
 
@@ -800,6 +821,7 @@ export function renderFinishCard(outcome: FinishOutcome, opts: RenderOptions): s
       color: opts.color,
       borderColor: "green",
       wrap: false,
+      fit: true,
     });
   }
 
@@ -814,6 +836,7 @@ export function renderFinishCard(outcome: FinishOutcome, opts: RenderOptions): s
       utf8: opts.utf8,
       color: opts.color,
       borderColor: "yellow",
+      fit: true,
       wrap: false,
     });
   }
@@ -835,6 +858,7 @@ export function renderFinishCard(outcome: FinishOutcome, opts: RenderOptions): s
     utf8: opts.utf8,
     color: opts.color,
     borderColor: "red",
+    fit: true,
     wrap: true,
   });
 }
@@ -955,10 +979,13 @@ export function renderTranscript(
 
   let state = createViewState(header);
   const chunks: string[] = [];
+  let trailingNewlines = 0;
   const pushChunk = (chunk: string): void => {
     if (chunk.length === 0) return;
-    const prev = chunks.at(-1);
-    chunks.push(prev !== undefined && prev.endsWith("\n\n") && chunk.startsWith("\n") ? chunk.slice(1) : chunk);
+    const normalized = trimDuplicateLeadingBlank(trailingNewlines, chunk);
+    if (normalized.length === 0) return;
+    chunks.push(normalized);
+    trailingNewlines = countTrailingNewlines(trailingNewlines, normalized);
   };
   for (const event of events) {
     const res = reduceEvent(state, event);

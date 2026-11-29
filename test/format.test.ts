@@ -3,9 +3,11 @@ import { test } from "node:test";
 import * as formatExports from "../src/host/format.ts";
 import {
   bold,
+  countTrailingNewlines,
   cyan,
   detectRenderOptions,
   displayWidth,
+  encodeGrantText,
   formatClock,
   formatDuration,
   green,
@@ -14,6 +16,7 @@ import {
   renderProgressBar,
   sanitizeMultiline,
   singleLine,
+  trimDuplicateLeadingBlank,
   truncateWidth,
   wrapWidth,
   wrapWidthLossless,
@@ -317,4 +320,46 @@ test("wrapWidthLossless preserves significant spaces across row boundaries witho
 
 test("unused yellow() helper is not exported from format.ts", () => {
   assert.equal("yellow" in formatExports, false);
+});
+
+test("encodeGrantText encodes ambiguous whitespace, hard line breaks, and literal escapes unambiguously", () => {
+  // Single internal spaces remain readable while trailing, leading, and repeated spaces are escaped.
+  assert.equal(encodeGrantText("echo hello world"), "echo hello world");
+  assert.equal(encodeGrantText("notes"), "notes");
+  assert.equal(encodeGrantText("notes "), "notes\\x20");
+  assert.equal(encodeGrantText("notes  "), "notes\\x20\\x20");
+  assert.equal(encodeGrantText(" notes"), "\\x20notes");
+  assert.equal(encodeGrantText(" "), "\\x20");
+  assert.equal(encodeGrantText("a  b"), "a\\x20\\x20b");
+  assert.equal(encodeGrantText("a" + " ".repeat(15) + "界.txt"), "a" + "\\x20".repeat(15) + "界.txt");
+  assert.equal(encodeGrantText("a" + " ".repeat(16) + "界.txt"), "a" + "\\x20".repeat(16) + "界.txt");
+
+  // Hard line breaks, tabs, and non-ASCII spaces are escaped distinctly from literal backslashes.
+  assert.equal(encodeGrantText("a\nb"), "a\\nb");
+  assert.equal(encodeGrantText("a\r\nb"), "a\\r\\nb");
+  assert.equal(encodeGrantText("a\tb"), "a\\tb");
+  assert.equal(encodeGrantText("a\u00a0b\u2028c\u0085d"), "a\\u00a0b\\u2028c\\u0085d");
+  assert.equal(encodeGrantText("notes\\x20"), "notes\\\\x20");
+  assert.equal(encodeGrantText("a\\nb"), "a\\\\nb");
+  assert.equal(encodeGrantText("a\\tb"), "a\\\\tb");
+  assert.notEqual(encodeGrantText("notes "), encodeGrantText("notes\\x20"));
+  assert.notEqual(encodeGrantText("a\nb"), encodeGrantText("a\\nb"));
+
+  // Stripped terminal controls adjacent to spaces never leave raw trailing or repeated spaces behind.
+  assert.equal(encodeGrantText("notes \x07"), "notes\\x20");
+  assert.equal(encodeGrantText("a \x07 b"), "a\\x20\\x20b");
+});
+
+test("permanent chunk separator helpers remove duplicate leading blanks consistently", () => {
+  assert.equal(trimDuplicateLeadingBlank(0, "\nnext\n"), "\nnext\n");
+  assert.equal(trimDuplicateLeadingBlank(1, "\nnext\n"), "\nnext\n");
+  assert.equal(trimDuplicateLeadingBlank(2, "\nnext\n"), "next\n");
+  assert.equal(trimDuplicateLeadingBlank(3, "\nnext\n"), "next\n");
+  assert.equal(trimDuplicateLeadingBlank(2, "next\n"), "next\n");
+
+  assert.equal(countTrailingNewlines(0, "hello\n"), 1);
+  assert.equal(countTrailingNewlines(1, "\n"), 2);
+  assert.equal(countTrailingNewlines(1, "\r\n"), 2);
+  assert.equal(countTrailingNewlines(2, "ok\r\n"), 1);
+  assert.equal(countTrailingNewlines(2, "partial"), 0);
 });
