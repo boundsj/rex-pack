@@ -5,7 +5,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
-import { Failure, transportFailure, type Capabilities, type ProviderSession, type SessionHooks } from "../host/session.ts";
+import {
+  Failure, sanitizeToolOptionalFields, transportFailure,
+  type Capabilities, type ProviderSession, type SessionHooks, type ToolOptionalData,
+} from "../host/session.ts";
+import { mapAcpToolCall, type AcpToolCallInput, type ToolEventPayload } from "./acp-tools.ts";
 import { JsonRpc, RpcError, RpcTransportError, type RpcId } from "./jsonrpc.ts";
 import { isCanonicalReportPath, logReportWrite } from "./policy.ts";
 
@@ -53,6 +57,9 @@ const toolSchema = z.object({
   status: z.string().nullish(),
   locations: z.array(z.object({ path: id })).nullish(),
   rawInput: z.unknown().optional(),
+  rawOutput: z.unknown().optional(),
+  content: z.unknown().optional(),
+  progress: z.unknown().optional(),
 });
 const permissionSchema = z.object({
   sessionId: id,
@@ -70,6 +77,8 @@ interface ActiveTurn {
   message: string;
   /** What the turn's tool updates said about each call, so a permission request that sends only the ID can be shown. */
   tools: Map<string, ToolCall>;
+  /** Last mapped tool payload per call ID for sparse tool_call_update enrichment. */
+  toolMeta: Map<string, ToolEventPayload>;
 }
 
 type ToolCall = z.infer<typeof toolSchema>;
@@ -82,6 +91,53 @@ function mergeTool(known: ToolCall | undefined, next: ToolCall): ToolCall {
     if (value !== undefined && value !== null) (merged as Record<string, unknown>)[key] = value;
   }
   return merged;
+}
+
+function asAcpContent(value: unknown): AcpToolCallInput["content"] {
+  if (!Array.isArray(value)) return null;
+  const entries: Array<{ type: string; path?: string; diff?: string }> = [];
+  for (const item of value) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.type !== "string") continue;
+    entries.push({
+      type: rec.type,
+      ...(typeof rec.path === "string" ? { path: rec.path } : {}),
+      ...(typeof rec.diff === "string" ? { diff: rec.diff } : {}),
+    });
+  }
+  return entries;
+}
+
+function asAcpProgress(value: unknown): AcpToolCallInput["progress"] {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const rec = value as Record<string, unknown>;
+  return { current: rec.current, total: rec.total, label: rec.label };
+}
+
+function acpToolOptionalFields(
+  update: ToolCall,
+  known: ToolCall,
+  previous?: Partial<ToolEventPayload>,
+): { payload?: ToolEventPayload; optional: ToolOptionalData } {
+  try {
+    const input: AcpToolCallInput = {
+      toolCallId: known.toolCallId,
+      title: known.title ?? null,
+      kind: known.kind ?? null,
+      status: update.status ?? known.status ?? null,
+      locations: known.locations ?? null,
+      rawInput: known.rawInput,
+      rawOutput: known.rawOutput,
+      content: asAcpContent(known.content) ?? null,
+      progress: asAcpProgress(update.progress) ?? null,
+    };
+    const payload = mapAcpToolCall(input, previous);
+    const { id: _id, status: _status, title: _title, ...optional } = payload;
+    return { payload, optional: sanitizeToolOptionalFields(optional) };
+  } catch {
+    return { optional: {} };
+  }
 }
 
 function checked<T>(schema: z.ZodType<T>, value: unknown, method: string): T {
@@ -248,7 +304,7 @@ export class AcpSession implements ProviderSession {
     // needs a distinct event ID for each successive turn, so use its monotonic turn number.
     const active: ActiveTurn = {
       id: `${this.sessionId}:${turn}`, cancel: new AbortController(), finished: Promise.resolve(),
-      message: "", tools: new Map(),
+      message: "", tools: new Map(), toolMeta: new Map(),
     };
     this.active = active;
     const prompt = this.rpc.call("session/prompt", {
@@ -396,12 +452,15 @@ export class AcpSession implements ProviderSession {
       const { toolCallId, status } = tool.data;
       const known = mergeTool(turn.tools.get(toolCallId), tool.data);
       turn.tools.set(toolCallId, known);
+      const { payload, optional } = acpToolOptionalFields(tool.data, known, turn.toolMeta.get(toolCallId));
+      if (payload) turn.toolMeta.set(toolCallId, payload);
       const terminal = status === "completed" || status === "failed";
       if (update.sessionUpdate === "tool_call" || terminal) {
         this.flushMessage(turn);
         this.hooks.emit({
           type: "tool", nativeTurnId: turn.id, id: toolCallId,
           status: terminal ? status : "started", title: known.title ?? toolCallId,
+          ...optional,
         });
       }
     }

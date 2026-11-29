@@ -6,7 +6,9 @@ import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import type { HostSpec } from "../src/host/protocol.ts";
+import { EventLog, readEvents } from "../src/host/eventlog.ts";
+import { LogEvent, type HostSpec } from "../src/host/protocol.ts";
+import { renderEvents, renderTranscript } from "../src/host/render.ts";
 import type { Decision, PolicyDecision, RequestDraft, SessionEvent, SessionHooks } from "../src/host/session.ts";
 import { createCodexSession } from "../src/providers/codex.ts";
 import { classifyCodexError } from "../src/providers/codex-errors.ts";
@@ -29,6 +31,7 @@ function fixture(t: TestContext, options: {
   host?: Partial<HostSpec>;
   behavior?: Record<string, unknown>;
   request?: SessionHooks["request"];
+  onEmit?: (event: SessionEvent) => void;
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "rex-codex-test-"));
   writeFileSync(join(dir, "fake.json"), JSON.stringify(options.behavior ?? {}));
@@ -42,7 +45,10 @@ function fixture(t: TestContext, options: {
   const drafts: RequestDraft[] = [];
   const policyDecisions: PolicyDecision[] = [];
   const session = createCodexSession(spec, {
-    emit: (event) => events.push(event),
+    emit: (event) => {
+      options.onEmit?.(event);
+      events.push(event);
+    },
     policyDecision: (event) => policyDecisions.push(event),
     request: async (draft, signal) => {
       drafts.push(draft);
@@ -426,4 +432,272 @@ test("declines commands without a one-time accept before requesting approval", a
     outcome: "deny", method: "item/commandExecution/requestApproval", nativeId: "51", nativeTurnId: "native-1",
   }]);
   assert.ok(fake.events.some((event) => event.type === "notice" && /one-time/.test(event.text)));
+});
+
+test("enriches Codex tool events with allowlisted metadata while preserving titles, cadence and approvals", async (t) => {
+  const fake = fixture(t, {
+    behavior: { scenario: "tools" },
+    request: async () => ({ kind: "approve" }),
+  });
+  await fake.session.open();
+  const { nativeTurnId } = await fake.session.startTurn(1, "fixture tools", "tools-1");
+  const ending = await waitFor(fake.ended);
+  assert.deepEqual(ending, { type: "turn.ended", nativeTurnId, status: "completed" });
+  assert.equal(fake.events.some((event) => event.type === "notice"), false);
+
+  const tools = fake.events.filter((event): event is Extract<SessionEvent, { type: "tool" }> => event.type === "tool");
+  const byKey = (id: string, status: "started" | "completed" | "failed") =>
+    tools.find((event) => event.id === id && event.status === status);
+
+  // Every emitted tool event must conform to LogEvent.
+  const enrichedLog = tools.map((event, index) => LogEvent.parse({
+    seq: index + 1,
+    at: "2026-11-28T00:00:00.000Z",
+    ...event,
+  }));
+  const baselineLog = tools.map((event, index) => LogEvent.parse({
+    seq: index + 1,
+    at: "2026-11-28T00:00:00.000Z",
+    type: "tool",
+    nativeTurnId: event.nativeTurnId,
+    id: event.id,
+    status: event.status,
+    title: event.title,
+  }));
+  assert.equal(renderEvents(enrichedLog), renderEvents(baselineLog));
+
+  // Ignored item families (webSearch, imageView) stay absent.
+  assert.equal(tools.some((event) => event.id === "ignored-web" || event.id === "ignored-img"), false);
+
+  // commandExecution: read, search, listFiles, test, run, partial cargo test, malformed
+  assert.deepEqual(byKey("cmd-read", "started"), {
+    type: "tool", nativeTurnId, id: "cmd-read", status: "started",
+    title: "cat src/host/session.ts",
+    kind: "read", summary: "src/host/session.ts", paths: ["src/host/session.ts"],
+  });
+  assert.deepEqual(byKey("cmd-read", "completed"), {
+    type: "tool", nativeTurnId, id: "cmd-read", status: "completed",
+    title: "cat src/host/session.ts",
+    kind: "read", summary: "src/host/session.ts", paths: ["src/host/session.ts"],
+    exitCode: 0, durationMs: 14,
+  });
+
+  assert.deepEqual(byKey("cmd-search", "completed"), {
+    type: "tool", nativeTurnId, id: "cmd-search", status: "completed",
+    title: "rg PRIVATE_MARKER src/host",
+    kind: "search", summary: "in src/host", paths: ["src/host"],
+    exitCode: 0, durationMs: 22,
+  });
+
+  // Confirmed rg/grep search exit 1 sets noMatches while preserving provider status, title, and exitCode (R11).
+  assert.deepEqual(byKey("cmd-search-empty", "failed"), {
+    type: "tool", nativeTurnId, id: "cmd-search-empty", status: "failed",
+    title: "rg PRIVATE_MARKER src/host",
+    kind: "search", summary: "in src/host", paths: ["src/host"],
+    exitCode: 1, durationMs: 18, noMatches: true,
+  });
+  // Search exit 2 (error) and non-rg/grep searches do not set noMatches.
+  assert.deepEqual(byKey("cmd-search-err", "failed"), {
+    type: "tool", nativeTurnId, id: "cmd-search-err", status: "failed",
+    title: "rg '[' src/host",
+    kind: "search", summary: "in src/host", paths: ["src/host"],
+    exitCode: 2, durationMs: 9,
+  });
+  assert.deepEqual(byKey("cmd-search-find", "failed"), {
+    type: "tool", nativeTurnId, id: "cmd-search-find", status: "failed",
+    title: "find src/host -name missing",
+    kind: "search", summary: "in src/host", paths: ["src/host"],
+    exitCode: 1, durationMs: 9,
+  });
+
+  assert.deepEqual(byKey("cmd-list", "completed"), {
+    type: "tool", nativeTurnId, id: "cmd-list", status: "completed",
+    title: "ls src/providers",
+    kind: "search", summary: "files in src/providers", paths: ["src/providers"],
+    exitCode: 0, durationMs: 5,
+  });
+  // Listing a missing directory exits 1 and must NOT set noMatches (R11).
+  assert.deepEqual(byKey("cmd-list-fail", "failed"), {
+    type: "tool", nativeTurnId, id: "cmd-list-fail", status: "failed",
+    title: "ls /missing-dir",
+    kind: "search", summary: "files in /missing-dir", paths: ["/missing-dir"],
+    exitCode: 1, durationMs: 7,
+  });
+
+  assert.deepEqual(byKey("cmd-test", "completed"), {
+    type: "tool", nativeTurnId, id: "cmd-test", status: "completed",
+    title: "npm test -- --token PRIVATE_MARKER",
+    kind: "test", summary: "npm test",
+    exitCode: 1, durationMs: 1250,
+    tests: { passed: 4, failed: 1, skipped: 0, total: 5 },
+  });
+
+  assert.deepEqual(byKey("cmd-run", "completed"), {
+    type: "tool", nativeTurnId, id: "cmd-run", status: "completed",
+    title: "git status --short",
+    kind: "run", summary: "git status",
+    exitCode: 0, durationMs: 31,
+  });
+
+  // Mixed search + unknown action must keep legacy title and never disclose unknown.path.
+  assert.deepEqual(byKey("cmd-mixed-search", "started"), {
+    type: "tool", nativeTurnId, id: "cmd-mixed-search", status: "started",
+    title: "rg needle && helper FIELD_MARKER",
+    kind: "search",
+  });
+  assert.deepEqual(byKey("cmd-mixed-search", "completed"), {
+    type: "tool", nativeTurnId, id: "cmd-mixed-search", status: "completed",
+    title: "rg needle && helper FIELD_MARKER",
+    kind: "search",
+    exitCode: 0, durationMs: 17,
+  });
+  // Mixed search + other command exiting 1 must NOT set noMatches (R11).
+  assert.deepEqual(byKey("cmd-mixed-search-fail", "failed"), {
+    type: "tool", nativeTurnId, id: "cmd-mixed-search-fail", status: "failed",
+    title: "rg needle && helper FIELD_MARKER",
+    kind: "search",
+    exitCode: 1, durationMs: 11,
+  });
+
+  // Partial two-suite cargo test omits tests even when output contains nested `Tests: 2 passed`.
+  assert.deepEqual(byKey("cmd-cargo", "completed"), {
+    type: "tool", nativeTurnId, id: "cmd-cargo", status: "completed",
+    title: "cargo test --workspace",
+    kind: "test", summary: "cargo test",
+    exitCode: 0, durationMs: 4100,
+  });
+
+  // fileChange: move_path preserved for approval, hunk +++/--- lines counted on completed, omitted otherwise.
+  assert.deepEqual(fake.drafts.find((draft) => draft.nativeId === "61")?.paths, [
+    "/fixture/a.ts", "/fixture/a-moved.ts", "/fixture/b.ts",
+  ]);
+  assert.deepEqual(byKey("fc-ok", "started"), {
+    type: "tool", nativeTurnId, id: "fc-ok", status: "started",
+    title: "Change files: /fixture/a.ts, /fixture/a-moved.ts, /fixture/b.ts",
+    kind: "edit", summary: "/fixture/a.ts (+1 file)", paths: ["/fixture/a.ts", "/fixture/b.ts"],
+  });
+  assert.deepEqual(byKey("fc-ok", "completed"), {
+    type: "tool", nativeTurnId, id: "fc-ok", status: "completed",
+    title: "Change files: /fixture/a.ts, /fixture/a-moved.ts, /fixture/b.ts",
+    kind: "edit", summary: "/fixture/a.ts (+1 file)", paths: ["/fixture/a.ts", "/fixture/b.ts"],
+    lines: { added: 4, removed: 2 },
+  });
+  assert.deepEqual(byKey("fc-failed", "failed"), {
+    type: "tool", nativeTurnId, id: "fc-failed", status: "failed",
+    title: "Change files: /fixture/fail.ts",
+    kind: "edit", summary: "/fixture/fail.ts", paths: ["/fixture/fail.ts"],
+  });
+  assert.deepEqual(byKey("fc-declined", "failed"), {
+    type: "tool", nativeTurnId, id: "fc-declined", status: "failed",
+    title: "Change files: /fixture/dec.ts",
+    kind: "edit", summary: "/fixture/dec.ts", paths: ["/fixture/dec.ts"],
+  });
+  assert.deepEqual(byKey("fc-missing-diff", "completed"), {
+    type: "tool", nativeTurnId, id: "fc-missing-diff", status: "completed",
+    title: "Change files: /fixture/c.ts, /fixture/d.ts",
+    kind: "edit", summary: "/fixture/c.ts (+1 file)", paths: ["/fixture/c.ts", "/fixture/d.ts"],
+  });
+  assert.deepEqual(byKey("fc-bad-diff", "completed"), {
+    type: "tool", nativeTurnId, id: "fc-bad-diff", status: "completed",
+    title: "Change files: /fixture/e.ts",
+    kind: "edit", summary: "/fixture/e.ts", paths: ["/fixture/e.ts"],
+  });
+
+  // mcpToolCall, dynamicToolCall, collabAgentToolCall, malformed optional metrics.
+  assert.deepEqual(byKey("mcp-1", "completed"), {
+    type: "tool", nativeTurnId, id: "mcp-1", status: "completed",
+    title: "github/list_prs",
+    kind: "other", summary: "github/list_prs", durationMs: 88,
+  });
+  assert.deepEqual(byKey("dyn-1", "completed"), {
+    type: "tool", nativeTurnId, id: "dyn-1", status: "completed",
+    title: "custom_dyn",
+    kind: "other", durationMs: 19,
+  });
+  assert.deepEqual(byKey("collab-1", "completed"), {
+    type: "tool", nativeTurnId, id: "collab-1", status: "completed",
+    title: "spawn_agent",
+    kind: "agent",
+  });
+  assert.deepEqual(byKey("cmd-malformed", "completed"), {
+    type: "tool", nativeTurnId, id: "cmd-malformed", status: "completed",
+    title: "unknown-tool --flag PRIVATE_MARKER",
+    kind: "run",
+  });
+
+  // Sentinel must never appear in any new optional fields (summary, paths, progress) or rendered pane.
+  const optionalFieldsJson = JSON.stringify(tools.map(({ summary, paths, progress }) => ({
+    summary, paths, progress,
+  })));
+  assert.doesNotMatch(optionalFieldsJson, /PRIVATE_MARKER|FIELD_MARKER|secret-model/);
+
+  const header = {
+    worker: "codex",
+    provider: "codex",
+    model: "resolved-model",
+    effort: null,
+    approvals: "auto" as const,
+    workdir: fake.spec.workdir,
+    branch: null,
+  };
+  const mixedPane = renderTranscript(
+    header,
+    enrichedLog.filter((event) => event.type === "tool" && event.id === "cmd-mixed-search"),
+    { width: 80, color: false, utf8: true },
+  );
+  assert.match(mixedPane, /Searched/);
+  assert.doesNotMatch(mixedPane, /Searched in|FIELD_MARKER/);
+
+  const pane = renderTranscript(header, enrichedLog, { width: 80, color: false, utf8: true });
+  assert.doesNotMatch(pane, /PRIVATE_MARKER|FIELD_MARKER|secret-model/);
+});
+
+test("out-of-range optional metrics are omitted without closing the Codex session", async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), "rex-codex-log-"));
+  t.after(() => rmSync(logDir, { recursive: true, force: true }));
+  const eventLog = new EventLog(logDir);
+  const fake = fixture(t, {
+    behavior: { scenario: "overflow-metrics" },
+    onEmit: (event) => {
+      if (event.type === "tool" || event.type === "message" || event.type === "model") {
+        eventLog.append(event);
+      }
+    },
+  });
+
+  await fake.session.open();
+  const { nativeTurnId } = await fake.session.startTurn(1, "overflow test", "overflow-1");
+  const ending = await waitFor(fake.ended);
+  assert.deepEqual(ending, { type: "turn.ended", nativeTurnId, status: "completed" });
+  assert.equal(fake.events.some((event) => event.type === "notice"), false);
+  assert.equal(fake.events.some((event) => event.type === "exited"), false);
+
+  const logged = readEvents(logDir).filter(
+    (event): event is Extract<LogEvent, { type: "tool" }> => event.type === "tool",
+  );
+  const done = (id: string) => logged.find((event) => event.id === id && event.status === "completed");
+
+  const overflowJest = done("cmd-overflow-jest");
+  assert.ok(overflowJest);
+  assert.equal(overflowJest.kind, "test");
+  assert.equal(overflowJest.summary, "jest");
+  assert.equal(overflowJest.tests, undefined);
+  assert.equal(overflowJest.exitCode, undefined);
+  assert.equal(overflowJest.durationMs, undefined);
+
+  const overflowBare = done("cmd-overflow-bare");
+  assert.ok(overflowBare);
+  assert.equal(overflowBare.kind, "test");
+  assert.equal(overflowBare.summary, "npm test");
+  assert.equal(overflowBare.tests, undefined);
+  assert.equal(overflowBare.exitCode, 0);
+  assert.equal(overflowBare.durationMs, 20);
+
+  // The next event after out-of-range optional metrics must still arrive and log cleanly.
+  const nextTool = done("cmd-after");
+  assert.ok(nextTool);
+  assert.equal(nextTool.kind, "run");
+  assert.equal(nextTool.summary, "git status");
+  assert.equal(nextTool.exitCode, 0);
+  assert.equal(nextTool.durationMs, 12);
 });

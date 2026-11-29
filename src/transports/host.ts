@@ -133,6 +133,9 @@ export class HostTransport implements Transport {
         provider, command, model: worker.model, effort: worker.effort, approvals: worker.approvals,
         trust: { folder, hooks, reason: trust ? "explicit folder trust or rex-pack worktree" : "saved folder trust" },
         configHome, configDirEnv, cliDecisions: this.options.cliDecisions?.(provider) ?? providers[provider].cliDecisions,
+        ...(worker.name ? { worker: worker.name } : {}),
+        ...(job.label && job.label !== job.id ? { label: job.label } : {}),
+        ...(job.branch ? { branch: job.branch } : {}),
       });
       mkdirSync(join(stateDir, "hosts"), { recursive: true, mode: 0o700 });
       mkdirSync(hostDir, { mode: 0o700 });

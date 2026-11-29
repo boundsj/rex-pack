@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { HostSpec } from "../src/host/protocol.ts";
+import { LogEvent, type HostSpec } from "../src/host/protocol.ts";
+import { renderEvents, renderTranscript } from "../src/host/render.ts";
 import type { Decision, PolicyDecision, RequestDraft, SessionEvent } from "../src/host/session.ts";
 import { providers } from "../src/providers/index.ts";
 
@@ -119,4 +120,104 @@ test("MSP turn limits, refusals and process exits have typed failures", { timeou
     assert.equal(ended.failure?.class, classification);
     if (scenario === "limit") assert.equal(ended.failure?.resetAt, "2026-11-29T10:00:00.000Z");
   }
+});
+
+test("MSP enriches Muse toolCall items with fixed-vocabulary kinds and safe summaries (W2)", { timeout: 8000 }, async (t) => {
+  const { session, start, end, events } = setup(t, "tools");
+  await session.open();
+  const turn = await start();
+  assert.deepEqual(await end, { type: "turn.ended", nativeTurnId: turn.nativeTurnId, status: "completed" });
+
+  const tools = events.filter((e): e is Extract<SessionEvent, { type: "tool" }> => e.type === "tool");
+  const enrichedLog = tools.map((event, index) => LogEvent.parse({
+    seq: index + 1,
+    at: "2026-11-28T00:00:00.000Z",
+    ...event,
+  }));
+  const baselineLog = tools.map((event, index) => LogEvent.parse({
+    seq: index + 1,
+    at: "2026-11-28T00:00:00.000Z",
+    type: "tool",
+    nativeTurnId: event.nativeTurnId,
+    id: event.id,
+    status: event.status,
+    title: event.title,
+  }));
+  assert.equal(renderEvents(enrichedLog), renderEvents(baselineLog));
+
+  const byKey = (id: string, status: "started" | "completed" | "failed") =>
+    tools.find((event) => event.id === id && event.status === status);
+
+  assert.deepEqual(byKey("m-read", "completed"), {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "m-read", status: "completed",
+    title: "Read /work/PRIVATE_MARKER", kind: "read",
+  });
+  assert.deepEqual(byKey("m-write", "completed"), {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "m-write", status: "completed",
+    title: "Write /work/a.ts", kind: "edit",
+  });
+  assert.deepEqual(byKey("m-del", "completed"), {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "m-del", status: "completed",
+    title: "delete_file", kind: "edit", summary: "Deleted file",
+  });
+  assert.deepEqual(byKey("m-move", "completed"), {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "m-move", status: "completed",
+    title: "move_file", kind: "edit", summary: "Moved file",
+  });
+  assert.deepEqual(byKey("m-bash", "completed"), {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "m-bash", status: "completed",
+    title: "Run echo PRIVATE_MARKER", kind: "run",
+  });
+  assert.deepEqual(byKey("m-grep", "completed"), {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "m-grep", status: "completed",
+    title: "Search PRIVATE_MARKER", kind: "search",
+  });
+  assert.deepEqual(byKey("m-web-search", "completed"), {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "m-web-search", status: "completed",
+    title: "PRIVATE_MARKER", kind: "web",
+  });
+  assert.deepEqual(byKey("m-web-fetch", "completed"), {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "m-web-fetch", status: "completed",
+    title: "https://example.test/PRIVATE_MARKER", kind: "web", summary: "URL",
+  });
+  assert.deepEqual(byKey("m-agent", "completed"), {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "m-agent", status: "completed",
+    title: "PRIVATE_MARKER", kind: "agent",
+  });
+  assert.deepEqual(byKey("m-mcp", "completed"), {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "m-mcp", status: "completed",
+    title: "mcp__github__list_prs", kind: "other", summary: "github/list_prs",
+  });
+  assert.deepEqual(byKey("m-unknown", "failed"), {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "m-unknown", status: "failed",
+    title: "PRIVATE_MARKER", kind: "other",
+  });
+  assert.deepEqual(byKey("m-fallback-only", "completed"), {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "m-fallback-only", status: "completed",
+    title: "PRIVATE_MARKER", kind: "other",
+  });
+
+  const optionalJson = JSON.stringify(tools.map(({ summary, paths, progress }) => ({ summary, paths, progress })));
+  assert.doesNotMatch(optionalJson, /PRIVATE_MARKER|custom_secret/);
+
+  const pane = renderTranscript({
+    worker: "muse",
+    provider: "muse",
+    model: "muse-wonder-1.0",
+    effort: null,
+    approvals: "auto",
+    workdir: "/work",
+    branch: null,
+  }, enrichedLog, { width: 80, color: false, utf8: true });
+  assert.doesNotMatch(pane, /PRIVATE_MARKER|custom_secret/);
+  assert.match(pane, /Read file/);
+  assert.match(pane, /Edited file/);
+  assert.match(pane, /Deleted file/);
+  assert.match(pane, /Moved file/);
+  assert.match(pane, /Ran command/);
+  assert.match(pane, /Searched/);
+  assert.match(pane, /Fetched URL/);
+  assert.match(pane, /Delegated/);
+  assert.match(pane, /Ran github\/list_prs/);
+  assert.match(pane, /Ran tool/);
 });

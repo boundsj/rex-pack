@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { LogEvent } from "../src/host/protocol.ts";
+import { renderEvents } from "../src/host/render.ts";
 import type { Decision, PolicyDecision, RequestDraft, SessionEvent } from "../src/host/session.ts";
 import { AcpSession } from "../src/providers/acp.ts";
 import { grokAcp } from "../src/workers.ts";
@@ -126,4 +128,67 @@ test("ACP stop reasons preserve refused and incomplete turns", { timeout: 6000 }
     assert.equal(ended.failure?.class, "provider");
     assert.equal(ended.failure?.code, reason);
   }
+});
+
+test("ACP enriches tool_call and tool_call_update events while preserving title, status and cadence (W1)", { timeout: 6000 }, async (t) => {
+  const { session, events, start } = setup(t, "tools");
+  await session.open();
+  const turn = await start(1, "tools");
+  assert.deepEqual(await turn.end, { type: "turn.ended", nativeTurnId: turn.nativeTurnId, status: "completed" });
+
+  const tools = events.filter((e): e is Extract<SessionEvent, { type: "tool" }> => e.type === "tool");
+  const enrichedLog = tools.map((event, index) => LogEvent.parse({
+    seq: index + 1,
+    at: "2026-11-28T00:00:00.000Z",
+    ...event,
+  }));
+  const baselineLog = tools.map((event, index) => LogEvent.parse({
+    seq: index + 1,
+    at: "2026-11-28T00:00:00.000Z",
+    type: "tool",
+    nativeTurnId: event.nativeTurnId,
+    id: event.id,
+    status: event.status,
+    title: event.title,
+  }));
+  assert.equal(renderEvents(enrichedLog), renderEvents(baselineLog));
+
+  // Non-terminal tool_call_update must not emit an extra event: cadence stays started + completed.
+  const testEvents = tools.filter((e) => e.id === "t-test");
+  assert.equal(testEvents.length, 2);
+  assert.deepEqual(testEvents[0], {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "t-test", status: "started", title: "Run pytest",
+    kind: "test", summary: "pytest",
+  });
+  assert.deepEqual(testEvents[1], {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "t-test", status: "completed", title: "Run pytest",
+    kind: "test", summary: "pytest", exitCode: 1, durationMs: 310, tests: { passed: 2, failed: 1 },
+  });
+
+  const editDone = tools.find((e) => e.id === "t-edit" && e.status === "completed");
+  assert.deepEqual(editDone, {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "t-edit", status: "completed", title: "Edit src/a.ts",
+    kind: "edit", summary: "src/a.ts", paths: ["src/a.ts"], lines: { added: 1, removed: 0 },
+  });
+
+  const moveDone = tools.find((e) => e.id === "t-move" && e.status === "completed");
+  assert.deepEqual(moveDone, {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "t-move", status: "completed", title: "Move file",
+    kind: "edit", summary: "Moved file", paths: ["/related", "/old", "/new"],
+  });
+
+  const fetchDone = tools.find((e) => e.id === "t-fetch" && e.status === "completed");
+  assert.deepEqual(fetchDone, {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "t-fetch", status: "completed", title: "Fetch docs",
+    kind: "web", summary: "https://example.test:8443",
+  });
+
+  const badDone = tools.find((e) => e.id === "t-bad" && e.status === "completed");
+  assert.deepEqual(badDone, {
+    type: "tool", nativeTurnId: turn.nativeTurnId, id: "t-bad", status: "completed", title: "Malformed tool",
+    kind: "run",
+  });
+
+  const optionalJson = JSON.stringify(tools.map(({ summary, paths, progress }) => ({ summary, paths, progress })));
+  assert.doesNotMatch(optionalJson, /PRIVATE_MARKER|user:pass/);
 });

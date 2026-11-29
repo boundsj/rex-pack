@@ -2,7 +2,7 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { Approvals } from "../config.ts";
-import { CallerDecision, Failure, PolicyDecision, RequestDraft } from "./session.ts";
+import { CallerDecision, Failure, PolicyDecision, RequestDraft, ToolOptionalFields } from "./session.ts";
 
 export const SHUTDOWN_CODE = "host_shutdown"; // Set by the CLI's shutdown.
 export const PANE_SHUTDOWN_CODE = "host_pane_shutdown";
@@ -31,6 +31,9 @@ export const HostSpec = z.strictObject({
   configHome: absolutePath,
   configDirEnv: z.union([absolutePath, z.literal("")]).nullable(),
   cliDecisions: z.boolean(),
+  worker: z.string().min(1).exactOptional(),
+  label: z.string().min(1).exactOptional(),
+  branch: z.string().min(1).exactOptional(),
 });
 export type HostSpec = z.infer<typeof HostSpec>;
 
@@ -68,6 +71,7 @@ export const LogEvent = z.discriminatedUnion("type", [
     id: z.string(),
     status: z.enum(["started", "completed", "failed"]),
     title: z.string(),
+    ...ToolOptionalFields,
   }),
   event.extend({ type: z.literal("model"), nativeTurnId: z.string(), model: z.string() }),
   event.extend({ type: z.literal("request.opened"), request: PendingRequest }),

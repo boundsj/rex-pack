@@ -18,10 +18,11 @@ export class EventLog {
     return this.seq + 1;
   }
 
-  append(event: EventData, at = new Date().toISOString()): void {
+  append(event: EventData, at = new Date().toISOString()): LogEvent {
     const record = LogEvent.parse({ ...event, seq: this.nextSeq, at });
     appendFileSync(this.path, JSON.stringify(record) + "\n");
     this.seq = record.seq;
+    return record;
   }
 }
 

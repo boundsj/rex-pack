@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { loadConfig, saveConfig, setField, type Config } from "../src/config.ts";
 import { callControl, MAX_SOCKET_FRAME, RejectedOperation, serveControl } from "../src/host/control.ts";
+import { EventLog, readEvents } from "../src/host/eventlog.ts";
 import { HostSpec, LogEvent, SocketRequest } from "../src/host/protocol.ts";
 import { saveScreen, screenPath } from "../src/jobfiles.ts";
 import { cleanup, followUp, launch, transportFor, wait, type Ctx } from "../src/jobs.ts";
@@ -231,6 +232,61 @@ test("host specs round-trip the approval posture and config paths", () => {
     assert.equal(HostSpec.safeParse({ ...base, provider }).success, false);
     assert.equal(HostSpec.safeParse({ ...base, provider, configDirEnv: "relative" }).success, false);
   }
+});
+
+test("tool log events and HostSpec header fields remain backwards-compatible and strictly validated", (t) => {
+  const baseTool = {
+    seq: 1,
+    at: "2026-11-28T00:00:00.000Z",
+    type: "tool",
+    nativeTurnId: "n1",
+    id: "t1",
+    status: "completed",
+    title: "npm test",
+  };
+  assert.deepEqual(LogEvent.parse(baseTool), baseTool);
+
+  const enrichedTool = {
+    ...baseTool,
+    kind: "test",
+    summary: "npm test",
+    paths: ["test/transport.test.ts"],
+    exitCode: 0,
+    durationMs: 325,
+    lines: { added: 4, removed: 1 },
+    tests: { passed: 10, failed: 0, skipped: 1, total: 11 },
+    progress: { current: 1, total: 2, label: "testing" },
+  };
+  assert.deepEqual(LogEvent.parse(enrichedTool), enrichedTool);
+
+  assert.equal(LogEvent.safeParse({ ...baseTool, status: "progress" }).success, false);
+  assert.equal(LogEvent.safeParse({ ...baseTool, kind: "unknown" }).success, false);
+  assert.equal(LogEvent.safeParse({ ...baseTool, durationMs: -1 }).success, false);
+  assert.equal(LogEvent.safeParse({ ...baseTool, progress: { current: 1, total: 0 } }).success, false);
+  assert.equal(LogEvent.safeParse({ ...baseTool, lines: { added: 1, removed: 0, extra: 1 } }).success, false);
+
+  const baseSpec = {
+    version: 1, jobId: "job", stateDir: "/state", hostDir: "/state/hosts/job", jobDir: "/state/jobs/job", workdir: "/work",
+    provider: "codex", command: "/bin/codex", model: null, effort: null, approvals: "ask",
+    trust: { folder: true, hooks: true, reason: "test" }, configHome: "/config", configDirEnv: null, cliDecisions: false,
+  };
+  assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(baseSpec))), baseSpec);
+  const withHeader = { ...baseSpec, worker: "codex-high", label: "reskin", branch: "feat/tui" };
+  assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(withHeader))), withHeader);
+  assert.equal(HostSpec.safeParse({ ...baseSpec, worker: "" }).success, false);
+  assert.equal(HostSpec.safeParse({ ...baseSpec, label: "" }).success, false);
+  assert.equal(HostSpec.safeParse({ ...baseSpec, branch: "" }).success, false);
+
+  const hostDir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-eventlog-")));
+  t.after(() => rmSync(hostDir, { recursive: true, force: true }));
+  const log = new EventLog(hostDir);
+  const appended = log.append(
+    { type: "tool", nativeTurnId: "n1", id: "t1", status: "started", title: "npm test", kind: "test", summary: "npm test" },
+    "2026-11-28T00:00:00.000Z",
+  );
+  assert.equal(appended.seq, 1);
+  assert.equal(appended.at, "2026-11-28T00:00:00.000Z");
+  assert.deepEqual(readEvents(hostDir), [appended]);
 });
 
 test("HostTransport.report names the model from the log and keeps the worker's text", (t) => {

@@ -31,10 +31,86 @@ export interface Capabilities {
   modelList: "authoritative" | "advisory" | "none";
 }
 
+export const ToolKind = z.enum(["read", "edit", "run", "search", "test", "web", "agent", "other"]);
+export type ToolKind = z.infer<typeof ToolKind>;
+
+export const ToolLines = z.strictObject({
+  added: z.int().nonnegative(),
+  removed: z.int().nonnegative(),
+});
+export type ToolLines = z.infer<typeof ToolLines>;
+
+export const ToolTests = z.strictObject({
+  passed: z.int().nonnegative().exactOptional(),
+  failed: z.int().nonnegative().exactOptional(),
+  skipped: z.int().nonnegative().exactOptional(),
+  total: z.int().nonnegative().exactOptional(),
+});
+export type ToolTests = z.infer<typeof ToolTests>;
+
+export const ToolProgress = z.strictObject({
+  current: z.int().nonnegative(),
+  total: z.int().positive().exactOptional(),
+  label: z.string().exactOptional(),
+});
+export type ToolProgress = z.infer<typeof ToolProgress>;
+
+export const ToolOptionalFields = {
+  kind: ToolKind.exactOptional(),
+  summary: z.string().exactOptional(),
+  paths: z.array(z.string()).exactOptional(),
+  exitCode: z.int().exactOptional(),
+  durationMs: z.int().nonnegative().exactOptional(),
+  lines: ToolLines.exactOptional(),
+  tests: ToolTests.exactOptional(),
+  progress: ToolProgress.exactOptional(),
+  noMatches: z.literal(true).exactOptional(),
+} as const;
+
+export const ToolOptionalSchema = z.strictObject(ToolOptionalFields);
+export type ToolOptionalData = z.infer<typeof ToolOptionalSchema>;
+
+type ToolOptionalKey = keyof typeof ToolOptionalFields;
+type SafeParseable = { safeParse(data: unknown): { success: true; data: unknown } | { success: false } };
+
+const toolOptionalEntries: ReadonlyArray<readonly [ToolOptionalKey, SafeParseable]> = [
+  ["kind", ToolOptionalFields.kind],
+  ["summary", ToolOptionalFields.summary],
+  ["paths", ToolOptionalFields.paths],
+  ["exitCode", ToolOptionalFields.exitCode],
+  ["durationMs", ToolOptionalFields.durationMs],
+  ["lines", ToolOptionalFields.lines],
+  ["tests", ToolOptionalFields.tests],
+  ["progress", ToolOptionalFields.progress],
+  ["noMatches", ToolOptionalFields.noMatches],
+];
+
+export function sanitizeToolOptionalFields(
+  fields: Partial<Record<ToolOptionalKey, unknown>>,
+): ToolOptionalData {
+  const out: Record<string, unknown> = {};
+  for (const [key, schema] of toolOptionalEntries) {
+    const value = fields[key];
+    if (value === undefined) continue;
+    const parsed = schema.safeParse(value);
+    if (parsed.success && parsed.data !== undefined) {
+      out[key] = parsed.data;
+    }
+  }
+  const checked = ToolOptionalSchema.safeParse(out);
+  return checked.success ? checked.data : {};
+}
+
 export type SessionEvent =
   | { type: "text.delta"; nativeTurnId: string; text: string }
   | { type: "message"; nativeTurnId: string; text: string }
-  | { type: "tool"; nativeTurnId: string; id: string; status: "started" | "completed" | "failed"; title: string }
+  | ({
+      type: "tool";
+      nativeTurnId: string;
+      id: string;
+      status: "started" | "completed" | "failed";
+      title: string;
+    } & ToolOptionalData)
   | { type: "model"; nativeTurnId: string; model: string }
   | { type: "turn.ended"; nativeTurnId: string; status: "completed" | "interrupted" | "failed"; failure?: Failure }
   | { type: "request.withdrawn"; nativeId: string }
