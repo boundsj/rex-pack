@@ -101,7 +101,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     } });
   } else if (frame.type === "user") {
     turn = frame.uuid;
-    report = join(dirname(frame.message.content.match(/^Read (.+) and do what it says\.$/)[1]), "result.md");
+    // The brief arrives inline and names its report file on an indented line.
+    report = frame.message.content.match(/^ +([^ ]+result[.]md)$/m)[1];
     reply({ type: "control_request", request_id: "report-write", request: {
       subtype: "can_use_tool", tool_name: "Write", tool_use_id: "tool-write",
       input: { file_path: report, content: "fixture report" }, permission_suggestions: [],

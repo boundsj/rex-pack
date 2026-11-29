@@ -1,7 +1,7 @@
 // Core job operations: launch, wait, status, result, cancel. Plain functions so a later MCP
 // adapter can expose the same calls.
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Clock } from "./driver.ts";
@@ -211,7 +211,13 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     try {
       const current = ctx.store.get(id);
       if (current.status !== "launching") return current;
-      return await submit(ctx, transport, current, `Read ${briefPath(job)} and do what it says.`, current.detail);
+      // A structured worker gets the brief itself, so its first step is not a file read that a
+      // model may do through a shell command and stop on for approval. A pane worker gets a pointer,
+      // since typing a long brief into an interactive app is fragile.
+      const prompt = transport.name === "host"
+        ? readFileSync(briefPath(job), "utf8")
+        : `Read ${briefPath(job)} and do what it says.`;
+      return await submit(ctx, transport, current, prompt, current.detail);
     } catch (e) {
       const current = ctx.store.get(id);
       if (current.pending_command_id && transport.name === "host") return reconcilePendingLaunch(ctx, current, transport);
