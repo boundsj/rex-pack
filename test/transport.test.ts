@@ -52,11 +52,14 @@ test("effort saved by field or legacy pair follows alias and variant precedence"
   assert.equal(resolveWorker("claude-code", config, undefined, "low").effort, "low");
   assert.equal(resolveWorker("claude-code", { workers: { "claude-code": { effort: "high" }, ...config.workers } }).effort, "high");
   assert.deepEqual(resolveWorker("pi", {}, undefined, "high").args("/j").slice(-2), ["--thinking", "high"]);
+  const grok = resolveWorker("grok", { workers: { grok: { args: ["--reasoning-effort", "high"] } } });
+  assert.equal(grok.effort, "high");
+  assert.equal(grok.transport, "structured");
   assert.throws(() => resolveWorker("agy", {}, undefined, "high"), /doesn't know how .* selects effort/);
   assert.throws(() => resolveWorker("claude", { workers: { claude: { effort: "high", args: ["--effort", "low"] } } },
     undefined, "medium"), /sets effort high but its args set effort low/);
   for (const worker of Object.keys(adapters)) {
-    assert.equal(resolveWorker(worker, {}).transport, ["claude", "codex"].includes(worker) ? "structured" : "pane");
+    assert.equal(resolveWorker(worker, {}).transport, ["claude", "codex", "grok"].includes(worker) ? "structured" : "pane");
   }
 });
 
@@ -67,6 +70,10 @@ test("approval precedence is the launch flag, worker config, and then automatic 
   assert.equal(resolveWorker("claude-code", config).approvals, "ask");
   assert.equal(resolveWorker("opus", config).approvals, "auto");
   assert.equal(resolveWorker("claude", config, undefined, undefined, "auto").approvals, "auto");
+  for (const name of ["grok", "pi"]) {
+    assert.equal(resolveWorker(name, {}).approvals, "auto");
+    assert.throws(() => resolveWorker(name, {}, undefined, undefined, "ask"), /approvals ask is unavailable/);
+  }
 });
 
 test("pane approval flags match the posture and respect arguments supplied by the user", () => {

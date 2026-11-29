@@ -10,8 +10,9 @@ import { cliRex } from "./rex.ts";
 import { cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type ObservedJob } from "./jobs.ts";
 import { Approvals, configPath, loadConfig, saveConfig, setField } from "./config.ts";
 import type { Decision } from "./host/session.ts";
+import { AcpSession } from "./providers/acp.ts";
 import { checkClaudeAuthStatus, claudeConfigDirEnv, claudeEnvironment } from "./providers/claude-auth.ts";
-import { listWorkers, resolveWorker } from "./workers.ts";
+import { grokAcp, listWorkers, resolveWorker } from "./workers.ts";
 import { Store, type Job } from "./store.ts";
 
 const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
@@ -43,6 +44,7 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
 
 Workers run on their CLI's own default model unless -m or a saved default picks one.
 Workers use automatic approval review where supported. Use --approvals ask to ask a person first.
+Grok uses ACP and forwards its permission requests to the worker pane.
 Fields: model, effort, approvals (auto or ask), transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array).
 Run inside a Rex pane (REX_BLOCK set).
 Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited/cancelled, 124 any still running.`;
@@ -103,13 +105,20 @@ function sdkInstalled(): boolean {
   }
 }
 
-function checkWorker(worker: ReturnType<typeof resolveWorker>, installed: boolean) {
+async function checkWorker(worker: ReturnType<typeof resolveWorker>, installed: boolean) {
   const provider = worker.adapter.name;
-  if (provider !== "claude" && provider !== "codex") return null;
+  if (provider !== "claude" && provider !== "codex" && provider !== "grok") return null;
   const sdk = provider === "claude" ? { sdkInstalled: sdkInstalled() } : {};
   if (!installed) return { status: "not_installed", ...sdk };
   const claude = provider === "claude";
   const command = worker.command.includes("/") ? resolve(worker.command) : worker.command;
+  if (provider === "grok") {
+    const workdir = tmpdir();
+    const probe = new AcpSession({ command, workdir, jobDir: workdir, model: null, effort: null }, {
+      emit: () => {}, request: async () => ({ kind: "cancel" }), policyDecision: () => {},
+    }, grokAcp);
+    return { status: await probe.checkAuth() };
+  }
   const probe = spawnSync(command, claude ? ["auth", "status", "--json"] : ["login", "status"], {
     env: claude ? claudeEnvironment(claudeConfigDirEnv()) : process.env,
     cwd: tmpdir(), encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 128 * 1024,
@@ -148,9 +157,9 @@ async function dispatch(
       const { values } = parseArgs({ args: rest, options: { check: { type: "boolean" } } });
       const config = readConfig();
       const workers = listWorkers(config);
-      print(values.check ? workers.map((worker) => ({
-        ...worker, check: checkWorker(resolveWorker(worker.name, config), worker.installed),
-      })) : workers);
+      print(values.check ? await Promise.all(workers.map(async (worker) => ({
+        ...worker, check: await checkWorker(resolveWorker(worker.name, config), worker.installed),
+      }))) : workers);
       return 0;
     }
 

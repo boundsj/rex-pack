@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { allowsClaudeReportWrite, logClaudeReportWrite } from "../src/providers/policy.ts";
+import { allowsClaudeReportWrite, logReportWrite } from "../src/providers/policy.ts";
 
 function directory(t: TestContext) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "rex-claude-policy-"));
@@ -21,7 +21,7 @@ test("policy only grants Write/Edit to the canonical report", (t) => {
   assert.equal(allowsClaudeReportWrite(jobDir, "Write", jobDir + "/./result.md"), false);
   assert.equal(allowsClaudeReportWrite(jobDir, "Write", "result.md"), false);
   assert.equal(allowsClaudeReportWrite(jobDir, "Bash", report), false);
-  assert.ok(logClaudeReportWrite(jobDir, report));
+  assert.ok(logReportWrite(jobDir, report));
   assert.match(readFileSync(join(jobDir, "approvals.log"), "utf8"), /approved write .*result\.md" by:policy/);
 });
 
@@ -37,6 +37,6 @@ test("policy refuses symlinks in the report parent, report target, or approval l
   symlinkSync(other, join(jobDir, "result.md"));
   assert.equal(allowsClaudeReportWrite(jobDir, "Edit", join(jobDir, "result.md")), false);
   symlinkSync(other, join(jobDir, "approvals.log"));
-  assert.equal(logClaudeReportWrite(jobDir, join(jobDir, "result.md")), false);
+  assert.equal(logReportWrite(jobDir, join(jobDir, "result.md")), false);
   assert.equal(readFileSync(other, "utf8"), "unchanged");
 });

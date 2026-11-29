@@ -14,9 +14,9 @@ RP=$(command -v rex-pack || echo "node <this skill's folder>/../../dist/cli.js")
 $RP workers
 ```
 
-`workers` lists what can be launched (`claude`, `codex`, `agy`, `pi`, plus `grok` and `muse`
-untested, plus any names the user saved), whether each CLI is installed, and its model. `neon` and `gemini`
-mean `agy`. Use `$RP workers --check` to check Claude and Codex sign-in without sending a prompt.
+`workers` lists built-in and saved workers, whether each CLI is installed, and its model.
+`neon` and `gemini` mean `agy`. Use `$RP workers --check` to check Claude, Codex, and Grok
+sign-in without sending a prompt.
 
 ## Models
 
@@ -39,6 +39,8 @@ mean `agy`. Use `$RP workers --check` to check Claude and Codex sign-in without 
   `approvals: ask` for a worker with `$RP config set WORKER.approvals ask`, or pass
   `--approvals ask` on `launch` or `run`, to ask a person first. A launch flag takes
   precedence over the saved value.
+- Grok and Pi never ask before acting, so they refuse `approvals: ask` and act with the
+  user's full permissions.
 
 ## Other agents and variants
 
@@ -48,7 +50,7 @@ script, a second account, or a named model:
 ```sh
 $RP config set opus.use claude
 $RP config set opus.model claude-opus-5-5         # now: -w opus
-$RP config set grok.modelFlag --model             # teach rex-pack a CLI's model flag
+$RP config set grok.model grok-4.7                 # save a default for Grok
 ```
 
 A local or custom model set up in Pi (often through a shell alias or function) becomes a worker
@@ -59,9 +61,9 @@ $RP config set inkling.use pi
 $RP config set inkling.command ~/.local/bin/pi-inkling   # executable script; ends with "$@"
 ```
 
-Write that wrapper only with the user's OK, copying what their alias does. A worker must report
-its state to Rex: claude, codex, agy, grok, and muse do natively, and rex-pack adds a Pi extension
-for `pi`. For any other agent, tell the user it isn't supported rather than improvise. Pi workers
+Write that wrapper only with the user's OK, copying what their alias does. Claude, Codex, and Grok
+use structured transports by default. The pane transport uses Rex status from supported CLIs and
+the bundled Pi extension. For any other agent, tell the user it isn't supported. Pi workers
 have no approval prompts and act with the user's full permissions.
 
 ## Workflow

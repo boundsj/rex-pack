@@ -39,10 +39,10 @@ async function main(args: string[]): Promise<void> {
       delete process.env[key];
     }
   }
-  const configVariable = spec.provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
+  const provider = providers[spec.provider];
+  const { configVariable } = provider;
   if (spec.configDirEnv === null) delete process.env[configVariable];
   else process.env[configVariable] = spec.configDirEnv;
-  const provider = providers[spec.provider];
   if (!fake) spec.cliDecisions &&= provider.cliDecisions;
   const factory = fake ? (launchSpec: HostSpec, hooks: SessionHooks) =>
     fakeProvider(fake, launchSpec, hooks) : provider.create;

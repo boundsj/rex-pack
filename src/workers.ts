@@ -6,7 +6,7 @@
 // (startup dialogs and Rex status), and how to pass a model and an extra writable folder.
 //
 // A worker must report its state to Rex (the Program Status Protocol), since that is how wait knows
-// a turn finished. claude, codex, agy, grok, and muse do natively, and the driver knows their
+// a pane turn finished. claude, codex, agy, and muse do natively, and the driver knows their
 // startup dialogs. pi does through an extension rex-pack ships, and runs as a generic agent (no
 // --kind). Any wrapper script or variant of these runs through the config file (`use`).
 
@@ -15,10 +15,17 @@ import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { workerConfig, type Approvals, type Config, type WorkerConfig } from "./config.ts";
+import type { HostSpec } from "./host/protocol.ts";
 
 export const CLAUDE_WORKER = fileURLToPath(new URL("../libexec/claude-worker", import.meta.url));
 /** Pi extension that reports Pi's state to Rex (Pi has no built-in Rex status). */
 export const PI_REX_STATUS = fileURLToPath(new URL("../extensions/pi-rex-status.ts", import.meta.url));
+export const grokAcp = {
+  args: ["agent", "stdio"],
+  cachedAuthMethod: "cached_token",
+  reportWriteTarget: (input: Record<string, unknown>) =>
+    input.variant === "Write" || input.variant === "SearchReplace" ? input.file_path : undefined,
+} as const;
 
 /** The driver's --kind values. */
 export type Kind = "claude" | "codex" | "grok" | "gemini" | "muse";
@@ -30,12 +37,15 @@ export interface Adapter {
   /** Driver kind for known startup dialogs; omitted for a generic agent that reports Rex status itself. */
   kind?: Kind;
   command: string;
+  structured?: HostSpec["provider"];
   /** Flag that selects a model, when this CLI has one rex-pack knows. */
   modelFlag?: string;
   /** Map the selected effort to pane arguments. */
   effortArgs?: (effort: string) => string[];
   /** Map the approval setting to pane arguments, honoring explicit native arguments. */
   approvalArgs?: (approvals: Approvals, args: string[]) => string[];
+  /** Set when the agent never asks before acting, so `approvals: ask` cannot be honored. */
+  neverAsks?: boolean;
   /** Args that make the job folder writable, so the worker can write its report there. */
   jobDirArgs?: (jobDir: string) => string[];
   /** Fixed args for every launch. */
@@ -68,6 +78,7 @@ export const adapters: Record<string, Adapter> = {
     kind: "claude",
     // The wrapper removes credential overrides before Claude starts.
     command: CLAUDE_WORKER,
+    structured: "claude",
     modelFlag: "--model",
     effortArgs: (effort) => ["--effort", effort],
     approvalArgs: (approvals, args) => approvals === "auto" && !hasFlag(args, "--permission-mode")
@@ -82,6 +93,7 @@ export const adapters: Record<string, Adapter> = {
     label: "Codex",
     kind: "codex",
     command: "codex",
+    structured: "codex",
     modelFlag: "-m",
     effortArgs: (effort) => ["-c", `model_reasoning_effort=${effort}`],
     approvalArgs: codexApprovalArgs,
@@ -109,15 +121,19 @@ export const adapters: Record<string, Adapter> = {
     label: "Grok Build",
     kind: "grok",
     command: "grok",
-    // Flags from grok 1.0.92. The pane driver does not yet reach a ready grok (see tested).
+    structured: "grok",
+    // Legacy pane flags. ACP selects model and effort through session config.
     modelFlag: "-m",
     effortArgs: (effort) => ["--reasoning-effort", effort],
     approvalArgs: (approvals, args) => approvals === "auto" && !hasFlag(args, "--permission-mode", "--always-approve")
       ? ["--permission-mode", "auto"] : [],
     // No jobDirArgs: grok 1.0.92 lists --add-dir, but its session refuses extra folders.
     args: [],
+    // Grok 1.0.92's ACP mode runs commands and writes files without asking, even with
+    // --permission-mode default or plan.
+    neverAsks: true,
     approveWritesInJobDir: false,
-    tested: false,
+    tested: true,
   },
   pi: {
     name: "pi",
@@ -128,6 +144,8 @@ export const adapters: Record<string, Adapter> = {
     // Pi has no folder sandbox or approval prompts, so the job folder is writable as is. It also
     // acts with your full user permissions: give it only tasks you would run yourself.
     args: ["--extension", PI_REX_STATUS],
+    // Pi has no approval prompts.
+    neverAsks: true,
     approveWritesInJobDir: false,
     tested: true,
   },
@@ -183,6 +201,7 @@ function configuredEffort(name: string, provider: string, config?: WorkerConfig)
     let legacy: string | undefined;
     if (provider === "claude" && flag === "--effort" && value && !value.startsWith("-")) legacy = value;
     if (provider === "codex" && flag === "-c") legacy = value?.match(/^model_reasoning_effort=(.+)$/)?.[1];
+    if (provider === "grok" && (flag === "--reasoning-effort" || flag === "--effort") && value && !value.startsWith("-")) legacy = value;
     if (!legacy) {
       remaining.push(flag);
       continue;
@@ -217,7 +236,10 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
   const inheritedEffort = configuredEffort(base.name, base.name, inherited);
   const pickedEffort = effort ?? saved.effort ?? inheritedEffort.effort;
   const pickedApprovals = approvals ?? own.approvals ?? inherited?.approvals ?? "auto";
-  const supportsStructured = base.name === "claude" || base.name === "codex";
+  if (pickedApprovals === "ask" && base.neverAsks) {
+    throw new Error(`worker "${name}" never asks before acting, so approvals ask is unavailable; it acts with your full permissions`);
+  }
+  const supportsStructured = base.structured !== undefined;
   const requested = own.transport ?? inherited?.transport ?? (supportsStructured ? "structured" : "pane");
   if (!supportsStructured && requested === "structured") {
     throw new Error(`worker "${name}" has no structured transport; set ${key}.transport to pane`);

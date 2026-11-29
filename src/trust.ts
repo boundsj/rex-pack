@@ -26,17 +26,19 @@ export function recordsFolderTrust(provider: HostSpec["provider"], configHome: s
       return projects?.[workdir]?.hasTrustDialogAccepted === true;
     }
 
-    // Recognize the trust entry written by Codex. Other TOML spellings require explicit trust.
-    const config = optionalFile(join(configHome, "config.toml"));
+    // Recognize trust entries written by the CLI. Other spellings require explicit trust.
+    const grok = provider === "grok";
+    const config = optionalFile(join(configHome, grok ? "trusted_folders.toml" : "config.toml"));
     if (!config || /"{3}|'{3}/.test(config)) return false;
     const lines = config.split(/\r?\n/);
     let project = false;
     for (const raw of lines) {
       const line = raw.trim();
       if (line.startsWith("[")) {
-        const key = /^\[\s*projects\s*\.\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*\]\s*(?:#.*)?$/.exec(line)?.[1];
+        const section = /^\[\s*(projects|folders)\s*\.\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*\]\s*(?:#.*)?$/.exec(line);
+        const key = section?.[1] === (grok ? "folders" : "projects") ? section?.[2] : undefined;
         project = !!key && (key.startsWith("'") ? key.slice(1, -1) : JSON.parse(key)) === workdir;
-      } else if (project && /^trust_level\s*=\s*(?:"trusted"|'trusted')\s*(?:#.*)?$/.test(line)) return true;
+      } else if (project && (grok ? /^trusted\s*=\s*true\s*(?:#.*)?$/ : /^trust_level\s*=\s*(?:"trusted"|'trusted')\s*(?:#.*)?$/).test(line)) return true;
     }
   } catch {
     // Missing or unreadable trust evidence requires explicit consent.
@@ -44,17 +46,27 @@ export function recordsFolderTrust(provider: HostSpec["provider"], configHome: s
   return false;
 }
 
+function hasClaudeHooks(directory: string): boolean {
+  return ["settings.json", "settings.local.json"].some((name) => {
+    const hooks = jsonFile(join(directory, name))?.hooks;
+    return hooks !== undefined && (typeof hooks !== "object" || hooks === null || Object.keys(hooks).length > 0);
+  });
+}
+
 export function hasProjectHooks(provider: HostSpec["provider"], workdir: string, configHome: string): boolean {
   try {
-    if (provider === "claude") {
-      return ["settings.json", "settings.local.json"].some((name) => {
-        const hooks = jsonFile(join(workdir, ".claude", name))?.hooks;
-        return hooks !== undefined && (typeof hooks !== "object" || hooks === null || Object.keys(hooks).length > 0);
-      });
-    }
+    if (provider === "claude") return hasClaudeHooks(join(workdir, ".claude"));
     // Codex can discover a project root above the nearest .git through custom markers.
     // Check every possible project layer before starting the provider.
     for (let layer = workdir; ; layer = dirname(layer)) {
+      if (provider === "grok") {
+        const directory = join(layer, ".grok");
+        if (directory !== configHome && ["hooks", "plugins"].some((name) =>
+          lstatSync(join(directory, name), { throwIfNoEntry: false }))) return true;
+        if (join(layer, ".claude") !== join(homedir(), ".claude") && hasClaudeHooks(join(layer, ".claude"))) return true;
+        if (layer === dirname(layer) || lstatSync(join(layer, ".git"), { throwIfNoEntry: false })) return false;
+        continue;
+      }
       const directory = join(layer, ".codex");
       if (directory !== configHome) {
         if (lstatSync(join(directory, "hooks.json"), { throwIfNoEntry: false })) return true;

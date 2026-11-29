@@ -13,7 +13,7 @@ import type { Capabilities, Failure, ProviderSession, RequestDraft, SessionHooks
 import { checkClaudeAccount, claudeEnvironment } from "./claude-auth.ts";
 import { ClaudeFailure, classifyClaudeFailure, missingClaudeSdk } from "./claude-errors.ts";
 import { assertClaudeWritableSettings, checkClaudeWritableSettings, claudeHome, claudeSettingsHome } from "./claude-settings.ts";
-import { allowsClaudeReportWrite, logClaudeReportWrite } from "./policy.ts";
+import { allowsClaudeReportWrite, logReportWrite } from "./policy.ts";
 
 export type ClaudeQuery = (params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) =>
   AsyncIterable<SDKMessage> & Pick<Query, "accountInfo" | "supportedModels" | "interrupt" | "close"> & {
@@ -309,7 +309,7 @@ export class ClaudeSession implements ProviderSession {
     const nativeId = options.requestId ?? options.toolUseID;
     const nativeTurnId = turn.id;
     if (!options.matchedAskRule && allowsClaudeReportWrite(this.spec.jobDir, tool, target)
-      && logClaudeReportWrite(this.spec.jobDir, target)) {
+      && logReportWrite(this.spec.jobDir, target)) {
       this.hooks.policyDecision({
         outcome: "approve", method: tool, nativeId, nativeTurnId,
       });
