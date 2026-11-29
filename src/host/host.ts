@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface, type Key } from "node:readline";
 import { Writable } from "node:stream";
-import { serveControl } from "./control.ts";
+import { removeLiveFiles, serveControl } from "./control.ts";
 import { EventLog } from "./eventlog.ts";
 import { detectRenderOptions, type RenderOptions } from "./format.ts";
 import { gitBranch, paneLockDirectory, processInfo, reapGroup, snapshot, socketFor, within, type GroupIdentity } from "./hoststate.ts";
@@ -612,6 +612,11 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       }
       process.stdin.pause();
       await control.close();
+      try {
+        removeLiveFiles(spec.hostDir, socketPath);
+      } catch {
+        // Leftover files are tidied by `rex-pack prune`.
+      }
       finish();
     })();
     return shutdownWork;

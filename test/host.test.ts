@@ -341,6 +341,23 @@ test("normal pane exit and input EOF shut down without waiting for Enter", async
   }
 });
 
+test("a host removes its socket and token when it exits, and keeps its log and reports", async (t) => {
+  for (const shortPath of [true, false]) {
+    const f = fixture(t, { child: "normal", turns: [{ report: "kept" }] }, { shortPath });
+    assert.equal((await f.launch()).ok, true, f.screen());
+    const started = f.events().find((event) => event.type === "host.started");
+    const socket = started?.socketPath ?? join(f.hostDir, "host.sock");
+    assert(existsSync(socket) && existsSync(join(f.hostDir, "token")));
+    assert.equal((await f.wait(await f.send())).status, "done");
+    await f.rex.type(f.pane, "/exit\n");
+    await until(async () => (await f.rex.alive(f.pane)) ? undefined : true);
+    assert.equal(existsSync(socket), false, `socket ${socket} left behind`);
+    assert.equal(existsSync(join(f.hostDir, "token")), false);
+    assert(existsSync(join(f.hostDir, "events.jsonl")) && existsSync(join(f.hostDir, "spec.json")));
+    assert.equal(f.report(1), "kept");
+  }
+});
+
 test("request sequence, duplicate decision, provider withdrawal, and nonblocking input", async (t) => {
   const question = {
     ...commandRequest, nativeId: "question", kind: "question", title: "Ask", blocking: false,

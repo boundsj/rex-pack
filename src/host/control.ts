@@ -1,6 +1,6 @@
 // The host control socket, both sides: one LF-terminated JSON frame in, one reply line out.
 import { timingSafeEqual } from "node:crypto";
-import { chmodSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { z } from "zod";
@@ -87,6 +87,17 @@ export async function serveControl(
       server.close(() => resolve());
     }),
   };
+}
+
+/**
+ * A host calls this as it exits: remove the token and, if it is still the one this host made, the
+ * socket. Closing the server usually unlinks the socket already; a replacement at a shared
+ * fallback path is left alone.
+ */
+export function removeLiveFiles(hostDir: string, socketPath: string): void {
+  const expected = recordedSocketIdentity(hostDir);
+  if (expected && socketIdentity(socketPath) === expected) rmSync(socketPath, { force: true });
+  rmSync(join(hostDir, "token"), { force: true });
 }
 
 export async function callControl(hostDir: string, socketPath: string, op: ControlOperation, timeoutMs: number): Promise<unknown> {
