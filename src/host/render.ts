@@ -597,7 +597,11 @@ export function renderHeader(header: HeaderInfo, opts: RenderOptions): string {
   if (effort) line1Parts.push(`${opts.utf8 ? "🧠 " : ""}${effort}`);
   line1Parts.push(`${opts.utf8 ? "🛡️ " : ""}${header.approvals} approvals`);
 
-  const line2Parts: string[] = [`${opts.utf8 ? "📁 " : ""}${dir}`];
+  // Keep the branch visible: drop leading folder segments before the line gets truncated.
+  const branchPart = branch ? `${sep}${opts.utf8 ? "🌿 " : ""}${branch}` : "";
+  const dirRoom = Math.min(Math.floor(resolveWidth(opts)), MAX_CONTENT_WIDTH) - 4
+    - displayWidth(`${opts.utf8 ? "📁 " : ""}${branchPart}`);
+  const line2Parts: string[] = [`${opts.utf8 ? "📁 " : ""}${fitPathTail(dir, dirRoom, opts.utf8)}`];
   if (branch) line2Parts.push(`${opts.utf8 ? "🌿 " : ""}${cyan(branch, opts.color)}`);
 
   return renderBox([line1Parts.join(sep), line2Parts.join(sep)], {
@@ -607,6 +611,17 @@ export function renderHeader(header: HeaderInfo, opts: RenderOptions): string {
     borderColor: "dim",
     wrap: false,
   });
+}
+
+function fitPathTail(path: string, room: number, utf8: boolean): string {
+  if (displayWidth(path) <= room) return path;
+  const ellipsis = utf8 ? "…" : "...";
+  const parts = path.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const tail = `${ellipsis}/${parts.slice(i).join("/")}`;
+    if (displayWidth(tail) <= room) return tail;
+  }
+  return path; // The box truncates it.
 }
 
 export function renderTurnHeader(turn: number, at: string, opts: RenderOptions): string {

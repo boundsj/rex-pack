@@ -833,3 +833,15 @@ test("sample-events.jsonl fixture parses strictly and replays cleanly across wid
   assert(!NON_ASCII_RE.test(ascii80), "ASCII mode chrome must be strictly 7-bit ASCII");
   assert(ascii80.includes("DONE | report saved | 11.0s"), ascii80);
 });
+
+test("header keeps the branch visible by shortening a long folder", () => {
+  const header = { ...SAMPLE_HEADER, workdir: "/private/var/folders/n0/abcdefghijklmnop/T/rex-pack-job-1234/work" };
+  for (const width of [80, 42]) {
+    const card = renderHeader(header, { width, color: false, utf8: true });
+    assertMaxWidth(card, width, `renderHeader(${width})`);
+    assert.match(card, /feat\/tui-reskin/);
+    assert.match(card, /…\/[^\s]*work/);
+  }
+  const ascii = renderHeader(header, { width: 42, color: false, utf8: false });
+  assert.match(ascii, /\.\.\.\/[^\s]*work \| feat\/tui-reskin/);
+});
