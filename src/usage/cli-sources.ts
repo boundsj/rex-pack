@@ -170,9 +170,14 @@ function runReadOnly(
       ctx.signal.removeEventListener("abort", onAbort);
       sup.stdout.removeAllListeners("data");
       sup.stderr.removeAllListeners("data");
-      sup.stdout.destroy();
-      sup.stderr.destroy();
-      void sup.reap().catch(() => {}).then(() => resolve({ code, stdout: out, stderr: err, aborted }));
+      // Keep pipes open and draining until reaping completes so the supervisor never gets SIGPIPE
+      // if /bin/sh logs "Terminated: 15" when SIGTERM hits the foreground command.
+      sup.stdout.resume();
+      sup.stderr.resume();
+      void sup.reap().catch(() => {}).finally(() => {
+        sup.stdout.destroy();
+        sup.stderr.destroy();
+      }).then(() => resolve({ code, stdout: out, stderr: err, aborted }));
     };
     const stop = (): void => {
       aborted = true;
@@ -245,14 +250,17 @@ function agyVersion(stdout: string): RegExpExecArray | null {
   return AGY_VERSION_RE.exec(trimmed);
 }
 
-/** Affirmative diagnostics only: agy says an API key is in use, or the quota view needs a login. */
-const AGY_API_KEY_RE = new RegExp([
-  String.raw`GEMINI_API_KEY\s+(?:is|was)\s+set\b`,
-  String.raw`\busing\s+(?:a|an|the)?\s*(?:GEMINI_API_KEY|api[ _-]?key)\b`,
-  String.raw`\bnot\s+available\s+(?:with|when\s+using)\s+(?:a|an|the)?\s*(?:GEMINI_API_KEY|api[ _-]?key)\b`,
-  String.raw`\bcannot\s+be\s+used\s+with\s+[^\n]*api[ _-]?key`,
-  String.raw`\bapi[ _-]?key\s+mode\s+(?:is\s+)?(?:active|enabled|in\s+use)\b`,
-].join("|"), "i");
+/** Complete affirmative diagnostic lines: agy says an API key is in use, or quota requires login. */
+const AGY_API_KEY_RE = new RegExp(
+  String.raw`(?:^|\r?\n)[ \t]*(?:error:[ \t]*)?(?:` + [
+    String.raw`GEMINI_API_KEY\s+(?:is|was)\s+set\b`,
+    String.raw`using\s+(?:a|an|the)?\s*(?:GEMINI_API_KEY|api[ _-]?key)\b`,
+    String.raw`(?:\/usage|usage|quota)\s+(?:is\s+)?not\s+available\s+(?:with|when\s+using)\s+(?:a|an|the)?\s*(?:GEMINI_API_KEY|api[ _-]?key)\b`,
+    String.raw`(?:\/usage|usage|quota)\s+cannot\s+be\s+used\s+with\s+[^\n]*api[ _-]?key`,
+    String.raw`api[ _-]?key\s+mode\s+(?:is\s+)?(?:active|enabled|in\s+use)\b`,
+  ].join("|") + ")",
+  "i",
+);
 const AGY_API_KEY_NEGATED_RE = /\b(?:disabled|not set|unset|missing|not using|without|no api key)\b/i;
 
 function atLeast(parts: number[], min: number[]): boolean {

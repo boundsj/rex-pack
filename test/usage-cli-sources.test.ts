@@ -278,8 +278,10 @@ test("agy: --version timeout never runs -p", async (t) => {
 });
 
 test("agy: exit 2 with generic API-key text is not an API-key account", async (t) => {
-  const reading = await agyUsage(account("agy", fakeAgy(tmp(t), "1.5.20", "", 2, "For API key setup, see --help").path), ctx());
-  assert.equal(reading.reason, "couldn't read usage.");
+  for (const text of ["For API key setup, see --help", "For help using an API key, see --help"]) {
+    const reading = await agyUsage(account("agy", fakeAgy(tmp(t), "1.5.20", "", 2, text).path), ctx());
+    assert.equal(reading.reason, "couldn't read usage.", text);
+  }
 });
 
 test("agy: exit 2 with an affirmative API-key diagnostic", async (t) => {
@@ -364,4 +366,36 @@ test("muse: readAt is stamped at completion", async (t) => {
   const clock: SourceContext = { ...ctx(), now: () => base + (Date.now() - t0) * 1000 };
   const reading = await museUsage(account("muse", muse.path), clock);
   assert.ok(Date.parse(reading.readAt) - base >= 10_000);
+});
+
+test("CLI SIGINT and SIGTERM reap a TERM-resistant helper before exiting", async (t) => {
+  const { spawn } = await import("node:child_process");
+  const { existsSync } = await import("node:fs");
+  for (const [sig, expectedCode] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+    const dir = tmp(t);
+    const helperPidFile = join(dir, "helper.pid");
+    const readyFile = join(dir, "ready");
+    const muse = script(dir, "muse",
+      `(/bin/sh -c 'trap "" TERM; echo $$ > "${helperPidFile}"; : > "${readyFile}"; exec sleep 10' </dev/null >/dev/null 2>&1 &)\nsleep 10`);
+    const cfgPath = join(dir, "config.json");
+    writeFileSync(cfgPath, JSON.stringify({ workers: { muse: { command: muse.path } } }));
+    const child = spawn(process.execPath, ["--experimental-strip-types", join(process.cwd(), "src/cli.ts"), "usage", "muse", "--json"], {
+      env: { ...process.env, REX_PACK_CONFIG: cfgPath },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    child.stdout.on("data", (d) => { out += String(d); });
+    const deadline = Date.now() + 5000;
+    while (!existsSync(readyFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(existsSync(readyFile), `${sig}: fake muse started`);
+    const helperPid = Number(readFileSync(helperPidFile, "utf8").trim());
+    assert.ok(helperPid > 0);
+    child.kill(sig);
+    const exitCode = await new Promise<number | null>((resolve) => child.once("exit", (c) => resolve(c)));
+    assert.equal(exitCode, expectedCode, sig);
+    assert.equal(out, "", sig);
+    assert.throws(() => process.kill(helperPid, 0), { code: "ESRCH" }, `${sig}: helper ${helperPid} must be dead at CLI exit`);
+  }
 });

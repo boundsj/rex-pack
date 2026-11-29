@@ -46,13 +46,23 @@ const AccountInfoSchema = z.object({
   subscriptionType: z.unknown().optional(),
 });
 
-/** Explicit non-plan auth: a third-party provider, an API key source, or an API-key subscription. */
+// Exact API-key members from Claude Agent SDK ApiKeySource (excludes "oauth" and "none").
+const KNOWN_API_KEY_SOURCES = new Set([
+  "ANTHROPIC_API_KEY",
+  "apiKeyHelper",
+  "/login managed key",
+  "user",
+  "project",
+  "org",
+  "temporary",
+]);
+
+/** Explicit non-plan auth: a third-party provider, a known API-key source, or an API-key subscription. */
 function isNonPlanAuth(info: z.infer<typeof AccountInfoSchema> | null): boolean {
   if (!info) return false;
   const { apiProvider, apiKeySource, subscriptionType } = info;
   if (apiProvider !== undefined && apiProvider !== null && apiProvider !== "firstParty") return true;
-  // Only known key sources count; "oauth", "none" and unfamiliar values still get their limits read.
-  if (typeof apiKeySource === "string" && /^(?:user|project|org|temporary)$|managed\s+key|api[_ -]?key/i.test(apiKeySource.trim())) {
+  if (typeof apiKeySource === "string" && KNOWN_API_KEY_SOURCES.has(apiKeySource.trim())) {
     return true;
   }
   return typeof subscriptionType === "string" && /^api[_ -]?key$/i.test(subscriptionType.trim());

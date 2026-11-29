@@ -191,7 +191,7 @@ test("explicit API-key auth wins over limits and rate_limits_available", async (
     assert.equal(reading.status, "unknown");
     assert.equal(reading.reason, "Claude isn't on a claude.ai plan: no plan limits.");
   }
-  for (const apiKeySource of ["user", "project", "org", "temporary"]) {
+  for (const apiKeySource of ["ANTHROPIC_API_KEY", "apiKeyHelper", "user", "project", "org", "temporary"]) {
     const reading = await fake(full, { apiProvider: "firstParty", apiKeySource }).source(account, context());
     assert.equal(reading.reason, "Claude isn't on a claude.ai plan: no plan limits.", apiKeySource);
   }
@@ -227,7 +227,7 @@ test("model_scoped: null is incomplete but keeps valid sibling rows", async () =
 });
 
 test("oauth and unfamiliar key sources still read plan limits", async () => {
-  for (const apiKeySource of ["oauth", "something-new", ""]) {
+  for (const apiKeySource of ["oauth", "something-new", "oauthWithoutApiKey", ""]) {
     const reading = await fake(full, { apiProvider: "firstParty", subscriptionType: "max", apiKeySource }).source(account, context());
     assert.equal(reading.status, "ok", apiKeySource);
     assert.ok(reading.windows.length > 0);
