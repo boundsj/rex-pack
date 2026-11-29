@@ -109,12 +109,12 @@ export const adapters: Record<string, Adapter> = {
     label: "Grok Build",
     kind: "grok",
     command: "grok",
-    // Flags from grok 1.0.92 --help.
+    // Flags from grok 1.0.92. The pane driver does not yet reach a ready grok (see tested).
     modelFlag: "-m",
     effortArgs: (effort) => ["--reasoning-effort", effort],
     approvalArgs: (approvals, args) => approvals === "auto" && !hasFlag(args, "--permission-mode", "--always-approve")
       ? ["--permission-mode", "auto"] : [],
-    jobDirArgs: (d) => ["--add-dir", d],
+    // No jobDirArgs: grok 1.0.92 lists --add-dir, but its session refuses extra folders.
     args: [],
     approveWritesInJobDir: false,
     tested: false,
