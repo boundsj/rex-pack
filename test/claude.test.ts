@@ -7,8 +7,8 @@ import { Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { AccountInfo, ModelInfo, Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
-import type { HostSpec } from "../src/host/protocol.ts";
-import { renderRequest } from "../src/host/render.ts";
+import { LogEvent, type HostSpec } from "../src/host/protocol.ts";
+import { renderEvents, renderRequest } from "../src/host/render.ts";
 import { Failure, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
 import { ClaudeSession, type ClaudeQuery } from "../src/providers/claude.ts";
 import { classifyClaudeFailure } from "../src/providers/claude-errors.ts";
@@ -364,4 +364,346 @@ test("Claude approval summarizes a WebFetch target without URL credentials or pa
   assert.doesNotMatch(rendered, /For the rest of this turn/);
   assert.match(draft?.reason ?? "", /Read the documentation/);
   assert.doesNotMatch(JSON.stringify(draft), /private|secret|hidden|sensitive body/);
+});
+
+test("enriches Claude tool events with strict allowlists, redaction, and unchanged renderEvents", async (t) => {
+  const f = fixture(t);
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "tools", id);
+
+  const callTool = (
+    toolId: string,
+    name: string,
+    input: unknown,
+    result: { content?: unknown; is_error?: boolean; tool_use_result?: unknown } = {},
+  ) => {
+    f.push({
+      type: "assistant",
+      user_message_uuid: id,
+      parent_tool_use_id: null,
+      message: { model: "claude-actual", content: [{ type: "tool_use", id: toolId, name, input }] },
+    });
+    f.push({
+      type: "user",
+      user_message_uuid: id,
+      parent_tool_use_id: null,
+      ...(result.tool_use_result !== undefined ? { tool_use_result: result.tool_use_result } : {}),
+      message: {
+        role: "user",
+        content: [{
+          type: "tool_result",
+          tool_use_id: toolId,
+          ...(result.content !== undefined ? { content: result.content } : {}),
+          ...(result.is_error !== undefined ? { is_error: result.is_error } : {}),
+        }],
+      },
+    });
+  };
+
+  callTool("t-read", "Read", { file_path: "/work/a.ts", offset: 10, limit: 25 });
+  callTool("t-edit", "Edit", { file_path: "/work/edit.ts", old_string: "PRIVATE_OLD", new_string: "PRIVATE_NEW" }, {
+    tool_use_result: {
+      filePath: "/work/edit.ts",
+      gitDiff: { filename: "edit.ts", status: "modified", additions: 3, deletions: 1, changes: 4, patch: "" },
+      structuredPatch: [],
+    },
+  });
+  callTool("t-multi", "MultiEdit", { file_path: "/work/multi.ts" }, {
+    tool_use_result: {
+      filePath: "/work/multi.ts",
+      structuredPatch: [{
+        oldStart: 1, oldLines: 3, newStart: 1, newLines: 3,
+        lines: [" ctx", "-old", "---removed-dashes", "+new", "+++added-pluses"],
+      }],
+    },
+  });
+  callTool("t-write", "Write", { file_path: "/work/write.ts", content: "PRIVATE_CONTENT" }, {
+    tool_use_result: {
+      type: "create",
+      filePath: "/work/write.ts",
+      content: "PRIVATE_CONTENT",
+      originalFile: null,
+      structuredPatch: [{ oldStart: 0, oldLines: 0, newStart: 1, newLines: 2, lines: ["+a", "+++b"] }],
+    },
+  });
+  callTool("t-nb", "NotebookEdit", { notebook_path: "/work/nb.ipynb", new_source: "PRIVATE_CELL" });
+  callTool("t-bash-test", "Bash", {
+    command: "npm test -- --token PRIVATE_ARGS",
+    description: "PRIVATE_DESC",
+  }, {
+    is_error: true,
+    content: "Exit code 2\nℹ tests 3\nℹ pass 2\nℹ fail 1\n",
+    tool_use_result: { stdout: "ℹ tests 3\nℹ pass 2\nℹ fail 1\n", stderr: "", interrupted: false },
+  });
+  callTool("t-bash-run", "Bash", { command: "git diff -- PRIVATE_GIT_ARG", description: "PRIVATE_GIT_DESC" });
+  callTool("t-bash-unk", "Bash", { command: "./private-script.sh PRIVATE_SCRIPT_ARG", description: "PRIVATE_SCRIPT_DESC" });
+  callTool("t-grep", "Grep", { path: "/work/src", pattern: "PRIVATE_GREP_PATTERN" });
+  callTool("t-glob", "Glob", { path: "/work/test", pattern: "**/PRIVATE_GLOB*" }, {
+    tool_use_result: { durationMs: 27, numFiles: 4, filenames: ["a.ts"], truncated: false },
+  });
+  callTool("t-fetch", "WebFetch", {
+    url: "https://user:pass@example.test:8443/PRIVATE_WEB_PATH?token=PRIVATE_WEB_QUERY#frag",
+    prompt: "PRIVATE_WEB_PROMPT",
+  });
+  callTool("t-search", "WebSearch", { query: "PRIVATE_SEARCH_QUERY" });
+  callTool("t-agent", "Agent", {
+    subagent_type: "PRIVATE_AGENT_TYPE",
+    description: "PRIVATE_AGENT_DESC",
+    prompt: "PRIVATE_AGENT_PROMPT",
+  });
+  callTool("t-task", "Task", {
+    subagent_type: "PRIVATE_TASK_TYPE",
+    description: "PRIVATE_TASK_DESC",
+    prompt: "PRIVATE_TASK_PROMPT",
+  });
+  callTool("t-mcp", "mcp__github__list_prs", { token: "PRIVATE_MCP_ARG" });
+  callTool("t-other", "CustomTool", { secret: "PRIVATE_OTHER_ARG" });
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false });
+  await setImmediate();
+
+  assert.deepEqual(f.endings(), [{ type: "turn.ended", nativeTurnId: id, status: "completed" }]);
+
+  const tools = f.events.filter((event): event is Extract<SessionEvent, { type: "tool" }> => event.type === "tool");
+  const byKey = (toolId: string, status: "started" | "completed" | "failed") =>
+    tools.find((event) => event.id === toolId && event.status === status);
+
+  // Validate LogEvent schema and exact renderEvents() baseline equality.
+  const enrichedLog = tools.map((event, index) => LogEvent.parse({
+    seq: index + 1,
+    at: "2026-11-28T00:00:00.000Z",
+    ...event,
+  }));
+  const baselineLog = tools.map((event, index) => LogEvent.parse({
+    seq: index + 1,
+    at: "2026-11-28T00:00:00.000Z",
+    type: "tool",
+    nativeTurnId: event.nativeTurnId,
+    id: event.id,
+    status: event.status,
+    title: event.title,
+  }));
+  assert.equal(renderEvents(enrichedLog), renderEvents(baselineLog));
+
+  assert.deepEqual(byKey("t-read", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-read", title: "Read", status: "completed",
+    kind: "read", summary: "/work/a.ts L10-34", paths: ["/work/a.ts"],
+  });
+  assert.deepEqual(byKey("t-edit", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-edit", title: "Edit", status: "completed",
+    kind: "edit", summary: "/work/edit.ts", paths: ["/work/edit.ts"],
+    lines: { added: 3, removed: 1 },
+  });
+  assert.deepEqual(byKey("t-multi", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-multi", title: "MultiEdit", status: "completed",
+    kind: "edit", summary: "/work/multi.ts", paths: ["/work/multi.ts"],
+    lines: { added: 2, removed: 2 },
+  });
+  assert.deepEqual(byKey("t-write", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-write", title: "Write", status: "completed",
+    kind: "edit", summary: "/work/write.ts", paths: ["/work/write.ts"],
+    lines: { added: 2, removed: 0 },
+  });
+  assert.deepEqual(byKey("t-nb", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-nb", title: "NotebookEdit", status: "completed",
+    kind: "edit", summary: "/work/nb.ipynb", paths: ["/work/nb.ipynb"],
+  });
+  assert.deepEqual(byKey("t-bash-test", "failed"), {
+    type: "tool", nativeTurnId: id, id: "t-bash-test", title: "Bash", status: "failed",
+    kind: "test", summary: "npm test", exitCode: 2,
+    tests: { passed: 2, failed: 1, total: 3 },
+  });
+  assert.deepEqual(byKey("t-bash-run", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-bash-run", title: "Bash", status: "completed",
+    kind: "run", summary: "git diff",
+  });
+  assert.deepEqual(byKey("t-bash-unk", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-bash-unk", title: "Bash", status: "completed",
+    kind: "run",
+  });
+  assert.deepEqual(byKey("t-grep", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-grep", title: "Grep", status: "completed",
+    kind: "search", summary: "in /work/src", paths: ["/work/src"],
+  });
+  assert.deepEqual(byKey("t-glob", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-glob", title: "Glob", status: "completed",
+    kind: "search", summary: "in /work/test", paths: ["/work/test"], durationMs: 27,
+  });
+  assert.deepEqual(byKey("t-fetch", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-fetch", title: "WebFetch", status: "completed",
+    kind: "web", summary: "https://example.test:8443",
+  });
+  assert.deepEqual(byKey("t-search", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-search", title: "WebSearch", status: "completed",
+    kind: "web",
+  });
+  assert.deepEqual(byKey("t-agent", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-agent", title: "Agent", status: "completed",
+    kind: "agent",
+  });
+  assert.deepEqual(byKey("t-task", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-task", title: "Task", status: "completed",
+    kind: "agent",
+  });
+  assert.deepEqual(byKey("t-mcp", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-mcp", title: "mcp__github__list_prs", status: "completed",
+    kind: "other", summary: "github/list_prs",
+  });
+  assert.deepEqual(byKey("t-other", "completed"), {
+    type: "tool", nativeTurnId: id, id: "t-other", title: "CustomTool", status: "completed",
+    kind: "other",
+  });
+
+  // No sentinel value may appear anywhere in serialized Claude tool events.
+  assert.doesNotMatch(JSON.stringify(tools), /PRIVATE_|user:pass|frag/);
+});
+
+test("Claude tool enrichment enforces diff/test completeness guards and ignores malformed payloads", async (t) => {
+  const f = fixture(t);
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "guards", id);
+
+  const pushStart = (blocks: Array<{ id: string; name: string; input: unknown }>) => {
+    f.push({
+      type: "assistant",
+      user_message_uuid: id,
+      parent_tool_use_id: null,
+      message: {
+        model: "claude-actual",
+        content: blocks.map((b) => ({ type: "tool_use", ...b })),
+      },
+    });
+  };
+  const pushResults = (
+    blocks: Array<{ tool_use_id: string; content?: unknown; is_error?: boolean }>,
+    toolUseResult?: unknown,
+  ) => {
+    f.push({
+      type: "user",
+      user_message_uuid: id,
+      parent_tool_use_id: null,
+      ...(toolUseResult !== undefined ? { tool_use_result: toolUseResult } : {}),
+      message: {
+        role: "user",
+        content: blocks.map((b) => ({ type: "tool_result", ...b })),
+      },
+    });
+  };
+
+  const validPatch = [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: ["-old", "+new1", "+new2"] }];
+  const twoSuiteCargo = [
+    "test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out",
+    "test result: FAILED. 4 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out",
+  ].join("\n");
+
+  // 1. Write timeout / oversized originalFile: null update with empty structuredPatch -> omit lines.
+  pushStart([{ id: "w-empty", name: "Write", input: { file_path: "/work/big.txt", content: "x\ny\nz\n" } }]);
+  pushResults([{ tool_use_id: "w-empty" }], {
+    type: "update", filePath: "/work/big.txt", content: "x\ny\nz\n", originalFile: null, structuredPatch: [],
+  });
+
+  // 2. Staged edit -> omit lines.
+  pushStart([{ id: "e-staged", name: "Edit", input: { file_path: "/work/s.ts" } }]);
+  pushResults([{ tool_use_id: "e-staged" }], { filePath: "/work/s.ts", staged: true, structuredPatch: validPatch });
+
+  // 3. Error edit -> status failed, omit lines.
+  pushStart([{ id: "e-err", name: "Edit", input: { file_path: "/work/e.ts" } }]);
+  pushResults([{ tool_use_id: "e-err", is_error: true, content: "Edit failed" }], {
+    filePath: "/work/e.ts", structuredPatch: validPatch,
+  });
+
+  // 4. Mismatched filePath -> omit lines.
+  pushStart([{ id: "e-mismatch", name: "Edit", input: { file_path: "/work/a.ts" } }]);
+  pushResults([{ tool_use_id: "e-mismatch" }], { filePath: "/work/b.ts", structuredPatch: validPatch });
+
+  // 5. Detached tool call -> omit lines.
+  pushStart([{ id: "e-detached", name: "Edit", input: { file_path: "/work/d.ts" } }]);
+  pushResults([{ tool_use_id: "e-detached" }], { detachedToolCall: true, structuredPatch: validPatch });
+
+  // 6. Multi-tool_result user frame -> frame-level tool_use_result must NOT attach to either block.
+  pushStart([
+    { id: "e-multi-1", name: "Edit", input: { file_path: "/work/m1.ts" } },
+    { id: "e-multi-2", name: "Edit", input: { file_path: "/work/m2.ts" } },
+  ]);
+  pushResults(
+    [{ tool_use_id: "e-multi-1" }, { tool_use_id: "e-multi-2" }],
+    { filePath: "/work/m1.ts", structuredPatch: validPatch },
+  );
+
+  // 7. Complete two-suite cargo test BashOutput -> sums both suites.
+  pushStart([{ id: "b-cargo-full", name: "Bash", input: { command: "cargo test --workspace" } }]);
+  pushResults([{ tool_use_id: "b-cargo-full" }], {
+    stdout: twoSuiteCargo, stderr: "", interrupted: false,
+  });
+
+  // 8. Partial two-suite cargo test with persistedOutputPath/persistedOutputSize -> omit tests.
+  pushStart([{ id: "b-cargo-persisted", name: "Bash", input: { command: "cargo test --workspace" } }]);
+  pushResults([{ tool_use_id: "b-cargo-persisted" }], {
+    stdout: twoSuiteCargo, stderr: "", interrupted: false,
+    persistedOutputPath: "/tmp/out.txt", persistedOutputSize: 98765,
+  });
+
+  // 9. Interrupted, backgrounded, or timed-out Bash -> skip tests even for single-summary pytest.
+  pushStart([{ id: "b-int", name: "Bash", input: { command: "pytest -q" } }]);
+  pushResults([{ tool_use_id: "b-int" }], {
+    stdout: "5 passed in 0.40s", stderr: "", interrupted: true,
+  });
+  pushStart([{ id: "b-bg", name: "Bash", input: { command: "pytest -q" } }]);
+  pushResults([{ tool_use_id: "b-bg" }], {
+    stdout: "5 passed in 0.40s", stderr: "", interrupted: false, backgroundTaskId: "bg-1",
+  });
+  pushStart([{ id: "b-timeout", name: "Bash", input: { command: "pytest -q" } }]);
+  pushResults([{ tool_use_id: "b-timeout" }], {
+    stdout: "5 passed in 0.40s", stderr: "", interrupted: false, timedOutAfterMs: 30000,
+  });
+
+  // 10. Bash error with text-block content array -> parses exitCode.
+  pushStart([{ id: "b-err-blocks", name: "Bash", input: { command: "git status" } }]);
+  pushResults([{
+    tool_use_id: "b-err-blocks",
+    is_error: true,
+    content: [{ type: "text", text: "Exit code 127\ncommand not found" }],
+  }]);
+
+  // 11. Malformed optional payloads do not fail stream.
+  pushStart([
+    { id: "m-read", name: "Read", input: { file_path: "/work/r.ts", offset: -5, limit: 10 } },
+    { id: "m-edit", name: "Edit", input: null },
+    { id: "m-glob", name: "Glob", input: { path: "/work" } },
+    { id: "m-bash", name: "Bash", input: { command: "pytest" } },
+  ]);
+  pushResults([{ tool_use_id: "m-read" }], "bad-result");
+  pushResults([{ tool_use_id: "m-edit" }], { gitDiff: { additions: -1, deletions: 2 }, structuredPatch: [null] });
+  pushResults([{ tool_use_id: "m-glob" }], { durationMs: 1.5, numFiles: 1, filenames: [] });
+  pushResults([{ tool_use_id: "m-bash" }], "not-an-object");
+
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false });
+  await setImmediate();
+
+  assert.deepEqual(f.endings(), [{ type: "turn.ended", nativeTurnId: id, status: "completed" }]);
+
+  const tools = f.events.filter((event): event is Extract<SessionEvent, { type: "tool" }> => event.type === "tool");
+  for (const [index, event] of tools.entries()) {
+    LogEvent.parse({ seq: index + 1, at: "2026-11-28T00:00:00.000Z", ...event });
+  }
+  const done = (toolId: string) => tools.find((event) => event.id === toolId && event.status !== "started");
+
+  for (const toolId of ["w-empty", "e-staged", "e-err", "e-mismatch", "e-detached", "e-multi-1", "e-multi-2"]) {
+    assert.equal(done(toolId)?.lines, undefined, `${toolId} must omit lines`);
+  }
+  assert.equal(done("e-err")?.status, "failed");
+
+  assert.deepEqual(done("b-cargo-full")?.tests, { passed: 9, failed: 1, skipped: 2, total: 12 });
+  assert.equal(done("b-cargo-persisted")?.tests, undefined);
+  assert.equal(done("b-int")?.tests, undefined);
+  assert.equal(done("b-bg")?.tests, undefined);
+  assert.equal(done("b-timeout")?.tests, undefined);
+  assert.equal(done("b-err-blocks")?.exitCode, 127);
+  assert.equal(done("b-err-blocks")?.status, "failed");
+
+  assert.equal(done("m-read")?.summary, "/work/r.ts");
+  assert.equal(done("m-edit")?.lines, undefined);
+  assert.equal(done("m-glob")?.durationMs, undefined);
+  assert.equal(done("m-bash")?.tests, undefined);
 });

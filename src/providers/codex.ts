@@ -5,7 +5,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
-import { Failure, type Capabilities, type ProviderSession, type SessionHooks } from "../host/session.ts";
+import {
+  Failure, type Capabilities, type ProviderSession, type SessionHooks,
+  type ToolKind, type ToolLines, type ToolTests,
+} from "../host/session.ts";
+import { countDiffLines, parseTestCounts, safePath, summarizeSafeCommand } from "../host/tool-summary.ts";
 import { classifyCodexError } from "./codex-errors.ts";
 import { isApprovalMethod, isLegacyRequest, planRequest, type ApprovalMethod } from "./codex-requests.ts";
 import { JsonRpc, RpcError, RpcTransportError, type RpcId } from "./jsonrpc.ts";
@@ -482,6 +486,7 @@ export class CodexSession implements ProviderSession {
     const failed = item.status === "failed" || item.status === "declined";
     this.hooks.emit({
       type: "tool", nativeTurnId, id: item.id, status: started ? "started" : failed ? "failed" : "completed", title,
+      ...codexToolMeta(started, item, title),
     });
   }
 
@@ -526,6 +531,173 @@ export class CodexSession implements ProviderSession {
     const decision = nativeTurnId && matches
       ? await this.hooks.request({ ...draft, ...plan.details }, signal) : { kind: "cancel" } as const;
     return plan.reply(decision);
+  }
+}
+
+type CodexToolMeta = {
+  kind?: ToolKind;
+  summary?: string;
+  paths?: string[];
+  exitCode?: number;
+  durationMs?: number;
+  lines?: ToolLines;
+  tests?: ToolTests;
+};
+
+const UNSAFE_NAME_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function safeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
+}
+
+function safeNonNegInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function collectSafePaths(values: ReadonlyArray<unknown>): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const value of values) {
+    const p = safePath(value);
+    if (p !== undefined && !seen.has(p)) {
+      seen.add(p);
+      result.push(p);
+    }
+  }
+  return result;
+}
+
+type CommandActionRecord = Record<string, unknown> & { type: string };
+
+function parseCommandActions(value: unknown): CommandActionRecord[] {
+  if (!Array.isArray(value) || value.length === 0) return [];
+  const actions: CommandActionRecord[] = [];
+  for (const entry of value) {
+    if (!isRecord(entry) || typeof entry.type !== "string") return [];
+    actions.push(entry as CommandActionRecord);
+  }
+  return actions;
+}
+
+function sumCodexDiffLines(changes: ReadonlyArray<unknown>): ToolLines | undefined {
+  if (changes.length === 0) return undefined;
+  let added = 0;
+  let removed = 0;
+  for (const change of changes) {
+    if (!isRecord(change) || typeof change.diff !== "string") return undefined;
+    const counts = countDiffLines(change.diff);
+    if (!counts) return undefined;
+    added += counts.added;
+    removed += counts.removed;
+  }
+  return { added, removed };
+}
+
+function codexToolMeta(started: boolean, item: z.infer<typeof toolItem>, title: string): CodexToolMeta {
+  try {
+    const meta: CodexToolMeta = {};
+    switch (item.type) {
+      case "commandExecution": {
+        const actions = parseCommandActions(item.commandActions);
+        if (actions.length > 0 && actions.every((action) => action.type === "read")) {
+          meta.kind = "read";
+          const actionPaths = collectSafePaths(actions.map((action) => action.path));
+          if (actionPaths[0] !== undefined) {
+            meta.summary = actionPaths[0];
+            meta.paths = actionPaths;
+          }
+        } else if (actions.length > 0 && actions.some((action) => action.type === "search")) {
+          meta.kind = "search";
+          const searchActions = actions.filter((action) => action.type === "search");
+          const actionPaths = collectSafePaths([
+            ...searchActions.map((action) => action.path),
+            ...actions.map((action) => action.path),
+          ]);
+          if (actionPaths[0] !== undefined) {
+            meta.summary = `in ${actionPaths[0]}`;
+            meta.paths = actionPaths;
+          }
+        } else if (actions.length > 0 && actions.every((action) => action.type === "listFiles")) {
+          meta.kind = "search";
+          const actionPaths = collectSafePaths(actions.map((action) => action.path));
+          if (actionPaths[0] !== undefined) {
+            meta.summary = `files in ${actionPaths[0]}`;
+            meta.paths = actionPaths;
+          }
+        } else {
+          const cmd = summarizeSafeCommand(title);
+          meta.kind = cmd.kind;
+          if (cmd.summary !== undefined) meta.summary = cmd.summary;
+          if (!started && cmd.kind === "test" && typeof item.aggregatedOutput === "string") {
+            const tests = parseTestCounts(item.aggregatedOutput, { complete: false });
+            if (tests) meta.tests = tests;
+          }
+        }
+        if (!started) {
+          const exitCode = safeInt(item.exitCode);
+          if (exitCode !== undefined) meta.exitCode = exitCode;
+          const durationMs = safeNonNegInt(item.durationMs);
+          if (durationMs !== undefined) meta.durationMs = durationMs;
+        }
+        return meta;
+      }
+      case "fileChange": {
+        meta.kind = "edit";
+        const changes = Array.isArray(item.changes) ? item.changes : [];
+        const changePaths = collectSafePaths(
+          changes.map((change) => (isRecord(change) ? change.path : undefined)),
+        );
+        if (changePaths[0] !== undefined) {
+          const extra = changePaths.length - 1;
+          meta.summary = extra > 0
+            ? `${changePaths[0]} (+${extra} ${extra === 1 ? "file" : "files"})`
+            : changePaths[0];
+          meta.paths = changePaths;
+        }
+        if (!started && item.status === "completed") {
+          const lines = sumCodexDiffLines(changes);
+          if (lines) meta.lines = lines;
+        }
+        return meta;
+      }
+      case "mcpToolCall": {
+        meta.kind = "other";
+        if (
+          typeof item.server === "string" &&
+          typeof item.tool === "string" &&
+          item.server.trim().length > 0 &&
+          item.tool.trim().length > 0 &&
+          !UNSAFE_NAME_CHARS.test(title)
+        ) {
+          meta.summary = title;
+        }
+        if (!started) {
+          const durationMs = safeNonNegInt(item.durationMs);
+          if (durationMs !== undefined) meta.durationMs = durationMs;
+        }
+        return meta;
+      }
+      case "dynamicToolCall": {
+        meta.kind = "other";
+        if (!started) {
+          const durationMs = safeNonNegInt(item.durationMs);
+          if (durationMs !== undefined) meta.durationMs = durationMs;
+        }
+        return meta;
+      }
+      case "collabAgentToolCall": {
+        meta.kind = "agent";
+        return meta;
+      }
+      default:
+        return meta;
+    }
+  } catch {
+    return {};
   }
 }
 

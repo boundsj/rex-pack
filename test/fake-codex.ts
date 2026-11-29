@@ -105,6 +105,214 @@ for await (const line of lines) {
         case "startup-error":
           write({ id, error: { code: -32000, message: "Unknown model", data: { codexErrorInfo: "modelNotFound" } } });
           break;
+        case "tools":
+          write(
+            started,
+            notify("item/started", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-read", status: "inProgress",
+                command: "cat src/host/session.ts",
+                commandActions: [{ type: "read", command: "cat src/host/session.ts", name: "session.ts", path: "src/host/session.ts" }],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-read", status: "completed",
+                command: "cat src/host/session.ts", exitCode: 0, durationMs: 14,
+                commandActions: [{ type: "read", command: "cat src/host/session.ts", name: "session.ts", path: "src/host/session.ts" }],
+              },
+            }),
+            notify("item/started", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-search", status: "inProgress",
+                command: "rg PRIVATE_MARKER src/host",
+                commandActions: [{ type: "search", command: "rg PRIVATE_MARKER src/host", query: "PRIVATE_MARKER", path: "src/host" }],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-search", status: "completed",
+                command: "rg PRIVATE_MARKER src/host", exitCode: 0, durationMs: 22,
+                commandActions: [{ type: "search", command: "rg PRIVATE_MARKER src/host", query: "PRIVATE_MARKER", path: "src/host" }],
+              },
+            }),
+            notify("item/started", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-list", status: "inProgress",
+                command: "ls src/providers",
+                commandActions: [{ type: "listFiles", command: "ls src/providers", path: "src/providers" }],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-list", status: "completed",
+                command: "ls src/providers", exitCode: 0, durationMs: 5,
+                commandActions: [{ type: "listFiles", command: "ls src/providers", path: "src/providers" }],
+              },
+            }),
+            notify("item/started", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-test", status: "inProgress",
+                command: "npm test -- --token PRIVATE_MARKER", commandActions: [],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-test", status: "completed",
+                command: "npm test -- --token PRIVATE_MARKER", commandActions: [],
+                exitCode: 1, durationMs: 1250,
+                aggregatedOutput: "ℹ tests 5\nℹ pass 4\nℹ fail 1\nℹ skipped 0\n",
+              },
+            }),
+            notify("item/started", {
+              ...context,
+              item: { type: "commandExecution", id: "cmd-run", status: "inProgress", command: "git status --short" },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-run", status: "completed",
+                command: "git status --short", exitCode: 0, durationMs: 31,
+              },
+            }),
+            notify("item/started", {
+              ...context,
+              item: { type: "commandExecution", id: "cmd-cargo", status: "inProgress", command: "cargo test --workspace" },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-cargo", status: "completed",
+                command: "cargo test --workspace", exitCode: 0, durationMs: 4100,
+                aggregatedOutput: [
+                  "...truncated...",
+                  "test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out",
+                  "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+                ].join("\n"),
+              },
+            }),
+            notify("item/started", {
+              ...context,
+              item: {
+                type: "fileChange", id: "fc-ok", status: "inProgress",
+                changes: [
+                  { path: "/fixture/a.ts", kind: { type: "update", move_path: "/fixture/a-moved.ts" } },
+                  { path: "/fixture/b.ts", kind: { type: "update" } },
+                ],
+              },
+            }),
+            { id: 61, method: "item/fileChange/requestApproval", params: { ...context, itemId: "fc-ok" } },
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "fileChange", id: "fc-ok", status: "completed",
+                changes: [
+                  {
+                    path: "/fixture/a.ts",
+                    kind: { type: "update", move_path: "/fixture/a-moved.ts" },
+                    diff: "--- a/a.ts\n+++ b/a.ts\n@@ -1,3 +1,4 @@\n ctx\n-old\n---removed-dashes\n+new\n+++added-pluses\n+extra\n",
+                  },
+                  {
+                    path: "/fixture/b.ts",
+                    kind: { type: "update" },
+                    diff: "--- a/b.ts\n+++ b/b.ts\n@@ -1,1 +1,2 @@\n keep\n+added-in-b\n",
+                  },
+                ],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "fileChange", id: "fc-failed", status: "failed",
+                changes: [{ path: "/fixture/fail.ts", diff: "@@ -1,1 +1,1 @@\n-a\n+b\n" }],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "fileChange", id: "fc-declined", status: "declined",
+                changes: [{ path: "/fixture/dec.ts", diff: "@@ -1,1 +1,1 @@\n-a\n+b\n" }],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "fileChange", id: "fc-missing-diff", status: "completed",
+                changes: [
+                  { path: "/fixture/c.ts", diff: "@@ -1,1 +1,1 @@\n-a\n+b\n" },
+                  { path: "/fixture/d.ts" },
+                ],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "fileChange", id: "fc-bad-diff", status: "completed",
+                changes: [{ path: "/fixture/e.ts", diff: "@@ -1,3 +1,3 @@\n-only-one-line\n" }],
+              },
+            }),
+            notify("item/started", {
+              ...context,
+              item: {
+                type: "mcpToolCall", id: "mcp-1", status: "inProgress",
+                server: "github", tool: "list_prs", arguments: { token: "PRIVATE_MARKER" },
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "mcpToolCall", id: "mcp-1", status: "completed",
+                server: "github", tool: "list_prs", durationMs: 88, arguments: { token: "PRIVATE_MARKER" },
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: { type: "dynamicToolCall", id: "dyn-1", status: "completed", tool: "custom_dyn", durationMs: 19 },
+            }),
+            notify("item/started", {
+              ...context,
+              item: {
+                type: "collabAgentToolCall", id: "collab-1", status: "inProgress",
+                tool: "spawn_agent", prompt: "PRIVATE_MARKER", model: "secret-model",
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "collabAgentToolCall", id: "collab-1", status: "completed",
+                tool: "spawn_agent", prompt: "PRIVATE_MARKER", model: "secret-model",
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: { type: "webSearch", id: "ignored-web", status: "completed", query: "PRIVATE_MARKER" },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: { type: "imageView", id: "ignored-img", status: "completed", path: "/fixture/img.png" },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-malformed", status: "completed",
+                command: "unknown-tool --flag PRIVATE_MARKER",
+                commandActions: [null, 42],
+                exitCode: "bad",
+                durationMs: -5,
+                aggregatedOutput: 123,
+              },
+            }),
+            completion(turnId),
+          );
+          break;
         default:
           write(started);
       }

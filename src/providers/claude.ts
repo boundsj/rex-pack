@@ -9,7 +9,12 @@ import type {
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
 import { safeText } from "../host/render.ts";
-import type { Capabilities, Failure, ProviderSession, RequestDraft, SessionHooks } from "../host/session.ts";
+import type {
+  Capabilities, Failure, ProviderSession, RequestDraft, SessionHooks, ToolKind, ToolLines, ToolTests,
+} from "../host/session.ts";
+import {
+  countPatchLines, parseTestCounts, redactedUrlOrigin, safePath, summarizeSafeCommand,
+} from "../host/tool-summary.ts";
 import { checkClaudeAccount, claudeEnvironment } from "./claude-auth.ts";
 import { ClaudeFailure, classifyClaudeFailure, missingClaudeSdk } from "./claude-errors.ts";
 import { assertClaudeWritableSettings, checkClaudeWritableSettings, claudeHome, claudeSettingsHome } from "./claude-settings.ts";
@@ -96,7 +101,7 @@ export class ClaudeSession implements ProviderSession {
   private active?: ActiveTurn;
   // The last user-message UUID a non-result frame carried. Cleared when the turn ends.
   private echoed?: string;
-  private readonly tools = new Map<string, string>();
+  private readonly tools = new Map<string, ClaudeToolMeta>();
   private readonly prompts: SDKUserMessage[] = [];
   private readonly abort = new AbortController();
   private readonly streamFailure = Promise.withResolvers<Failure>();
@@ -410,19 +415,33 @@ export class ClaudeSession implements ProviderSession {
       for (const block of frame.message.content) {
         if (block.type === "text") this.hooks.emit({ type: "message", nativeTurnId, text: block.text });
         if (block.type === "tool_use") {
-          this.tools.set(block.id, block.name);
-          this.hooks.emit({ type: "tool", nativeTurnId, id: block.id, title: block.name, status: "started" });
+          const meta = claudeToolMeta(block.name, block.input);
+          this.tools.set(block.id, meta);
+          this.hooks.emit({
+            type: "tool", nativeTurnId, id: block.id, title: meta.title, status: "started",
+            kind: meta.kind,
+            ...(meta.summary !== undefined ? { summary: meta.summary } : {}),
+            ...(meta.paths !== undefined ? { paths: meta.paths } : {}),
+          });
         }
       }
     }
     if (frame.type === "user" && Array.isArray(frame.message.content)) {
+      const singleResult = frame.message.content.filter((block) => block.type === "tool_result").length === 1;
+      const frameToolResult = singleResult ? frame.tool_use_result : undefined;
       for (const block of frame.message.content) {
         if (block.type !== "tool_result") continue;
-        const title = this.tools.get(block.tool_use_id);
-        if (title === undefined) continue;
+        const meta = this.tools.get(block.tool_use_id);
+        if (meta === undefined) continue;
         this.tools.delete(block.tool_use_id);
+        const extras = claudeToolCompletion(meta, block, frameToolResult);
         this.hooks.emit({
-          type: "tool", nativeTurnId, id: block.tool_use_id, title, status: block.is_error ? "failed" : "completed",
+          type: "tool", nativeTurnId, id: block.tool_use_id, title: meta.title,
+          status: block.is_error ? "failed" : "completed",
+          kind: meta.kind,
+          ...(meta.summary !== undefined ? { summary: meta.summary } : {}),
+          ...(meta.paths !== undefined ? { paths: meta.paths } : {}),
+          ...extras,
         });
       }
     }
@@ -466,5 +485,217 @@ export class ClaudeSession implements ProviderSession {
     delete this.echoed;
     this.tools.clear();
     this.hooks.emit({ type: "turn.ended", nativeTurnId: turn.id, status, ...(failure ? { failure } : {}) });
+  }
+}
+
+type ClaudeToolMeta = {
+  title: string;
+  kind: ToolKind;
+  summary?: string;
+  paths?: string[];
+};
+
+type ClaudeToolExtras = {
+  exitCode?: number;
+  durationMs?: number;
+  lines?: ToolLines;
+  tests?: ToolTests;
+};
+
+const UNSAFE_NAME_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function safePosInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function safeNonNegInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function claudeToolMeta(name: string, rawInput: unknown): ClaudeToolMeta {
+  try {
+    const input = asRecord(rawInput);
+    switch (name) {
+      case "Read": {
+        const filePath = safePath(input?.file_path);
+        if (filePath === undefined) return { title: name, kind: "read" };
+        const hasOffset = input?.offset !== undefined;
+        const offset = safePosInt(input?.offset);
+        const limit = safePosInt(input?.limit);
+        let summary = filePath;
+        if (offset !== undefined && limit !== undefined) {
+          summary = `${filePath} L${offset}-${offset + limit - 1}`;
+        } else if (!hasOffset && limit !== undefined) {
+          summary = `${filePath} L1-${limit}`;
+        }
+        return { title: name, kind: "read", summary, paths: [filePath] };
+      }
+      case "Edit":
+      case "MultiEdit":
+      case "Write": {
+        const filePath = safePath(input?.file_path);
+        return filePath !== undefined
+          ? { title: name, kind: "edit", summary: filePath, paths: [filePath] }
+          : { title: name, kind: "edit" };
+      }
+      case "NotebookEdit": {
+        const notebookPath = safePath(input?.notebook_path);
+        return notebookPath !== undefined
+          ? { title: name, kind: "edit", summary: notebookPath, paths: [notebookPath] }
+          : { title: name, kind: "edit" };
+      }
+      case "Bash": {
+        if (typeof input?.command === "string") {
+          const cmd = summarizeSafeCommand(input.command);
+          return cmd.summary !== undefined
+            ? { title: name, kind: cmd.kind, summary: cmd.summary }
+            : { title: name, kind: cmd.kind };
+        }
+        return { title: name, kind: "run" };
+      }
+      case "Grep":
+      case "Glob": {
+        const p = safePath(input?.path);
+        return p !== undefined
+          ? { title: name, kind: "search", summary: `in ${p}`, paths: [p] }
+          : { title: name, kind: "search" };
+      }
+      case "WebFetch": {
+        const origin = redactedUrlOrigin(input?.url);
+        return origin !== undefined
+          ? { title: name, kind: "web", summary: origin }
+          : { title: name, kind: "web" };
+      }
+      case "WebSearch":
+        return { title: name, kind: "web" };
+      case "Agent":
+      case "Task":
+        return { title: name, kind: "agent" };
+      default: {
+        if (name.startsWith("mcp__") && !UNSAFE_NAME_CHARS.test(name)) {
+          const rest = name.slice(5);
+          const sep = rest.indexOf("__");
+          const server = sep > 0 ? rest.slice(0, sep) : "";
+          const tool = sep > 0 ? rest.slice(sep + 2) : "";
+          if (server.length > 0 && tool.length > 0) {
+            return { title: name, kind: "other", summary: `${server}/${tool}` };
+          }
+        }
+        return { title: name, kind: "other" };
+      }
+    }
+  } catch {
+    return { title: name, kind: "other" };
+  }
+}
+
+function toolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const part of content) {
+    if (
+      part && typeof part === "object"
+      && (part as { type?: unknown }).type === "text"
+      && typeof (part as { text?: unknown }).text === "string"
+    ) {
+      parts.push((part as { text: string }).text);
+    }
+  }
+  return parts.join("\n");
+}
+
+function extractClaudeEditLines(
+  meta: ClaudeToolMeta,
+  result: Record<string, unknown>,
+): ToolLines | undefined {
+  if (result.staged) return undefined;
+  if (result.filePath !== undefined) {
+    if (typeof result.filePath !== "string") return undefined;
+    if (meta.paths?.[0] !== undefined && safePath(result.filePath) !== meta.paths[0]) return undefined;
+  }
+  const gitDiff = asRecord(result.gitDiff);
+  if (gitDiff) {
+    const added = safeNonNegInt(gitDiff.additions);
+    const removed = safeNonNegInt(gitDiff.deletions);
+    if (added !== undefined && removed !== undefined) return { added, removed };
+  }
+  if (Array.isArray(result.structuredPatch) && result.structuredPatch.length > 0) {
+    return countPatchLines(result.structuredPatch as ReadonlyArray<{ lines: ReadonlyArray<string> }>);
+  }
+  return undefined;
+}
+
+function claudeToolCompletion(
+  meta: ClaudeToolMeta,
+  block: { is_error?: boolean | undefined; content?: unknown },
+  rawFrameResult: unknown,
+): ClaudeToolExtras {
+  try {
+    const rawResult = asRecord(rawFrameResult);
+    const result = rawResult && rawResult.detachedToolCall !== true ? rawResult : undefined;
+    const extras: ClaudeToolExtras = {};
+    if (
+      (meta.title === "Edit" || meta.title === "MultiEdit" || meta.title === "Write")
+      && !block.is_error
+      && result !== undefined
+    ) {
+      const lines = extractClaudeEditLines(meta, result);
+      if (lines) extras.lines = lines;
+    } else if (meta.title === "Bash") {
+      if (block.is_error) {
+        const match = /Exit code (\d+)/.exec(toolResultText(block.content));
+        if (match?.[1] !== undefined) {
+          const code = Number.parseInt(match[1], 10);
+          if (Number.isSafeInteger(code)) extras.exitCode = code;
+        }
+      }
+      if (meta.kind === "test") {
+        const skipped = result !== undefined && (
+          result.interrupted === true
+          || (result.backgroundTaskId !== undefined && result.backgroundTaskId !== null)
+          || (result.timedOutAfterMs !== undefined && result.timedOutAfterMs !== null)
+        );
+        if (!skipped) {
+          const isBashOut = result !== undefined
+            && (typeof result.stdout === "string" || typeof result.stderr === "string");
+          if (isBashOut) {
+            const incomplete =
+              (result.interrupted !== undefined && result.interrupted !== false)
+              || (result.persistedOutputPath !== undefined && result.persistedOutputPath !== null)
+              || (result.persistedOutputSize !== undefined && result.persistedOutputSize !== null)
+              || (result.rawOutputPath !== undefined && result.rawOutputPath !== null);
+            const stdout = typeof result.stdout === "string" ? result.stdout : "";
+            const stderr = typeof result.stderr === "string" ? result.stderr : "";
+            const combined = stdout && stderr ? `${stdout}\n${stderr}` : stdout || stderr;
+            const tests = parseTestCounts(combined, { complete: !incomplete });
+            if (tests) extras.tests = tests;
+          } else {
+            const text = toolResultText(block.content);
+            if (text.length > 0) {
+              const tests = parseTestCounts(text, { complete: false });
+              if (tests) extras.tests = tests;
+            }
+          }
+        }
+      }
+    } else if (
+      meta.title === "Glob"
+      && result !== undefined
+      && result.filePath === undefined
+      && result.stdout === undefined
+    ) {
+      const durationMs = safeNonNegInt(result.durationMs);
+      if (durationMs !== undefined) extras.durationMs = durationMs;
+    }
+    return extras;
+  } catch {
+    return {};
   }
 }
