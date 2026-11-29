@@ -1,4 +1,10 @@
-import { MIN_LIVE_WIDTH, displayWidth, truncateWidth } from "./format.ts";
+import {
+  MIN_LIVE_WIDTH,
+  countTrailingNewlines,
+  displayWidth,
+  trimDuplicateLeadingBlank,
+  truncateWidth,
+} from "./format.ts";
 
 export interface PaneStream {
   write(chunk: string): unknown;
@@ -50,6 +56,7 @@ export class PaneWriter {
   private liveLines: string[] = [];
   private writtenWidths: number[] = [];
   private desiredLines: string[] = [];
+  private trailingNewlines = 0;
   private paused = false;
   private stopped = false;
 
@@ -78,15 +85,49 @@ export class PaneWriter {
   }
 
   commit(text: string): void {
+    this.commitAll([text]);
+  }
+
+  commitAll(chunks: ReadonlyArray<string>): void {
+    let combined = "";
+    let trailing = this.trailingNewlines;
+    for (const chunk of chunks) {
+      if (chunk.length === 0) continue;
+      const normalized = trimDuplicateLeadingBlank(trailing, chunk);
+      if (normalized.length === 0) continue;
+      combined += normalized;
+      trailing = countTrailingNewlines(trailing, normalized);
+    }
+    if (combined.length === 0) return;
+    if (!this.isTTY || this.liveLines.length === 0) {
+      this.trailingNewlines = trailing;
+      this.stream.write(combined);
+      return;
+    }
+    const erase = this.eraseSequence();
+    const sep = combined.endsWith("\n") ? "" : "\n";
+    const liveBlock = this.liveLines.join("\n");
+    this.trailingNewlines = countTrailingNewlines(trailing, sep);
+    this.stream.write(`${erase}${combined}${sep}${liveBlock}`);
+  }
+
+  commitRaw(text: string): void {
     if (text.length === 0) return;
     if (!this.isTTY || this.liveLines.length === 0) {
+      this.trailingNewlines = countTrailingNewlines(this.trailingNewlines, text);
       this.stream.write(text);
       return;
     }
     const erase = this.eraseSequence();
     const sep = text.endsWith("\n") ? "" : "\n";
     const liveBlock = this.liveLines.join("\n");
+    this.trailingNewlines = countTrailingNewlines(this.trailingNewlines, text + sep);
     this.stream.write(`${erase}${text}${sep}${liveBlock}`);
+  }
+
+  noteExternalOutput(text: string): void {
+    if (text.length === 0) return;
+    this.trailingNewlines = countTrailingNewlines(this.trailingNewlines, text);
   }
 
   updateLive(lines: ReadonlyArray<string>): void {

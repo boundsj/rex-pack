@@ -214,3 +214,36 @@ test("PaneWriter non-TTY mode is append-only with zero cursor escapes", () => {
   assert.deepEqual(s.writes, ["header\n", "action\n"]);
   assert(!s.all().includes("\x1b["));
 });
+
+test("PaneWriter deduplicates leading blank lines across direct and queued commits while honoring raw line breaks", () => {
+  // Separate commits: chunk ending in \n\n followed by chunk starting with \n collapses to \n\n.
+  const s1 = fakeStream({ isTTY: false, columns: 80 });
+  const p1 = new PaneWriter(s1.stream);
+  p1.commit("   💬 Checking files.\n\n");
+  p1.commit("\n   ✅ Read src/a.ts\n");
+  assert.equal(s1.all(), "   💬 Checking files.\n\n   ✅ Read src/a.ts\n");
+  assert(!s1.all().includes("\n\n\n"));
+
+  // Queued commits flushed via commitAll apply the same rule atomically across chunk boundaries.
+  const s2 = fakeStream({ isTTY: true, columns: 80 });
+  const p2 = new PaneWriter(s2.stream);
+  p2.updateLive([" ⠋ working"]);
+  s2.reset();
+  p2.commitAll(["   💬 Checking files.\n\n", "\n   ✅ Read src/a.ts\n"]);
+  assert.equal(s2.writes.length, 1);
+  assert.equal(s2.last(), "\r\x1b[2K   💬 Checking files.\n\n   ✅ Read src/a.ts\n ⠋ working");
+
+  // External user echo resets trailing newline state, and commitRaw writes raw line breaks unconditionally.
+  const s3 = fakeStream({ isTTY: false, columns: 80 });
+  const p3 = new PaneWriter(s3.stream);
+  p3.commit("card\n\n");
+  p3.noteExternalOutput("y\r\n");
+  p3.commit("\nnext\n");
+  assert.equal(s3.all(), "card\n\n\nnext\n");
+
+  const s4 = fakeStream({ isTTY: false, columns: 80 });
+  const p4 = new PaneWriter(s4.stream);
+  p4.commit("card\n\n");
+  p4.commitRaw("\n");
+  assert.equal(s4.all(), "card\n\n\n");
+});

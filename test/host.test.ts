@@ -1025,3 +1025,223 @@ test("PTY: provider crash during a wrapped edit discards the edit under its echo
     }
   }
 });
+
+test("PTY: clearing a withdrawn secret edit discards undo and yank history before public echo resumes", async (t) => {
+  if (!hasPty()) { t.skip("Python 3 PTY unavailable"); return; }
+  for (const restore of ["undo", "yank"] as const) {
+    const secret = `withdrawn-secret-${restore}-marker-98765`;
+    const f = fixture(t, {
+      turns: [{
+        requests: [
+          {
+            nativeId: "sec-withdraw",
+            method: "item/tool/requestUserInput",
+            kind: "question",
+            blocking: true,
+            title: "Secret prompt",
+            questions: [{ id: "s1", text: "Enter secret token:", secret: true }],
+            withdrawMs: 500,
+          },
+          {
+            nativeId: "pub-after",
+            method: "item/tool/requestUserInput",
+            kind: "question",
+            blocking: true,
+            title: "Public follow-up",
+            questions: [{ id: "p1", text: "Enter public note:", secret: false }],
+          },
+        ],
+        report: "{answers}",
+      }],
+    }, { terminal: true, cols: 80, env: { LC_ALL: "en_US.UTF-8" } });
+
+    assert.equal((await f.launch()).ok, true, f.screen());
+    const row = await f.send();
+    await until(() => f.screen().includes("Enter secret token:") && f.screen().includes("Input is hidden.") ? true : undefined);
+
+    // Enter a secret under hidden echo, then wait for the provider to withdraw the secret prompt.
+    await f.rex.type(f.pane, secret);
+    await until(() => f.events().some((e) => e.type === "request.resolved" && e.outcome === "withdrawn") ? true : undefined);
+    await sleep(50);
+    assert(!f.screen().includes("Enter public note:"), `public prompt printed before secret edit cleared (${restore})`);
+
+    // Clear the withdrawn secret line with Ctrl-U; empty-line release must discard secret editor history.
+    await f.rex.type(f.pane, "\x15");
+    await until(() => f.screen().includes("Enter public note:") ? true : undefined);
+
+    // Attempt undo (Ctrl-_) or yank (Ctrl-Y) under public echo, then submit a public answer.
+    await f.rex.type(f.pane, restore === "undo" ? "\x1f" : "\x19");
+    await sleep(60);
+    await f.rex.type(f.pane, "public-ok\r");
+    assert.equal((await f.wait(row)).status, "done");
+    assert.equal(f.report(1), `cancel,${JSON.stringify({ p1: "public-ok" })}`);
+
+    const screen = f.screen();
+    const savedScreen = readFileSync(join(f.jobDir, "screen.txt"), "utf8");
+    const eventsRaw = readFileSync(join(f.hostDir, "events.jsonl"), "utf8");
+    assert(!screen.includes(secret), `secret leaked to pane after ${restore}`);
+    assert(!savedScreen.includes(secret), `secret leaked to screen.txt after ${restore}`);
+    assert(!eventsRaw.includes(secret), `secret leaked to events.jsonl after ${restore}`);
+  }
+});
+
+test("live host uses one separator rule for trailing-newline narration, notices, elicitation, and queued output", async (t) => {
+  const root = realpathSync(mkdtempSync("/tmp/t2-"));
+  const state = join(root, "state");
+  const id = `r14-${randomUUID()}`;
+  const jobDir = join(state, "jobs", id);
+  const workdir = join(root, "work");
+  const hostDir = hostDirectory(state, id);
+  mkdirSync(workdir, { recursive: true });
+  mkdirSync(jobDir, { recursive: true });
+  mkdirSync(hostDir, { recursive: true });
+  const token = "a".repeat(64);
+  writeFileSync(join(hostDir, "token"), token + "\n");
+
+  const specPath = join(hostDir, "spec.json");
+  writeFileSync(specPath, JSON.stringify({
+    version: 1,
+    jobId: id,
+    stateDir: state,
+    hostDir,
+    jobDir,
+    workdir,
+    provider: "codex",
+    command: process.execPath,
+    model: null,
+    effort: null,
+    approvals: "auto",
+    trust: { folder: true, hooks: true, reason: "fixture" },
+    configHome: root,
+    configDirEnv: root,
+    cliDecisions: false,
+  }));
+
+  const hostModuleUrl = new URL("../src/host/host.ts", import.meta.url).href;
+  const driverPath = join(root, "driver.mts");
+  writeFileSync(driverPath, `
+import { readFileSync } from "node:fs";
+import { runHost } from ${JSON.stringify(hostModuleUrl)};
+const spec = JSON.parse(readFileSync(process.argv[2], "utf8"));
+await runHost(spec, (_spec, hooks) => ({
+  capabilities: { approvals: true, questions: true, interrupt: true, modelList: "none" },
+  async open() { return { model: "fake-model", account: null, effective: {} }; },
+  async startTurn(turn) {
+    const nativeTurnId = "t-" + turn;
+    setTimeout(() => {
+      if (turn === 1) {
+        hooks.emit({ type: "message", nativeTurnId, text: "Checking files first.\\n" });
+        hooks.emit({ type: "tool", nativeTurnId, id: "a1", status: "completed", title: "Read", kind: "read", summary: "src/a.ts" });
+        hooks.emit({ type: "message", nativeTurnId, text: "Watching for advisories." });
+        hooks.emit({ type: "notice", text: "Live advisory notice" });
+        hooks.emit({ type: "tool", nativeTurnId, id: "a2", status: "completed", title: "Edit", kind: "edit", summary: "src/b.ts" });
+        hooks.emit({ type: "message", nativeTurnId, text: "Before elicitation.\\n" });
+        void hooks.request({
+          nativeTurnId, nativeId: "el-1", method: "fake/elicitation", kind: "elicitation", blocking: true, title: "Elicit",
+        }, new AbortController().signal).then(() => {
+          hooks.emit({ type: "tool", nativeTurnId, id: "a3", status: "completed", title: "Run", kind: "run", summary: "git status" });
+          hooks.emit({ type: "turn.ended", nativeTurnId, status: "completed" });
+        });
+      } else {
+        const pendingApproval = hooks.request({
+          nativeTurnId, nativeId: "cmd-2", method: "fake/command", kind: "command", blocking: true, title: "Approve queued test", command: "pwd",
+        }, new AbortController().signal);
+        setTimeout(() => {
+          hooks.emit({ type: "message", nativeTurnId, text: "Queued trailing.\\n" });
+          hooks.emit({ type: "tool", nativeTurnId, id: "q1", status: "completed", title: "Read", kind: "read", summary: "src/q.ts" });
+        }, 40);
+        void pendingApproval.then(() => {
+          hooks.emit({ type: "turn.ended", nativeTurnId, status: "completed" });
+        });
+      }
+    }, 20);
+    return { nativeTurnId, effective: {} };
+  },
+  async interrupt() {},
+  async close() {},
+}));
+`);
+
+  const child = spawn(process.execPath, ["--experimental-strip-types", driverPath, specPath], {
+    cwd: workdir,
+    env: { PATH: process.env.PATH ?? "", LC_ALL: "en_US.UTF-8", NO_COLOR: "1", TZ: "UTC", HOME: homedir() },
+  });
+  let screen = "";
+  let stderr = "";
+  child.stdout.on("data", (data: Buffer) => { screen += data.toString(); });
+  child.stderr.on("data", (data: Buffer) => { stderr += data.toString(); });
+
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await once(child, "exit");
+    }
+    rmSync(root, { recursive: true, force: true });
+    rmSync(socketFor(hostDir, id), { force: true });
+  });
+
+  const eventsPath = join(hostDir, "events.jsonl");
+  const readEvents = () => {
+    if (!existsSync(eventsPath)) return [] as Array<Record<string, unknown>>;
+    const raw = readFileSync(eventsPath, "utf8").trim();
+    return raw ? raw.split("\n").map((line) => JSON.parse(line) as Record<string, unknown>) : [];
+  };
+  await until(() => readEvents().some((e) => e.type === "session.ready") ? true : undefined);
+  const started = readEvents().find((e) => e.type === "host.started");
+  assert(started, stderr);
+  const sockPath = typeof started.socketPath === "string" ? started.socketPath : join(hostDir, "host.sock");
+
+  async function rpc(op: Record<string, unknown>): Promise<unknown> {
+    const socket = createConnection(sockPath);
+    try {
+      await once(socket, "connect");
+      await new Promise<void>((done, fail) => socket.write(JSON.stringify({ token, ...op }) + "\n", (error) => error ? fail(error) : done()));
+      const [reply] = await once(socket, "data") as [Buffer];
+      return JSON.parse(reply.toString());
+    } finally {
+      socket.destroy();
+    }
+  }
+
+  await rpc({ op: "send", commandId: randomUUID(), text: "turn1" });
+  await until(() => readEvents().some((e) => e.type === "turn.ended" && e.turn === 1) ? true : undefined);
+
+  const beforeTurn2 = screen.length;
+  await rpc({ op: "send", commandId: randomUUID(), text: "turn2" });
+  await until(() => screen.slice(beforeTurn2).includes("y to approve") ? true : undefined);
+  await until(() => readEvents().some((e) => e.type === "tool" && e.id === "q1") ? true : undefined);
+  assert(!screen.slice(beforeTurn2).includes("Queued trailing."), "queued output must stay buffered while approval is shown");
+  child.stdin.write("y\n");
+  await until(() => readEvents().some((e) => e.type === "turn.ended" && e.turn === 2) ? true : undefined);
+  child.stdin.end();
+  await once(child, "exit");
+
+  const clean = screen.replace(/\x1b\]7501;[^\x1b]*\x1b\\/g, "");
+  assert(!clean.includes("\n\n\n"), `live host emitted double blank line:\n${JSON.stringify(clean)}`);
+
+  const lines = clean.split("\n");
+  const idxMsg1 = lines.findIndex((l) => l.includes("Checking files first."));
+  const idxA1 = lines.findIndex((l) => l.includes("Read src/a.ts"));
+  const idxMsg2 = lines.findIndex((l) => l.includes("Watching for advisories."));
+  const idxNotice = lines.findIndex((l) => l.includes("Live advisory notice"));
+  const idxA2 = lines.findIndex((l) => l.includes("Edited src/b.ts"));
+  const idxMsg3 = lines.findIndex((l) => l.includes("Before elicitation."));
+  const idxElicitNotice = lines.findIndex((l) => l.includes("Provider elicitation declined by policy."));
+  const idxElicitResolved = lines.findIndex((l) => l.includes("r1 deny (policy)"));
+  const idxA3 = lines.findIndex((l) => l.includes("Ran git status"));
+  const idxQueuedMsg = lines.findIndex((l) => l.includes("Queued trailing."));
+  const idxQueuedAct = lines.findIndex((l) => l.includes("Read src/q.ts"));
+
+  assert(idxMsg1 >= 0 && idxMsg2 >= 0 && idxMsg3 >= 0 && idxQueuedMsg >= 0, clean);
+  assert.equal(idxA1 - idxMsg1, 2, clean);
+  assert.equal(lines[idxMsg1 + 1], "", clean);
+  assert.equal(idxNotice - idxMsg2, 2, clean);
+  assert.equal(lines[idxMsg2 + 1], "", clean);
+  assert.equal(idxA2 - idxNotice, 1, clean);
+  assert.equal(idxElicitNotice - idxMsg3, 2, clean);
+  assert.equal(lines[idxMsg3 + 1], "", clean);
+  assert.equal(idxElicitResolved - idxElicitNotice, 1, clean);
+  assert.equal(idxA3 - idxElicitResolved, 1, clean);
+  assert.equal(idxQueuedAct - idxQueuedMsg, 2, clean);
+  assert.equal(lines[idxQueuedMsg + 1], "", clean);
+});

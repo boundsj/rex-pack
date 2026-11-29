@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { createInterface, type Key } from "node:readline";
+import { createInterface, type Interface, type Key } from "node:readline";
 import { Writable } from "node:stream";
 import { serveControl } from "./control.ts";
 import { EventLog } from "./eventlog.ts";
@@ -11,6 +11,7 @@ import { gitBranch, paneLockDirectory, processInfo, reapGroup, snapshot, socketF
 import {
   createViewState,
   reduceEvent,
+  reduceNotice,
   renderCommit,
   renderLiveFooter,
   renderQuestionPrompt,
@@ -131,15 +132,27 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   // Provider output bypasses this stream. Suppress readline echo and redraws for a secret line.
   const echo = new Writable({
     write(chunk: Buffer, _encoding, callback) {
-      if (!secretInput()) process.stdout.write(chunk);
+      if (!secretInput()) {
+        pane.noteExternalOutput(chunk.toString("utf8"));
+        process.stdout.write(chunk);
+      }
       callback();
     },
   });
-  Object.defineProperty(echo, "columns", { get: () => process.stdout.columns });
   const terminal = process.stdin.isTTY ?? false;
-  const rl = createInterface({ input: process.stdin, output: echo, terminal, historySize: 0 });
-  const editingInput = () => input !== undefined || (terminal && rl.line.length > 0);
+  let rl: Interface | undefined;
+  let secretDirty = false;
+  const editingInput = () => input !== undefined || (terminal && (rl?.line.length ?? 0) > 0);
   const inputOwned = () => shown !== null || editingInput();
+
+  function resetReadline(): void {
+    secretDirty = false;
+    if (!terminal || rlClosed || stopping || !rl) return;
+    const prev = rl;
+    rl = undefined;
+    prev.close();
+    rl = createReadline();
+  }
 
   function stopSpinner(): void {
     if (spinnerTimer !== undefined) {
@@ -197,9 +210,9 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       return;
     }
     if (deferredCommits.length > 0) {
-      const queued = deferredCommits.join("");
-      deferredCommits.length = 0;
-      pane.commit(queued + text);
+      const chunks = deferredCommits.splice(0);
+      chunks.push(text);
+      pane.commitAll(chunks);
       return;
     }
     pane.commit(text);
@@ -210,9 +223,9 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
     if (!force && inputOwned()) return;
     const prefix = force && !lineBroken && terminal && (editingInput() || secretInput()) ? "\n" : "";
     if (prefix) lineBroken = true;
-    const queued = deferredCommits.join("");
-    deferredCommits.length = 0;
-    pane.commit(prefix + queued);
+    const chunks = deferredCommits.splice(0);
+    if (prefix) pane.commitRaw(prefix);
+    pane.commitAll(chunks);
   }
 
   function applyEvent(event: LogEvent): void {
@@ -227,25 +240,41 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
     }
   }
 
+  function applyNotice(text: string): void {
+    const res = reduceNotice(viewState, text);
+    viewState = res.state;
+    for (const item of res.commit) {
+      commitPane(renderCommit(item, renderOpts));
+    }
+  }
+
   // Pause live footer before readline echoes or moves cursor, and bind a line to the visible request.
   // Release the binding after readline processes the key if the input buffer is still empty.
-  process.stdin.prependListener("keypress", captureRequest);
-  process.stdin.on("keypress", releaseEmptyInput);
-  function captureRequest(_text: string, key: Key): void {
+  function captureRequest(_text: string | undefined, key: Key | undefined): void {
+    if (rlClosed) return;
     pauseLiveFooter();
-    if (!input && key?.name !== "return" && key?.name !== "enter") input = { request: shown, secret: secretInput() };
+    if (secretInput()) secretDirty = true;
+    if (!input && key?.name !== "return" && key?.name !== "enter") {
+      input = { request: shown, secret: secretInput() };
+    }
   }
+
   function releaseEmptyInput(): void {
-    if (stopping || discardInput || rlClosed || !terminal || !input) return;
+    if (stopping || discardInput || rlClosed || !terminal || !input || !rl) return;
     if (rl.line.length > 0 || rl.cursor > 0) return;
+    const wasSecret = input.secret;
     input = undefined;
+    if (wasSecret || secretDirty) resetReadline();
     if (shown === null) flushDeferred();
     updatePane();
     syncLiveFooter();
   }
 
   function discardPendingInput(): void {
-    if (!rlClosed && terminal && rl.line) {
+    const wasSecret = secretInput();
+    if (!rlClosed && terminal && (wasSecret || secretDirty)) {
+      resetReadline();
+    } else if (!rlClosed && terminal && rl?.line) {
       discardInput = true;
       try {
         rl.write(undefined, { name: "return" });
@@ -278,6 +307,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       status(blocked ? "blocked" : active || !open ? "working" : idleStatus);
     }
     if (editingInput()) return;
+    if (secretDirty) resetReadline();
     if (shown === null) flushDeferred();
     const next = [...shownRequests.values()][0]?.visible ?? null;
     if (shown?.id !== next?.id) {
@@ -321,7 +351,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
     applyEvent(log.append({ type: "request.opened", request }));
     entry.visible = request;
     if (request.kind === "elicitation") {
-      commitPane(renderCommit({ kind: "notice", text: "Provider elicitation declined by policy." }, renderOpts));
+      applyNotice("Provider elicitation declined by policy.");
       settle(entry, { kind: "deny" }, "policy");
     } else {
       shownRequests.set(request.id, entry);
@@ -486,7 +516,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
         }
         break;
       case "notice":
-        commitPane(renderCommit({ kind: "notice", text: event.text }, renderOpts));
+        applyNotice(event.text);
         break;
       default:
         native(event);
@@ -575,9 +605,11 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       if (provider) await within(() => provider.close(), 5000, "provider close timed out").catch(() => {});
       if (group && !(await reapGroup(group, 2000, true))) process.exitCode = 1;
       rlClosed = true;
-      rl.close();
-      process.stdin.removeListener("keypress", captureRequest);
-      process.stdin.removeListener("keypress", releaseEmptyInput);
+      rl?.close();
+      if (terminal) {
+        process.stdin.removeListener("keypress", captureRequest);
+        process.stdin.removeListener("keypress", releaseEmptyInput);
+      }
       process.stdin.pause();
       await control.close();
       finish();
@@ -616,18 +648,13 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
     if (active.nativeId === undefined) { active.interruptPending = true; return; }
     void interrupt().catch((error: unknown) => commitPane(safeText(String(error)) + "\n"));
   };
-  process.on("SIGHUP", stopSignal);
-  process.on("SIGTERM", stopSignal);
-  process.on("SIGINT", ctrlC);
-  rl.on("SIGINT", ctrlC);
-  rl.on("close", () => {
-    rlClosed = true;
-    stopSignal();
-  });
-  rl.on("line", (line) => {
+  function handleLine(line: string): void {
     const bound = input ? input.request : shown;
     const wasSecret = secretInput();
-    if (terminal && wasSecret) pane.commit("\n");
+    if (terminal && (wasSecret || secretDirty)) {
+      resetReadline();
+      if (wasSecret) pane.commitRaw("\n");
+    }
     input = undefined;
     const trimmed = line.trim();
     try {
@@ -667,7 +694,36 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
         syncLiveFooter();
       }
     }
-  });
+  }
+  function createReadline(): Interface {
+    if (terminal) {
+      process.stdin.removeListener("keypress", captureRequest);
+      process.stdin.removeListener("keypress", releaseEmptyInput);
+    }
+    const iface = createInterface({
+      input: process.stdin,
+      output: echo,
+      terminal,
+      historySize: 0,
+      prompt: "",
+    });
+    if (terminal) {
+      process.stdin.prependListener("keypress", captureRequest);
+      process.stdin.on("keypress", releaseEmptyInput);
+    }
+    iface.on("SIGINT", ctrlC);
+    iface.on("close", () => {
+      if (iface !== rl || rlClosed) return;
+      rlClosed = true;
+      stopSignal();
+    });
+    iface.on("line", handleLine);
+    return iface;
+  }
+  process.on("SIGHUP", stopSignal);
+  process.on("SIGTERM", stopSignal);
+  process.on("SIGINT", ctrlC);
+  rl = createReadline();
 
   status("working");
   syncLiveFooter();
@@ -715,6 +771,14 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   } finally {
     stopSpinner();
     pane.stop();
+    if (!rlClosed) {
+      rlClosed = true;
+      rl?.close();
+    }
+    if (terminal) {
+      process.stdin.removeListener("keypress", captureRequest);
+      process.stdin.removeListener("keypress", releaseEmptyInput);
+    }
     process.stdout.off("resize", onResize);
     process.off("SIGHUP", stopSignal);
     process.off("SIGTERM", stopSignal);
