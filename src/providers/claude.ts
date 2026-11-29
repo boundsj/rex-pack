@@ -73,7 +73,7 @@ const fastNotice = new RegExp(
 // Recovery notices ("Fast limit reset · now using fast mode") are not downgrades.
 const fastRecoveryKey = /cooldown[\s_-]*expired|resumed|re-?enabled/i;
 const fastDowngradeKey = /^fast[\s_-]*mode[\s_-]*(?:cooldown|cool-down|disabled|fallback|paused|off|unavailable)$/i;
-const fastRecoveryText = /\blimit\s+reset\b|\bnow\s+using\s+fast\b|\bresumed\b|\bre-?enabled\b/i;
+const fastRecoveryText = /\bcooldown[\s_-]*expired\b|\blimit\s+reset\b|\bnow\s+using\s+fast\b|\bresumed\b|\bre-?enabled\b/i;
 
 function isFastDowngradeNotice(frame: { key: string; text: string }): boolean {
   if (fastRecoveryKey.test(frame.key)) return false;

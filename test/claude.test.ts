@@ -1266,4 +1266,21 @@ test("cooldown pause mentioning rate limit resets is still a downgrade, and disa
   assert.equal(h.endings().at(-1)!.status, "failed");
   assert.doesNotMatch(h.endings().at(-1)!.speedNote ?? "", /\boff\b/);
   assert.match(h.endings().at(-1)!.speedNote ?? "", /unavailable: extra_usage_disabled/);
+
+  const k = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await k.session.open();
+  const id4 = randomUUID();
+  await k.session.startTurn(1, "x", id4);
+  k.push(notice("fast-mode", "Fast mode cooldown expired"));
+  k.push({ type: "result", subtype: "success", user_message_uuid: id4, is_error: false, fast_mode_state: "on", usage: { speed: "fast" } });
+  await setImmediate();
+  assert.equal(k.endings().at(-1)!.status, "completed");
+  assert.equal(k.endings().at(-1)!.speed, "fast");
+  k.push(notice("fast-mode", "Fast mode cooldown expired"));
+  const id5 = randomUUID();
+  await k.session.startTurn(2, "y", id5);
+  k.push({ type: "result", subtype: "success", user_message_uuid: id5, is_error: false, fast_mode_state: "on", usage: { speed: "fast" } });
+  await setImmediate();
+  assert.equal(k.endings().at(-1)!.status, "completed");
+  assert.equal(k.endings().at(-1)!.speed, "fast");
 });
