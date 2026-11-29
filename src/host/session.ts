@@ -4,6 +4,7 @@ import { z } from "zod";
 export interface ProviderSession {
   readonly capabilities: Capabilities;
   open(): Promise<{ model: string | null; account: string | null; effective: Record<string, unknown> }>;
+  // The host calls this only when no turn is active.
   startTurn(turn: number, text: string, commandId: string): Promise<{ nativeTurnId: string; effective: Record<string, unknown> }>;
   interrupt(): Promise<void>;
   close(): Promise<void>;

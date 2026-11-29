@@ -42,7 +42,8 @@ function unverifiedSettings(): ClaudeFailure {
   });
 }
 
-type Turn = {
+type ActiveTurn = {
+  id: string;
   interrupted: boolean;
   error?: string;
   rejectedResetAt?: number;
@@ -91,8 +92,11 @@ export class ClaudeSession implements ProviderSession {
   private readonly spec: HostSpec;
   private readonly hooks: SessionHooks;
   private readonly deps: ClaudeSessionOptions;
-  private readonly turns = new Map<string, Turn>();
-  private readonly tools = new Map<string, { title: string; turns: string[] }>();
+  // The host starts a turn only when none is active, so one slot is enough.
+  private active?: ActiveTurn;
+  // The last user-message UUID a non-result frame carried. Cleared when the turn ends.
+  private echoed?: string;
+  private readonly tools = new Map<string, string>();
   private readonly prompts: SDKUserMessage[] = [];
   private readonly abort = new AbortController();
   private readonly streamFailure = Promise.withResolvers<Failure>();
@@ -105,7 +109,6 @@ export class ClaudeSession implements ProviderSession {
   private failure?: Failure;
   private group?: GroupIdentity;
   private exit = { code: null as number | null, signal: null as string | null };
-  private frameIds: string[] = [];
   private effective: Record<string, unknown> = {};
 
   constructor(spec: HostSpec, hooks: SessionHooks, deps: ClaudeSessionOptions = {}) {
@@ -186,8 +189,8 @@ export class ClaudeSession implements ProviderSession {
         class: "provider", message: "Claude requires a UUID command ID.", code: "invalid_command_id", retryable: false,
       });
     }
-    if (this.turns.has(commandId)) throw new Error("Claude turn is already active.");
-    this.turns.set(commandId, { interrupted: false });
+    if (this.active) throw new Error("Claude turn is already active.");
+    this.active = { id: commandId, interrupted: false };
     this.prompts.push({ type: "user", uuid: commandId as UUID, parent_tool_use_id: null, message: { role: "user", content: text } });
     this.wakePrompt?.();
     return { nativeTurnId: commandId, effective: this.effective };
@@ -218,13 +221,13 @@ export class ClaudeSession implements ProviderSession {
   }
 
   async interrupt(): Promise<void> {
-    const turns = [...this.turns.values()];
-    if (!this.ready || !turns.length) return;
-    for (const turn of turns) turn.interrupted = true;
+    const turn = this.active;
+    if (!this.ready || !turn) return;
+    turn.interrupted = true;
     try {
       await this.query?.interrupt();
     } catch (error) {
-      for (const turn of turns) turn.interrupted = false;
+      turn.interrupted = false;
       throw error;
     }
   }
@@ -297,14 +300,14 @@ export class ClaudeSession implements ProviderSession {
   }
 
   private canUseTool: CanUseTool = async (tool, input, options) => {
-    if (options.signal.aborted || !this.ready || this.turns.size === 0) return cancelled;
+    const turn = this.active;
+    if (options.signal.aborted || !this.ready || !turn) return cancelled;
     const question = tool === "AskUserQuestion";
     const questions = question ? questionsFor(input) : null;
     if (question && !questions) return { behavior: "deny", message: "Claude sent invalid questions." };
     const target = input.file_path;
     const nativeId = options.requestId ?? options.toolUseID;
-    const nativeTurnId = this.tools.get(options.toolUseID)?.turns.at(-1)
-      ?? this.frameIds.findLast((id) => this.turns.has(id)) ?? [...this.turns.keys()].at(-1) ?? null;
+    const nativeTurnId = turn.id;
     if (!options.matchedAskRule && allowsClaudeReportWrite(this.spec.jobDir, tool, target)
       && logClaudeReportWrite(this.spec.jobDir, target)) {
       this.hooks.policyDecision({
@@ -376,7 +379,7 @@ export class ClaudeSession implements ProviderSession {
     this.ready = false;
     this.prompts.length = 0;
     this.wakePrompt?.();
-    for (const id of this.turns.keys()) this.finishTurn(id, "failed", failure);
+    this.finishTurn("failed", failure);
     if (wasReady) this.hooks.emit({ type: "exited", ...this.exit, stderrTail: "" });
   }
 
@@ -386,96 +389,82 @@ export class ClaudeSession implements ProviderSession {
       return;
     }
     const ids = ("user_message_uuids" in frame || "user_message_uuid" in frame) ? sentIds(frame) : [];
-    if (ids.length) this.frameIds = ids;
-    const active = (this.frameIds.length ? this.frameIds : [...this.turns.keys()]).filter((id) => this.turns.has(id));
-    const eventIds = ids.length ? ids.filter((id) => this.turns.has(id)) : active;
+    const turn = this.active;
+    if (ids.length) this.echoed = turn && ids.includes(turn.id) ? turn.id : ids.at(-1)!;
+    // A frame with no IDs belongs to the active turn unless an earlier frame echoed another turn's ID.
+    if (!turn || (ids.length ? !ids.includes(turn.id) : this.echoed !== undefined && this.echoed !== turn.id)) return;
+    const nativeTurnId = turn.id;
     if (frame.type === "stream_event" && frame.event.type === "content_block_delta"
       && frame.event.delta.type === "text_delta") {
-      const text = frame.event.delta.text;
-      for (const nativeTurnId of eventIds) this.hooks.emit({ type: "text.delta", nativeTurnId, text });
+      this.hooks.emit({ type: "text.delta", nativeTurnId, text: frame.event.delta.text });
     }
     if (frame.type === "rate_limit_event" && frame.rate_limit_info.status === "rejected") {
       const reset = frame.rate_limit_info.resetsAt;
-      if (reset !== undefined) {
-        for (const id of eventIds) this.turns.get(id)!.rejectedResetAt = reset;
-      }
+      if (reset !== undefined) turn.rejectedResetAt = reset;
     }
     if (frame.type === "assistant") {
       if (frame.parent_tool_use_id === null) {
-        for (const id of eventIds) {
-          if (frame.error) this.turns.get(id)!.error = frame.error;
-          this.emitModel(id, frame.message.model);
-        }
+        if (frame.error) turn.error = frame.error;
+        this.emitModel(turn, frame.message.model);
       }
       for (const block of frame.message.content) {
-        if (block.type === "text") {
-          for (const nativeTurnId of eventIds) this.hooks.emit({ type: "message", nativeTurnId, text: block.text });
-        }
-        if (block.type === "tool_use" && eventIds.length) {
-          this.tools.set(block.id, { title: block.name, turns: eventIds });
-          for (const nativeTurnId of eventIds) {
-            this.hooks.emit({ type: "tool", nativeTurnId, id: block.id, title: block.name, status: "started" });
-          }
+        if (block.type === "text") this.hooks.emit({ type: "message", nativeTurnId, text: block.text });
+        if (block.type === "tool_use") {
+          this.tools.set(block.id, block.name);
+          this.hooks.emit({ type: "tool", nativeTurnId, id: block.id, title: block.name, status: "started" });
         }
       }
     }
     if (frame.type === "user" && Array.isArray(frame.message.content)) {
       for (const block of frame.message.content) {
         if (block.type !== "tool_result") continue;
-        const tool = this.tools.get(block.tool_use_id);
-        if (!tool) continue;
+        const title = this.tools.get(block.tool_use_id);
+        if (title === undefined) continue;
         this.tools.delete(block.tool_use_id);
-        for (const nativeTurnId of tool.turns) {
-          if (this.turns.has(nativeTurnId)) this.hooks.emit({
-            type: "tool", nativeTurnId, id: block.tool_use_id, title: tool.title, status: block.is_error ? "failed" : "completed",
-          });
-        }
+        this.hooks.emit({
+          type: "tool", nativeTurnId, id: block.tool_use_id, title, status: block.is_error ? "failed" : "completed",
+        });
       }
     }
   }
 
-  private emitModel(nativeTurnId: string, model: string): void {
-    const turn = this.turns.get(nativeTurnId);
-    if (turn && model && model !== "<synthetic>" && model !== turn.model) {
+  private emitModel(turn: ActiveTurn, model: string): void {
+    if (model && model !== "<synthetic>" && model !== turn.model) {
       turn.model = model;
-      this.hooks.emit({ type: "model", nativeTurnId, model });
+      this.hooks.emit({ type: "model", nativeTurnId: turn.id, model });
     }
   }
 
   private receiveResult(frame: Extract<SDKMessage, { type: "result" }>): void {
+    const turn = this.active;
     const hasEcho = frame.user_message_uuids !== undefined || frame.user_message_uuid !== undefined;
-    const ids = hasEcho ? sentIds(frame) : [...this.turns.keys()];
-    const mergedModel = hasEcho ? ids.map((id) => this.turns.get(id)?.model).findLast(Boolean) : undefined;
-    for (const id of ids) {
-      const turn = this.turns.get(id);
-      if (!turn) continue;
-      const rateReset = turn.rejectedResetAt;
-      const code = turn.error ?? (frame.subtype !== "success" ? frame.startup_failure_reason : undefined);
-      const status = "api_error_status" in frame && typeof frame.api_error_status === "number" ? frame.api_error_status : undefined;
-      if (!turn.model && mergedModel) this.emitModel(id, mergedModel);
-      const interrupted = frame.terminal_reason === "aborted_streaming" || frame.terminal_reason === "aborted_tools"
-        || (turn.interrupted && hasEcho && frame.is_error && code === undefined && status === undefined);
-      if (hasEcho && interrupted) {
-        this.finishTurn(id, "interrupted");
-      } else if (!hasEcho || frame.is_error || frame.subtype !== "success") {
-        const failure = classifyClaudeFailure({
-          ...(code !== undefined ? { code } : {}),
-          ...(status !== undefined ? { status } : {}),
-          ...(rateReset !== undefined ? { rejectedResetAt: rateReset } : {}),
-        });
-        this.finishTurn(id, "failed", failure);
-      } else {
-        this.finishTurn(id, "completed");
-      }
+    // An echoed result for another turn is unrelated or a replay.
+    if (!turn || (hasEcho && !sentIds(frame).includes(turn.id))) return;
+    const rateReset = turn.rejectedResetAt;
+    const code = turn.error ?? (frame.subtype !== "success" ? frame.startup_failure_reason : undefined);
+    const status = "api_error_status" in frame && typeof frame.api_error_status === "number" ? frame.api_error_status : undefined;
+    const interrupted = frame.terminal_reason === "aborted_streaming" || frame.terminal_reason === "aborted_tools"
+      || (turn.interrupted && hasEcho && frame.is_error && code === undefined && status === undefined);
+    if (hasEcho && interrupted) {
+      this.finishTurn("interrupted");
+    } else if (!hasEcho || frame.is_error || frame.subtype !== "success") {
+      const failure = classifyClaudeFailure({
+        ...(code !== undefined ? { code } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(rateReset !== undefined ? { rejectedResetAt: rateReset } : {}),
+      });
+      this.finishTurn("failed", failure);
+    } else {
+      this.finishTurn("completed");
     }
   }
 
-  private finishTurn(nativeTurnId: string, status: "completed" | "failed" | "interrupted", failure?: Failure): void {
-    this.turns.delete(nativeTurnId);
-    this.frameIds = this.frameIds.filter((id) => id !== nativeTurnId);
-    for (const [id, tool] of this.tools) {
-      if (tool.turns.every((turnId) => !this.turns.has(turnId))) this.tools.delete(id);
-    }
-    this.hooks.emit({ type: "turn.ended", nativeTurnId, status, ...(failure ? { failure } : {}) });
+  private finishTurn(status: "completed" | "failed" | "interrupted", failure?: Failure): void {
+    const turn = this.active;
+    if (!turn) return;
+    delete this.active;
+    delete this.echoed;
+    this.tools.clear();
+    this.hooks.emit({ type: "turn.ended", nativeTurnId: turn.id, status, ...(failure ? { failure } : {}) });
   }
 }

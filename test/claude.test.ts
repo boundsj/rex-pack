@@ -236,27 +236,27 @@ test("canonical report write is allowed and logged without involving a human", a
   assert.equal(f.policyDecisions.length, 1);
 });
 
-test("a merged result settles both UUIDs and ignores unrelated or replayed frames", async (t) => {
+test("one active turn ignores unrelated and replayed results and refuses a second turn", async (t) => {
   const f = fixture(t);
   await f.session.open();
   const a = randomUUID();
-  const b = randomUUID();
   await f.session.startTurn(1, "first", a);
-  await f.session.startTurn(2, "second", b);
+  await assert.rejects(f.session.startTurn(2, "second", randomUUID()), /already active/);
   f.push({ type: "result", subtype: "success", user_message_uuid: randomUUID(), is_error: false });
   await setImmediate();
   assert.deepEqual(f.endings(), []);
-  f.push({ type: "result", subtype: "success", user_message_uuid: b, user_message_uuids: [a, b], is_error: false });
+  f.push({ type: "result", subtype: "success", user_message_uuid: a, user_message_uuids: [randomUUID(), a], is_error: false });
   await setImmediate();
-  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[a, "completed"], [b, "completed"]]);
-  f.push({ type: "result", subtype: "success", user_message_uuid: b, is_error: false });
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[a, "completed"]]);
+  f.push({ type: "result", subtype: "success", user_message_uuid: a, is_error: false });
   await setImmediate();
-  assert.equal(f.endings().length, 2);
+  assert.equal(f.endings().length, 1);
   const c = randomUUID();
-  await f.session.startTurn(3, "older producer", c);
+  await f.session.startTurn(2, "older producer", c);
   f.push({ type: "result", subtype: "success", user_message_uuid: c, is_error: false });
   await setImmediate();
   assert.deepEqual(f.endings().at(-1), { type: "turn.ended", nativeTurnId: c, status: "completed" });
+  assert.equal(f.endings().length, 2);
 });
 
 test("unbound results, success is_error and mid-turn process failure fail the turn", async (t) => {
