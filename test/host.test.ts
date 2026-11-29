@@ -899,3 +899,129 @@ test("PTY: tool-argument sentinels stay absent from pane output and screen.txt o
   assert(cliTranscript.includes(sentinelEnriched), cliTranscript);
   assert(cliTranscript.includes(sentinelLegacy), cliTranscript);
 });
+
+test("PTY: empty-line arrow or deleting the last character releases the binding for pending approvals and live footer", async (t) => {
+  if (!hasPty()) { t.skip("Python 3 PTY unavailable"); return; }
+  const f = fixture(t, {
+    turns: [
+      { requests: [commandRequest], report: "{decisions}" },
+      { requests: [commandRequest], report: "{decisions}" },
+      { ending: "hold" },
+    ],
+  }, { terminal: true, cols: 80, env: { LC_ALL: "en_US.UTF-8" } });
+
+  assert.equal((await f.launch()).ok, true, f.screen());
+  await until(() => f.screen().includes("fake-model") ? true : undefined);
+
+  // Left arrow on an empty line must not leave a stale binding that hides the next approval.
+  const beforeArrow = f.screen().length;
+  await f.rex.type(f.pane, "\x1b[D");
+  await sleep(80);
+  const first = await f.send("first");
+  await until(() => f.screen().slice(beforeArrow).includes("y to approve") ? true : undefined);
+  await f.rex.type(f.pane, "y\r");
+  assert.equal((await f.wait(first)).status, "done");
+  assert.equal(f.report(1), "approve");
+
+  // Typing a character defers an incoming approval; deleting back to empty must release it immediately.
+  const beforeType = f.screen().length;
+  await f.rex.type(f.pane, "z");
+  await until(() => f.screen().slice(beforeType).includes("z") ? true : undefined);
+  const second = await f.send("second");
+  await until(() => f.events().some((e) => e.type === "request.opened" && e.request.turn === 2) ? true : undefined);
+  await sleep(60);
+  assert(!f.screen().slice(beforeType).includes("y to approve"), "approval must wait while input buffer is non-empty");
+  await f.rex.type(f.pane, "\x7f");
+  await until(() => f.screen().slice(beforeType).includes("y to approve") ? true : undefined);
+  await f.rex.type(f.pane, "y\r");
+  assert.equal((await f.wait(second)).status, "done");
+  assert.equal(f.report(2), "approve");
+
+  // During an active turn, typing then deleting back to empty must resume the live footer.
+  const beforeTurn3 = f.screen().length;
+  const third = await f.send("third");
+  await until(() => f.screen().slice(beforeTurn3).includes("working") ? true : undefined);
+  const beforeDraft = f.screen().length;
+  await f.rex.type(f.pane, "z");
+  await until(() => f.screen().slice(beforeDraft).includes("z") ? true : undefined);
+  const beforeBackspace = f.screen().length;
+  await f.rex.type(f.pane, "\x7f");
+  await until(() => f.screen().slice(beforeBackspace).includes("working") ? true : undefined);
+  assert.equal(await f.transport.stop(third), "closed");
+});
+
+test("PTY: provider crash during a wrapped edit discards the edit under its echo mode, prevents Backspace erasure, and closes on one Enter", async (t) => {
+  if (!hasPty()) { t.skip("Python 3 PTY unavailable"); return; }
+  for (const secret of [false, true]) {
+    const draft = secret
+      ? "secret-wrap-draft-0123456789ABCDEFGHIJKLMNOPQ"
+      : "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHI";
+    const f = fixture(t, {
+      child: "normal",
+      turns: [{
+        requests: [{
+          nativeId: `wrap-crash-${secret ? "secret" : "public"}`,
+          method: "item/tool/requestUserInput",
+          kind: "question",
+          blocking: true,
+          title: "Long answer",
+          questions: [{ id: "q1", text: "Enter value:", secret }],
+        }],
+        ending: "hold",
+      }],
+    }, { terminal: true, cols: 20, env: { LC_ALL: "en_US.UTF-8" } });
+
+    assert.equal((await f.launch()).ok, true, f.screen());
+    const group = f.events().find((event) => event.type === "provider.spawned");
+    assert(group);
+
+    const row = await f.send();
+    await until(() => f.screen().includes("Enter value:") ? true : undefined);
+    if (secret) await until(() => f.screen().includes("Input is hidden.") ? true : undefined);
+
+    const beforeTyping = f.screen().length;
+    await f.rex.type(f.pane, draft);
+    if (secret) {
+      await sleep(80);
+    } else {
+      await until(() => f.screen().slice(beforeTyping).includes("EFGHI") ? true : undefined);
+    }
+    await f.rex.type(f.pane, "\x1b[D\x1b[D\x1b[D");
+    await sleep(40);
+
+    const beforeCrash = f.screen().length;
+    process.kill(group.pid, "SIGKILL");
+    // The job was already blocked on the question, so wait returns at once until the crash settles.
+    const settled = await until(async () => {
+      const job = await f.wait(row, 200);
+      return job.status === "blocked" ? undefined : job;
+    });
+    assert.equal(settled.status, "error");
+    await until(() => f.screen().slice(beforeCrash).includes("Press Enter to close.") ? true : undefined);
+
+    const crashSlice = f.screen().slice(beforeCrash);
+    const failedIdx = crashSlice.indexOf("Failed");
+    const exitIdx = crashSlice.indexOf("Provider exited");
+    const enterIdx = crashSlice.indexOf("Press Enter to close.");
+    assert(failedIdx !== -1 && exitIdx !== -1 && enterIdx !== -1, crashSlice);
+    assert(failedIdx < exitIdx && exitIdx < enterIdx, `finish card must precede exit notice: ${crashSlice}`);
+
+    // Backspace after the exit notice must not emit cursor-up or erase-down into the finish card.
+    const afterNotice = f.screen().length;
+    await f.rex.type(f.pane, "\x7f");
+    await sleep(80);
+    const afterBackspace = f.screen().slice(afterNotice);
+    assert(!/\x1b\[\d*A/.test(afterBackspace), `Backspace moved cursor up (${secret}): ${JSON.stringify(afterBackspace)}`);
+    assert(!/\x1b\[[02]?J/.test(afterBackspace), `Backspace erased screen (${secret}): ${JSON.stringify(afterBackspace)}`);
+
+    // A single Enter must close the host immediately instead of submitting the stale line.
+    await f.rex.type(f.pane, "\r");
+    await until(async () => (await f.rex.alive(f.pane)) ? undefined : true);
+
+    if (secret) {
+      assert(!f.screen().includes("secret-wrap-draft"), "secret draft leaked to pane");
+      assert(!readFileSync(join(f.hostDir, "events.jsonl"), "utf8").includes("secret-wrap-draft"), "secret draft leaked to events");
+      assert(!readFileSync(join(f.jobDir, "screen.txt"), "utf8").includes("secret-wrap-draft"), "secret draft leaked to screen.txt");
+    }
+  }
+});

@@ -120,6 +120,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   let answers: string[] = [];
   let input: { request: PendingRequest | null; secret: boolean } | undefined;
   let discardInput = false;
+  let rlClosed = false;
   let lineBroken = false;
   let spinnerFrame = 0;
   let spinnerTimer: NodeJS.Timeout | undefined;
@@ -227,10 +228,32 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   }
 
   // Pause live footer before readline echoes or moves cursor, and bind a line to the visible request.
+  // Release the binding after readline processes the key if the input buffer is still empty.
   process.stdin.prependListener("keypress", captureRequest);
+  process.stdin.on("keypress", releaseEmptyInput);
   function captureRequest(_text: string, key: Key): void {
     pauseLiveFooter();
     if (!input && key?.name !== "return" && key?.name !== "enter") input = { request: shown, secret: secretInput() };
+  }
+  function releaseEmptyInput(): void {
+    if (stopping || discardInput || rlClosed || !terminal || !input) return;
+    if (rl.line.length > 0 || rl.cursor > 0) return;
+    input = undefined;
+    if (shown === null) flushDeferred();
+    updatePane();
+    syncLiveFooter();
+  }
+
+  function discardPendingInput(): void {
+    if (!rlClosed && terminal && rl.line) {
+      discardInput = true;
+      try {
+        rl.write(undefined, { name: "return" });
+      } finally {
+        discardInput = false;
+      }
+    }
+    input = undefined;
   }
 
   const onResize = () => {
@@ -404,8 +427,9 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
 
   function showExit(code: number | null, signal: string | null): void {
     stopSpinner();
-    flushDeferred(true);
     pane.stop();
+    discardPendingInput();
+    flushDeferred(true);
     process.stdout.off("resize", onResize);
     status("error");
     const detail = signal ? ` (signal ${safeText(signal)})` : code === null ? "" : ` (exit ${code})`;
@@ -543,14 +567,17 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
         status: "interrupted",
         failure: shutdownFailure(),
       }, "stop");
-      flushDeferred(true);
       pane.stop();
+      discardPendingInput();
+      flushDeferred(true);
       process.stdout.off("resize", onResize);
       const provider = session;
       if (provider) await within(() => provider.close(), 5000, "provider close timed out").catch(() => {});
       if (group && !(await reapGroup(group, 2000, true))) process.exitCode = 1;
+      rlClosed = true;
       rl.close();
       process.stdin.removeListener("keypress", captureRequest);
+      process.stdin.removeListener("keypress", releaseEmptyInput);
       process.stdin.pause();
       await control.close();
       finish();
@@ -581,12 +608,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   }));
   const stopSignal = () => { void shutdown(); };
   const ctrlC = () => {
-    if (terminal && rl.line) {
-      discardInput = true;
-      rl.write(undefined, { name: "return" });
-      discardInput = false;
-    }
-    input = undefined;
+    discardPendingInput();
     if (shown === null) flushDeferred();
     updatePane();
     syncLiveFooter();
@@ -598,7 +620,10 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   process.on("SIGTERM", stopSignal);
   process.on("SIGINT", ctrlC);
   rl.on("SIGINT", ctrlC);
-  rl.on("close", stopSignal);
+  rl.on("close", () => {
+    rlClosed = true;
+    stopSignal();
+  });
   rl.on("line", (line) => {
     const bound = input ? input.request : shown;
     const wasSecret = secretInput();
@@ -676,6 +701,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
         if (session) await within(() => session!.close(), 5000, "provider close timed out").catch(() => {});
         if (group) await reapGroup(group, 2000, true);
       } else {
+        discardPendingInput();
         flushDeferred(true);
         syncLiveFooter();
         status("error");
