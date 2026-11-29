@@ -71,10 +71,14 @@ const fastNotice = new RegExp(
 );
 
 // Recovery notices ("Fast limit reset · now using fast mode") are not downgrades.
-const fastRecoveryNotice = /cooldown[\s_-]*expired|limit\s+reset|now\s+using\s+fast|resumed|re-?enabled/i;
+const fastRecoveryKey = /cooldown[\s_-]*expired|resumed|re-?enabled/i;
+const fastDowngradeKey = /^fast[\s_-]*mode[\s_-]*(?:cooldown|cool-down|disabled|fallback|paused|off|unavailable)$/i;
+const fastRecoveryText = /\blimit\s+reset\b|\bnow\s+using\s+fast\b|\bresumed\b|\bre-?enabled\b/i;
 
 function isFastDowngradeNotice(frame: { key: string; text: string }): boolean {
-  if (fastRecoveryNotice.test(frame.key) || fastRecoveryNotice.test(frame.text)) return false;
+  if (fastRecoveryKey.test(frame.key)) return false;
+  if (fastDowngradeKey.test(frame.key)) return true;
+  if (fastRecoveryText.test(frame.text)) return false;
   return fastNotice.test(frame.key) || fastNotice.test(frame.text);
 }
 
@@ -502,7 +506,12 @@ export class ClaudeSession implements ProviderSession {
       this.hooks.emit({ type: "text.delta", nativeTurnId, text: frame.event.delta.text });
     }
     if (this.fast && frame.type === "system" && frame.subtype === "notification" && isFastDowngradeNotice(frame)) {
-      turn.speedFallback ??= safeText(frame.text).replace(/\s+/g, " ").trim().slice(0, 200) || frame.key;
+      const text = safeText(frame.text).replace(/\s+/g, " ").trim().slice(0, 200) || frame.key;
+      turn.speedFallback ??= text;
+      this.speedRefused ??= {
+        class: "model_unavailable", code: "speed_downgraded", retryable: false,
+        message: `Claude fast mode fallback reported: ${text}.`,
+      };
     }
     if (frame.type === "rate_limit_event" && frame.rate_limit_info.status === "rejected") {
       const reset = frame.rate_limit_info.resetsAt;
@@ -599,14 +608,15 @@ export class ClaudeSession implements ProviderSession {
       if (typeof resultSpeed === "string" && resultSpeed !== "") turn.usageSpeeds.add(resultSpeed);
       const nonFastUsages = [...turn.usageSpeeds].filter((s) => s !== "fast");
       const hasFastUsage = turn.usageSpeeds.has("fast");
-      if (turn.speedFallback === undefined && state === "on" && nonFastUsages.length === 0) {
+      if (turn.speedFallback === undefined && state === "on" && reason === undefined && nonFastUsages.length === 0) {
         this.finishTurn("completed", undefined, { speed: "fast" });
       } else {
         const missing = state === undefined && reason === undefined && turn.speedFallback === undefined
           && nonFastUsages.length === 0;
         const reportedSpeed = turn.usageSpeeds.size === 1 && turn.usageSpeeds.has("standard") ? "standard" : null;
-        const stateText = state !== undefined && state !== "on" ? state : undefined;
-        const stateReason = reason ? `${stateText ?? "off"}: ${reason}` : stateText;
+        const stateReason = reason
+          ? (state !== undefined ? `${state}: ${reason}` : `unavailable: ${reason}`)
+          : (state !== undefined && state !== "on" ? state : undefined);
         let speedNote: string;
         if (missing) speedNote = "fast_mode_state missing on result";
         else if (hasFastUsage && nonFastUsages.length > 0) {

@@ -1217,3 +1217,53 @@ test("speedNote does not claim standard speed when usage was fast, and names mix
   assert.match(mixed.speedNote ?? "", /^mixed response speeds \(standard, fast\)/);
   assert.doesNotMatch(mixed.speedNote ?? "", /fell back/);
 });
+
+test("active downgrade notice blocks follow-ups even when the turn ends as error or interrupted without speed fields", async (t) => {
+  for (const kind of ["interrupted", "error"] as const) {
+    const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+    await f.session.open();
+    const id = randomUUID();
+    await f.session.startTurn(1, "x", id);
+    f.push(notice("fast-mode-disabled", "Fast mode disabled"));
+    if (kind === "interrupted") {
+      f.push({ type: "result", subtype: "error_during_execution", user_message_uuid: id, is_error: true, terminal_reason: "aborted_streaming" });
+    } else {
+      f.push({ type: "result", subtype: "error_during_execution", user_message_uuid: id, is_error: true, api_error_status: 429 });
+    }
+    await setImmediate();
+    assert.equal(f.endings().at(-1)!.status, kind === "interrupted" ? "interrupted" : "failed");
+    await assert.rejects(f.session.startTurn(2, "again", randomUUID()), (error) => rejectsAs(error, "speed_downgraded"));
+    assert.equal(f.prompts.length, 1);
+  }
+});
+
+test("cooldown pause mentioning rate limit resets is still a downgrade, and disabled reason without off state does not claim fast or off", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push(notice("fast-mode-cooldown", "Fast mode paused until the rate limit resets"));
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "on", usage: { speed: "fast" } });
+  await setImmediate();
+  assert.equal(f.endings().at(-1)!.status, "failed");
+  assert.equal(f.endings().at(-1)!.failure?.code, "speed_downgraded");
+
+  const g = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await g.session.open();
+  const id2 = randomUUID();
+  await g.session.startTurn(1, "x", id2);
+  g.push({ type: "result", subtype: "success", user_message_uuid: id2, is_error: false, fast_mode_state: "on", fast_mode_disabled_reason: "extra_usage_disabled" });
+  await setImmediate();
+  assert.equal(g.endings().at(-1)!.status, "failed");
+  assert.match(g.endings().at(-1)!.speedNote ?? "", /extra_usage_disabled/);
+
+  const h = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await h.session.open();
+  const id3 = randomUUID();
+  await h.session.startTurn(1, "x", id3);
+  h.push({ type: "result", subtype: "success", user_message_uuid: id3, is_error: false, fast_mode_disabled_reason: "extra_usage_disabled" });
+  await setImmediate();
+  assert.equal(h.endings().at(-1)!.status, "failed");
+  assert.doesNotMatch(h.endings().at(-1)!.speedNote ?? "", /\boff\b/);
+  assert.match(h.endings().at(-1)!.speedNote ?? "", /unavailable: extra_usage_disabled/);
+});
