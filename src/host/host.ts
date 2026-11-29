@@ -11,7 +11,7 @@ import { renderQuestionPrompt, renderRequest, safeText, statusOsc } from "./rend
 import { SocketRequest, type HostSpec, type PendingRequest } from "./protocol.ts";
 import { Failure, type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks } from "./session.ts";
 
-export const SHUTDOWN_CODE = "host_shutdown"; // CLI shutdown, also used by older hosts for any origin.
+export const SHUTDOWN_CODE = "host_shutdown"; // Set by the CLI's shutdown.
 export const PANE_SHUTDOWN_CODE = "host_pane_shutdown";
 export const socketIdentityPath = (hostDir: string): string => join(hostDir, "socket-identity");
 export function socketIdentity(path: string): string | null {

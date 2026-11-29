@@ -1,5 +1,6 @@
 #!/bin/sh
 # Run Claude Code on its claude.ai plan sign-in, without inherited credential overrides.
+# The pattern below must match isClaudeCredentialVariable and the REX_PACK_* rule in src/providers/claude-auth.ts.
 for name in $(/usr/bin/env | /usr/bin/awk -F= '
   $1 ~ /^(ANTHROPIC_[A-Za-z0-9_]*|CLAUDE_CODE_[A-Za-z0-9_]*|CLAUDECODE|REX_PACK_[A-Za-z0-9_]*)$/ { print $1 }
 '); do

@@ -182,11 +182,6 @@ export class HostTransport implements Transport {
         provider, command, model: worker.model, effort: worker.effort,
         trust: { folder, hooks, reason: trust ? "explicit folder trust or rex-pack worktree" : "saved folder trust" },
         configHome, configDirEnv, cliDecisions: this.options.cliDecisions?.(provider) ?? providers[provider].cliDecisions,
-        scrubEnv: provider === "claude" ? [
-          "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
-          "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE",
-          ...Object.keys(process.env).filter((key) => key.startsWith("CLAUDE_CODE_")),
-        ] : [],
       });
       mkdirSync(join(stateDir, "hosts"), { recursive: true, mode: 0o700 });
       mkdirSync(hostDir, { mode: 0o700 });

@@ -87,7 +87,6 @@ export interface HostSpec {
   configHome: string;                                      // effective path for settings and trust
   configDirEnv: string | null;                             // explicit provider override, or null when unset
   cliDecisions: boolean;                                   // false: socket `respond` refused, pane y/n only (§2.2)
-  scrubEnv: string[];                                      // variable names the host removes
 }
 
 // ---- Host side ----
@@ -470,7 +469,7 @@ order.
 - `claude.ts` uses an injected `query`. The default loads the SDK with lazy `import()`; a failed
   import gives `not_installed` with §2.5's text.
 - `open()`:
-  - removes `HostSpec.scrubEnv` variables;
+  - removes Claude credential variables (`isClaudeCredentialVariable`);
   - starts `query({prompt: <iterable gated on open()>, options:{cwd, additionalDirectories:[jobDir],
     pathToClaudeCodeExecutable, env, permissionMode:"default",
     settingSources:["user","project","local"], includePartialMessages:true, model?, effort?,

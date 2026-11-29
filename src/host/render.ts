@@ -11,9 +11,7 @@ export function renderRequest(request: PendingRequest): string {
   if (request.cwd) lines.push(`Directory: ${request.cwd}`);
   if (request.paths?.length) lines.push(...request.paths);
   if (request.reason) lines.push(request.reason);
-  const scope = request.scope ?? (request.kind === "permission"
-    ? request.method === "item/permissions/requestApproval" ? "turn" : "call"
-    : undefined);
+  const scope = request.scope;
   if (scope === "call") lines.push("For this tool call only.");
   if (scope === "turn") lines.push("For the rest of this turn.");
   for (const question of request.questions ?? []) lines.push(...questionLines(question));

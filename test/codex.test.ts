@@ -36,7 +36,7 @@ function fixture(t: TestContext, options: {
     version: 1, jobId: "codex-test", stateDir: dir, hostDir: dir, jobDir: dir,
     workdir: dir, provider: "codex", command, model: null, effort: null,
     trust: { folder: true, hooks: false, reason: "fixture" },
-    configHome: dir, configDirEnv: dir, cliDecisions: false, scrubEnv: ["T3_SCRUB"], ...options.host,
+    configHome: dir, configDirEnv: dir, cliDecisions: false, ...options.host,
   };
   const events: SessionEvent[] = [];
   const drafts: RequestDraft[] = [];
@@ -65,17 +65,14 @@ function fixture(t: TestContext, options: {
   return { session, events, drafts, policyDecisions, spec, wire, methods, ended };
 }
 
-test("opens with the exact handshake, scrubbed environment and reported policy", async (t) => {
+test("opens with the exact handshake, filtered environment and reported policy", async (t) => {
   const fake = fixture(t);
-  const restore = { scrub: process.env.T3_SCRUB, rexPack: process.env.REX_PACK_T3_TEST, path: process.env.PATH };
-  process.env.T3_SCRUB = "fixture";
-  process.env.REX_PACK_T3_TEST = "fixture";
+  const restore = { rexPack: process.env.REX_PACK_FIXTURE, path: process.env.PATH };
+  process.env.REX_PACK_FIXTURE = "fixture";
   process.env.PATH = "/usr/bin:/bin";
   const ready = await fake.session.open().finally(() => {
-    if (restore.scrub === undefined) delete process.env.T3_SCRUB;
-    else process.env.T3_SCRUB = restore.scrub;
-    if (restore.rexPack === undefined) delete process.env.REX_PACK_T3_TEST;
-    else process.env.REX_PACK_T3_TEST = restore.rexPack;
+    if (restore.rexPack === undefined) delete process.env.REX_PACK_FIXTURE;
+    else process.env.REX_PACK_FIXTURE = restore.rexPack;
     if (restore.path === undefined) delete process.env.PATH;
     else process.env.PATH = restore.path;
   });
@@ -87,7 +84,7 @@ test("opens with the exact handshake, scrubbed environment and reported policy",
   assert.deepEqual(fake.methods(), ["initialize", "initialized", "account/read", "thread/start"]);
   const [environment, initialize, initialized, account, thread] = fake.wire();
   assert.deepEqual(environment, {
-    env: { configHome: fake.spec.configHome, scrubbed: false, rexPack: false }, cwd: realpathSync(fake.spec.workdir),
+    env: { configHome: fake.spec.configHome, rexPack: false }, cwd: realpathSync(fake.spec.workdir),
   });
   assert.deepEqual(initialize, {
     id: 1, method: "initialize",

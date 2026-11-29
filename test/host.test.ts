@@ -234,7 +234,7 @@ test("host refuses unsafe state directly; transport requires folder and hooks tr
     version: 1, jobId: bad.job.id, stateDir: resolve(bad.hostDir, "../.."), hostDir: bad.hostDir,
     jobDir: bad.jobDir, workdir: bad.job.workdir, provider: "codex", command: process.execPath,
     model: null, effort: null, trust: { folder: true, hooks: true, reason: "fixture" },
-    configHome: bad.root, cliDecisions: false, scrubEnv: [],
+    configHome: bad.root, configDirEnv: bad.root, cliDecisions: false,
   }));
   const child = spawn(process.execPath, ["--experimental-strip-types", "src/host/main.ts", "--spec", specPath]);
   let error = "";

@@ -108,7 +108,7 @@ function checkWorker(worker: ReturnType<typeof resolveWorker>, installed: boolea
   const claude = provider === "claude";
   const command = worker.command.includes("/") ? resolve(worker.command) : worker.command;
   const probe = spawnSync(command, claude ? ["auth", "status", "--json"] : ["login", "status"], {
-    env: claude ? claudeEnvironment(claudeConfigDirEnv(), []) : process.env,
+    env: claude ? claudeEnvironment(claudeConfigDirEnv()) : process.env,
     cwd: tmpdir(), encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 128 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   });

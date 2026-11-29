@@ -11,7 +11,7 @@ const spec = JSON.parse(readFileSync(join(configHome, "fake.json"), "utf8"));
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/codex/session.json", import.meta.url), "utf8"));
 const log = join(configHome, "wire.jsonl");
 appendFileSync(log, JSON.stringify({
-  env: { configHome: process.env.CODEX_HOME, scrubbed: !!process.env.T3_SCRUB, rexPack: !!process.env.REX_PACK_T3_TEST },
+  env: { configHome: process.env.CODEX_HOME, rexPack: !!process.env.REX_PACK_FIXTURE },
   cwd: process.cwd(),
 }) + "\n");
 let turns = 0;

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkClaudeAccount, checkClaudeAuthStatus, checkClaudePaneSettings, claudeEnvironment } from "../src/providers/claude-auth.ts";
+import {
+  checkClaudeAccount, checkClaudeAuthStatus, checkClaudePaneSettings, claudeEnvironment,
+} from "../src/providers/claude-auth.ts";
 
 const plan = { apiProvider: "firstParty", subscriptionType: "max" };
 
@@ -61,16 +63,22 @@ test("pane settings scan reports the source of credential overrides without valu
   ]), null);
 });
 
-test("Claude child environment uses the selected config home and scrubs credentials", () => {
-  assert.deepEqual(claudeEnvironment("/chosen", ["OTHER"], {
-    PATH: "/bin", CLAUDE_CONFIG_DIR: "/inherited", CLAUDECODE: "value", OTHER: "value",
-    ANTHROPIC_AUTH_TOKEN: "value", ANTHROPIC_BASE_URL: "value", CLAUDE_CODE_USE_VERTEX: "value",
-    CLAUDE_CODE_OAUTH_TOKEN: "value", REX_PACK_TEST: "value",
-  }), { PATH: "/bin", CLAUDE_CONFIG_DIR: "/chosen" });
-});
-
-test("Claude child environment removes an inherited config override when the launcher had none", () => {
-  const inherited = { PATH: "/bin", CLAUDE_CONFIG_DIR: "/inherited" };
-  assert.deepEqual(claudeEnvironment(null, [], inherited), { PATH: "/bin" });
-  assert.deepEqual(claudeEnvironment("", [], inherited), { PATH: "/bin", CLAUDE_CONFIG_DIR: "" });
+test("Claude child environment applies the config home and removes credentials", () => {
+  const credentials = {
+    CLAUDECODE: "1", CLAUDE_CODE_USE_VERTEX: "1", CLAUDE_CODE_OAUTH_TOKEN: "x",
+    ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: "x", REX_PACK_TEST: "x",
+  };
+  const cases: { name: string; selected: string | null; inherited: NodeJS.ProcessEnv; expected: NodeJS.ProcessEnv }[] = [
+    { name: "the selected home replaces an inherited one", selected: "/chosen",
+      inherited: { PATH: "/bin", CLAUDE_CONFIG_DIR: "/inherited" }, expected: { PATH: "/bin", CLAUDE_CONFIG_DIR: "/chosen" } },
+    { name: "null deletes the inherited home", selected: null,
+      inherited: { PATH: "/bin", CLAUDE_CONFIG_DIR: "/inherited" }, expected: { PATH: "/bin" } },
+    { name: "an empty home is kept as empty", selected: "",
+      inherited: { PATH: "/bin", CLAUDE_CONFIG_DIR: "/inherited" }, expected: { PATH: "/bin", CLAUDE_CONFIG_DIR: "" } },
+    { name: "credential and rex-pack variables are removed, PATH is kept", selected: "/chosen",
+      inherited: { PATH: "/bin", ...credentials }, expected: { PATH: "/bin", CLAUDE_CONFIG_DIR: "/chosen" } },
+  ];
+  for (const { name, selected, inherited, expected } of cases) {
+    assert.deepEqual(claudeEnvironment(selected, inherited), expected, name);
+  }
 });

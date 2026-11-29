@@ -23,7 +23,8 @@ function signIn(code: string, message: string): Failure {
 
 export function checkClaudeAccount(value: unknown): Failure | null {
   const { apiProvider, subscriptionType, apiKeySource, tokenSource } = record(value);
-  // T7 may add a token source after observing it with a real plan login.
+  // A plan sign-in reports no tokenSource, so any reported token source is refused
+  // until one is observed on a plan login.
   if (apiProvider === "firstParty" && nonempty(subscriptionType)
     && (apiKeySource === undefined || apiKeySource === "none") && tokenSource === undefined) return null;
   return signIn("subscription_unverified",
@@ -78,13 +79,17 @@ export function claudeConfigDirEnv(): string | null {
   return value ? resolve(value) : value ?? null;
 }
 
+// libexec/claude-worker applies the same pattern in shell.
+export function isClaudeCredentialVariable(key: string): boolean {
+  return key === "CLAUDECODE" || key.startsWith("CLAUDE_CODE_") || key.startsWith("ANTHROPIC_");
+}
+
 export function claudeEnvironment(
-  configDirEnv: string | null, scrubEnv: readonly string[], inherited: NodeJS.ProcessEnv = process.env,
+  configDirEnv: string | null, inherited: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const env = { ...inherited };
   for (const key of Object.keys(env)) {
-    if (key === "CLAUDECODE" || key.startsWith("CLAUDE_CODE_") || key.startsWith("ANTHROPIC_")
-      || key.startsWith("REX_PACK_") || scrubEnv.includes(key)) delete env[key];
+    if (isClaudeCredentialVariable(key) || key.startsWith("REX_PACK_")) delete env[key];
   }
   if (configDirEnv === null) delete env.CLAUDE_CONFIG_DIR;
   else env.CLAUDE_CONFIG_DIR = configDirEnv;

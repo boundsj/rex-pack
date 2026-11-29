@@ -41,7 +41,7 @@ if (import.meta.main) {
     throw new Error("missing Claude pane launch arguments");
   }
   const configDirEnv = JSON.parse(configDirArg) as string | null;
-  const env = claudeEnvironment(configDirEnv, [], { ...process.env, PATH: path });
+  const env = claudeEnvironment(configDirEnv, { ...process.env, PATH: path });
   const failure = claudePaneProbe(command, args, env);
   if (failure) {
     try {

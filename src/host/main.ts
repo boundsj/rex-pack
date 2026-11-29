@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute } from "node:path";
+import { isClaudeCredentialVariable } from "../providers/claude-auth.ts";
 import { providers } from "../providers/index.ts";
 import { fakeProvider } from "./fake.ts";
 import { runHost } from "./host.ts";
@@ -34,8 +35,9 @@ async function main(args: string[]): Promise<void> {
     throw new Error("invalid fake open timeout");
   }
   for (const key of Object.keys(process.env)) {
-    if (key.startsWith("REX_PACK_") || spec.scrubEnv.includes(key)
-      || (spec.provider === "claude" && key.startsWith("CLAUDE_CODE_"))) delete process.env[key];
+    if (key.startsWith("REX_PACK_") || (spec.provider === "claude" && isClaudeCredentialVariable(key))) {
+      delete process.env[key];
+    }
   }
   const configVariable = spec.provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
   if (spec.configDirEnv === null) delete process.env[configVariable];

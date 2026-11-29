@@ -235,12 +235,10 @@ export class CodexSession implements ProviderSession {
   private spawnServer(): JsonRpc {
     const env = { ...process.env };
     for (const key of Object.keys(env)) {
-      if (key.startsWith("REX_PACK_") || this.spec.scrubEnv.includes(key)) delete env[key];
+      if (key.startsWith("REX_PACK_")) delete env[key];
     }
     // An absolute Codex npm shim can still use /usr/bin/env node.
-    if (!this.spec.scrubEnv.includes("PATH")) {
-      env.PATH = [env.PATH, dirname(process.execPath)].filter(Boolean).join(delimiter);
-    }
+    env.PATH = [env.PATH, dirname(process.execPath)].filter(Boolean).join(delimiter);
     if (this.spec.configDirEnv === null) delete env.CODEX_HOME;
     else env.CODEX_HOME = this.spec.configDirEnv;
     const child = spawn(this.spec.command, ["app-server"], {

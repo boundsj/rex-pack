@@ -25,7 +25,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
     version: 1, jobId: "test", stateDir: "/state", hostDir: "/state/test",
     jobDir, workdir: "/work", provider: "claude", command: "/fixture/claude",
     model: null, effort: null, trust: { folder: true, hooks: false, reason: "test" },
-    configHome: "/chosen", configDirEnv: "/chosen", cliDecisions: false, scrubEnv: ["TEST_REMOVE"], ...overrides,
+    configHome: "/chosen", configDirEnv: "/chosen", cliDecisions: false, ...overrides,
   };
   const output = new Readable({ objectMode: true, read() {} });
   const prompts: SDKUserMessage[] = [];

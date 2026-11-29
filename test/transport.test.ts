@@ -161,7 +161,7 @@ test("host schemas bind socket decisions and exclude secret answers from resolut
   const spec = {
     version: 1, jobId: "job", stateDir: "/state", hostDir: "/state/hosts/job", jobDir: "/state/jobs/job", workdir: "/work",
     provider: "codex", command: "/bin/codex", model: null, effort: "low", trust: { folder: true, hooks: false, reason: "test" },
-    configHome: "/config", cliDecisions: false, scrubEnv: [],
+    configHome: "/config", configDirEnv: "/config", cliDecisions: false,
   };
   assert.ok(HostSpec.safeParse(spec).success);
   assert.ok(!HostSpec.safeParse({ ...spec, command: "codex" }).success);
@@ -171,14 +171,14 @@ test("host specs round-trip the effective home and the provider override separat
   const base = {
     version: 1, jobId: "job", stateDir: "/state", hostDir: "/state/hosts/job", jobDir: "/state/jobs/job", workdir: "/work",
     command: "/bin/worker", model: null, effort: null, trust: { folder: true, hooks: true, reason: "test" },
-    configHome: "/config", cliDecisions: false, scrubEnv: [],
+    configHome: "/config", cliDecisions: false,
   };
   for (const provider of ["claude", "codex"]) {
     for (const configDirEnv of [null, "/config", ""]) {
       const spec = { ...base, provider, configDirEnv };
       assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(spec))), spec);
     }
-    assert.equal(HostSpec.parse({ ...base, provider }).configDirEnv, base.configHome);
+    assert.equal(HostSpec.safeParse({ ...base, provider }).success, false);
     assert.equal(HostSpec.safeParse({ ...base, provider, configDirEnv: "relative" }).success, false);
   }
 });

@@ -62,7 +62,7 @@ printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstPa
   for (const path of [hostDir, jobDir, workdir]) mkdirSync(path, { recursive: true });
   const spec = HostSpec.parse({
     version: 1, jobId, stateDir, hostDir, jobDir, workdir, provider: "claude",
-    command: join(bin, "claude"), model: null, effort: null, configHome, cliDecisions: false, scrubEnv: [],
+    command: join(bin, "claude"), model: null, effort: null, configHome, configDirEnv: configHome, cliDecisions: false,
     trust: { folder: true, hooks: true, reason: "fixture" },
   });
   const specFile = join(hostDir, "spec.json");
