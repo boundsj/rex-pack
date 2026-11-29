@@ -78,7 +78,12 @@ function decodeJob(row: Record<string, unknown>): Job {
 export class Store {
   private db: DatabaseSync;
 
-  /** Read-only: no journal-mode change, no table creation or migration. For previews. */
+  /**
+   * Read-only: no journal-mode change, no table creation or migration. For previews. SQLite still
+   * creates empty -shm and -wal sidecar files for a WAL database that no other process has open,
+   * because a WAL reader needs the shared-memory index. Avoiding that would take immutable=1 (which
+   * ignores the WAL and can miss rows) or exclusive locking (which blocks other rex-pack commands).
+   */
   static readOnly(path: string): Store {
     const store = Object.create(Store.prototype) as Store;
     store.db = new DatabaseSync(path, { readOnly: true, timeout: 5000 });

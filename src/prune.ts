@@ -3,11 +3,11 @@
 // Every check is read-only, so a dry run changes nothing, and anything prune can't confirm keeps
 // the job. A real run checks each job again under its pane lock, deletes the row only if no column
 // changed, and removes the job's folders after that.
-import { lstatSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { join, relative, resolve, isAbsolute, sep } from "node:path";
 import { recordedSocketIdentity, socketIdentity } from "./host/control.ts";
 import { readEvents } from "./host/eventlog.ts";
-import { hostAlive, isJobId, paneLockDirectory, processInfo } from "./host/hoststate.ts";
+import { hostAlive, isJobId, paneLockDirectory } from "./host/hoststate.ts";
 import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "./host/protocol.ts";
 import { nonTerminal, takeLock, worktreeOf, type Ctx } from "./jobs.ts";
 import type { Rex } from "./rex.ts";
@@ -117,21 +117,17 @@ async function paneState(rex: Rex, block: string): Promise<"open" | "gone" | "un
 type Spawned = Extract<LogEvent, { type: "provider.spawned" }>;
 
 /**
- * Whether the provider's process group may still be running. A group number in use counts as
- * running unless a different process, started at another time, now leads it (the number was reused).
+ * Whether the provider's process group may still be running: any group that answers signal 0
+ * (or EPERM) counts. Recorded start times are local wall-clock strings, so they can't prove the
+ * number was reused. A reused number keeps an old job until that group exits.
  */
 function groupLive(group: Spawned): boolean {
   try {
     process.kill(-group.pgid, 0);
+    return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-    return true; // EPERM: the group exists.
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
-  try {
-    const leader = processInfo(group.pgid);
-    if (group.pid === group.pgid && leader?.pgid === group.pgid && leader.startedAt !== group.startedAt) return false;
-  } catch {}
-  return true;
 }
 
 /** Read-only look at a host folder: the log, and why the folder must stay, if it must. */
@@ -233,8 +229,9 @@ async function judge(ctx: Ctx, job: Job): Promise<Verdict> {
   return { status, at };
 }
 
-/** The jobs and hosts folders must be real folders, not links elsewhere. */
+/** The state folder must be canonical, and its jobs and hosts folders real folders, not links elsewhere. */
 function checkRoots(stateDir: string): void {
+  if (realpathSync(stateDir) !== stateDir) throw new Error(`state folder ${stateDir} is not a canonical path; nothing was pruned`);
   for (const name of ["jobs", "hosts"]) {
     const entry = lstatSync(join(stateDir, name), { throwIfNoEntry: false });
     if (entry && (entry.isSymbolicLink() || !entry.isDirectory())) {

@@ -515,6 +515,13 @@ test("round 2 D: dry run on missing state creates nothing, a linked root is refu
   process.env.REX_PACK_STATE_DIR = join(root, "link");
   assert.equal(await main(["prune", "--dry-run"], { stdout, stderr }), 2);
   assert.match(err, /link is not a plain folder; nothing was pruned/);
+  // A trailing separator would make lstat follow the link.
+  for (const suffix of ["/", "//"]) {
+    err = "";
+    process.env.REX_PACK_STATE_DIR = join(root, "link") + suffix;
+    assert.equal(await main(["prune", "--dry-run"], { stdout, stderr }), 2, suffix);
+    assert.match(err, /link is not a plain folder; nothing was pruned/);
+  }
 
   // An older database without the added columns: a read-only preview reads it and changes nothing.
   const old = join(real, "jobs.sqlite");
@@ -644,7 +651,7 @@ test("round 2 G: a pending send needs its own CLI acceptance, and status comes f
   assert.deepEqual(report.jobs.map((j) => [j.id, j.status]), [["failed-pane-turn", "error"]]);
 });
 
-test("round 2 H: a reused process-group number doesn't keep a job forever", async (t) => {
+test("round 3 I: a live group is kept even when its recorded start time doesn't match", async (t) => {
   const f = fixture(t);
   const clock = f.ctx.clock as FakeClock;
   const child = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
@@ -652,10 +659,24 @@ test("round 2 H: a reused process-group number doesn't keep a job forever", asyn
   await new Promise((r) => setTimeout(r, 50));
   const job = f.add("reused", { host: "dead" });
   const path = join(hostDirectory(f.stateDir, job.id), "events.jsonl");
-  // The recorded leader started at another time, so the live group with that number is a different one.
+  // Start times are local wall-clock strings (a time-zone change alters them), so a mismatch proves nothing.
   writeFileSync(path, readFileSync(path, "utf8") + JSON.stringify({
     type: "provider.spawned", pid: child.pid, pgid: child.pid, startedAt: "Mon Jan  1 00:00:00 2001", seq: 2, at: ago(clock, 40),
   }) + "\n");
-  const report = await run(f.ctx, 30, true);
-  assert.deepEqual(report.jobs.map((j) => j.id), ["reused"]);
+  for (const dryRun of [true, false]) {
+    const report = await run(f.ctx, 30, dryRun);
+    assert.deepEqual(report.jobs, []);
+    assert.equal(report.kept[0]!.reason, `provider process group ${child.pid} is still running`);
+  }
+  assert.deepEqual(f.ids(), ["reused"]);
+});
+
+test("round 3 D: prune itself refuses a context whose state folder is a link", async (t) => {
+  const f = fixture(t);
+  f.add("old");
+  const link = join(f.root, "state-link");
+  symlinkSync(f.stateDir, link);
+  await assert.rejects(prune({ ...f.ctx, stateDir: link }, { olderThanMs: 30 * DAY, dryRun: false }), /is not a canonical path; nothing was pruned/);
+  await assert.rejects(prune({ ...f.ctx, stateDir: f.stateDir + "/" }, { olderThanMs: 30 * DAY, dryRun: false }), /is not a canonical path/);
+  assert.deepEqual(f.ids(), ["old"]);
 });

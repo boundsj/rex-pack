@@ -68,7 +68,8 @@ function ctx(): Ctx {
 function pruneCtx(dryRun: boolean): Ctx | null {
   const parentBlock = process.env.REX_BLOCK;
   if (!parentBlock) throw new Error("REX_BLOCK is not set: run inside a Rex pane (or prefix with REX_BLOCK=…)");
-  const root = stateRoot();
+  // "link/" would make lstat follow the link, so check the last component without trailing separators.
+  const root = stateRoot().replace(/(.)\/+$/, "$1");
   const entry = lstatSync(root, { throwIfNoEntry: false });
   if (!entry) return null;
   if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`${root} is not a plain folder; nothing was pruned`);

@@ -136,7 +136,8 @@ job's worktree:
 
 1. Run `$RP prune --dry-run` (default `--older-than 30d`; pass another age if the user names one).
    Show the user how many jobs would go, `size` (folder space; the database shrinks too), and
-   anything in `kept` with its reason.
+   anything in `kept` with its reason. The dry run changes no jobs or folders; it may create
+   empty SQLite sidecar files (`jobs.sqlite-shm`, `jobs.sqlite-wal`) beside the database.
 2. Run `$RP prune` with the same `--older-than` only after the user says OK.
 
 Prune never removes running or blocked jobs, open panes, or worktrees `cleanup` kept. If `launch`
