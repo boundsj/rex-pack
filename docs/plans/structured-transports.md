@@ -607,3 +607,16 @@ changing an interface:
   - an explicit REQ id on every decision;
   - pane Claude launches refused without proven subscription use.
   It also adds the "For coding agents" note. Details are in the planner's report.
+
+## Verified (2026-11-28, live, from a Rex pane)
+
+- Codex (app-server, codex-cli 0.172.0) and Claude (Agent SDK 0.3.332, plan sign-in) each completed `run` with the right report. The report's `Model:` line comes from the provider (`gpt-6.1-terra`, `claude-opus-5-5`).
+- `-m no-such-model` on Codex failed as `model_unavailable` before any turn.
+- Both providers raised a command approval request carrying the exact command. CLI `approve` was refused with "answer it in the worker pane". A person typed `y` in the pane, the command ran, and the log recorded `by:"pane"`.
+- `cancel` with a pending request resolved it, interrupted the turn, and left no provider process.
+- Claude's write of its own report was logged as `by:"policy"`.
+- Self-approval check (T7.8):
+  - Codex: run under Codex's own workspace-write sandbox with the network off, a process could read the host token but could not connect to the host socket (EPERM) and could not reach Rex at all, so it could not type into a pane. The request stayed pending.
+  - Claude: in default mode, the worker asked for approval before running any Bash command, including the attempt.
+- `cliDecisions` stays false for both providers in this branch. Codex passed its gate, so enabling it is a one-line follow-up.
+- Not verified live: usage-limit failures (fixtures only).
