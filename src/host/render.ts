@@ -11,7 +11,11 @@ export function renderRequest(request: PendingRequest): string {
   if (request.cwd) lines.push(`Directory: ${request.cwd}`);
   if (request.paths?.length) lines.push(...request.paths);
   if (request.reason) lines.push(request.reason);
-  if (request.kind === "permission") lines.push("For the rest of this turn.");
+  const scope = request.scope ?? (request.kind === "permission"
+    ? request.method === "item/permissions/requestApproval" ? "turn" : "call"
+    : undefined);
+  if (scope === "call") lines.push("For this tool call only.");
+  if (scope === "turn") lines.push("For the rest of this turn.");
   for (const question of request.questions ?? []) lines.push(...questionLines(question));
   lines.push(`└ ${request.id}`);
   return safeText(lines.join("\n")) + "\n";
@@ -37,6 +41,7 @@ export function renderEvent(event: LogEvent): string {
   switch (event.type) {
     case "host.started": return `Host started (pid ${event.pid})`;
     case "provider.spawned": return `Provider started (pid ${event.pid})`;
+    case "provider.spawn_unverified": return "Provider process identity could not be verified";
     case "session.ready": return `Ready${event.model ? ` · ${event.model}` : ""}`;
     case "session.failed": return event.failure.message;
     case "session.exited": return `Provider exited${event.code === null ? "" : ` (${event.code})`}`;

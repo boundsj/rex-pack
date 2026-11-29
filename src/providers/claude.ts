@@ -327,6 +327,7 @@ export class ClaudeSession implements ProviderSession {
       nativeTurnId, nativeId, method: tool, blocking: true,
       kind: question ? "question" : tool === "Bash" ? "command" : fileTool ? "file_change" : "permission",
       title,
+      ...(!question ? { scope: "call" as const } : {}),
       ...(command !== undefined ? { command, cwd: this.spec.workdir } : {}),
       ...(path !== undefined ? { paths: [path] } : {}),
       ...(reasons.length ? { reason: reasons.join("\n") } : {}),

@@ -13,7 +13,7 @@ test("the current question prompt shows its position, options and hidden input s
 test("request rendering shows scope, paths, questions and the bound ID", () => {
   const request = renderRequest({
     id: "r4", turn: 2, seq: 9, nativeId: "provider", nativeTurnId: null,
-    kind: "permission", blocking: true, method: "permission", title: "Inspect a folder",
+    kind: "permission", scope: "turn", blocking: true, method: "item/permissions/requestApproval", title: "Inspect a folder",
     command: "ls /example", cwd: "/work", paths: ["/example"], reason: "inspect settings",
     questions: [{ id: "q", text: "Which folder?", options: ["a", "b"], secret: true }],
   });

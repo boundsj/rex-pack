@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -442,6 +442,23 @@ test("stop remains unconfirmed while a dead host's orphan cannot be signalled", 
   }
   assert.equal(await f.transport.stop(row), "closed");
   assert.equal(processInfo(group.pid), null);
+});
+
+test("stop remains unconfirmed when the dead host did not observe its unverified provider exit", async (t) => {
+  const f = fixture(t, {});
+  assert.equal((await f.launch()).ok, true, f.screen());
+  await f.killHost();
+  const last = f.events().at(-1)!;
+  const path = join(f.hostDir, "events.jsonl");
+  const record = (type: string, seq: number, fields = {}) =>
+    appendFileSync(path, JSON.stringify({ type, seq, at: last.at, ...fields }) + "\n");
+  record("provider.spawn_unverified", last.seq + 1);
+  assert.equal(await f.transport.stop(f.job), "unconfirmed");
+  assert.deepEqual(await f.transport.live(f.job), { alive: false, requests: [] });
+  assert(await f.rex.exists(f.pane));
+  record("session.exited", last.seq + 2, { code: 0, stderrTail: "" });
+  assert.equal(await f.transport.stop(f.job), "closed");
+  assert.equal(await f.rex.exists(f.pane), false);
 });
 
 test("concurrent wait/send/stop observations preserve guarded rows", async (t) => {

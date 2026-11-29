@@ -216,7 +216,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
       return await submit(ctx, transport, current, `Read ${briefPath(job)} and do what it says.`, current.detail);
     } catch (e) {
       const current = ctx.store.get(id);
-      if (current.pending_command_id) return current; // The host may still have accepted it.
+      if (current.pending_command_id && transport.name === "host") return reconcilePendingLaunch(ctx, current, transport);
       const typed = Failure.safeParse(e);
       return ctx.store.updateIf(id, guard, {
         status: "error", detail: typed.success ? typed.data.message : String(e instanceof Error ? e.message : e),
@@ -274,11 +274,26 @@ function reconcileAcceptance(ctx: Ctx, job: Job, transport: HostTransport, lates
   }
 }
 
+function reconcilePendingLaunch(ctx: Ctx, job: Job, transport: HostTransport): Job {
+  if (job.status !== "launching" || job.turn !== null || !job.pending_command_id || !transport.hostExited(job)) return job;
+  // Read acceptance after confirming exit so a racing send cannot be lost.
+  const current = reconcileAcceptance(ctx, job, transport);
+  if (current.turn !== null || !current.pending_command_id) return current;
+  return ctx.store.updateIf(job.id, {
+    turn: null, maxSeq: current.event_seq, statuses: ["launching"], pendingCommandId: current.pending_command_id,
+  }, {
+    status: "exited", detail: "host exited before accepting the first prompt", pending_command_id: null, finished_at: iso(ctx),
+  });
+}
+
 /** Wait for one turn. Passing the launch row lets run pin that turn before any follow-up. */
 export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Promise<ObservedJob> {
   let job = typeof target === "string" ? ctx.store.get(target) : target;
   const transport = transportFor(job, ctx);
-  if (typeof target === "string" && transport.name === "host") job = reconcileAcceptance(ctx, job, transport);
+  if (transport.name === "host") {
+    if (typeof target === "string") job = reconcileAcceptance(ctx, job, transport);
+    if (job.turn === null && job.pending_command_id) job = reconcilePendingLaunch(ctx, job, transport);
+  }
   if ((job.status !== "running" && job.status !== "blocked") || !job.sent_at) return job;
   const outcome = await transport.wait(job, { timeoutMs: durationMs(timeout) });
   const fields = outcomeFields(ctx, outcome);
@@ -356,7 +371,7 @@ export async function liveStatus(ctx: Ctx, id: string) {
   const transport = transportFor(job, ctx);
   if (transport.name === "pane") return { job, pane: await transport.live(job), requests: [], failure: job.failure };
 
-  job = reconcileAcceptance(ctx, job, transport);
+  job = reconcilePendingLaunch(ctx, reconcileAcceptance(ctx, job, transport), transport);
   const pane = await transport.live(job);
   const requests = pane.requests.filter((request) => request.turn === job.turn);
   const outcome = pane.outcome;
@@ -471,7 +486,7 @@ async function closeSettledPaneLocked(ctx: Ctx, observed: ObservedJob) {
     }
   } else if (existed) {
     const live = await transport.live(job);
-    if (live?.alive && (live.state === "working" || live.state === "blocked"
+    if (live?.alive && (!live.state || live.state === "working" || live.state === "blocked"
       || Date.parse(live.updated_at ?? "") > Date.parse(job.finished_at ?? ""))) return unchanged;
   }
 

@@ -83,6 +83,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   let open = false;
   let exited = false;
   let openingExit: Extract<SessionEvent, { type: "exited" }> | undefined;
+  let providerExitLogged = false;
   let stopping = false;
   let shutdownOrigin: "cli" | "pane" = "pane";
   let shutdownWork: Promise<void> | undefined;
@@ -268,18 +269,30 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
     output(`Provider exited${detail}. Press Enter to close.\n`);
   }
 
+  function logProviderExit(event: Extract<SessionEvent, { type: "exited" }>): void {
+    if (providerExitLogged) return;
+    log.append({ type: "session.exited", code: event.code, stderrTail: event.stderrTail });
+    providerExitLogged = true;
+  }
+
   function emit(event: SessionEvent): void {
     switch (event.type) {
       case "spawned":
         group = { pid: event.pid, pgid: event.pgid, startedAt: event.startedAt };
         log.append({ ...group, type: "provider.spawned" });
         break;
+      case "spawn.unverified":
+        log.append({ type: "provider.spawn_unverified" });
+        break;
       case "exited": {
         if (!open && !stopping && !exited) {
           openingExit = event;
           break;
         }
-        if (exited) break;
+        if (exited) {
+          logProviderExit(event);
+          break;
+        }
         const normal = !active && event.code === 0 && event.signal === null;
         exited = true;
         const failure = transportFailure("provider process exited");
@@ -291,7 +304,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
           }
         }
         for (const entry of pending) settle(entry, { kind: "cancel" }, stopping ? "stop" : "death");
-        log.append({ type: "session.exited", code: event.code, stderrTail: event.stderrTail });
+        logProviderExit(event);
         if (!stopping) {
           if (normal) void shutdown();
           else showExit(event.code, event.signal);
@@ -529,7 +542,7 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       const failure = failureOf(error, "transport");
       for (const entry of pending) settle(entry, { kind: "cancel" }, "death");
       log.append({ type: "session.failed", failure });
-      if (openingExit) log.append({ type: "session.exited", code: openingExit.code, stderrTail: openingExit.stderrTail });
+      if (openingExit) logProviderExit(openingExit);
       output(safeText(failure.message) + "\n");
       if (openingExit) {
         showExit(openingExit.code, openingExit.signal);

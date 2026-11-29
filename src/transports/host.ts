@@ -150,6 +150,11 @@ export class HostTransport implements Transport {
       event.type === "turn.accepted" && event.commandId === commandId);
   }
 
+  hostExited(job: Pick<Job, "id">): boolean {
+    const host = this.events(job).find((event) => event.type === "host.started");
+    return host !== undefined && !hostAlive(host);
+  }
+
   transcript(job: Pick<Job, "id">): string {
     return renderEvents(this.events(job));
   }
@@ -337,11 +342,10 @@ export class HostTransport implements Transport {
     const started = events.find((event) => event.type === "host.started");
     const group = events.findLast((event) => event.type === "provider.spawned");
     const { failure, ...outcome } = terminal;
-    // A CLI cancellation promises to close the pane. On input EOF the pane may still
-    // be listed, but a dead host and provider can no longer run the turn.
+    // Turn settlement follows process exit. The pane can remain listed if the CLI
+    // never reached its close request or if the pane received EOF.
     if ((!started || !hostAlive(started))
-      && (code === PANE_SHUTDOWN_CODE || job.block_id === null || !(await this.rex.exists(job.block_id)))
-      && (!group || await reapGroup(group))) {
+      && !providerExitUnconfirmed(events) && (!group || await reapGroup(group))) {
       this.removeDeadSocket(job, events);
       return { ...outcome, status: code === SHUTDOWN_CODE ? "cancelled" : "exited", detail: failure?.message ?? terminal.detail };
     }
@@ -375,7 +379,7 @@ export class HostTransport implements Transport {
       if (!alive) {
         this.removeDeadSocket(job, events);
         const group = events.findLast((event) => event.type === "provider.spawned");
-        const reaped = !group || await reapGroup(group);
+        const reaped = !providerExitUnconfirmed(events) && (!group || await reapGroup(group));
         const accepted = events.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === turn);
         let report = existsSync(this.reportPath(job, turn));
         if (!report && accepted) {
@@ -424,6 +428,11 @@ export class HostTransport implements Transport {
           }
         }
         await this.saveScreen(job, job.block_id);
+        const beforeClose = this.events(job);
+        if (providerExitUnconfirmed(beforeClose)) {
+          this.removeDeadSocket(job, beforeClose);
+          throw new Error("provider exit is unconfirmed");
+        }
         if (job.block_id !== null && await this.rex.exists(job.block_id)) await this.rex.close(job.block_id);
         const finalEvents = this.events(job);
         const group = finalEvents.findLast((event) => event.type === "provider.spawned");
@@ -433,6 +442,7 @@ export class HostTransport implements Transport {
           if (hostAlive(finalHost)) throw new Error("host is still alive");
         }
         this.removeDeadSocket(job, finalEvents);
+        if (providerExitUnconfirmed(finalEvents)) throw new Error("provider exit is unconfirmed");
         if (group && !(await reapGroup(group, Math.max(0, Math.min(2000, (deadline - Date.now() - 100) / 2))))) {
           throw new Error("provider group is still alive");
         }
@@ -469,4 +479,9 @@ export class HostTransport implements Transport {
       // The pane may already be gone.
     }
   }
+}
+
+function providerExitUnconfirmed(events: LogEvent[]): boolean {
+  return events.findLast((event) => event.type === "provider.spawn_unverified" || event.type === "session.exited")
+    ?.type === "provider.spawn_unverified";
 }

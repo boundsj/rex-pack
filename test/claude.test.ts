@@ -8,6 +8,7 @@ import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { AccountInfo, Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { HostSpec } from "../src/host/protocol.ts";
+import { renderRequest } from "../src/host/render.ts";
 import { Failure, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
 import { ClaudeSession, type ClaudeQuery } from "../src/providers/claude.ts";
 import { classifyClaudeFailure } from "../src/providers/claude-errors.ts";
@@ -168,7 +169,7 @@ test("canUseTool approval, denial, cancellation and provider withdrawal are one-
   if (approved.behavior === "allow") assert.equal(approved.updatedInput, command);
   assert.deepEqual(f.requests[0], {
     nativeTurnId, nativeId: "request-1", method: "Bash", kind: "command", title: "Bash",
-    blocking: true, command: "printf ok", cwd: "/work",
+    blocking: true, scope: "call", command: "printf ok", cwd: "/work",
   });
   f.request(async () => ({ kind: "deny", message: "User declined." }));
   assert.deepEqual(await f.tool("Write", { file_path: join(f.spec.jobDir, "other") }), {
@@ -356,6 +357,9 @@ test("Claude approval summarizes a WebFetch target without URL credentials or pa
   assert.deepEqual(reply, { behavior: "allow", updatedInput: input });
   const draft = f.requests[0];
   assert.match(draft?.title ?? "", /WebFetch.*https:\/\/example\.test\/docs/);
+  const rendered = renderRequest({ ...draft!, id: "r1", turn: 1, seq: 1 });
+  assert.match(rendered, /For this tool call only\./);
+  assert.doesNotMatch(rendered, /For the rest of this turn/);
   assert.match(draft?.reason ?? "", /Read the documentation/);
   assert.doesNotMatch(JSON.stringify(draft), /private|secret|hidden|sensitive body/);
 });

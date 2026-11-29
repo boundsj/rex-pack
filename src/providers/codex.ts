@@ -289,6 +289,7 @@ export class CodexSession implements ProviderSession {
         this.group = { pid: child.pid, ...identity };
         this.hooks.emit({ type: "spawned", ...this.group });
       } catch {
+        this.hooks.emit({ type: "spawn.unverified" });
         rpc.stop(new RpcTransportError("Could not verify the Codex app-server process identity"));
         this.closeAfterFault();
       }
@@ -333,15 +334,13 @@ export class CodexSession implements ProviderSession {
     if (reaped && await reaped) return;
     if (!leaderExited()) await sleep(100);
     if (this.exited) return;
-    // The old leader or its identity is gone. Stop reading inherited pipes
-    // without signaling a group whose ownership we cannot verify.
+    if (!leaderExited()) {
+      throw new Error("Could not confirm that the Codex app-server group stopped");
+    }
+    // The leader has exited. Descendants may still hold its pipes open.
     child.stdout.destroy();
     child.stderr.destroy();
     this.finishServer(child.exitCode, child.signalCode);
-    if (!leaderExited()) {
-      child.unref();
-      throw new Error("Could not confirm that the Codex app-server group stopped");
-    }
   }
 
   private async validateModel(rpc: JsonRpc, thread: z.infer<typeof threadSchema>): Promise<string[]> {
@@ -590,7 +589,7 @@ export class CodexSession implements ProviderSession {
           ...(profile.fileSystem == null ? {} : { fileSystem: profile.fileSystem }),
         };
         const decision = await ask({
-          kind: "permission", blocking: true,
+          kind: "permission", blocking: true, scope: "turn",
           title: `Grant permissions for the rest of this turn: ${JSON.stringify(permissions)}`,
           cwd: text.parse(params.cwd), ...why,
         });

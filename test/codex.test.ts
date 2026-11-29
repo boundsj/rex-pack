@@ -106,6 +106,42 @@ test("opens with the exact handshake, scrubbed environment and reported policy",
   assert.throws(() => process.kill(-child.pgid, 0), { code: "ESRCH" });
 });
 
+test("a Codex wrapper with unknown identity reports exit only after the child exits", async (t) => {
+  const f = fixture(t);
+  const wrapper = join(f.spec.workdir, "unverified-codex");
+  const release = join(f.spec.workdir, "exit-wrapper");
+  writeFileSync(wrapper, `#!/usr/bin/env node
+const { existsSync } = require("node:fs");
+process.stdin.resume();
+setInterval(() => { if (existsSync("exit-wrapper")) process.exit(0); }, 10);
+setTimeout(() => process.exit(2), 5000).unref();
+`, { mode: 0o700 });
+  const emit: SessionEvent[] = [];
+  const session = createCodexSession({ ...f.spec, command: wrapper }, {
+    emit: (event) => emit.push(event),
+    request: async () => ({ kind: "deny" }),
+    policyDecision: () => {},
+  });
+  const kill = process.kill;
+  const identity = t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+    if (pid > 0 && pid !== process.pid && signal === 0) throw new Error("process identity unavailable");
+    return kill(pid, signal);
+  });
+  try {
+    await assert.rejects(session.open());
+    await assert.rejects(session.close(), /Could not confirm/);
+    await sleep(25);
+    assert.equal(emit.some((event) => event.type === "exited"), false);
+    assert(emit.some((event) => event.type === "spawn.unverified"));
+    writeFileSync(release, "");
+    const exited = await waitFor(() => emit.find((event) => event.type === "exited"));
+    assert.equal(exited.code, 0);
+  } finally {
+    identity.mock.restore();
+    writeFileSync(release, "");
+  }
+});
+
 test("an unset Codex config override clears the inherited value", async (t) => {
   const fake = fixture(t, { host: { configDirEnv: null } });
   const previous = process.env.CODEX_HOME;

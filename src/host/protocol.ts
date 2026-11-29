@@ -55,6 +55,7 @@ const processIdentity = { pid: z.int().positive(), startedAt: z.string() };
 export const LogEvent = z.discriminatedUnion("type", [
   event.extend({ type: z.literal("host.started"), ...processIdentity, socketPath: absolutePath.exactOptional() }),
   event.extend({ type: z.literal("provider.spawned"), ...processIdentity, pgid: z.int().positive() }),
+  event.extend({ type: z.literal("provider.spawn_unverified") }),
   event.extend({ type: z.literal("session.ready"), model: z.string().nullable(), account: z.string().nullable(), effective }),
   event.extend({ type: z.literal("session.failed"), failure: Failure }),
   event.extend({ type: z.literal("turn.accepted"), turn: turnNumber, commandId: z.string(), by: z.enum(["cli", "pane"]) }),

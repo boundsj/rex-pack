@@ -7,7 +7,7 @@ import type { Failure } from "../host/session.ts";
 import type { ClaudeSettingsFile } from "./claude-auth.ts";
 import { ClaudeFailure } from "./claude-errors.ts";
 
-type SettingsFile = ClaudeSettingsFile & { base: string };
+type SettingsFile = ClaudeSettingsFile & { base: string; editBase?: string };
 
 const managedDir = process.platform === "darwin" ? "/Library/Application Support/ClaudeCode" : "/etc/claude-code";
 const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -23,9 +23,9 @@ export function claudeSettingsHome(cwd: string, env: NodeJS.ProcessEnv): string 
 export function readClaudeSettings(cwd: string, env: NodeJS.ProcessEnv, managed = managedDir): SettingsFile[] {
   const config = claudeSettingsHome(cwd, env);
   const files: SettingsFile[] = [];
-  const add = (path: string, base: string) => {
+  const add = (path: string, base: string, editBase = base) => {
     try {
-      files.push({ path, base, text: readFileSync(path, "utf8") });
+      files.push({ path, base, editBase, text: readFileSync(path, "utf8") });
     } catch (error) {
       if (!absent(error)) throw new Error(`Could not read Claude settings in ${path}.`, { cause: error });
     }
@@ -37,8 +37,8 @@ export function readClaudeSettings(cwd: string, env: NodeJS.ProcessEnv, managed 
   });
   const root = top.status === 0 ? top.stdout.trimEnd() : cwd;
   for (const base of new Set([cwd, root])) {
-    add(join(base, ".claude", "settings.json"), base);
-    add(join(base, ".claude", "settings.local.json"), base);
+    add(join(base, ".claude", "settings.json"), base, cwd);
+    add(join(base, ".claude", "settings.local.json"), base, cwd);
   }
   add(join(managed, "managed-settings.json"), cwd);
   const dropIns = join(managed, "managed-settings.d");
@@ -94,6 +94,38 @@ function matchesAncestor(pattern: string, path: string): boolean {
   }
 }
 
+function editWritePattern(rule: unknown, home: string, base: string, cwd: string): string | null {
+  if (typeof rule !== "string") return null;
+  const match = /^Edit(?:\(([\s\S]*)\))?$/.exec(rule.trim());
+  if (!match) return null;
+  const path = match[1];
+  if (path === undefined || path === "*") return "/";
+  if (!path || path.startsWith("!")) return null;
+  if (path.startsWith("//")) return resolve("/", path.slice(2));
+  if (path.startsWith("~/")) return resolve(home, path.slice(2));
+  if (path.startsWith("/")) return resolve(base, path.slice(1));
+  return resolve(cwd, path.includes("/") ? path : `**/${path}`);
+}
+
+function overlapsHost(pattern: string, state: string, host: string): boolean {
+  const glob = /[*?\[\\]/;
+  if (!glob.test(pattern)) {
+    const root = canonical(pattern);
+    return contains(root, state) || contains(root, host) || contains(host, root);
+  }
+  const firstGlob = pattern.search(glob);
+  const root = dirname(pattern.slice(0, firstGlob) + "*");
+  const realRoot = canonical(root);
+  let prefix = resolve(realRoot, relative(root, pattern));
+  if (contains(host, realRoot) || matchesAncestor(prefix, host)) return true;
+  // A pattern can also match a file that the host has not created yet.
+  while (prefix !== realRoot) {
+    if (matchesGlob(host, prefix)) return true;
+    prefix = dirname(prefix);
+  }
+  return false;
+}
+
 export function checkClaudeWritableSettings(
   spec: Pick<HostSpec, "stateDir" | "hostDir" | "workdir">, home: string, files: readonly SettingsFile[],
 ): Failure | null {
@@ -112,6 +144,16 @@ export function checkClaudeWritableSettings(
     }
     const permissions = record(settings.permissions);
     const filesystem = record(record(settings.sandbox).filesystem);
+    const writable = (key: string, path: string): Failure => ({
+      class: "provider", code: "claude_host_state_writable", retryable: false,
+      message: `Claude ${key} in ${file.path} grants write access to host state via ${path}.`,
+    });
+    if (Array.isArray(permissions.allow)) {
+      for (const rule of permissions.allow) {
+        const pattern = editWritePattern(rule, home, file.editBase ?? file.base, spec.workdir);
+        if (pattern && overlapsHost(pattern, state, host)) return writable("permissions.allow", pattern);
+      }
+    }
     for (const [key, entries, base] of [
       ["permissions.additionalDirectories", permissions.additionalDirectories, spec.workdir],
       ["sandbox.filesystem.allowWrite", filesystem.allowWrite, file.base],
@@ -125,10 +167,7 @@ export function checkClaudeWritableSettings(
         const glob = key === "sandbox.filesystem.allowWrite" && process.platform === "darwin" && /[*?]/.test(root);
         if (contains(root, state) || contains(root, host) || contains(host, root)
           || (glob && matchesAncestor(root, host))) {
-          return {
-            class: "provider", code: "claude_host_state_writable", retryable: false,
-            message: `Claude ${key} in ${file.path} grants write access to host state via ${root}.`,
-          };
+          return writable(key, root);
         }
       }
     }

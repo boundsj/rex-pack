@@ -89,7 +89,15 @@ function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean) {
   }
   const start = (action: "launch" | "run", timeout = "5s", ...flags: string[]) =>
     run([action, "-w", "codex", "-d", workdir, "-t", "test task", "--trust", "--timeout", timeout, ...flags]);
-  return { root, ctx, rex, run, start, typeInHost: (text: string) => host?.stdin.write(text), endInput: () => host?.stdin.end() };
+  return {
+    root, ctx, rex, run, start, typeInHost: (text: string) => host?.stdin.write(text), endInput: () => host?.stdin.end(),
+    killHost: async () => {
+      assert(host && alive());
+      const exited = once(host, "exit");
+      host.kill("SIGKILL");
+      await exited;
+    },
+  };
 }
 
 test("decisions require JOB and REQ; pane jobs direct the user to the pane", async (t) => {
@@ -263,7 +271,7 @@ test("run reads its exact report even when a CLI follow-up advances the row befo
   assert.equal(current.event_seq, end?.seq);
 });
 
-test("a shutdown interruption leaves the row alone until cancel confirms closure", async (t) => {
+test("a shutdown interruption settles the turn even if Rex cannot close its pane", async (t) => {
   const f = fixture(t, { turns: [{ requests: [command], ending: "hold" }] });
   const run = await f.start("run");
   assert.equal(run.code, 10, run.out);
@@ -274,10 +282,11 @@ test("a shutdown interruption leaves the row alone until cancel confirms closure
   assert.equal(unconfirmed.block_id, block_id);
   assert.match(unconfirmed.detail, /unconfirmed/);
   const waited = JSON.parse((await f.run(["wait", id])).out)[0];
-  assert.equal(waited.status, "blocked");
-  assert.equal(waited.detail, unconfirmed.detail);
+  assert.equal(waited.status, "cancelled");
+  assert.equal(waited.block_id, block_id);
+  assert.match(waited.detail, /interrupted by CLI shutdown/);
   assert.deepEqual(waited.requests, []);
-  assert.equal(waited.event_seq, unconfirmed.event_seq);
+  assert(waited.event_seq > unconfirmed.event_seq);
   f.rex.closeWorks = true;
   const cancelled = JSON.parse((await f.run(["cancel", id])).out);
   assert.equal(cancelled.status, "cancelled");
@@ -318,9 +327,10 @@ test("wait and status settle a dead host after pane closure or an abandoned CLI 
     if (origin === "pane") await f.rex.close(job.block_id!);
     else if (origin === "eof") f.endInput();
     else {
-      f.rex.closeWorks = false;
-      assert.equal(JSON.parse((await f.run(["cancel", job.id])).out).status, "blocked");
-      f.rex.present = false;
+      const abandoned = t.mock.method(f.rex, "close", async () => { throw new Error("cancelling CLI lost Rex connection"); });
+      assert.equal((await transportFor(job, f.ctx).stop(job)), "unconfirmed");
+      abandoned.mock.restore();
+      assert(await f.rex.exists(job.block_id!));
     }
     const deadline = Date.now() + 5000;
     while (await f.rex.alive(job.block_id!)) {
@@ -331,8 +341,41 @@ test("wait and status settle a dead host after pane closure or an abandoned CLI 
     assert.equal(JSON.parse((await f.run(["status", job.id])).out).job.status, expected);
     assert.equal(JSON.parse((await f.run(["wait", job.id])).out)[0].status, expected);
     assert.equal(f.ctx.store.get(job.id).status, expected);
+    if (origin === "cli") assert.equal(f.ctx.store.get(job.id).block_id, job.block_id);
   }
 });
+
+for (const diedDuringSend of [true, false]) {
+  test(`an unaccepted first prompt settles when the host dies ${diedDuringSend ? "during launch" : "after launch returns"}`, async (t) => {
+    const f = fixture(t, { turns: [{}] });
+    const original = HostTransport.prototype.send;
+    const send = t.mock.method(HostTransport.prototype, "send", async function (this: HostTransport, job, text, id) {
+      assert.equal(f.ctx.store.get(job.id).pending_command_id, id);
+      if (!diedDuringSend) throw new Error("send connection failed");
+      await f.killHost();
+      return original.call(this, job, text, id);
+    });
+    const launch = await f.start("launch");
+    send.mock.restore();
+    const { id, status } = JSON.parse(launch.out);
+    assert.equal(status, diedDuringSend ? "exited" : "launching");
+    if (!diedDuringSend) {
+      const live = JSON.parse((await f.run(["wait", id])).out)[0];
+      assert.equal(live.status, "launching");
+      assert(live.pending_command_id);
+      await f.killHost();
+    }
+    for (const action of ["wait", "status", "wait"]) {
+      const output = JSON.parse((await f.run([action, id])).out);
+      const job = action === "status" ? output.job : output[0];
+      assert.equal(job.status, "exited");
+      assert.equal(job.turn, null);
+      assert.equal(job.pending_command_id, null);
+      assert.match(job.detail, /host exited before accepting/);
+    }
+    assert.equal(f.ctx.store.get(id).status, "exited");
+  });
+}
 
 test("a structured prompt is durable before send and wait recovers a turn accepted before the CLI exited", async (t) => {
   const f = fixture(t, { turns: [{ report: "first" }, { report: "second" }] });

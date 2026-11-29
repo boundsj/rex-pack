@@ -38,6 +38,7 @@ export type SessionEvent =
   | { type: "turn.ended"; nativeTurnId: string; status: "completed" | "interrupted" | "failed"; failure?: Failure }
   | { type: "request.withdrawn"; nativeId: string }
   | { type: "spawned"; pid: number; pgid: number; startedAt: string }
+  | { type: "spawn.unverified" }
   | { type: "exited"; code: number | null; signal: string | null; stderrTail: string }
   | { type: "notice"; text: string };
 
@@ -46,6 +47,7 @@ export const RequestDraft = z.strictObject({
   nativeId: z.string(),
   method: z.string(),
   kind: z.enum(["command", "file_change", "permission", "question", "elicitation"]),
+  scope: z.enum(["call", "turn"]).exactOptional(),
   blocking: z.boolean(),
   title: z.string(),
   command: z.string().exactOptional(),

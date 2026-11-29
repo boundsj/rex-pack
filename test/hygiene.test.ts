@@ -118,6 +118,19 @@ test("automatic close keeps native panes with active work or a newer completion"
   }
 });
 
+test("automatic close keeps live panes whose status is missing", async (t) => {
+  const f = fixture(t);
+  const job = f.add("done");
+  f.rex.rec = null;
+  const result = await f.run("cleanup", "--done", job.id);
+  assert.equal(result.code, 0, result.err);
+  assert.equal(JSON.parse(result.out)[0].pane, "none");
+  assert.equal(f.ctx.store.get(job.id).block_id, job.block_id);
+  assert(f.panes.has(job.block_id!));
+  f.rex.isAlive = false;
+  assert.equal(JSON.parse((await f.run("cleanup", "--done", job.id)).out)[0].pane, "closed");
+});
+
 test("bulk cleanup preserves a worktree while its pane is still opening, even with force", async (t) => {
   const f = fixture(t);
   const job = f.add("launching");
