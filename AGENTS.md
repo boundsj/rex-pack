@@ -6,6 +6,11 @@ Put git worktrees in `.worktrees/` at the repo root, for example
 `git worktree add .worktrees/<name> -b <branch>`. The folder is git-ignored. Don't create worktrees
 beside the repo or anywhere else.
 
+## Git
+
+Run `git push` as its own standalone command (never chained with `&&`, `;`, or `cd ... &&`) so
+prefix-based permission allowlists match it reliably.
+
 ## Scratch files
 
 Use `.agent-artifacts/` at the repo root as a scratchpad for anything that helps the current
