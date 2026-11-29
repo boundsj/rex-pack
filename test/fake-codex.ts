@@ -1,7 +1,7 @@
 #!/usr/bin/env -S node --experimental-strip-types
 // Replay fixture replies over the app-server subprocess interface.
 import assert from "node:assert/strict";
-import { appendFileSync, closeSync, readFileSync } from "node:fs";
+import { appendFileSync, closeSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -44,7 +44,8 @@ for await (const line of lines) {
     case "initialized":
       break;
     case "account/read":
-      reply(spec.signedOut ? { account: null, requiresOpenaiAuth: true } : fixture[method]);
+      if (spec.serverRequest) write({ id: 900, method: "item/commandExecution/requestApproval", params: {} });
+      reply(spec.signedOut ? { account: null, requiresOpenaiAuth: true } : (spec.account ?? fixture[method]));
       break;
     case "thread/start":
       write({ id, result: { ...fixture[method], approvalsReviewer: params.approvalsReviewer, ...spec.thread } },
@@ -448,7 +449,11 @@ for await (const line of lines) {
       write({ id, result: {} }, completion(params.turnId, "interrupted"));
       break;
     case "account/rateLimits/read":
-      reply(fixture[method]);
+      if (spec.hangRateLimits) {
+        writeFileSync(join(configHome, "pid"), String(process.pid));
+        break;
+      }
+      reply(spec.rateLimits ?? fixture[method]);
       break;
   }
 }

@@ -140,7 +140,9 @@ Ask your agent to add it to the pack:
 Add my `pi-inkling` alias to rex-pack as a worker named `inkling`.
 Look at what the alias does, turn it into an executable wrapper script (ending in "$@") in
 ~/.local/bin, then save it with `rex-pack config set inkling.use pi` and
-`rex-pack config set inkling.command <script path>`. Run one small test job and show me the report.
+`rex-pack config set inkling.command <script path>`, and mark it local with
+`rex-pack config set inkling.usage local` (so `rex-pack usage` says "local model: no limits").
+Run one small test job and show me the report.
 ```
 
 Then just ask for it: "have an inkling worker write the tests."
@@ -165,6 +167,7 @@ rex-pack wait "$A" "$B"                               # parallel wait
 rex-pack result "$A"                                  # the worker's full report; closes its pane
 rex-pack cancel "$A"                                  # close its pane
 rex-pack run -w codex -e high -t "…"                  # launch + wait + result in one go
+rex-pack usage                                        # how much each worker has left
 rex-pack config set claude.model claude-opus-5-5      # save a default model
 rex-pack prune --dry-run                              # finished jobs older than 30 days, and the space they use
 rex-pack prune --older-than 30d                       # delete them (open panes and unmerged worktrees stay)

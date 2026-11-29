@@ -41,3 +41,17 @@ test("speed is a config field that round-trips and appears in the field list", (
   assert.deepEqual(c, { workers: {} });
   assert.throws(() => setField({}, "codex.nope", "x"), /fields: .*speed/);
 });
+
+test("usage: local round-trips, other values are rejected, and old configs still parse", () => {
+  const path = tmp();
+  let c = setField({}, "inkling.use", "pi");
+  c = setField(c, "inkling.usage", "local");
+  saveConfig(c, path);
+  assert.deepEqual(loadConfig(path), { workers: { inkling: { use: "pi", usage: "local" } } });
+  c = setField(c, "inkling.usage", undefined);
+  assert.deepEqual(c, { workers: { inkling: { use: "pi" } } });
+  assert.throws(() => setField({}, "inkling.usage", "auto"), /local/);
+  assert.throws(() => setField({}, "inkling.nope", "x"), /fields: .*usage/);
+  writeFileSync(path, JSON.stringify({ workers: { claude: { model: "x", args: ["--a"] } } }));
+  assert.deepEqual(loadConfig(path), { workers: { claude: { model: "x", args: ["--a"] } } });
+});

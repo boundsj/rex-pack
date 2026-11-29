@@ -1,0 +1,40 @@
+{
+  "account": {
+    "account": { "type": "chatgpt", "email": "person@example.test", "planType": "pro" },
+    "requiresOpenaiAuth": true,
+    "workspaceRouting": { "chatgptAccountId": "11111111-2222-3333-4444-555555555555" }
+  },
+  "full": {
+    "accountId": "11111111-2222-3333-4444-555555555555",
+    "ordinaryUsageAllowed": true,
+    "rateLimits": null,
+    "rateLimitsByLimitId": {
+      "codex": {
+        "limitId": "codex", "limitName": null, "normalModelSlug": null,
+        "primary": { "usedPercent": 15, "windowDurationMins": 10080, "resetsAt": 4070908800 },
+        "secondary": { "usedPercent": 40.5, "windowDurationMins": 300, "resetsAt": 4070905200 },
+        "individualLimit": { "limit": 100, "used": 30, "remainingPercent": 70, "resetsAt": 4070908800 },
+        "planType": "pro", "rateLimitReachedType": null, "spendControlReached": false,
+        "credits": { "hasCredits": true, "unlimited": false, "balance": "sk-test-credits-balance-9999" }
+      },
+      "opaque-9f8e7d6c5b4a3f2e1d0c": {
+        "limitId": "opaque-9f8e7d6c5b4a3f2e1d0c", "limitName": "GPT-5 Sol", "normalModelSlug": "sol",
+        "primary": { "usedPercent": 5, "windowDurationMins": null, "resetsAt": null },
+        "secondary": null, "individualLimit": null, "planType": "pro",
+        "rateLimitReachedType": null, "spendControlReached": false, "credits": null
+      }
+    }
+  },
+  "legacyOnly": {
+    "accountId": null,
+    "ordinaryUsageAllowed": null,
+    "rateLimits": {
+      "limitId": "codex", "limitName": null,
+      "primary": { "usedPercent": 100, "windowDurationMins": 10080, "resetsAt": 4070908800 },
+      "secondary": { "usedPercent": 20, "windowDurationMins": 300, "resetsAt": 4070905200 },
+      "individualLimit": null, "planType": "pro", "rateLimitReachedType": "rate_limit_reached",
+      "spendControlReached": false, "credits": null
+    },
+    "rateLimitsByLimitId": {}
+  }
+}

@@ -27,6 +27,8 @@ export const WorkerConfig = z.strictObject({
   modelFlag: z.string().optional(),
   /** Extra args for every launch. */
   args: z.array(z.string()).optional(),
+  /** Mark a local model worker as having no usage limits. */
+  usage: z.enum(["local"]).optional(),
 });
 export type WorkerConfig = z.infer<typeof WorkerConfig>;
 
@@ -35,7 +37,7 @@ export const Config = z.strictObject({
 });
 export type Config = z.infer<typeof Config>;
 
-const FIELDS = ["use", "command", "model", "effort", "speed", "approvals", "transport", "modelFlag", "args"] as const;
+const FIELDS = ["use", "command", "model", "effort", "speed", "approvals", "transport", "modelFlag", "args", "usage"] as const;
 
 export function configPath(): string {
   return process.env.REX_PACK_CONFIG ?? join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "rex-pack", "config.json");
