@@ -28,8 +28,8 @@ export interface Rex {
   open(o: OpenPane): Promise<string>;
   /** The pane's root status record (what its program last reported), or null if none. */
   status(block: string): Promise<StatusRecord | null>;
-  /** false once the pane's program has exited or the pane is gone. */
-  alive(block: string): Promise<boolean>;
+  /** Whether the pane has a running program, or null if the process query failed. */
+  alive(block: string): Promise<boolean | null>;
   /** Screen and scrollback as text, soft wraps joined. */
   screen(block: string): Promise<string>;
   type(block: string, text: string): Promise<void>;
@@ -83,7 +83,7 @@ export function cliRex(session: string): Rex {
     },
     async alive(block) {
       const r = await run(["block", "call", "-b", block, "process"]);
-      if (r.code !== 0) return false;
+      if (r.code !== 0) return null;
       const p = JSON.parse(r.stdout) as { last_exit?: unknown; child?: unknown };
       return p.last_exit == null && p.child != null;
     },

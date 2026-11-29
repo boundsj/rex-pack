@@ -1,0 +1,487 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { main } from "../src/cli.ts";
+import type { Config } from "../src/config.ts";
+import { randomUUID } from "node:crypto";
+import { HostTransport } from "../src/transports/host.ts";
+import { providers } from "../src/providers/index.ts";
+import { hostDirectory, socketFor } from "../src/host/hoststate.ts";
+import { briefPath, resultPath, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
+import type { OpenPane } from "../src/rex.ts";
+import { Store } from "../src/store.ts";
+import { FakeClock, FakeRex } from "./fake-rex.ts";
+
+const command = {
+  nativeId: "command", method: "item/commandExecution/requestApproval", kind: "command",
+  blocking: true, title: "Run command", command: "pwd",
+};
+const question = {
+  nativeId: "question", method: "item/tool/requestUserInput", kind: "question",
+  blocking: false, title: "Ask questions", questions: [{ id: "q1", text: "Which option?", secret: true }],
+};
+const failure = { class: "usage_limit", code: "fixture-limit", message: "out of turns", retryable: true };
+
+function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-cli-")));
+  const stateDir = join(root, "state");
+  const workdir = join(root, "work");
+  mkdirSync(join(stateDir, "jobs"), { recursive: true });
+  mkdirSync(workdir);
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const ctx: Ctx = {
+    rex, clock, stateDir, parentBlock: "parent", store: new Store(join(stateDir, "jobs.sqlite")),
+    config: { workers: { codex: script ? { transport: "structured", command: process.execPath } : { transport: "pane" } } },
+    skipInstallCheck: true,
+    ...(cliDecisions === undefined ? {} : { hostOptions: { cliDecisions: () => cliDecisions } }),
+  };
+
+  let host: ChildProcessWithoutNullStreams | undefined;
+  const alive = () => !!host && host.exitCode === null && host.signalCode === null;
+  if (script) {
+    const scriptPath = join(root, "fake.json");
+    writeFileSync(scriptPath, JSON.stringify(script));
+    const open = rex.open.bind(rex);
+    const close = rex.close.bind(rex);
+    rex.open = async (opts: OpenPane) => {
+      const block = await open(opts);
+      rex.screenText = "";
+      host = spawn(opts.command, [...opts.args, "--fake", scriptPath], { cwd: opts.dir, env: { PATH: process.env.PATH ?? "" } });
+      host.stdout.on("data", (data: Buffer) => { rex.screenText += data.toString(); });
+      host.stderr.on("data", (data: Buffer) => { rex.screenText += data.toString(); });
+      return block;
+    };
+    rex.alive = async () => alive();
+    rex.close = async (block) => {
+      await close(block);
+      if (!rex.present) host?.kill("SIGHUP");
+    };
+  }
+  t.after(async () => {
+    for (const job of ctx.store.list()) {
+      if (script && alive()) await transportFor(job, ctx).stop(job);
+      rmSync(socketFor(hostDirectory(stateDir, job.id), job.id), { force: true });
+    }
+    if (host && alive()) {
+      host.kill("SIGKILL");
+      await once(host, "exit");
+    }
+    ctx.store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  async function run(argv: string[], config?: Config) {
+    let out = "";
+    let err = "";
+    const code = await main(argv, {
+      ctx: () => ctx,
+      loadConfig: () => config ?? ctx.config,
+      stdout: { write: (chunk) => { out += String(chunk); return true; } },
+      stderr: { write: (chunk) => { err += String(chunk); return true; } },
+    });
+    return { code, out, err };
+  }
+  const start = (action: "launch" | "run", timeout = "5s", ...flags: string[]) =>
+    run([action, "-w", "codex", "-d", workdir, "-t", "test task", "--trust", "--timeout", timeout, ...flags]);
+  return {
+    root, ctx, rex, run, start, typeInHost: (text: string) => host?.stdin.write(text), endInput: () => host?.stdin.end(),
+    killHost: async () => {
+      assert(host && alive());
+      const exited = once(host, "exit");
+      host.kill("SIGKILL");
+      await exited;
+    },
+  };
+}
+
+test("decisions require JOB and REQ; pane jobs direct the user to the pane", async (t) => {
+  const f = fixture(t);
+  for (const cmd of ["approve", "deny", "answer"]) {
+    const reply = await f.run([cmd, "anything"]);
+    assert.equal(reply.code, 2);
+    assert.match(reply.err, /needs JOB and REQ/);
+  }
+  const launched = await f.start("launch");
+  assert.equal(launched.code, 0, launched.err);
+  const { id } = JSON.parse(launched.out);
+  for (const args of [["approve"], ["deny"], ["answer"]]) {
+    const reply = await f.run([...args, id, "r1"]);
+    assert.equal(reply.code, 2);
+    assert.match(reply.err, /answer it in the worker pane/);
+  }
+  for (const args of [["launch", "-e", "high"], ["run", "--effort", "high"]]) {
+    const reply = await f.run([args[0]!, "-w", "agy", "-t", "x", ...args.slice(1), "--trust-hooks"]);
+    assert.equal(reply.code, 2);
+    assert.match(reply.err, /doesn't know how .* selects effort/);
+  }
+  assert.equal((await f.run(["result", id])).code, 1);
+  assert.equal((await f.run(["wait", id, "--timeout", "0ms"])).code, 124);
+  assert.equal((await f.run(["cancel", id])).code, 0);
+  assert.equal((await f.run(["wait", id])).code, 11);
+});
+
+test("blocked run and wait expose the same request as status; the host owns the decision gate", async (t) => {
+  const f = fixture(t, { turns: [{ requests: [command], report: "approved report" }] });
+  const run = await f.start("run");
+  assert.equal(run.code, 10, `${run.out}\n${run.err}\n${f.rex.screenText}`);
+  const job: ObservedJob = JSON.parse(run.out);
+  const request = job.requests?.[0]!;
+  assert.equal(request.id, "r1");
+  assert.equal(request.command, "pwd");
+  assert.equal(job.turn, 1);
+  const wait = await f.run(["wait", job.id, "--close"]);
+  const status = await f.run(["status", job.id]);
+  assert.equal(wait.code, 10);
+  assert(f.rex.present);
+  assert.equal(JSON.parse(wait.out)[0].block_id, job.block_id);
+  assert.equal(status.code, 0);
+  assert.deepEqual(JSON.parse(wait.out)[0].requests, job.requests);
+  assert.deepEqual(JSON.parse(status.out).requests, job.requests);
+  assert.equal(JSON.parse(status.out).failure, null);
+  const events = await f.run(["status", "--events", job.id]);
+  assert.match(events.out, /Turn 1 accepted \(cli\)/);
+  assert.match(events.out, /r1 Run command/);
+  const approval = await f.run(["approve", job.id, request.id, "--seq", String(request.seq)]);
+  assert.equal(approval.code, 2);
+  assert.match(approval.err, /answer it in the worker pane/);
+  assert.equal((await f.run(["wait", job.id])).code, 10);
+});
+
+test("decisions use the displayed sequence and explain modern Codex denial text", async (t) => {
+  const f = fixture(t, { turns: [{ requests: [command], report: "{decisions}" }] }, true);
+  const started = await f.start("run");
+  assert.equal(started.code, 10, started.out);
+  const job: ObservedJob = JSON.parse(started.out);
+  const request = job.requests?.[0]!;
+  const wrong = await f.run(["approve", job.id, request.id, "--seq", String(request.seq + 1)]);
+  assert.equal(wrong.code, 2);
+  assert.match(wrong.err, /sequence mismatch/);
+  const denied = await f.run(["deny", job.id, request.id, "--seq", String(request.seq), "--message", "test denial"]);
+  assert.equal(denied.code, 0, denied.err);
+  assert.match(JSON.parse(denied.out).note, /does not carry denial text/);
+  assert.doesNotMatch(denied.out, /test denial/);
+  assert.equal((await f.run(["wait", job.id])).code, 0);
+  assert.equal((await f.run(["result", job.id, "--keep"])).out, "Model: fake-model\n\ndeny");
+  const duplicate = await f.run(["approve", job.id, request.id]);
+  assert.equal(duplicate.code, 2);
+  assert.match(duplicate.err, /already resolved by cli/);
+});
+
+test("nonblocking questions are visible, and text and JSON answers stay out of CLI output and events", async (t) => {
+  const multi = { ...question, nativeId: "multi", blocking: true, questions: [...question.questions, { id: "q2", text: "Which size?", secret: false }] };
+  const f = fixture(t, { turns: [{ requests: [question], report: "{decisions}" }, { requests: [multi], report: "{decisions}" }] }, true);
+  const first = await f.start("run", "100ms");
+  assert.equal(first.code, 124, first.out);
+  const job: ObservedJob = JSON.parse(first.out);
+  const { id, seq } = job.requests?.[0]!;
+  const answer = await f.run(["answer", job.id, id, "--seq", String(seq), "private answer"]);
+  assert.equal(answer.code, 0, answer.err);
+  assert.doesNotMatch(answer.out, /private answer/);
+  assert.equal((await f.run(["wait", job.id])).code, 0);
+  assert.equal((await f.run(["send", job.id, "next"])).code, 0);
+  const next = await f.run(["wait", job.id]);
+  assert.equal(next.code, 10, next.out);
+  const request = JSON.parse(next.out)[0].requests[0];
+  const invalid = await f.run(["answer", job.id, request.id, "--json", "private answer"]);
+  assert.equal(invalid.code, 2);
+  assert.doesNotMatch(invalid.err, /private answer/);
+  const many = await f.run(["answer", job.id, request.id, "--json", '{"q1":"private answer","q2":"large"}']);
+  assert.equal(many.code, 0, many.err);
+  assert.equal((await f.run(["wait", job.id])).code, 0);
+  assert.equal((await f.run(["result", job.id])).out, "Model: fake-model\n\nanswer");
+  assert.doesNotMatch((await f.run(["status", job.id, "--events"])).out, /private answer|large/);
+});
+
+test("run returns typed failures and preserves their exit code before and after wait", async (t) => {
+  const f = fixture(t, { turns: [{ startFailure: failure }, {}] });
+  const started = await f.start("launch");
+  assert.equal(started.code, 0, started.out);
+  const job: ObservedJob = JSON.parse(started.out);
+  let status;
+  const deadline = Date.now() + 2000;
+  do {
+    status = JSON.parse((await f.run(["status", job.id])).out);
+    if (!status.failure) await sleep(10);
+  } while (!status.failure && Date.now() < deadline);
+  assert.deepEqual(status.failure, failure);
+  const waited = await f.run(["wait", job.id]);
+  assert.equal(waited.code, 11);
+  assert.deepEqual(JSON.parse(waited.out)[0].failure, failure);
+  assert.deepEqual(JSON.parse((await f.run(["status", job.id])).out).failure, failure);
+  assert.equal((await f.run(["send", job.id, "next"])).code, 0);
+  assert.equal(JSON.parse((await f.run(["wait", job.id])).out)[0].status, "no_result");
+
+  const failed = fixture(t, { openFailure: failure });
+  const run = await failed.start("run");
+  assert.equal(run.code, 11, run.out);
+  assert.deepEqual(JSON.parse(run.out).failure, failure);
+  assert.equal(JSON.parse(run.out).block_id, null);
+});
+
+/** `run` prints the job JSON, a blank line, then the report. */
+function splitRun(out: string): { job: { id: string; turn: number | null }; text: string } {
+  const end = out.indexOf("\n}\n");
+  return { job: JSON.parse(out.slice(0, end + 2)), text: out.slice(end + 4).replace(/^\n/, "") };
+}
+
+test("run captures the report and closes by default, with --keep available for follow-up", async (t) => {
+  const report = "Model: worker-guess\r\n\r\nSaved report 📝\r\n";
+  const closed = fixture(t, { model: "session-model", turns: [{ model: "served-model", report }] });
+  const run = await closed.start("run");
+  assert.equal(run.code, 0, run.err);
+  const displayed = "Model: served-model\n\nSaved report 📝\r\n";
+  assert.equal(splitRun(run.out).text, displayed);
+  const [job] = closed.ctx.store.list();
+  assert(job);
+  assert.equal(job.block_id, null);
+  assert.equal(closed.rex.present, false);
+  assert.equal((await closed.run(["result", job.id])).out, displayed);
+  assert.doesNotMatch(readFileSync(briefPath(job), "utf8"), /Model:/);
+  assert.deepEqual(readFileSync(resultPath(job)), Buffer.from(report));
+  const transport = transportFor(job, closed.ctx);
+  assert.equal(transport.name, "host");
+  assert.deepEqual(readFileSync(transport.reportPath(job, 1)), Buffer.from(report));
+  const rejected = await closed.run(["send", job.id, "next"]);
+  assert.equal(rejected.code, 2);
+  assert.match(rejected.err, /cannot resume because its worker pane is closed/);
+
+  const kept = fixture(t, { turns: [{ report: "first" }, { report: "next" }] });
+  assert.equal((await kept.start("run", "5s", "--keep")).code, 0);
+  const [open] = kept.ctx.store.list();
+  assert(open?.block_id);
+  assert.equal(kept.rex.present, true);
+  assert.equal((await kept.run(["send", open.id, "next"])).code, 0);
+  assert.equal((await kept.run(["wait", open.id, "--close"])).code, 0);
+  assert.equal(kept.rex.present, false);
+  assert.equal((await kept.run(["result", open.id])).out, "Model: fake-model\n\nnext");
+});
+
+test("result closes a settled host pane unless --keep, and leaves a blocked job's pane alone", async (t) => {
+  const f = fixture(t, { turns: [{ report: "first" }, { report: "next" }] });
+  const { id } = JSON.parse((await f.start("launch")).out);
+  assert.equal((await f.run(["wait", id])).code, 0);
+  const kept = await f.run(["result", id, "--keep"]);
+  assert.equal(kept.out, "Model: fake-model\n\nfirst");
+  assert(f.ctx.store.get(id).block_id);
+  assert.equal(f.rex.present, true);
+  assert.equal((await f.run(["send", id, "next"])).code, 0);
+  assert.equal((await f.run(["wait", id])).code, 0);
+  const closed = await f.run(["result", id]);
+  assert.equal(closed.code, 0, closed.err);
+  assert.equal(closed.out, "Model: fake-model\n\nnext");
+  assert.equal(f.ctx.store.get(id).block_id, null);
+  assert.equal(f.rex.present, false);
+  assert.equal((await f.run(["result", id])).out, closed.out);
+
+  const blocked = fixture(t, { turns: [{ requests: [command], report: "later" }] });
+  const run = await blocked.start("run");
+  assert.equal(run.code, 10, run.out);
+  const job: ObservedJob = JSON.parse(run.out);
+  const none = await blocked.run(["result", job.id]);
+  assert.equal(none.code, 1);
+  assert.equal(none.out, "");
+  assert.match(none.err, /no result yet .* \(status blocked\)/);
+  assert.equal(blocked.ctx.store.get(job.id).block_id, job.block_id);
+  assert.equal(blocked.rex.present, true);
+});
+
+test("run reads its exact report even when a CLI follow-up advances the row before wait returns", async (t) => {
+  const f = fixture(t, { turns: [
+    { model: "first-model", report: "first snapshot" }, { model: "second-model", report: "second snapshot" },
+  ] });
+  const screen = f.rex.screen.bind(f.rex);
+  f.rex.screen = async () => {
+    f.rex.screen = screen;
+    const [first] = f.ctx.store.list();
+    assert.equal(first?.turn, 1);
+    assert.equal((await f.run(["send", first.id, "next"])).code, 0);
+    assert.equal((await f.run(["wait", first.id])).code, 0);
+    return screen();
+  };
+  const run = await f.start("run");
+  assert.equal(run.code, 0, run.out);
+  assert.equal(splitRun(run.out).job.turn, 1);
+  assert.equal(splitRun(run.out).text, "Model: first-model\n\nfirst snapshot");
+  const [current] = f.ctx.store.list();
+  assert.equal(current?.turn, 2);
+  assert(current.block_id);
+  assert.equal(f.rex.present, true);
+  assert.equal((await f.run(["result", current.id])).out, "Model: second-model\n\nsecond snapshot");
+  const transport = transportFor(current, f.ctx);
+  assert.equal(transport.name, "host");
+  const end = transport.events(current).find((event) => event.type === "turn.ended" && event.turn === 2);
+  assert.equal(current.event_seq, end?.seq);
+});
+
+test("a shutdown interruption settles the turn even if Rex cannot close its pane", async (t) => {
+  const f = fixture(t, { turns: [{ requests: [command], ending: "hold" }] });
+  const run = await f.start("run");
+  assert.equal(run.code, 10, run.out);
+  const { id, block_id } = JSON.parse(run.out);
+  f.rex.closeWorks = false;
+  const unconfirmed = JSON.parse((await f.run(["cancel", id])).out);
+  assert.equal(unconfirmed.status, "blocked");
+  assert.equal(unconfirmed.block_id, block_id);
+  assert.match(unconfirmed.detail, /unconfirmed/);
+  const waited = JSON.parse((await f.run(["wait", id])).out)[0];
+  assert.equal(waited.status, "cancelled");
+  assert.equal(waited.block_id, block_id);
+  assert.match(waited.detail, /interrupted by CLI shutdown/);
+  assert.deepEqual(waited.requests, []);
+  assert(waited.event_seq > unconfirmed.event_seq);
+  f.rex.closeWorks = true;
+  const cancelled = JSON.parse((await f.run(["cancel", id])).out);
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal((await f.run(["wait", id])).code, 11);
+});
+
+test("workers --check calls passive commands and suppresses account output", async (t) => {
+  const f = fixture(t);
+  const previous = process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.CLAUDE_CONFIG_DIR;
+  t.after(() => {
+    if (previous !== undefined) process.env.CLAUDE_CONFIG_DIR = previous;
+  });
+  const codex = join(f.root, "codex");
+  const claude = join(f.root, "claude");
+  writeFileSync(codex, '#!/bin/sh\n[ "$*" = "login status" ] || exit 2\necho "person@example.test" >&2\n', { mode: 0o700 });
+  writeFileSync(claude, '#!/bin/sh\n[ "$*" = "auth status --json" ] || exit 2\n' +
+    '[ -z "${CLAUDE_CONFIG_DIR+x}" ] || exit 3\n' +
+    `echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro","email":"person@example.test"}'\n`, { mode: 0o700 });
+  const config = { workers: { codex: { command: codex }, claude: { command: claude } } };
+  const listed = await f.run(["workers"], config);
+  assert.equal(listed.code, 0);
+  assert.equal(JSON.parse(listed.out).some((worker: { check?: object }) => "check" in worker), false);
+  const checked = await f.run(["workers", "--check"], config);
+  assert.equal(checked.code, 0, checked.err);
+  assert.doesNotMatch(checked.out + checked.err, /person@example/);
+  const workers = JSON.parse(checked.out);
+  for (const name of ["claude", "codex"]) {
+    assert.equal(workers.find((worker: { name: string }) => worker.name === name).check.status, "signed_in");
+  }
+});
+
+test("wait and status settle a dead host after pane closure or an abandoned CLI shutdown", async (t) => {
+  for (const origin of ["pane", "eof", "cli"] as const) {
+    const f = fixture(t, { turns: [{ requests: [command], ending: "hold" }] });
+    const job: ObservedJob = JSON.parse((await f.start("run")).out);
+    assert.equal(job.status, "blocked");
+    if (origin === "pane") await f.rex.close(job.block_id!);
+    else if (origin === "eof") f.endInput();
+    else {
+      const abandoned = t.mock.method(f.rex, "close", async () => { throw new Error("cancelling CLI lost Rex connection"); });
+      assert.equal((await transportFor(job, f.ctx).stop(job)), "unconfirmed");
+      abandoned.mock.restore();
+      assert(await f.rex.exists(job.block_id!));
+    }
+    const deadline = Date.now() + 5000;
+    while (await f.rex.alive(job.block_id!)) {
+      assert(Date.now() < deadline, "host should exit");
+      await sleep(10);
+    }
+    const expected = origin === "cli" ? "cancelled" : "exited";
+    assert.equal(JSON.parse((await f.run(["status", job.id])).out).job.status, expected);
+    assert.equal(JSON.parse((await f.run(["wait", job.id])).out)[0].status, expected);
+    assert.equal(f.ctx.store.get(job.id).status, expected);
+    if (origin === "cli") assert.equal(f.ctx.store.get(job.id).block_id, job.block_id);
+  }
+});
+
+for (const diedDuringSend of [true, false]) {
+  test(`an unaccepted first prompt settles when the host dies ${diedDuringSend ? "during launch" : "after launch returns"}`, async (t) => {
+    const f = fixture(t, { turns: [{}] });
+    const original = HostTransport.prototype.send;
+    const send = t.mock.method(HostTransport.prototype, "send", async function (this: HostTransport, job, text, id) {
+      assert.equal(f.ctx.store.get(job.id).pending_command_id, id);
+      if (!diedDuringSend) throw new Error("send connection failed");
+      await f.killHost();
+      return original.call(this, job, text, id);
+    });
+    const launch = await f.start("launch");
+    send.mock.restore();
+    const { id, status } = JSON.parse(launch.out);
+    assert.equal(status, diedDuringSend ? "exited" : "launching");
+    if (!diedDuringSend) {
+      const live = JSON.parse((await f.run(["wait", id])).out)[0];
+      assert.equal(live.status, "launching");
+      assert(live.pending_command_id);
+      await f.killHost();
+    }
+    for (const action of ["wait", "status", "wait"]) {
+      const output = JSON.parse((await f.run([action, id])).out);
+      const job = action === "status" ? output.job : output[0];
+      assert.equal(job.status, "exited");
+      assert.equal(job.turn, null);
+      assert.equal(job.pending_command_id, null);
+      assert.match(job.detail, /host exited before accepting/);
+    }
+    assert.equal(f.ctx.store.get(id).status, "exited");
+  });
+}
+
+test("a structured prompt is durable before send and wait recovers a turn accepted before the CLI exited", async (t) => {
+  const f = fixture(t, { turns: [{ report: "first" }, { report: "second" }] });
+  const original = HostTransport.prototype.send;
+  const send = t.mock.method(HostTransport.prototype, "send", async function (this: HostTransport, job, text, id) {
+    assert.equal(f.ctx.store.get(job.id).pending_command_id, id);
+    return original.call(this, job, text, id);
+  });
+  const launch = await f.start("launch");
+  send.mock.restore();
+  const first: ObservedJob = JSON.parse(launch.out);
+  assert.equal(first.status, "running", first.detail ?? "");
+  assert.equal(JSON.parse((await f.run(["wait", first.id])).out)[0].status, "done");
+  const id = randomUUID();
+  const finished = f.ctx.store.update(first.id, { pending_command_id: id });
+  const transport = transportFor(finished, f.ctx);
+  const turn = await transport.send(finished, "orphaned CLI turn", id);
+  assert.equal((await transport.wait({ ...finished, turn: turn.turn, status: "running" }, { timeoutMs: 5000 })).status, "done");
+  assert.equal((await f.run(["result", first.id])).out, "Model: fake-model\n\nsecond");
+  const recovered: ObservedJob = JSON.parse((await f.run(["wait", first.id])).out)[0];
+  assert.equal(recovered.turn, 2);
+  assert.equal(recovered.status, "done");
+  assert.equal(recovered.command_id, id);
+  assert.equal(recovered.pending_command_id, null);
+});
+
+test("bulk cleanup reconciles the latest completed structured pane turn", async (t) => {
+  const f = fixture(t, { turns: [{ report: "first" }, { report: "second" }] });
+  const row: ObservedJob = JSON.parse((await f.start("launch")).out);
+  const transport = transportFor(row, f.ctx);
+  assert.equal(transport.name, "host");
+  assert.equal((await transport.wait(row, { timeoutMs: 5000 })).status, "done");
+  f.typeInHost("second turn\n");
+  const deadline = Date.now() + 5000;
+  while (!transport.events(row).some((event) => event.type === "turn.ended" && event.turn === 2)) {
+    assert(Date.now() < deadline, "pane turn should finish");
+    await sleep(10);
+  }
+  assert.equal(f.ctx.store.get(row.id).status, "running");
+  const cleaned = await f.run(["cleanup", "--done"]);
+  assert.equal(JSON.parse(cleaned.out)[0].pane, "closed");
+  const saved = f.ctx.store.get(row.id);
+  assert.equal(saved.status, "done");
+  assert.equal(saved.turn, 2);
+  assert.equal((await f.run(["result", row.id])).out, "Model: fake-model\n\nsecond");
+});
+
+test("the CLI launch spec uses the provider registry decision gate by default", async (t) => {
+  const f = fixture(t, {});
+  assert.equal(providers.codex.cliDecisions, false);
+  assert.equal(providers.claude.cliDecisions, false);
+  const restore = Object.getOwnPropertyDescriptor(providers.codex, "cliDecisions")!;
+  Object.defineProperty(providers.codex, "cliDecisions", { ...restore, value: true });
+  try {
+    const row: ObservedJob = JSON.parse((await f.start("launch")).out);
+    const path = join(hostDirectory(f.ctx.stateDir, row.id), "spec.json");
+    assert.equal(JSON.parse(readFileSync(path, "utf8")).cliDecisions, true);
+  } finally {
+    Object.defineProperty(providers.codex, "cliDecisions", restore);
+  }
+});

@@ -1,0 +1,41 @@
+// CLI contract shared by the pane and host transports.
+import type { PendingRequest } from "./host/protocol.ts";
+import type { Decision, Failure } from "./host/session.ts";
+import type { Job, JobStatus } from "./store.ts";
+import type { Worker } from "./workers.ts";
+
+export interface LaunchSpec {
+  worker: Worker;
+  anchor: string;
+  split: "right" | "below";
+  opened: (block: string) => void;
+  trust: boolean;
+  trustHooks: boolean;
+  timeoutMs?: number;
+}
+
+export type LaunchOutcome =
+  | { ok: true; block: string; detail?: string }
+  | { ok: false; block: string | null; status: "blocked" | "exited" | "error"; detail: string; failure?: Failure };
+
+export interface Transport {
+  readonly name: "pane" | "host";
+  launch(job: Job, spec: LaunchSpec): Promise<LaunchOutcome>;
+  send(job: Job, text: string, commandId: string): Promise<{ turn: number | null; sentAt: number }>;
+  wait(job: Job, o: { timeoutMs: number }): Promise<TurnOutcome>;
+  respond(job: Job, requestId: string, d: Decision, seq: number): Promise<PendingRequest>;
+  stop(job: Job): Promise<"closed" | "unconfirmed">;
+  live(job: Job): Promise<unknown>;
+  /** The report text for the job's current turn, or null if there is none. */
+  report(job: Job): string | null;
+}
+
+export interface TurnOutcome {
+  status: JobStatus;
+  turn: number | null;
+  seq: number;
+  detail: string;
+  failure?: Failure;
+  requests?: PendingRequest[];
+  model?: string;
+}

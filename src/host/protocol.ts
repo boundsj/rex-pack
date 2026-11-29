@@ -1,0 +1,88 @@
+// Shared schema for the immutable host spec, control requests and event log.
+import { isAbsolute } from "node:path";
+import { z } from "zod";
+import { CallerDecision, Failure, PolicyDecision, RequestDraft } from "./session.ts";
+
+export const SHUTDOWN_CODE = "host_shutdown"; // Set by the CLI's shutdown.
+export const PANE_SHUTDOWN_CODE = "host_pane_shutdown";
+
+const absolutePath = z.string().refine(isAbsolute, "expected an absolute path");
+const turnNumber = z.int().positive();
+const sequence = z.int().positive();
+const requestId = z.string().regex(/^r[1-9]\d*$/);
+const hash = z.string().regex(/^[0-9a-f]{64}$/);
+const effective = z.record(z.string(), z.unknown());
+
+export const HostSpec = z.strictObject({
+  version: z.literal(1),
+  jobId: z.string(),
+  stateDir: absolutePath,
+  hostDir: absolutePath,
+  jobDir: absolutePath,
+  workdir: absolutePath,
+  provider: z.enum(["codex", "claude"]),
+  command: absolutePath,
+  model: z.string().nullable(),
+  effort: z.string().nullable(),
+  trust: z.strictObject({ folder: z.boolean(), hooks: z.boolean(), reason: z.string() }),
+  configHome: absolutePath,
+  configDirEnv: z.union([absolutePath, z.literal("")]).nullable(),
+  cliDecisions: z.boolean(),
+});
+export type HostSpec = z.infer<typeof HostSpec>;
+
+export const PendingRequest = RequestDraft.extend({
+  id: requestId,
+  turn: turnNumber.nullable(),
+  seq: sequence,
+});
+export type PendingRequest = z.infer<typeof PendingRequest>;
+
+const socketOp = z.strictObject({ token: hash });
+export const SocketRequest = z.discriminatedUnion("op", [
+  socketOp.extend({ op: z.literal("hello") }),
+  socketOp.extend({ op: z.literal("send"), commandId: z.string(), text: z.string() }),
+  socketOp.extend({ op: z.literal("respond"), id: requestId, seq: sequence, decision: CallerDecision }),
+  socketOp.extend({ op: z.literal("interrupt") }),
+  socketOp.extend({ op: z.literal("shutdown") }),
+]);
+export type SocketRequest = z.infer<typeof SocketRequest>;
+
+const event = z.strictObject({ seq: sequence, at: z.iso.datetime() });
+const processIdentity = { pid: z.int().positive(), startedAt: z.string() };
+export const LogEvent = z.discriminatedUnion("type", [
+  event.extend({ type: z.literal("host.started"), ...processIdentity, socketPath: absolutePath.exactOptional() }),
+  event.extend({ type: z.literal("provider.spawned"), ...processIdentity, pgid: z.int().positive() }),
+  event.extend({ type: z.literal("provider.spawn_unverified") }),
+  event.extend({ type: z.literal("session.ready"), model: z.string().nullable(), account: z.string().nullable(), effective }),
+  event.extend({ type: z.literal("session.failed"), failure: Failure }),
+  event.extend({ type: z.literal("turn.accepted"), turn: turnNumber, commandId: z.string(), by: z.enum(["cli", "pane"]) }),
+  event.extend({ type: z.literal("turn.started"), turn: turnNumber, nativeTurnId: z.string(), effective }),
+  event.extend({ type: z.literal("message"), nativeTurnId: z.string(), text: z.string() }),
+  event.extend({
+    type: z.literal("tool"),
+    nativeTurnId: z.string(),
+    id: z.string(),
+    status: z.enum(["started", "completed", "failed"]),
+    title: z.string(),
+  }),
+  event.extend({ type: z.literal("model"), nativeTurnId: z.string(), model: z.string() }),
+  event.extend({ type: z.literal("request.opened"), request: PendingRequest }),
+  event.extend({
+    type: z.literal("request.resolved"),
+    id: requestId,
+    outcome: z.enum(["approve", "deny", "answer", "cancel", "withdrawn"]),
+    by: z.enum(["cli", "pane", "policy", "provider", "turn_end", "stop", "death"]),
+    native: PolicyDecision.omit({ outcome: true }).exactOptional(),
+  }),
+  event.extend({
+    type: z.literal("turn.ended"),
+    turn: turnNumber,
+    status: z.enum(["completed", "interrupted", "failed"]),
+    failure: Failure.exactOptional(),
+    model: z.string().exactOptional(),
+    report: z.strictObject({ sha256: hash, mtime: z.number() }).nullable(),
+  }),
+  event.extend({ type: z.literal("session.exited"), code: z.int().nullable(), stderrTail: z.string() }),
+]);
+export type LogEvent = z.infer<typeof LogEvent>;

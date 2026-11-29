@@ -1,0 +1,87 @@
+// Contract between the host and a provider session. Providers use native IDs throughout.
+import { z } from "zod";
+
+export interface ProviderSession {
+  readonly capabilities: Capabilities;
+  open(): Promise<{ model: string | null; account: string | null; effective: Record<string, unknown> }>;
+  // The host calls this only when no turn is active.
+  startTurn(turn: number, text: string, commandId: string): Promise<{ nativeTurnId: string; effective: Record<string, unknown> }>;
+  interrupt(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface SessionHooks {
+  emit(e: SessionEvent): void;
+  request(draft: RequestDraft, withdrawn: AbortSignal): Promise<Decision>;
+  policyDecision(event: PolicyDecision): void;
+}
+
+export const PolicyDecision = z.strictObject({
+  outcome: z.enum(["approve", "deny"]),
+  method: z.string(),
+  nativeId: z.string(),
+  nativeTurnId: z.string().nullable(),
+});
+export type PolicyDecision = z.infer<typeof PolicyDecision>;
+
+export interface Capabilities {
+  approvals: boolean;
+  questions: boolean;
+  interrupt: boolean;
+  modelList: "authoritative" | "advisory" | "none";
+}
+
+export type SessionEvent =
+  | { type: "text.delta"; nativeTurnId: string; text: string }
+  | { type: "message"; nativeTurnId: string; text: string }
+  | { type: "tool"; nativeTurnId: string; id: string; status: "started" | "completed" | "failed"; title: string }
+  | { type: "model"; nativeTurnId: string; model: string }
+  | { type: "turn.ended"; nativeTurnId: string; status: "completed" | "interrupted" | "failed"; failure?: Failure }
+  | { type: "request.withdrawn"; nativeId: string }
+  | { type: "spawned"; pid: number; pgid: number; startedAt: string }
+  | { type: "spawn.unverified" }
+  | { type: "exited"; code: number | null; signal: string | null; stderrTail: string }
+  | { type: "notice"; text: string };
+
+export const RequestDraft = z.strictObject({
+  nativeTurnId: z.string().nullable(),
+  nativeId: z.string(),
+  method: z.string(),
+  kind: z.enum(["command", "file_change", "permission", "question", "elicitation"]),
+  scope: z.enum(["call", "turn"]).exactOptional(),
+  blocking: z.boolean(),
+  title: z.string(),
+  command: z.string().exactOptional(),
+  cwd: z.string().exactOptional(),
+  paths: z.array(z.string()).exactOptional(),
+  reason: z.string().exactOptional(),
+  questions: z.array(z.strictObject({
+    id: z.string(),
+    text: z.string(),
+    options: z.array(z.string()).exactOptional(),
+    secret: z.boolean(),
+  })).exactOptional(),
+});
+export type RequestDraft = z.infer<typeof RequestDraft>;
+
+// Cancel is for host settlement. The socket accepts only caller decisions.
+export const CallerDecision = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("approve") }),
+  z.strictObject({ kind: z.literal("deny"), message: z.string().exactOptional() }),
+  z.strictObject({ kind: z.literal("answer"), answers: z.record(z.string(), z.string()) }),
+]);
+export type Decision = z.infer<typeof CallerDecision> | { kind: "cancel" };
+
+export const FailureClass = z.enum(["sign_in", "not_installed", "usage_limit", "model_unavailable", "overloaded", "provider", "transport"]);
+export type FailureClass = z.infer<typeof FailureClass>;
+
+export const Failure = z.strictObject({
+  class: FailureClass,
+  message: z.string(),
+  code: z.string().nullable(),
+  retryable: z.boolean(),
+  resetAt: z.string().exactOptional(),
+});
+export type Failure = z.infer<typeof Failure>;
+
+export const transportFailure = (message: string): Failure => ({ class: "transport", message, code: null, retryable: true });

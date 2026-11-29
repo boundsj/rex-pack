@@ -1,38 +1,50 @@
 #!/usr/bin/env node
 // rex-pack CLI: launch workers, wait for them, read their results. Output is JSON unless noted.
 import { parseArgs } from "node:util";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { z } from "zod";
 import { cliRex } from "./rex.ts";
-import { cancel, cleanup, defaultStateDir, followUp, launch, liveStatus, result, wait, type Ctx } from "./jobs.ts";
+import { cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type ObservedJob } from "./jobs.ts";
 import { configPath, loadConfig, saveConfig, setField } from "./config.ts";
-import { listWorkers } from "./workers.ts";
+import type { Decision } from "./host/session.ts";
+import { checkClaudeAuthStatus, claudeConfigDirEnv, claudeEnvironment } from "./providers/claude-auth.ts";
+import { listWorkers, resolveWorker } from "./workers.ts";
 import { Store, type Job } from "./store.ts";
 
 const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
 
-  rex-pack workers                           Workers you can launch, whether installed, and their model
-  rex-pack launch -w WORKER [-d DIR] (-t TASK | -f TASK_FILE) [-m MODEL] [-l LABEL] [--trust] [--worktree]
+  rex-pack workers [--check]                 List workers and models. --check probes sign-in without starting a turn.
+  rex-pack launch -w WORKER [-d DIR] (-t TASK | -f TASK_FILE) [-m MODEL] [-e EFFORT] [-l LABEL] [--trust] [--trust-hooks] [--worktree]
                                              Open a worker pane, send the brief, print the job (JSON).
                                              DIR defaults to the current directory; workers may share it.
                                              --worktree: run in a new worktree from DIR's checkout instead.
-  rex-pack wait JOB... [--timeout 540s]      Wait for jobs in parallel; prints their jobs (JSON array)
-  rex-pack run  -w WORKER [-d DIR] ...       launch + wait + print result
-  rex-pack status JOB                        Job record plus the pane's live status
-  rex-pack result JOB                        The worker's complete report (Markdown)
+  rex-pack wait JOB... [--timeout 540s] [--close]
+                                             Wait in parallel and optionally close settled panes
+  rex-pack run  -w WORKER [-d DIR] ... [--keep]
+                                             Launch, wait, print the result, and close the settled pane
+  rex-pack status JOB [--events]             Job record and live status, or the structured transcript
+  rex-pack approve JOB REQ [--seq N]         Approve the displayed request once
+  rex-pack deny JOB REQ [--seq N] [--message TEXT]
+  rex-pack answer JOB REQ [--seq N] (TEXT | --json '{"qid":"text"}')
+  rex-pack result JOB [--keep]               The worker's complete report (Markdown). Closes a finished
+                                             worker's pane; --keep leaves it open for a follow-up send.
   rex-pack send JOB TEXT                     Follow-up prompt to a finished worker, then wait again
   rex-pack cancel JOB                        Close the worker pane (files and any worktree are kept)
   rex-pack cleanup [JOB...] [--force]        Close panes and remove the worktrees rex-pack made, once their
                                              changes are in your checkout (default: this pane's jobs)
+  rex-pack cleanup [JOB...] --done           Close settled panes and keep their worktrees
   rex-pack ls [--all]                        Jobs launched from this pane (or all)
   rex-pack config                            Show the config file and its path
   rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
   rex-pack config unset WORKER[.FIELD]       Remove a setting (or a whole worker entry)
 
 Workers run on their CLI's own default model unless -m or a saved default picks one.
-Fields: model, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array).
+Fields: model, effort, transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array).
 Run inside a Rex pane (REX_BLOCK set).
-Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited, 124 any still running.`;
+Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited/cancelled, 124 any still running.`;
 
 function ctx(): Ctx {
   const parentBlock = process.env.REX_BLOCK;
@@ -41,13 +53,21 @@ function ctx(): Ctx {
   return { store: new Store(join(stateDir, "jobs.sqlite")), rex: cliRex(parentBlock), stateDir, parentBlock, config: loadConfig() };
 }
 
-const print = (v: unknown) => process.stdout.write(JSON.stringify(v, null, 2) + "\n");
-
-function exitFor(jobs: Job[]): number {
+function exitFor(jobs: Pick<Job, "status">[]): number {
   if (jobs.some((j) => j.status === "blocked")) return 10;
   if (jobs.some((j) => ["error", "no_result", "exited", "cancelled"].includes(j.status))) return 11;
   if (jobs.some((j) => j.status === "running" || j.status === "launching")) return 124;
   return 0;
+}
+
+const withRequests = (job: ObservedJob) => ({ ...job, requests: job.requests ?? [] });
+
+function parseAnswers(input: string): Record<string, string> {
+  try {
+    return z.record(z.string(), z.string()).parse(JSON.parse(input));
+  } catch {
+    throw new Error("--json needs an object that maps question IDs to text answers");
+  }
 }
 
 const launchOpts = {
@@ -57,30 +77,91 @@ const launchOpts = {
   task: { type: "string", short: "t" },
   "task-file": { type: "string", short: "f" },
   model: { type: "string", short: "m" },
+  effort: { type: "string", short: "e" },
   label: { type: "string", short: "l" },
   trust: { type: "boolean" },
+  "trust-hooks": { type: "boolean" },
   worktree: { type: "boolean" },
   timeout: { type: "string" },
 } as const;
 
-async function main(argv: string[]): Promise<number> {
+interface CliDeps {
+  ctx?: () => Ctx;
+  stdout?: Pick<NodeJS.WriteStream, "write">;
+  stderr?: Pick<NodeJS.WriteStream, "write">;
+  loadConfig?: typeof loadConfig;
+}
+
+function sdkInstalled(): boolean {
+  try {
+    import.meta.resolve("@anthropic-ai/claude-agent-sdk");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function checkWorker(worker: ReturnType<typeof resolveWorker>, installed: boolean) {
+  const provider = worker.adapter.name;
+  if (provider !== "claude" && provider !== "codex") return null;
+  const sdk = provider === "claude" ? { sdkInstalled: sdkInstalled() } : {};
+  if (!installed) return { status: "not_installed", ...sdk };
+  const claude = provider === "claude";
+  const command = worker.command.includes("/") ? resolve(worker.command) : worker.command;
+  const probe = spawnSync(command, claude ? ["auth", "status", "--json"] : ["login", "status"], {
+    env: claude ? claudeEnvironment(claudeConfigDirEnv()) : process.env,
+    cwd: tmpdir(), encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 128 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (probe.error || probe.signal) return { status: "unverified", ...sdk };
+  if (claude) {
+    const signedIn = probe.status === 0 && !checkClaudeAuthStatus(probe.stdout);
+    return { status: signedIn ? "signed_in" : "unverified", ...sdk };
+  }
+  if (probe.status === 0) return { status: "signed_in" };
+  const signedOut = /^Not logged in\.?$/im.test(`${probe.stdout}\n${probe.stderr}`);
+  return { status: signedOut ? "signed_out" : "unverified" };
+}
+
+export async function main(argv: string[], deps: CliDeps = {}): Promise<number> {
+  const stdout = deps.stdout ?? process.stdout;
+  const stderr = deps.stderr ?? process.stderr;
+  try {
+    return await dispatch(argv, deps.ctx ?? ctx, stdout, stderr, deps.loadConfig ?? loadConfig);
+  } catch (error) {
+    stderr.write(`rex-pack: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 2;
+  }
+}
+
+async function dispatch(
+  argv: string[], context: () => Ctx, stdout: NonNullable<CliDeps["stdout"]>,
+  stderr: NonNullable<CliDeps["stderr"]>, readConfig: typeof loadConfig,
+): Promise<number> {
+  const print = (value: unknown) => stdout.write(JSON.stringify(value, null, 2) + "\n");
   const [cmd, ...rest] = argv;
   switch (cmd) {
     case "workers":
-    case "providers":
-      print(listWorkers(loadConfig()));
+    case "providers": {
+      const { values } = parseArgs({ args: rest, options: { check: { type: "boolean" } } });
+      const config = readConfig();
+      const workers = listWorkers(config);
+      print(values.check ? workers.map((worker) => ({
+        ...worker, check: checkWorker(resolveWorker(worker.name, config), worker.installed),
+      })) : workers);
       return 0;
+    }
 
     case "config": {
       const [sub, key, ...value] = rest;
       if (sub === undefined) {
-        print({ path: configPath(), config: loadConfig() });
+        print({ path: configPath(), config: readConfig() });
         return 0;
       }
       if ((sub !== "set" && sub !== "unset") || !key || (sub === "set" ? !value.length : value.length)) {
         throw new Error("usage: rex-pack config [set WORKER.FIELD VALUE | unset WORKER[.FIELD]]");
       }
-      const next = setField(loadConfig(), key, sub === "set" ? value.join(" ") : undefined);
+      const next = setField(readConfig(), key, sub === "set" ? value.join(" ") : undefined);
       saveConfig(next);
       print({ path: configPath(), config: next });
       return 0;
@@ -88,88 +169,155 @@ async function main(argv: string[]): Promise<number> {
 
     case "launch":
     case "run": {
-      const { values: v } = parseArgs({ args: rest, options: launchOpts });
+      const { values: v } = parseArgs({
+        args: rest,
+        options: { ...launchOpts, ...(cmd === "run" ? { keep: { type: "boolean" } as const } : {}) },
+      });
       const worker = v.worker ?? v.provider;
       if (!worker) throw new Error("launch needs -w WORKER (see `rex-pack workers`)");
       const task = v.task ?? (v["task-file"] ? readFileSync(v["task-file"], "utf8") : undefined);
       if (!task) throw new Error("launch needs -t TASK or -f TASK_FILE");
-      const c = ctx();
-      let job = await launch(c, {
+      const c = context();
+      const job = await launch(c, {
         worker,
         workdir: v.dir ?? process.cwd(),
         task,
         ...(v.model ? { model: v.model } : {}),
+        ...(v.effort !== undefined ? { effort: v.effort } : {}),
         ...(v.label ? { label: v.label } : {}),
         ...(v.trust ? { trust: true } : {}),
+        ...(v["trust-hooks"] ? { trustHooks: true } : {}),
         ...(v.worktree ? { worktree: true } : {}),
       });
       if (cmd === "launch") {
         print(job);
         return exitFor([job]) === 124 ? 0 : exitFor([job]);
       }
-      if (job.status === "running") job = await wait(c, job.id, v.timeout);
-      const r = result(c, job.id);
-      print(r.job);
-      if (r.text) process.stdout.write("\n" + r.text);
-      return exitFor([r.job]);
+      const observed = await wait(c, job, v.timeout);
+      const text = observed.status === "done" ? result(c, observed).text : null;
+      const finished = v.keep ? observed : (await closeSettledPane(c, observed)).job;
+      print(withRequests(finished));
+      if (text) stdout.write("\n" + text);
+      return exitFor([finished]);
     }
 
     case "wait": {
-      const { values: v, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { timeout: { type: "string" } } });
+      const { values: v, positionals } = parseArgs({
+        args: rest, allowPositionals: true, options: { timeout: { type: "string" }, close: { type: "boolean" } },
+      });
       if (!positionals.length) throw new Error("wait needs at least one JOB");
-      const c = ctx();
-      const jobs = await Promise.all(positionals.map((id) => wait(c, id, v.timeout)));
-      print(jobs);
+      const c = context();
+      const jobs = await Promise.all(positionals.map(async (id) => {
+        const observed = await wait(c, id, v.timeout);
+        return v.close ? (await closeSettledPane(c, observed)).job : observed;
+      }));
+      print(jobs.map(withRequests));
       return exitFor(jobs);
     }
 
     case "status": {
-      const id = rest[0];
-      if (!id) throw new Error("status needs JOB");
-      print(await liveStatus(ctx(), id));
+      const { values, positionals: [id, ...extra] } = parseArgs({
+        args: rest, allowPositionals: true, options: { events: { type: "boolean" } },
+      });
+      if (!id || extra.length) throw new Error("status needs JOB");
+      const c = context();
+      if (values.events) {
+        const transcript = eventTranscript(c, id);
+        if (transcript) stdout.write(transcript + "\n");
+      } else print(await liveStatus(c, id));
+      return 0;
+    }
+
+    case "approve":
+    case "deny":
+    case "answer": {
+      const { values, positionals: [id, req, ...words] } = parseArgs({
+        args: rest, allowPositionals: true, options: {
+          seq: { type: "string" }, message: { type: "string" }, json: { type: "string" },
+        },
+      });
+      if (!id || !req) throw new Error(`${cmd} needs JOB and REQ`);
+      if ((cmd !== "answer" && (words.length || values.json !== undefined)) || (cmd !== "deny" && values.message !== undefined)) {
+        throw new Error(`invalid options for ${cmd}`);
+      }
+      const { job, request, respond } = requestFor(context(), id, req);
+      const seq = values.seq === undefined ? request.seq : Number(values.seq);
+      if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("--seq needs a positive integer");
+      let decision: Decision = { kind: "approve" };
+      let note: string | undefined;
+      if (cmd === "deny") {
+        const message = values.message;
+        const noMessage = job.provider === "codex" && request.method !== "execCommandApproval" && request.method !== "applyPatchApproval";
+        decision = { kind: "deny", ...(message !== undefined && !noMessage ? { message } : {}) };
+        if (message !== undefined && noMessage) note = "Codex denied the request. This request type does not carry denial text.";
+      } else if (cmd === "answer") {
+        if (values.json !== undefined) {
+          if (words.length) throw new Error("answer takes TEXT or --json");
+          decision = { kind: "answer", answers: parseAnswers(values.json) };
+        } else {
+          const question = request.questions?.[0];
+          if (!question || request.questions?.length !== 1 || !words.length) {
+            throw new Error("answer needs TEXT for a single question or --json with question IDs");
+          }
+          decision = { kind: "answer", answers: { [question.id]: words.join(" ") } };
+        }
+      }
+      print({ request: await respond(decision, seq), ...(note ? { note } : {}) });
       return 0;
     }
 
     case "result": {
-      const id = rest[0];
+      const { values: v, positionals: [id] } = parseArgs({
+        args: rest, allowPositionals: true, options: { keep: { type: "boolean" } },
+      });
       if (!id) throw new Error("result needs JOB");
-      const r = result(ctx(), id);
+      const c = context();
+      const r = result(c, id);
       if (r.text === null) {
-        process.stderr.write(`rex-pack: no result yet for ${id} (status ${r.job.status})\n`);
+        stderr.write(`rex-pack: no result yet for ${id} (status ${r.job.status})\n`);
         return 1;
       }
-      process.stdout.write(r.text);
+      stdout.write(r.text);
+      // The report is already out. A pane that will not close must not change this command's outcome.
+      if (!v.keep) await closeSettledPane(c, r.job).catch(() => undefined);
       return 0;
     }
 
     case "send": {
       const [id, ...words] = rest;
       if (!id || !words.length) throw new Error("send needs JOB and TEXT");
-      print(await followUp(ctx(), id, words.join(" ")));
+      print(await followUp(context(), id, words.join(" ")));
       return 0;
     }
 
     case "cancel": {
       const id = rest[0];
       if (!id) throw new Error("cancel needs JOB");
-      print(await cancel(ctx(), id));
+      print(await cancel(context(), id));
       return 0;
     }
 
     case "cleanup": {
-      const { values: v, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { force: { type: "boolean" } } });
-      const c = ctx();
+      const { values: v, positionals } = parseArgs({
+        args: rest, allowPositionals: true, options: { force: { type: "boolean" }, done: { type: "boolean" } },
+      });
+      const c = context();
       const ids = positionals.length
         ? positionals
-        : c.store.list(c.parentBlock).filter((j) => j.block_id || j.branch).map((j) => j.id);
+        : c.store.list(c.parentBlock).filter((j) => j.block_id || (!v.done && j.branch)).map((j) => j.id);
       const out = [];
+      if (v.done) {
+        for (const id of ids) out.push(await cleanupDone(c, id));
+        print(out);
+        return out.some((r) => r.pane === "unconfirmed") ? 1 : 0;
+      }
       for (const id of ids) out.push(await cleanup(c, id, v.force ?? false));
       print(out);
       return out.some((r) => r.worktree === "kept") ? 1 : 0;
     }
 
     case "ls": {
-      const c = ctx();
+      const c = context();
       print(c.store.list(rest.includes("--all") ? undefined : c.parentBlock));
       return 0;
     }
@@ -178,19 +326,13 @@ async function main(argv: string[]): Promise<number> {
     case "help":
     case "-h":
     case "--help":
-      process.stdout.write(USAGE + "\n");
+      stdout.write(USAGE + "\n");
       return 0;
 
     default:
-      process.stderr.write(`rex-pack: unknown command ${cmd}\n\n${USAGE}\n`);
+      stderr.write(`rex-pack: unknown command ${cmd}\n\n${USAGE}\n`);
       return 2;
   }
 }
 
-main(process.argv.slice(2)).then(
-  (code) => process.exit(code),
-  (err: unknown) => {
-    process.stderr.write(`rex-pack: ${err instanceof Error ? err.message : String(err)}\n`);
-    process.exit(2);
-  },
-);
+if (import.meta.main) process.exitCode = await main(process.argv.slice(2));

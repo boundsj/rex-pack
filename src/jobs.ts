@@ -1,14 +1,22 @@
 // Core job operations: launch, wait, status, result, cancel. Plain functions so a later MCP
 // adapter can expose the same calls.
-import { randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { closePane, realClock, send, start, waitTurn, type Clock } from "./driver.ts";
-import type { Rex, StatusRecord } from "./rex.ts";
+import type { Clock } from "./driver.ts";
+import type { Rex } from "./rex.ts";
 import type { Config } from "./config.ts";
-import { adapters, CLI_DEFAULT, onPath, resolveWorker } from "./workers.ts";
-import { Store, type Job } from "./store.ts";
+import { RejectedOperation } from "./host/control.ts";
+import { paneLockDirectory } from "./host/hoststate.ts";
+import type { LogEvent, PendingRequest } from "./host/protocol.ts";
+import { Failure, type Decision } from "./host/session.ts";
+import { briefPath, resultPath } from "./jobfiles.ts";
+import { CLI_DEFAULT, onPath, resolveWorker } from "./workers.ts";
+import { Store, type Job, type JobStatus } from "./store.ts";
+import { HostTransport } from "./transports/host.ts";
+import { PaneTransport } from "./transports/pane.ts";
+import type { TurnOutcome } from "./transport.ts";
 import { createWorktree, integration, removeWorktree, type Worktree } from "./worktrees.ts";
 
 export interface Ctx {
@@ -21,6 +29,8 @@ export interface Ctx {
   now?: () => Date;
   /** Tests: don't require the worker command on PATH. */
   skipInstallCheck?: boolean;
+  /** Tests override each provider's `cliDecisions` gate for structured launches. */
+  hostOptions?: ConstructorParameters<typeof HostTransport>[2];
 }
 
 export function defaultStateDir(): string {
@@ -31,11 +41,11 @@ export function defaultStateDir(): string {
 
 const iso = (ctx: Ctx) => (ctx.now?.() ?? new Date()).toISOString();
 
-export const resultPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "result.md");
-export const briefPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "brief.md");
-export const screenPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "screen.txt");
+export { briefPath, resultPath, screenPath } from "./jobfiles.ts";
 
-export function renderBrief(task: string, job: Pick<Job, "id" | "workdir" | "job_dir" | "provider" | "model" | "branch">): string {
+export function renderBrief(task: string, job: Pick<Job, "id" | "workdir" | "job_dir" | "transport" | "branch">): string {
+  const modelInstruction = job.transport === "pane" ? ` Start the report with
+a line \`Model: <your exact model ID>\` (the model you are actually running on).` : "";
   const place = job.branch
     ? `- This directory is a git worktree made for you alone, on branch \`${job.branch}\`. When you are
   done, commit all your changes on that branch (do not push, merge, or switch branches). The
@@ -62,8 +72,7 @@ this exact absolute path:
 
 Put everything the requesting agent needs in that file: the answer or summary of what you did,
 files you changed, commands you ran and their outcomes, and anything left unresolved. The file
-is the only thing returned to the requester; your terminal screen is not. Start the report with
-a line \`Model: <your exact model ID>\` (the model you are actually running on).
+is the only thing returned to the requester; your terminal screen is not.${modelInstruction}
 
 ## Rules
 
@@ -86,15 +95,24 @@ export interface LaunchOptions {
   workdir: string;
   /** Model ID to pass through. Omit to use the config default, else the CLI's own default. */
   model?: string;
+  effort?: string;
   label?: string;
   /** Confirm the worker's folder-trust dialog when it names workdir (only for a directory made for the task or the user's own project). */
   trust?: boolean;
+  trustHooks?: boolean;
   /** Run in a new git worktree (branch rex-pack/<id>) made from workdir's checkout, instead of workdir itself. */
   worktree?: boolean;
   launchTimeoutMs?: number;
 }
 
-const clockOf = (ctx: Ctx) => ctx.clock ?? realClock;
+export function transportFor(job: Pick<Job, "transport">, ctx: Ctx): PaneTransport | HostTransport {
+  return job.transport === "host"
+    ? new HostTransport(ctx.rex, ctx.stateDir, ctx.hostOptions)
+    : new PaneTransport(ctx.rex, ctx.clock);
+}
+
+const activeTurn = ["running", "blocked"] as const;
+const nonTerminal = ["launching", ...activeTurn] as const;
 
 /** Seconds from "540s", "9m", or a plain number of seconds. */
 export function durationMs(d: string): number {
@@ -106,8 +124,9 @@ export function durationMs(d: string): number {
 
 /** Open a worker pane, wait until it is ready, and send it the brief. Returns the job record. */
 export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
-  const worker = resolveWorker(opts.worker, ctx.config, opts.model);
-  if (!ctx.skipInstallCheck && !onPath(worker.command)) {
+  const worker = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort);
+  const transport = transportFor({ transport: worker.transport === "structured" ? "host" : "pane" }, ctx);
+  if (transport.name === "pane" && !ctx.skipInstallCheck && !onPath(worker.command)) {
     throw new Error(`${worker.adapter.label} isn't installed here: \`${worker.command}\` is not on PATH (see \`rex-pack workers\`)`);
   }
   const startDir = realpathSync(resolve(opts.workdir));
@@ -133,9 +152,15 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     created_at: iso(ctx),
     sent_at: null,
     finished_at: null,
+    transport: transport.name,
+    turn: null,
+    command_id: null,
+    event_seq: 0,
+    failure: null,
     origin_dir: wt?.origin ?? null,
     branch: wt?.branch ?? null,
     base_commit: wt?.base ?? null,
+    pending_command_id: null,
   };
   writeFileSync(briefPath(job), renderBrief(opts.task, job));
   ctx.store.insert(job);
@@ -145,6 +170,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   const release = await layoutLock(ctx);
   let anchor = ctx.parentBlock;
   let split: "right" | "below" = "right";
+  const guard = { turn: job.turn, maxSeq: job.event_seq, statuses: ["launching"] as const };
   try {
     for (const j of ctx.store.list(ctx.parentBlock).reverse()) {
       if (j.id !== id && j.block_id && (await ctx.rex.exists(j.block_id))) {
@@ -153,113 +179,264 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
         break;
       }
     }
-  } catch (e) {
-    release();
-    throw e;
-  }
-  const started = await start(
-    ctx.rex,
-    {
-      dir: workdir,
-      label: job.label,
-      command: worker.command,
-      args: worker.args(jobDir),
-      ...(worker.adapter.kind ? { kind: worker.adapter.kind } : {}),
+    const started = await transport.launch(job, {
+      worker,
       anchor,
       split,
       opened: (block) => {
-        if (block) ctx.store.update(id, { block_id: block });
+        if (block) ctx.store.updateIf(id, guard, { block_id: block });
         release();
       },
       // A worktree rex-pack just made for this job is a folder made for the task, so trust it.
       trust: !!(opts.trust || wt),
-      ...(opts.launchTimeoutMs ? { timeoutMs: opts.launchTimeoutMs } : {}),
-    },
-    clockOf(ctx),
-  );
-  writeFileSync(join(jobDir, "launch.log"), `${worker.command} ${worker.args(jobDir).join(" ")}\nin ${workdir}\n${JSON.stringify(started)}\n`);
-  if (!started.ok) {
-    const finished = started.status === "blocked" ? null : iso(ctx);
-    return ctx.store.update(id, { block_id: started.block, status: started.status, detail: started.detail, finished_at: finished });
-  }
-  ctx.store.update(id, { block_id: started.block });
+      trustHooks: opts.trustHooks ?? false,
+      ...(opts.launchTimeoutMs !== undefined ? { timeoutMs: opts.launchTimeoutMs } : {}),
+    });
+    if (!started.ok) {
+      return ctx.store.updateIf(id, guard, {
+        block_id: started.block,
+        status: started.status,
+        detail: started.detail,
+        failure: started.failure ?? null,
+        finished_at: started.status === "blocked" ? null : iso(ctx),
+      });
+    }
+    const opened = ctx.store.updateIf(id, guard, {
+      block_id: started.block,
+      detail: [job.detail, started.detail].filter(Boolean).join("; ") || null,
+    });
+    if (opened.status !== "launching") return opened;
 
-  try {
-    const at = await send(ctx.rex, started.block, `Read ${briefPath(job)} and do what it says.`, worker.adapter.kind, clockOf(ctx));
-    return ctx.store.update(id, { status: "running", sent_at: new Date(at).toISOString() }); // detail (a worktree note) is kept
-  } catch (e) {
-    return ctx.store.update(id, { status: "error", detail: (e as Error).message, finished_at: iso(ctx) });
+    const releasePane = await takeLock(paneLockDirectory(ctx.stateDir, id));
+    try {
+      const current = ctx.store.get(id);
+      if (current.status !== "launching") return current;
+      return await submit(ctx, transport, current, `Read ${briefPath(job)} and do what it says.`, current.detail);
+    } catch (e) {
+      const current = ctx.store.get(id);
+      if (current.pending_command_id && transport.name === "host") return reconcilePendingLaunch(ctx, current, transport);
+      const typed = Failure.safeParse(e);
+      return ctx.store.updateIf(id, guard, {
+        status: "error", detail: typed.success ? typed.data.message : String(e instanceof Error ? e.message : e),
+        failure: typed.success ? typed.data : null, finished_at: iso(ctx),
+      });
+    } finally {
+      releasePane();
+    }
+  } finally {
+    release();
   }
 }
 
-/** Wait for the job's current turn. Returns when it finishes, needs a person, or the timeout passes (status stays running). */
-export async function wait(ctx: Ctx, id: string, timeout = "540s"): Promise<Job> {
-  const job = ctx.store.get(id);
-  if (!["running", "blocked"].includes(job.status) || !job.block_id || !job.sent_at) return job;
-  const since = Date.parse(job.sent_at);
-  const hasResult = () => existsSync(resultPath(job)) && statSync(resultPath(job)).mtimeMs >= since - 1000;
-  const turn = await waitTurn(
-    ctx.rex,
-    job.block_id,
-    {
-      since,
-      timeoutMs: durationMs(timeout),
-      ...(adapters[job.provider]?.approveWritesInJobDir ? { approveIn: job.job_dir } : {}),
-      finished: hasResult,
-      onApproved: (path) => appendFileSync(join(job.job_dir, "approvals.log"), `${new Date().toISOString()} approved write ${path}\n`),
-    },
-    clockOf(ctx),
-  );
-  await saveScreen(ctx, job);
-  switch (turn.status) {
-    case "done":
-      return hasResult()
-        ? ctx.store.update(id, { status: "done", detail: turn.detail, finished_at: iso(ctx) })
-        : ctx.store.update(id, { status: "no_result", detail: `the turn ended without writing ${resultPath(job)}`, finished_at: iso(ctx) });
-    case "exited":
-      return ctx.store.update(id, { status: hasResult() ? "done" : "exited", detail: turn.detail, finished_at: iso(ctx) });
-    case "running":
-    case "blocked":
-      return ctx.store.update(id, { status: turn.status, detail: turn.detail });
-    case "error":
-      return ctx.store.update(id, { status: "error", detail: turn.detail, finished_at: iso(ctx) });
+export type ObservedJob = Job & { requests?: PendingRequest[] };
+
+function outcomeFields(ctx: Ctx, outcome: TurnOutcome) {
+  const waiting = outcome.status === "running" || outcome.status === "blocked";
+  return {
+    status: outcome.status,
+    detail: outcome.detail,
+    failure: outcome.failure ?? null,
+    finished_at: waiting ? null : iso(ctx),
+    event_seq: outcome.seq,
+    ...(outcome.model !== undefined ? { model: outcome.model } : {}),
+  };
+}
+
+type AcceptedEvent = Extract<LogEvent, { type: "turn.accepted" }>;
+
+// For host jobs the event log, not the send reply, decides which turn the row follows, so a lost
+// reply or an exited CLI cannot lose an accepted turn.
+function recordAcceptance(ctx: Ctx, job: Job, accepted: AcceptedEvent): Job {
+  if ((job.turn ?? 0) >= accepted.turn) return job;
+  return ctx.store.updateIf(job.id, {
+    turn: job.turn, maxSeq: accepted.seq - 1, pendingCommandId: job.pending_command_id,
+  }, {
+    status: "running", turn: accepted.turn, command_id: accepted.commandId,
+    pending_command_id: job.pending_command_id === accepted.commandId ? null : job.pending_command_id,
+    event_seq: accepted.seq, sent_at: accepted.at,
+    finished_at: null, failure: null, detail: job.turn === null ? job.detail : null,
+  });
+}
+
+function reconcileAcceptance(ctx: Ctx, job: Job, transport: HostTransport, latest = false): Job {
+  if (job.status === "cancelled") return job;
+  for (;;) {
+    if (!latest && !job.pending_command_id) return job;
+    const accepted = transport.events(job).findLast((event): event is AcceptedEvent =>
+      event.type === "turn.accepted" && (latest || event.by === "cli"));
+    if (!accepted || (job.turn ?? 0) >= accepted.turn) return job;
+    const updated = recordAcceptance(ctx, job, accepted);
+    if (updated.event_seq >= accepted.seq || updated.status === "cancelled") return updated;
+    if (updated.turn === job.turn && updated.event_seq === job.event_seq && updated.pending_command_id === job.pending_command_id) {
+      return updated;
+    }
+    job = updated;
   }
+}
+
+function reconcilePendingLaunch(ctx: Ctx, job: Job, transport: HostTransport): Job {
+  if (job.status !== "launching" || job.turn !== null || !job.pending_command_id || !transport.hostExited(job)) return job;
+  // Read acceptance after confirming exit so a racing send cannot be lost.
+  const current = reconcileAcceptance(ctx, job, transport);
+  if (current.turn !== null || !current.pending_command_id) return current;
+  return ctx.store.updateIf(job.id, {
+    turn: null, maxSeq: current.event_seq, statuses: ["launching"], pendingCommandId: current.pending_command_id,
+  }, {
+    status: "exited", detail: "host exited before accepting the first prompt", pending_command_id: null, finished_at: iso(ctx),
+  });
+}
+
+/** Wait for one turn. Passing the launch row lets run pin that turn before any follow-up. */
+export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Promise<ObservedJob> {
+  let job = typeof target === "string" ? ctx.store.get(target) : target;
+  const transport = transportFor(job, ctx);
+  if (transport.name === "host") {
+    if (typeof target === "string") job = reconcileAcceptance(ctx, job, transport);
+    if (job.turn === null && job.pending_command_id) job = reconcilePendingLaunch(ctx, job, transport);
+  }
+  if ((job.status !== "running" && job.status !== "blocked") || !job.sent_at) return job;
+  const outcome = await transport.wait(job, { timeoutMs: durationMs(timeout) });
+  const fields = outcomeFields(ctx, outcome);
+  const current = ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn }, fields);
+  if (transport.name === "pane") return current;
+  if (current.turn !== outcome.turn) {
+    return { ...job, ...fields, requests: outcome.requests ?? [] };
+  }
+  if (current.event_seq > outcome.seq && activeTurn.some((status) => status === current.status)) {
+    const live = await transport.live(current);
+    return { ...current, requests: live.requests.filter((request) => request.turn === current.turn) };
+  }
+  return { ...current, requests: current.status === outcome.status ? outcome.requests ?? [] : [] };
+}
+
+async function submit(ctx: Ctx, transport: ReturnType<typeof transportFor>, job: Job, text: string, detail: string | null): Promise<Job> {
+  const commandId = randomUUID();
+  if (transport.name === "host") {
+    const pending = ctx.store.updateIf(job.id, {
+      turn: job.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: job.pending_command_id,
+    }, { pending_command_id: commandId });
+    if (pending.pending_command_id !== commandId) return pending;
+    try {
+      const { turn } = await transport.send(pending, text, commandId);
+      const accepted = transport.acceptedCommand(pending, commandId);
+      if (!accepted || accepted.turn !== turn) throw new Error("host did not record the accepted command");
+      return reconcileAcceptance(ctx, ctx.store.get(job.id), transport);
+    } catch (error) {
+      // An explicit refusal is final. A lost response can leave an accepted turn in the log.
+      if (error instanceof RejectedOperation) {
+        const current = ctx.store.get(job.id);
+        ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: commandId },
+          { pending_command_id: null });
+      }
+      throw error;
+    }
+  }
+
+  const { turn, sentAt } = await transport.send(job, text, commandId);
+  return ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: job.event_seq }, {
+    status: "running", turn, command_id: commandId, event_seq: job.event_seq + 1,
+    sent_at: new Date(sentAt).toISOString(), finished_at: null, failure: null, detail,
+  });
 }
 
 /** Send a follow-up prompt to a finished worker and mark it running again. */
 export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job> {
-  const job = ctx.store.get(id);
-  if (!job.block_id) throw new Error(`job ${id} has no pane`);
-  const at = await send(ctx.rex, job.block_id, text, adapters[job.provider]?.kind, clockOf(ctx));
-  return ctx.store.update(id, { status: "running", sent_at: new Date(at).toISOString(), finished_at: null, detail: null });
+  const release = await takeLock(paneLockDirectory(ctx.stateDir, ctx.store.get(id).id));
+  try {
+    let job = ctx.store.get(id);
+    const transport = transportFor(job, ctx);
+    if (transport.name === "host") job = reconcileAcceptance(ctx, job, transport);
+    if (job.status === "cancelled") throw new Error(`job ${id} was cancelled`);
+    const closed = () => transport.name === "host"
+      ? `job ${id} cannot resume because its worker pane is closed`
+      : `job ${id} has a closed worker pane`;
+    const block = job.block_id;
+    if (!block || !(await ctx.rex.exists(block))) throw new Error(closed());
+    try {
+      return await submit(ctx, transport, job, text, null);
+    } catch (error) {
+      if (!(await ctx.rex.exists(block))) throw new Error(closed());
+      if (transport.name === "host" && !(await transport.live(job)).alive) {
+        throw new Error(`job ${id} cannot resume because its host has exited`);
+      }
+      throw error;
+    }
+  } finally {
+    release();
+  }
 }
 
-export async function liveStatus(ctx: Ctx, id: string): Promise<{ job: Job; pane: (StatusRecord & { alive: boolean }) | null }> {
-  const job = ctx.store.get(id);
-  if (!job.block_id || !(await ctx.rex.exists(job.block_id))) return { job, pane: null };
-  const rec = await ctx.rex.status(job.block_id);
-  return { job, pane: { ...(rec ?? {}), alive: await ctx.rex.alive(job.block_id) } };
+export async function liveStatus(ctx: Ctx, id: string) {
+  let job = ctx.store.get(id);
+  const transport = transportFor(job, ctx);
+  if (transport.name === "pane") return { job, pane: await transport.live(job), requests: [], failure: job.failure };
+
+  job = reconcilePendingLaunch(ctx, reconcileAcceptance(ctx, job, transport), transport);
+  const pane = await transport.live(job);
+  const requests = pane.requests.filter((request) => request.turn === job.turn);
+  const outcome = pane.outcome;
+  const active = activeTurn.some((status) => status === job.status);
+  let observed = job;
+  if (active && outcome && outcome.status !== job.status) {
+    observed = { ...job, ...outcomeFields(ctx, outcome) };
+  } else if (active && !outcome && pane.alive) {
+    const blocked = requests.some((request) => request.blocking);
+    if (blocked) observed = { ...job, status: "blocked", detail: "waiting for a response" };
+    else if (job.status === "blocked") observed = { ...job, status: "running", detail: null };
+  }
+  return { job: observed, pane, requests: active && !outcome ? requests : [], failure: observed.failure };
 }
 
-export function result(ctx: Ctx, id: string): { job: Job; text: string | null } {
+export function eventTranscript(ctx: Ctx, id: string): string {
   const job = ctx.store.get(id);
-  const p = resultPath(job);
-  return { job, text: existsSync(p) ? readFileSync(p, "utf8") : null };
+  const transport = transportFor(job, ctx);
+  if (transport.name === "pane") throw new Error("this pane worker has no structured events");
+  return transport.transcript(job);
+}
+
+export function requestFor(ctx: Ctx, id: string, requestId: string) {
+  const job = ctx.store.get(id);
+  const transport = transportFor(job, ctx);
+  if (transport.name === "pane") throw new Error("answer it in the worker pane");
+  const opened = transport.events(job).find((event) => event.type === "request.opened" && event.request.id === requestId);
+  if (!opened || opened.type !== "request.opened") throw new Error(`unknown request ${requestId}`);
+  return { job, request: opened.request, respond: (decision: Decision, seq: number) => transport.respond(job, requestId, decision, seq) };
+}
+
+export function result(ctx: Ctx, target: string | Job): { job: Job; text: string | null } {
+  let job = typeof target === "string" ? ctx.store.get(target) : target;
+  const transport = transportFor(job, ctx);
+  if (typeof target === "string" && transport.name === "host") job = reconcileAcceptance(ctx, job, transport);
+  return { job, text: transport.report(job) };
 }
 
 /** Close the worker pane. The job's files stay on disk. A pane Rex still lists afterwards is reported, not assumed closed. */
 export async function cancel(ctx: Ctx, id: string): Promise<Job> {
-  const job = ctx.store.get(id);
-  let note: string | null = null;
-  if (job.block_id) {
-    await saveScreen(ctx, job);
-    if ((await closePane(ctx.rex, job.block_id, clockOf(ctx))) === "unconfirmed") note = `asked Rex to close ${job.block_id}, but it is still listed; it may still be running`;
+  return (await stopJob(ctx, ctx.store.get(id))).job;
+}
+
+async function stopJob(ctx: Ctx, job: Job): Promise<{ job: Job; stop: "closed" | "unconfirmed"; note: string | null }> {
+  const transport = transportFor(job, ctx);
+  const stop = job.status === "launching" && job.block_id === null ? "unconfirmed" : await transport.stop(job);
+  // A send may have updated the row while Rex was closing this same pane.
+  let current = ctx.store.get(job.id);
+  if (transport.name === "host") current = reconcileAcceptance(ctx, current, transport);
+  if (current.block_id !== job.block_id) return { job: current, stop, note: null };
+  if (stop === "unconfirmed") {
+    const note = job.block_id === null && job.status === "launching"
+      ? "the worker pane is still opening; closure is unconfirmed"
+      : job.transport === "host" ? "host shutdown or provider exit is unconfirmed; the worker may still be running"
+      : `asked Rex to close ${job.block_id}, but it is still listed; it may still be running`;
+    return { job: ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: current.event_seq }, { detail: note }), stop, note };
   }
-  const terminal = ["done", "no_result", "error", "exited"].includes(job.status);
-  return ctx.store.update(id, {
-    ...(terminal ? {} : { status: "cancelled" as const, finished_at: iso(ctx) }),
-    ...(note ? { detail: note } : {}),
-  });
+  while (current.block_id === job.block_id && nonTerminal.some((status) => current.status === status)) {
+    current = ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: current.event_seq, statuses: nonTerminal }, {
+      status: "cancelled",
+      pending_command_id: null,
+      finished_at: iso(ctx),
+    });
+  }
+  return { job: current, stop, note: null };
 }
 
 const worktreeOf = (job: Job): Worktree | null =>
@@ -267,9 +444,73 @@ const worktreeOf = (job: Job): Worktree | null =>
 
 export interface CleanupResult {
   id: string;
-  pane: "closed" | "none";
+  pane: "closed" | "unconfirmed" | "none";
   worktree: "removed" | "kept" | "none";
   reason: string | null;
+}
+
+const settled: readonly JobStatus[] = ["done", "no_result", "error", "exited"];
+
+/** Close only the settled turn the caller observed and keep its report and worktree. */
+export async function closeSettledPane(ctx: Ctx, observed: ObservedJob): Promise<{
+  job: ObservedJob; pane: CleanupResult["pane"]; reason: string | null;
+}> {
+  if (!observed.block_id || !settled.includes(observed.status)) return { job: observed, pane: "none", reason: null };
+  const release = await takeLock(paneLockDirectory(ctx.stateDir, observed.id));
+  try {
+    return await closeSettledPaneLocked(ctx, observed);
+  } finally {
+    release();
+  }
+}
+
+async function closeSettledPaneLocked(ctx: Ctx, observed: ObservedJob) {
+  const unchanged = { job: observed, pane: "none" as const, reason: null };
+  if (!observed.block_id || !settled.includes(observed.status)) return unchanged;
+  const job = ctx.store.get(observed.id);
+  if (job.turn !== observed.turn || job.event_seq !== observed.event_seq || !settled.includes(job.status)) return unchanged;
+  if (job.block_id === null) return { ...unchanged, job: { ...observed, block_id: null } };
+  if (job.block_id !== observed.block_id) return unchanged;
+  const existed = await ctx.rex.exists(job.block_id);
+  const transport = transportFor(job, ctx);
+  if (transport.name === "host") {
+    if (transport.events(job).some((event) => event.type === "turn.accepted" && event.turn > (job.turn ?? 0))) {
+      return unchanged;
+    }
+  } else if (existed) {
+    const live = await transport.live(job);
+    if (live?.alive === null || (live?.alive && (!live.state || live.state === "working" || live.state === "blocked"
+      || Date.parse(live.updated_at ?? "") > Date.parse(job.finished_at ?? "")))) return unchanged;
+  }
+
+  const stopped = await stopJob(ctx, job);
+  const withPane = (row: Job) => ({ ...observed, block_id: row.block_id, detail: row.detail });
+  if (stopped.stop === "unconfirmed") {
+    return { job: withPane(stopped.job), pane: "unconfirmed" as const, reason: stopped.note };
+  }
+  const closed = ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: job.event_seq, statuses: settled }, { block_id: null });
+  return { job: withPane(closed), pane: existed ? "closed" as const : "none" as const, reason: null };
+}
+
+export async function cleanupDone(ctx: Ctx, id: string): Promise<CleanupResult> {
+  const release = await takeLock(paneLockDirectory(ctx.stateDir, ctx.store.get(id).id));
+  try {
+    let job = ctx.store.get(id);
+    const transport = transportFor(job, ctx);
+    if (transport.name === "host") {
+      job = reconcileAcceptance(ctx, job, transport, true);
+      if (activeTurn.some((status) => status === job.status)) {
+        const { outcome } = await transport.live(job);
+        if (outcome && settled.includes(outcome.status)) {
+          job = ctx.store.updateIf(id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn }, outcomeFields(ctx, outcome));
+        }
+      }
+    }
+    const { pane, reason } = await closeSettledPaneLocked(ctx, job);
+    return { id, pane, worktree: worktreeOf(job) ? "kept" : "none", reason };
+  } finally {
+    release();
+  }
 }
 
 /**
@@ -280,11 +521,13 @@ export interface CleanupResult {
 export async function cleanup(ctx: Ctx, id: string, force = false): Promise<CleanupResult> {
   let job = ctx.store.get(id);
   let pane: CleanupResult["pane"] = "none";
-  if (job.block_id) {
-    if (await ctx.rex.exists(job.block_id)) {
-      await cancel(ctx, id);
-      pane = "closed";
+  if (job.block_id || job.status === "launching") {
+    const existed = job.block_id !== null && await ctx.rex.exists(job.block_id);
+    const stopped = await stopJob(ctx, job);
+    if (stopped.stop === "unconfirmed") {
+      return { id, pane: "unconfirmed", worktree: worktreeOf(job) ? "kept" : "none", reason: stopped.note };
     }
+    if (existed) pane = "closed";
     job = ctx.store.update(id, { block_id: null });
   }
   const wt = worktreeOf(job);
@@ -296,9 +539,12 @@ export async function cleanup(ctx: Ctx, id: string, force = false): Promise<Clea
   return { id, pane, worktree: "removed", reason: check.integrated ? check.reason : `forced: ${check.reason}` };
 }
 
-/** A cross-process lock (a directory) around opening a pane. Stale after 30s. */
-async function layoutLock(ctx: Ctx): Promise<() => void> {
-  const dir = join(ctx.stateDir, "layout.lock");
+function layoutLock(ctx: Ctx): Promise<() => void> {
+  return takeLock(join(ctx.stateDir, "layout.lock"));
+}
+
+/** Cross-process lock. Recover a lock left by an interrupted CLI after 30s. */
+async function takeLock(dir: string): Promise<() => void> {
   const deadline = Date.now() + 60_000;
   for (;;) {
     try {
@@ -314,17 +560,8 @@ async function layoutLock(ctx: Ctx): Promise<() => void> {
       } catch {
         // gone already
       }
-      if (Date.now() > deadline) throw new Error(`could not take the pane layout lock ${dir}`);
+      if (Date.now() > deadline) throw new Error(`could not take the pane lock ${dir}`);
       await new Promise((r) => setTimeout(r, 100));
     }
-  }
-}
-
-async function saveScreen(ctx: Ctx, job: Job): Promise<void> {
-  if (!job.block_id) return;
-  try {
-    writeFileSync(screenPath(job), (await ctx.rex.screen(job.block_id)).split("\n").slice(-400).join("\n"));
-  } catch {
-    // the pane is gone
   }
 }

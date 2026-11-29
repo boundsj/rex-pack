@@ -1,6 +1,7 @@
 // Job metadata in one local SQLite file. node:sqlite is release candidate, so all access stays here.
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { z } from "zod";
+import { Failure } from "./host/session.ts";
 
 export const JobStatus = z.enum([
   "launching", // pane being opened
@@ -19,7 +20,8 @@ export const Job = z.object({
   parent_block: z.string(),
   block_id: z.string().nullable(),
   provider: z.string(), // the worker kind rex-pack drove (claude, codex, agy, grok, muse)
-  model: z.string(), // the model passed to the CLI, or "cli-default"
+  // the model passed to the CLI, or "cli-default"; for host jobs, wait replaces it with the model the provider reported serving
+  model: z.string(),
   label: z.string(),
   workdir: z.string(),
   job_dir: z.string(),
@@ -28,6 +30,12 @@ export const Job = z.object({
   created_at: z.string(),
   sent_at: z.string().nullable(),
   finished_at: z.string().nullable(),
+  transport: z.enum(["pane", "host"]).default("pane"),
+  turn: z.int().positive().nullable().default(null),
+  command_id: z.string().nullable().default(null),
+  pending_command_id: z.string().nullable().default(null),
+  event_seq: z.int().nonnegative().default(0),
+  failure: Failure.nullable().default(null),
   // Set when rex-pack made a worktree for the job (workdir is then that worktree).
   origin_dir: z.string().nullable().default(null),
   branch: z.string().nullable().default(null),
@@ -35,7 +43,37 @@ export const Job = z.object({
 });
 export type Job = z.infer<typeof Job>;
 
-const ADDED_COLUMNS = ["origin_dir", "branch", "base_commit"] as const;
+const ADDED_COLUMNS = {
+  origin_dir: "TEXT",
+  branch: "TEXT",
+  base_commit: "TEXT",
+  transport: "TEXT NOT NULL DEFAULT 'pane'",
+  turn: "INTEGER",
+  command_id: "TEXT",
+  pending_command_id: "TEXT",
+  event_seq: "INTEGER NOT NULL DEFAULT 0",
+  failure: "TEXT",
+} as const;
+
+type JobFields = Partial<Omit<Job, "id">>;
+interface UpdateGuard {
+  turn: Job["turn"];
+  maxSeq: number;
+  statuses?: readonly JobStatus[];
+  pendingCommandId?: string | null;
+}
+
+function encodeFields(fields: JobFields) {
+  const { failure, ...rest } = fields;
+  return {
+    ...rest,
+    ...(failure !== undefined ? { failure: failure === null ? null : JSON.stringify(failure) } : {}),
+  };
+}
+
+function decodeJob(row: Record<string, unknown>): Job {
+  return Job.parse({ ...row, failure: typeof row.failure === "string" ? JSON.parse(row.failure) : row.failure });
+}
 
 export class Store {
   private db: DatabaseSync;
@@ -62,24 +100,52 @@ export class Store {
         finished_at TEXT
       );
     `);
-    const have = new Set((this.db.prepare(`PRAGMA table_info(jobs)`).all() as Array<{ name: string }>).map((c) => c.name));
-    for (const col of ADDED_COLUMNS) if (!have.has(col)) this.db.exec(`ALTER TABLE jobs ADD COLUMN ${col} TEXT`);
+    // Lock before reading the columns so concurrent openers cannot migrate the same column.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const have = new Set(this.db.prepare("PRAGMA table_info(jobs)").all().map((col) => col.name));
+      for (const [col, definition] of Object.entries(ADDED_COLUMNS)) {
+        if (!have.has(col)) this.db.exec(`ALTER TABLE jobs ADD COLUMN ${col} ${definition}`);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      this.db.close();
+      throw error;
+    }
   }
 
   insert(job: Job): void {
     this.db
       .prepare(
-        `INSERT INTO jobs (id, parent_block, block_id, provider, model, label, workdir, job_dir, status, detail, created_at, sent_at, finished_at, origin_dir, branch, base_commit)
-         VALUES (:id, :parent_block, :block_id, :provider, :model, :label, :workdir, :job_dir, :status, :detail, :created_at, :sent_at, :finished_at, :origin_dir, :branch, :base_commit)`,
+        `INSERT INTO jobs (id, parent_block, block_id, provider, model, label, workdir, job_dir, status, detail, created_at, sent_at, finished_at,
+                           origin_dir, branch, base_commit, transport, turn, command_id, pending_command_id, event_seq, failure)
+         VALUES (:id, :parent_block, :block_id, :provider, :model, :label, :workdir, :job_dir, :status, :detail, :created_at, :sent_at, :finished_at,
+                 :origin_dir, :branch, :base_commit, :transport, :turn, :command_id, :pending_command_id, :event_seq, :failure)`,
       )
-      .run(job);
+      .run({ ...encodeFields(job), id: job.id });
   }
 
-  update(id: string, fields: Partial<Omit<Job, "id">>): Job {
-    const keys = Object.keys(fields);
-    if (keys.length) {
-      const set = keys.map((k) => `${k} = :${k}`).join(", ");
-      this.db.prepare(`UPDATE jobs SET ${set} WHERE id = :id`).run({ ...fields, id } as Record<string, string | null>);
+  update(id: string, fields: JobFields): Job {
+    return this.updateWhere(id, fields, "", []);
+  }
+
+  /** Compare against the current row in the UPDATE so a stale observation cannot win a race. */
+  updateIf(id: string, { turn, maxSeq, statuses, pendingCommandId }: UpdateGuard, fields: JobFields): Job {
+    const statusGuard = statuses ? ` AND status IN (${statuses.map(() => "?").join(", ")})` : "";
+    const pendingGuard = pendingCommandId === undefined ? "" : " AND pending_command_id IS ?";
+    return this.updateWhere(id, fields,
+      ` AND turn IS ? AND event_seq <= ? AND status != 'cancelled'${statusGuard}${pendingGuard}`,
+      [turn, maxSeq, ...(statuses ?? []), ...(pendingCommandId === undefined ? [] : [pendingCommandId])],
+    );
+  }
+
+  private updateWhere(id: string, fields: JobFields, condition: string, params: SQLInputValue[]): Job {
+    const entries = Object.entries(encodeFields(fields));
+    if (entries.length) {
+      const set = entries.map(([key]) => `${key} = ?`).join(", ");
+      this.db.prepare(`UPDATE jobs SET ${set} WHERE id = ?${condition}`)
+        .run(...entries.map(([, value]) => value), id, ...params);
     }
     return this.get(id);
   }
@@ -87,14 +153,14 @@ export class Store {
   get(id: string): Job {
     const row = this.db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(id);
     if (!row) throw new Error(`no job ${id}`);
-    return Job.parse(row);
+    return decodeJob(row);
   }
 
   list(parentBlock?: string): Job[] {
     const rows = parentBlock
       ? this.db.prepare(`SELECT * FROM jobs WHERE parent_block = ? ORDER BY created_at`).all(parentBlock)
       : this.db.prepare(`SELECT * FROM jobs ORDER BY created_at`).all();
-    return rows.map((r) => Job.parse(r));
+    return rows.map(decodeJob);
   }
 
   close(): void {

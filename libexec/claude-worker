@@ -1,4 +1,15 @@
 #!/bin/sh
-# Run Claude Code on its claude.ai plan sign-in, never an inherited API key (mirrors the user's shell alias).
-unset ANTHROPIC_API_KEY
+# Run Claude Code on its claude.ai plan sign-in, without inherited credential overrides.
+# The pattern below must match isClaudeCredentialVariable and the REX_PACK_* rule in src/providers/claude-auth.ts.
+for name in $(/usr/bin/env | /usr/bin/awk -F= '
+  $1 ~ /^(ANTHROPIC_[A-Za-z0-9_]*|CLAUDE_CODE_[A-Za-z0-9_]*|CLAUDECODE|REX_PACK_[A-Za-z0-9_]*)$/ { print $1 }
+'); do
+  # Preserve the pinned SDK's non-credential wire markers.
+  case "$name" in
+    CLAUDE_CODE_ENTRYPOINT) [ "${CLAUDE_CODE_ENTRYPOINT-}" = sdk-ts ] && continue ;;
+    CLAUDE_CODE_SDK_READS_SESSION_STATE) [ "${CLAUDE_CODE_SDK_READS_SESSION_STATE-}" = 1 ] && continue ;;
+    CLAUDE_CODE_SDK_READS_STARTUP_MARKS) [ "${CLAUDE_CODE_SDK_READS_STARTUP_MARKS-}" = 1 ] && continue ;;
+  esac
+  unset "$name"
+done
 exec claude "$@"

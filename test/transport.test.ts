@@ -1,0 +1,302 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { loadConfig, saveConfig, setField, type Config } from "../src/config.ts";
+import { callControl, MAX_SOCKET_FRAME, RejectedOperation, serveControl } from "../src/host/control.ts";
+import { HostSpec, LogEvent, SocketRequest } from "../src/host/protocol.ts";
+import { saveScreen, screenPath } from "../src/jobfiles.ts";
+import { cleanup, followUp, launch, transportFor, wait, type Ctx } from "../src/jobs.ts";
+import { Store, type Job } from "../src/store.ts";
+import { HostTransport } from "../src/transports/host.ts";
+import { adapters, resolveWorker } from "../src/workers.ts";
+import { FakeClock, FakeRex } from "./fake-rex.ts";
+
+function setup(t: TestContext, config: Config = {}) {
+  const workdir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-transport-")));
+  const store = new Store(":memory:");
+  t.after(() => {
+    store.close();
+    rmSync(workdir, { recursive: true, force: true });
+  });
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const claude = join(workdir, "claude");
+  writeFileSync(claude, `#!/bin/sh
+[ "$*" = "auth status --json" ] || exit 2
+printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}'
+`, { mode: 0o700 });
+  config = { workers: {
+    ...config.workers,
+    codex: { transport: "pane", ...config.workers?.codex },
+    claude: { command: claude, ...config.workers?.claude },
+  } };
+  const ctx: Ctx = { store, stateDir: join(workdir, "state"), rex, clock, parentBlock: "block:p", config, skipInstallCheck: true };
+  return { ctx, rex, workdir };
+}
+
+test("effort saved by field or legacy pair follows alias and variant precedence", () => {
+  const config: Config = { workers: {
+    claude: { args: ["--effort", "medium", "--verbose"] },
+    opus: { use: "claude", effort: "max" },
+    secondary: { use: "claude" },
+  } };
+  assert.equal(resolveWorker("claude", config).effort, "medium");
+  assert.equal(resolveWorker("claude-code", config).effort, "medium");
+  assert.deepEqual(resolveWorker("claude-code", config).args("/j"), ["--add-dir", "/j", "--effort", "medium"]);
+  assert.equal(resolveWorker("opus", config).effort, "max");
+  assert.equal(resolveWorker("secondary", config).effort, null);
+  assert.equal(resolveWorker("claude-code", config, undefined, "low").effort, "low");
+  assert.equal(resolveWorker("claude-code", { workers: { "claude-code": { effort: "high" }, ...config.workers } }).effort, "high");
+  assert.deepEqual(resolveWorker("pi", {}, undefined, "high").args("/j").slice(-2), ["--thinking", "high"]);
+  assert.throws(() => resolveWorker("agy", {}, undefined, "high"), /doesn't know how .* selects effort/);
+  assert.throws(() => resolveWorker("claude", { workers: { claude: { effort: "high", args: ["--effort", "low"] } } },
+    undefined, "medium"), /sets effort high but its args set effort low/);
+  for (const worker of Object.keys(adapters)) {
+    assert.equal(resolveWorker(worker, {}).transport, ["claude", "codex"].includes(worker) ? "structured" : "pane");
+  }
+});
+
+test("pane launch emits one resolved Claude or Codex effort argument and preserves other args", async (t) => {
+  const { ctx, rex, workdir } = setup(t, { workers: {
+    claude: { effort: "high", args: ["--effort", "high", "--verbose"] },
+    codex: { args: ["-c", "model_reasoning_effort=medium", "-c", "other=true"] },
+  } });
+  const configHome = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = join(workdir, "claude-config");
+  t.after(() => {
+    if (configHome === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = configHome;
+  });
+  const claude = await launch(ctx, { worker: "claude", task: "x", workdir });
+  assert.equal(claude.transport, "pane");
+  assert.deepEqual(rex.opened[0]?.args.slice(-5), ["--add-dir", claude.job_dir, "--verbose", "--effort", "high"]);
+  const codex = await launch(ctx, { worker: "codex", task: "x", workdir, effort: "low" });
+  assert.equal(codex.transport, "pane");
+  assert.deepEqual(rex.opened[1]?.args, [
+    "-s", "workspace-write", "-a", "on-request", "--add-dir", codex.job_dir,
+    "-c", "other=true", "-c", "model_reasoning_effort=low",
+  ]);
+  await assert.rejects(transportFor(codex, ctx).respond(codex, "r1", { kind: "approve" }, 1), /answer it in the pane/);
+});
+
+test("the config round-trips effort and transport and dispatches to the structured trust check", async (t) => {
+  const { ctx, rex, workdir } = setup(t);
+  const path = join(workdir, "config.json");
+  const config = setField(setField({}, "codex.effort", "high"), "codex.transport", "structured");
+  saveConfig(config, path);
+  assert.deepEqual(loadConfig(path), config);
+  assert.throws(() => setField(config, "codex.transport", "host"), /structured/);
+  const launched = await launch({ ...ctx, config }, { worker: "codex", task: "x", workdir });
+  assert.equal(launched.transport, "host");
+  assert.equal(launched.status, "blocked");
+  assert.match(launched.detail ?? "", /folder is untrusted/);
+  assert.equal(rex.opened.length, 0);
+});
+
+test("a pane wait from an earlier prompt cannot finish a newer prompt", async (t) => {
+  const { ctx, rex, workdir } = setup(t);
+  const first = await launch(ctx, { worker: "codex", task: "x", workdir });
+  rex.report("done");
+  const savingScreen = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const readScreen = rex.screen.bind(rex);
+  rex.screen = async () => {
+    rex.screen = readScreen;
+    savingScreen.resolve();
+    await resume.promise;
+    return readScreen();
+  };
+
+  const waiting = wait(ctx, first.id);
+  await savingScreen.promise;
+  const second = await followUp(ctx, first.id, "next prompt");
+  resume.resolve();
+  assert.equal(second.status, "running");
+  assert.equal(second.event_seq, first.event_seq + 1);
+  assert.notEqual(second.command_id, first.command_id);
+  assert.deepEqual(await waiting, second);
+});
+
+test("cleanup keeps the pane reference and worktree after an unconfirmed close, even with force", async (t) => {
+  const { ctx, rex, workdir } = setup(t);
+  const git = (...args: string[]) => execFileSync("git", ["-C", workdir, ...args], { encoding: "utf8" });
+  git("init", "-q", "-b", "main");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "init", "--allow-empty");
+  const job = await launch(ctx, { worker: "codex", task: "x", workdir, worktree: true });
+  rex.closeWorks = false;
+  const first = await cleanup(ctx, job.id, true);
+  assert.equal(first.pane, "unconfirmed");
+  assert.equal(first.worktree, "kept");
+  assert.match(first.reason ?? "", /still listed/);
+  assert.ok(existsSync(job.workdir));
+  assert.equal(ctx.store.get(job.id).block_id, job.block_id);
+  assert.equal(ctx.store.get(job.id).branch, job.branch);
+  assert.equal(ctx.store.get(job.id).status, "running");
+  assert.ok(git("branch", "--list", job.branch!).includes(job.branch!));
+
+  rex.closeWorks = true;
+  const second = await cleanup(ctx, job.id);
+  assert.deepEqual([second.pane, second.worktree], ["closed", "removed"]);
+  assert.equal(ctx.store.get(job.id).block_id, null);
+  assert.equal(ctx.store.get(job.id).status, "cancelled");
+  assert.ok(!existsSync(job.workdir));
+});
+
+test("host schemas bind socket decisions and exclude secret answers from resolution events", () => {
+  const token = "a".repeat(64);
+  assert.ok(SocketRequest.safeParse({ op: "respond", token, id: "r1", seq: 2, decision: { kind: "approve" } }).success);
+  assert.ok(!SocketRequest.safeParse({ op: "respond", token, id: "r1", decision: { kind: "approve" } }).success);
+  assert.ok(!SocketRequest.safeParse({ op: "respond", token, id: "r1", seq: 2, decision: { kind: "cancel" } }).success);
+  assert.ok(!SocketRequest.safeParse({ op: "hello", token: "short" }).success);
+
+  const resolved = { seq: 3, at: "2026-01-01T00:00:00Z", type: "request.resolved", id: "r1", outcome: "answer", by: "cli" };
+  assert.ok(LogEvent.safeParse(resolved).success);
+  assert.ok(!LogEvent.safeParse({ ...resolved, answers: { q1: "secret" } }).success);
+  const policy = { ...resolved, by: "policy", outcome: "deny",
+    native: { method: "mcpServer/elicitation/request", nativeId: "2", nativeTurnId: null } };
+  assert.ok(LogEvent.safeParse(policy).success);
+  assert.ok(!LogEvent.safeParse({ ...policy, native: { ...policy.native, content: "secret" } }).success);
+  const spec = {
+    version: 1, jobId: "job", stateDir: "/state", hostDir: "/state/hosts/job", jobDir: "/state/jobs/job", workdir: "/work",
+    provider: "codex", command: "/bin/codex", model: null, effort: "low", trust: { folder: true, hooks: false, reason: "test" },
+    configHome: "/config", configDirEnv: "/config", cliDecisions: false,
+  };
+  assert.ok(HostSpec.safeParse(spec).success);
+  assert.ok(!HostSpec.safeParse({ ...spec, command: "codex" }).success);
+});
+
+test("host specs round-trip the effective home and the provider override separately", () => {
+  const base = {
+    version: 1, jobId: "job", stateDir: "/state", hostDir: "/state/hosts/job", jobDir: "/state/jobs/job", workdir: "/work",
+    command: "/bin/worker", model: null, effort: null, trust: { folder: true, hooks: true, reason: "test" },
+    configHome: "/config", cliDecisions: false,
+  };
+  for (const provider of ["claude", "codex"]) {
+    for (const configDirEnv of [null, "/config", ""]) {
+      const spec = { ...base, provider, configDirEnv };
+      assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(spec))), spec);
+    }
+    assert.equal(HostSpec.safeParse({ ...base, provider }).success, false);
+    assert.equal(HostSpec.safeParse({ ...base, provider, configDirEnv: "relative" }).success, false);
+  }
+});
+
+test("HostTransport.report names the model from the log and keeps the worker's text", (t) => {
+  const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-report-")));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const transport = new HostTransport(new FakeRex(new FakeClock()), stateDir);
+  const ready = (model: string | null) => ({ type: "session.ready", model, account: null, effective: {} });
+  const started = (nativeTurnId: string) => ({ type: "turn.started", turn: 1, nativeTurnId, effective: {} });
+  const model = (nativeTurnId: string, name: string) => ({ type: "model", nativeTurnId, model: name });
+  const ended = (extra: object = {}) => ({ type: "turn.ended", turn: 1, status: "completed", report: null, ...extra });
+
+  const cases: { name: string; events: object[]; snapshot: string | null; turn?: null; expected: string | null }[] = [
+    { name: "turn.ended model wins", snapshot: "body\n", expected: "Model: from-ended\n\nbody\n",
+      events: [ready("session"), started("n1"), model("n1", "from-event"), ended({ model: "from-ended" })] },
+    { name: "the last model event for the turn's native ID wins", snapshot: "body", expected: "Model: last\n\nbody",
+      events: [ready("session"), started("n1"), model("n1", "first"), model("n1", "last"), model("n2", "other"), ended()] },
+    { name: "the session model is next", snapshot: "body", expected: "Model: session\n\nbody",
+      events: [ready("session"), started("n1"), model("n2", "other"), ended()] },
+    { name: "unknown when the provider names no model", snapshot: "body", expected: "Model: unknown\n\nbody",
+      events: [ready(null), started("n1"), ended()] },
+    { name: "a worker Model line with CRLF and a blank line is replaced, the rest kept byte for byte",
+      snapshot: "Model: requested\r\n\r\nline 1\r\n\r\n  Model: not a header\nlast", expected: "Model: session\n\nline 1\r\n\r\n  Model: not a header\nlast",
+      events: [ready("session"), started("n1"), ended()] },
+    { name: "no turn gives no report", snapshot: "body", turn: null, expected: null,
+      events: [ready("session"), started("n1"), ended()] },
+    { name: "a missing snapshot gives no report", snapshot: null, expected: null,
+      events: [ready("session"), started("n1"), ended()] },
+  ];
+  for (const [index, c] of cases.entries()) {
+    const id = `report-${index}`;
+    const hostDir = join(stateDir, "hosts", id);
+    mkdirSync(join(hostDir, "turns", "1"), { recursive: true });
+    writeFileSync(join(hostDir, "events.jsonl"), c.events
+      .map((event, i) => JSON.stringify(LogEvent.parse({ seq: i + 1, at: "2026-01-01T00:00:00.000Z", ...event })) + "\n").join(""));
+    if (c.snapshot !== null) writeFileSync(join(hostDir, "turns", "1", "result.md"), c.snapshot);
+    const job = { id, turn: c.turn === undefined ? 1 : c.turn } as Job;
+    assert.equal(transport.report(job), c.expected, c.name);
+  }
+});
+
+test("saveScreen replaces the file, keeps 400 lines, and gives up on a hung pane", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-screen-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const rex = new FakeRex(new FakeClock());
+  const newJob = (name: string) => {
+    const job = { job_dir: join(root, "jobs", name) };
+    mkdirSync(job.job_dir, { recursive: true });
+    return job;
+  };
+
+  const linked = newJob("linked");
+  const target = join(root, "keep.txt");
+  writeFileSync(target, "keep");
+  symlinkSync(target, screenPath(linked));
+  rex.screenText = Array.from({ length: 500 }, (_, i) => `line ${i + 1}`).join("\n");
+  await saveScreen(rex, linked, "pane");
+  assert.equal(readFileSync(target, "utf8"), "keep");
+  const lines = readFileSync(screenPath(linked), "utf8").split("\n");
+  assert.equal(lines.length, 400);
+  assert.deepEqual([lines[0], lines.at(-1)], ["line 101", "line 500"]);
+
+  const previous = openSync(screenPath(linked), "r");
+  try {
+    rex.screenText = "newer";
+    await saveScreen(rex, linked, "pane");
+    assert.equal(readFileSync(previous, "utf8"), lines.join("\n"));
+    assert.equal(readFileSync(screenPath(linked), "utf8"), "newer");
+  } finally {
+    closeSync(previous);
+  }
+
+  const hung = newJob("hung");
+  rex.screen = () => new Promise<string>(() => {});
+  const began = Date.now();
+  await saveScreen(rex, hung, "pane");
+  const elapsed = Date.now() - began;
+  assert.ok(elapsed >= 1400 && elapsed < 3000, `returned after ${elapsed} ms`);
+  assert.equal(existsSync(screenPath(hung)), false);
+  await saveScreen(rex, hung, null);
+  assert.equal(existsSync(screenPath(hung)), false);
+  assert.deepEqual(readdirSync(join(root, "jobs")).filter((name) => name.startsWith(".screen-")), []);
+});
+
+test("control socket takes one authenticated frame and answers with one reply line", async (t) => {
+  const hostDir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-control-")));
+  t.after(() => rmSync(hostDir, { recursive: true, force: true }));
+  const token = "ab".repeat(32);
+  writeFileSync(join(hostDir, "token"), token + "\n", { mode: 0o600 });
+  const socketPath = join(hostDir, "host.sock");
+  const control = await serveControl(socketPath, hostDir, token, (op) => {
+    if (op.op === "hello") return { ready: true };
+    if (op.op === "interrupt") return;
+    throw new Error("not handled");
+  });
+  t.after(() => control.close());
+  const exchange = (payload: string) => new Promise<unknown>((resolve, reject) => {
+    let reply = "";
+    const connection = createConnection(socketPath);
+    connection.setEncoding("utf8");
+    connection.once("connect", () => connection.write(payload));
+    connection.on("data", (chunk: string) => { reply += chunk; });
+    connection.once("error", reject);
+    connection.once("close", () => resolve(JSON.parse(reply)));
+  });
+  const frame = (op: Record<string, unknown>) => JSON.stringify({ token, ...op }) + "\n";
+
+  assert.deepEqual(await exchange(frame({ op: "hello" })), { ok: true, value: { ready: true } });
+  assert.deepEqual(await exchange(frame({ op: "interrupt" })), { ok: true });
+  assert.deepEqual(await exchange(frame({ op: "hello", token: "0".repeat(64) })), { ok: false, error: "invalid host token" });
+  assert.deepEqual(await exchange(frame({ op: "unknown" })), { ok: false, error: "invalid host request" });
+  assert.deepEqual(await exchange(frame({ op: "shutdown" })), { ok: false, error: "not handled" });
+  assert.deepEqual(await exchange(frame({ op: "hello" }) + frame({ op: "hello" })), { ok: false, error: "expected one JSONL frame" });
+  assert.deepEqual(await exchange("x".repeat(MAX_SOCKET_FRAME + 1)), { ok: false, error: "expected one JSONL frame" });
+
+  assert.deepEqual(await callControl(hostDir, socketPath, { op: "hello" }, 2000), { ready: true });
+  await assert.rejects(callControl(hostDir, socketPath, { op: "shutdown" }, 2000), RejectedOperation);
+});
