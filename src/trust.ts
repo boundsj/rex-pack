@@ -25,6 +25,12 @@ export function recordsFolderTrust(provider: HostSpec["provider"], configHome: s
       const projects = state?.projects as Record<string, { hasTrustDialogAccepted?: boolean }> | undefined;
       return projects?.[workdir]?.hasTrustDialogAccepted === true;
     }
+    if (provider === "muse") {
+      const directory = process.env.XDG_CONFIG_HOME ? join(process.env.XDG_CONFIG_HOME, "muse") : configHome;
+      const state = jsonFile(join(directory, "trust.json"));
+      const projects = state?.projects as Record<string, { decision?: string }> | undefined;
+      return projects?.[workdir]?.decision === "trusted";
+    }
 
     // Recognize trust entries written by the CLI. Other spellings require explicit trust.
     const grok = provider === "grok";
@@ -59,9 +65,10 @@ export function hasProjectHooks(provider: HostSpec["provider"], workdir: string,
     // Codex can discover a project root above the nearest .git through custom markers.
     // Check every possible project layer before starting the provider.
     for (let layer = workdir; ; layer = dirname(layer)) {
-      if (provider === "grok") {
-        const directory = join(layer, ".grok");
-        if (directory !== configHome && ["hooks", "plugins"].some((name) =>
+      if (provider === "grok" || provider === "muse") {
+        const directory = join(layer, provider === "grok" ? ".grok" : ".muse");
+        const entries = provider === "grok" ? ["hooks", "plugins"] : ["hooks.json", "hooks", "plugins"];
+        if (directory !== configHome && entries.some((name) =>
           lstatSync(join(directory, name), { throwIfNoEntry: false }))) return true;
         if (join(layer, ".claude") !== join(homedir(), ".claude") && hasClaudeHooks(join(layer, ".claude"))) return true;
         if (layer === dirname(layer) || lstatSync(join(layer, ".git"), { throwIfNoEntry: false })) return false;

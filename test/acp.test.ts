@@ -11,19 +11,23 @@ import { grokAcp } from "../src/workers.ts";
 const fixture = fileURLToPath(new URL("fake-acp.ts", import.meta.url));
 type TurnEnd = Extract<SessionEvent, { type: "turn.ended" }>;
 
-function setup(t: TestContext, mode: string, config: { model?: string; effort?: string } = {},
+function setup(t: TestContext, mode: string, config: { model?: string; effort?: string; approvals?: "auto" | "ask" } = {},
   decide: (request: RequestDraft, signal: AbortSignal) => Promise<Decision> = async () => ({ kind: "deny" })) {
-  const workdir = mkdtempSync(join(realpathSync(tmpdir()), "rex-pack-acp-"));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "rex-pack-acp-"));
+  const workdir = root;
+  const jobDir = root;
+  const report = join(jobDir, "result.md");
   const events: SessionEvent[] = [];
   const requests: RequestDraft[] = [];
   const policy: PolicyDecision[] = [];
   let endTurn: (event: TurnEnd) => void;
   let sawRequest: (draft: RequestDraft) => void;
   const firstRequest = new Promise<RequestDraft>((resolve) => { sawRequest = resolve; });
-  const session = new AcpSession({
-    command: process.execPath, workdir, jobDir: workdir,
-    model: config.model ?? null, effort: config.effort ?? null,
-  }, {
+  const spec = {
+    command: process.execPath, workdir, jobDir, model: config.model ?? null, effort: config.effort ?? null,
+    approvals: config.approvals ?? "auto",
+  } as const;
+  const hooks: ConstructorParameters<typeof AcpSession>[1] = {
     emit(event) {
       events.push(event);
       if (event.type === "turn.ended") endTurn(event);
@@ -34,17 +38,18 @@ function setup(t: TestContext, mode: string, config: { model?: string; effort?: 
       return decide(draft, signal);
     },
     policyDecision(event) { policy.push(event); },
-  }, { ...grokAcp, args: [fixture, mode, join(workdir, "result.md")] });
+  };
+  const session = new AcpSession(spec, hooks, { ...grokAcp, args: [fixture, mode, report] });
   t.after(async () => {
     await session.close();
-    rmSync(workdir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   });
   async function start(turn: number, text: string) {
     const end = new Promise<TurnEnd>((resolve) => { endTurn = resolve; });
     const started = await session.startTurn(turn, text, `command-${turn}`);
     return { ...started, end };
   }
-  return { session, events, requests, policy, firstRequest, workdir, start };
+  return { session, events, requests, policy, firstRequest, workdir, report, start };
 }
 
 test("ACP replays setup, config, turn and one-shot permissions", { timeout: 6000 }, async (t) => {
@@ -73,7 +78,7 @@ test("ACP replays setup, config, turn and one-shot permissions", { timeout: 6000
   assert.deepEqual(await second.end, { type: "turn.ended", nativeTurnId: second.nativeTurnId, status: "completed" });
   assert.deepEqual(events.filter((e) => e.type === "text.delta").map((e) => e.text), ["hello ", "world", "second"]);
   assert.deepEqual(events.filter((e) => e.type === "message").map((e) => [e.nativeTurnId, e.text]), [
-    [first.nativeTurnId, "hello world"], [second.nativeTurnId, "second"],
+    [first.nativeTurnId, "hello "], [first.nativeTurnId, "world"], [second.nativeTurnId, "second"],
   ]);
 });
 

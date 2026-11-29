@@ -4,10 +4,11 @@ import { grokAcp } from "../workers.ts";
 import { AcpSession } from "./acp.ts";
 import { ClaudeSession } from "./claude.ts";
 import { createCodexSession } from "./codex.ts";
+import { MuseSession } from "./muse.ts";
 
 interface Provider {
   cliDecisions: boolean;
-  configVariable: string;
+  configVariable?: string;
   configDirectory: string;
   create(spec: HostSpec, hooks: SessionHooks): ProviderSession;
 }
@@ -21,4 +22,6 @@ export const providers: Readonly<Record<HostSpec["provider"], Readonly<Provider>
     create: createCodexSession },
   grok: { cliDecisions: false, configVariable: "GROK_HOME", configDirectory: ".grok",
     create: (spec, hooks) => new AcpSession(spec, hooks, grokAcp) },
+  muse: { cliDecisions: false, configDirectory: ".config/muse",
+    create: (spec, hooks) => new MuseSession(spec, hooks) },
 };

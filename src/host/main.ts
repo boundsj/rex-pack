@@ -41,8 +41,10 @@ async function main(args: string[]): Promise<void> {
   }
   const provider = providers[spec.provider];
   const { configVariable } = provider;
-  if (spec.configDirEnv === null) delete process.env[configVariable];
-  else process.env[configVariable] = spec.configDirEnv;
+  if (configVariable) {
+    if (spec.configDirEnv === null) delete process.env[configVariable];
+    else process.env[configVariable] = spec.configDirEnv;
+  }
   if (!fake) spec.cliDecisions &&= provider.cliDecisions;
   const factory = fake ? (launchSpec: HostSpec, hooks: SessionHooks) =>
     fakeProvider(fake, launchSpec, hooks) : provider.create;

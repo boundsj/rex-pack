@@ -44,7 +44,7 @@ export interface Adapter {
   effortArgs?: (effort: string) => string[];
   /** Map the approval setting to pane arguments, honoring explicit native arguments. */
   approvalArgs?: (approvals: Approvals, args: string[]) => string[];
-  /** Set when the agent never asks before acting, so `approvals: ask` cannot be honored. */
+  /** Set when the agent cannot honor `approvals: ask`. */
   neverAsks?: boolean;
   /** Args that make the job folder writable, so the worker can write its report there. */
   jobDirArgs?: (jobDir: string) => string[];
@@ -154,10 +154,12 @@ export const adapters: Record<string, Adapter> = {
     label: "Muse",
     kind: "muse",
     command: "muse",
-    // Muse is not installed here, so its approval flags are unknown.
+    structured: "muse",
+    modelFlag: "--model",
+    effortArgs: (effort) => ["--reasoning-effort", effort],
     args: [],
     approveWritesInJobDir: false,
-    tested: false,
+    tested: true,
   },
 };
 
@@ -237,7 +239,7 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
   const pickedEffort = effort ?? saved.effort ?? inheritedEffort.effort;
   const pickedApprovals = approvals ?? own.approvals ?? inherited?.approvals ?? "auto";
   if (pickedApprovals === "ask" && base.neverAsks) {
-    throw new Error(`worker "${name}" never asks before acting, so approvals ask is unavailable; it acts with your full permissions`);
+    throw new Error(`worker "${name}" does not provide ask-first approvals, so approvals ask is unavailable`);
   }
   const supportsStructured = base.structured !== undefined;
   const requested = own.transport ?? inherited?.transport ?? (supportsStructured ? "structured" : "pane");

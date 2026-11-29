@@ -1,0 +1,345 @@
+{
+  "initialize": {
+    "serverInfo": {
+      "name": "muse",
+      "version": "1.4.25"
+    },
+    "userAgent": "muse-code/1.4.25 (redacted fixture)",
+    "museHome": "__MUSE_HOME__",
+    "platformFamily": "unix",
+    "platformOs": "macos",
+    "schema": {
+      "version": 1,
+      "fingerprint": "sha256:6bf518067b065a503ea7d4f081a44fc056b532cf4b362a1894024863b25fb2aa",
+      "experimentalFingerprint": "sha256:47a1c9ffd261dc7b0ca216aff5864e1b5bd33a52a7d9c4bc1897e4e3f3d98753",
+      "compatibilityEpoch": 0
+    },
+    "grantedCapabilities": [],
+    "experimentalApi": true,
+    "sessionDurability": "durable",
+    "sandboxAvailability": "available"
+  },
+  "account": {
+    "state": "accountLogin",
+    "credentialRequired": true
+  },
+  "modelList": {
+    "providerId": "meta",
+    "profileId": "tbh",
+    "source": "providerCatalog",
+    "models": [
+      {
+        "modelId": "muse-wonder-1.0",
+        "displayLabel": "muse-wonder-1.0",
+        "providerId": "meta",
+        "profileId": "tbh",
+        "releaseDate": "2026-10-12",
+        "description": null,
+        "contextLimit": 1007997,
+        "outputLimit": 128000,
+        "cost": null,
+        "isActive": false,
+        "isDefault": true,
+        "variants": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "reasoningEffortVariants": [],
+        "defaultReasoningEffort": "high"
+      },
+      {
+        "modelId": "muse-ember-1.0",
+        "displayLabel": "muse-ember-1.0",
+        "providerId": "meta",
+        "profileId": "tbh",
+        "releaseDate": "2026-10-01",
+        "description": null,
+        "contextLimit": 1007997,
+        "outputLimit": 128000,
+        "cost": null,
+        "isActive": false,
+        "isDefault": false,
+        "variants": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "reasoningEffortVariants": [],
+        "defaultReasoningEffort": "high"
+      }
+    ]
+  },
+  "sessionStart": {
+    "session": {
+      "sessionId": "01a225fa-33e0-7673-aa25-b9d47b849ed3",
+      "path": "__MUSE_HOME__/sample-session",
+      "status": "idle",
+      "activeTurnId": null,
+      "createdAt": "2026-11-29T06:24:44.039401Z",
+      "updatedAt": "2026-11-29T06:24:44.048929Z",
+      "workspaceRoot": "__WORKSPACE__",
+      "providerId": "meta",
+      "modelId": "muse-wonder-1.0",
+      "turnCount": 0,
+      "forkedFrom": null,
+      "sideFrom": null,
+      "approvalMode": {
+        "mode": "promptUnmatched",
+        "source": "startup",
+        "lastCommandId": null
+      },
+      "createdByClient": {
+        "name": "rex_pack",
+        "version": "0.1.0"
+      },
+      "kind": "root",
+      "permissionState": {
+        "profileId": ":ask-me",
+        "reviewerAuthority": "human",
+        "axes": {
+          "filesystem": "sandboxed",
+          "network": "off",
+          "approval": "onRequest",
+          "reviewer": "human"
+        },
+        "reviewerAttached": true
+      }
+    },
+    "viewCursor": "v10:01a225fa-33e0-7673-aa25-b9d47b849ed3:2"
+  },
+  "effortChanged": {
+    "sessionId": "01a225fa-33e0-7673-aa25-b9d47b849ed3",
+    "viewCursor": "v10:01a225fa-33e0-7673-aa25-b9d47b849ed3:4",
+    "sourceRange": {
+      "stream": {
+        "kind": "session",
+        "id": "01a225fa-33e0-7673-aa25-b9d47b849ed3"
+      },
+      "first": {
+        "id": "01a225fa-35c9-7c42-a58d-51442be6809e",
+        "sequence": 22
+      },
+      "last": {
+        "id": "01a225fa-35c9-7c42-a58d-51442be6809e",
+        "sequence": 22
+      }
+    },
+    "reasoningEffort": "low",
+    "source": "user"
+  },
+  "turnStart": {
+    "commandId": "01a225fa-35f1-7b41-8158-89288c627a45",
+    "status": "accepted",
+    "turnId": "01a225fa-35f1-7b41-8158-89288c627a45",
+    "startedNewTurn": true,
+    "disposition": "started"
+  },
+  "turnStarted": {
+    "sessionId": "01a225fa-33e0-7673-aa25-b9d47b849ed3",
+    "viewCursor": "v10:01a225fa-33e0-7673-aa25-b9d47b849ed3:6",
+    "sourceRange": {
+      "stream": {
+        "kind": "session",
+        "id": "01a225fa-33e0-7673-aa25-b9d47b849ed3"
+      },
+      "first": {
+        "id": "01a225fa-35f7-73b2-b9ca-b8566e0a44d8",
+        "sequence": 29
+      },
+      "last": {
+        "id": "01a225fa-35f7-73b2-b9ca-b8566e0a44d8",
+        "sequence": 29
+      }
+    },
+    "turnId": "01a225fa-35f1-7b41-8158-89288c627a45",
+    "commandId": "01a225fa-35f1-7b41-8158-89288c627a45"
+  },
+  "approvalRequest": {
+    "sessionId": "01a225fa-33e0-7673-aa25-b9d47b849ed3",
+    "approvalId": "01a225fa-4539-7662-b576-1faf9076af28",
+    "turnId": "01a225fa-35f1-7b41-8158-89288c627a45",
+    "taskId": "01a225fa-4539-7662-b576-1faf9076af28",
+    "itemId": "01a225fa-4539-7662-b576-1faf9076af28",
+    "toolCallId": "call_01a225fa429471b6b9d75aed2592023b",
+    "toolName": "bash",
+    "rawArgs": "{\"command\":\"touch \\\"$HOME/muse-msp-ask-probe\\\"\",\"description\":\"Create probe file in home\"}",
+    "viewCursor": "v10:01a225fa-33e0-7673-aa25-b9d47b849ed3:12",
+    "sourceRange": {
+      "stream": {
+        "kind": "session",
+        "id": "01a225fa-33e0-7673-aa25-b9d47b849ed3"
+      },
+      "first": {
+        "id": "01a225fa-4553-71c2-b1da-a2092cd0ea14",
+        "sequence": 52
+      },
+      "last": {
+        "id": "01a225fa-4553-71c2-b1da-a2092cd0ea14",
+        "sequence": 52
+      }
+    },
+    "subject": {
+      "kind": "shell",
+      "command": "touch \"$HOME/muse-msp-ask-probe\"",
+      "workspaceRoot": "__WORKSPACE__",
+      "stages": [
+        {
+          "requirementId": {
+            "approvalId": "01a225fa-4539-7662-b576-1faf9076af28",
+            "sourceIndex": 0
+          },
+          "position": 1,
+          "totalStages": 1,
+          "argv": [
+            "touch",
+            "$HOME/muse-msp-ask-probe"
+          ],
+          "argvComplete": false,
+          "resolution": {
+            "kind": "unresolved"
+          }
+        }
+      ]
+    },
+    "currentRequirementId": {
+      "approvalId": "01a225fa-4539-7662-b576-1faf9076af28",
+      "sourceIndex": 0
+    },
+    "availableChoices": [
+      {
+        "choiceId": "allow_once",
+        "label": "Allow once",
+        "decision": "approved",
+        "scope": "once"
+      },
+      {
+        "choiceId": "abort",
+        "label": "Reject",
+        "decision": "abort",
+        "scope": "once",
+        "acceptsFeedback": true
+      }
+    ],
+    "protectedWrite": false,
+    "judgeEscalated": false
+  },
+  "interrupt": {
+    "commandId": "01a225fa-4564-794a-8791-8c205a0655cb",
+    "status": "accepted",
+    "turnId": "01a225fa-35f1-7b41-8158-89288c627a45"
+  },
+  "itemStarted": {
+    "sessionId": "01a225f6-319f-7461-a364-b439e80c2032",
+    "viewCursor": "v10:01a225f6-319f-7461-a364-b439e80c2032:7.1",
+    "item": {
+      "itemId": "84825e42-15c5-4e98-a2e7-9ca7712bd3aa",
+      "kind": "agentMessage",
+      "turnId": "01a225f6-32c3-73a9-80a8-d685cf21e70f",
+      "revision": 1,
+      "status": "inProgress",
+      "text": "",
+      "messagePhase": "commentary"
+    }
+  },
+  "itemDelta": {
+    "sessionId": "01a225f6-319f-7461-a364-b439e80c2032",
+    "viewCursor": "v10:01a225f6-319f-7461-a364-b439e80c2032:7.2",
+    "itemId": "84825e42-15c5-4e98-a2e7-9ca7712bd3aa",
+    "field": "text",
+    "delta": "Running your probe command exactly once."
+  },
+  "itemCompleted": {
+    "sessionId": "01a225f6-319f-7461-a364-b439e80c2032",
+    "viewCursor": "v10:01a225f6-319f-7461-a364-b439e80c2032:8",
+    "sourceRange": {
+      "stream": {
+        "kind": "session",
+        "id": "01a225f6-319f-7461-a364-b439e80c2032"
+      },
+      "first": {
+        "id": "01a225f6-3ea1-7370-8c64-a66e0a9860db",
+        "sequence": 31
+      },
+      "last": {
+        "id": "01a225f6-3ea1-7370-8c64-a66e0a9860db",
+        "sequence": 31
+      }
+    },
+    "item": {
+      "itemId": "84825e42-15c5-4e98-a2e7-9ca7712bd3aa",
+      "kind": "agentMessage",
+      "turnId": "01a225f6-32c3-73a9-80a8-d685cf21e70f",
+      "revision": 2,
+      "status": "completed",
+      "recordedAt": "2026-11-29T06:20:24.609331Z",
+      "text": "Running your probe command exactly once.",
+      "messagePhase": "commentary"
+    }
+  },
+  "tokenUsage": {
+    "sessionId": "01a225f6-319f-7461-a364-b439e80c2032",
+    "viewCursor": "v10:01a225f6-319f-7461-a364-b439e80c2032:9",
+    "sourceRange": {
+      "stream": {
+        "kind": "session",
+        "id": "01a225f6-319f-7461-a364-b439e80c2032"
+      },
+      "first": {
+        "id": "01a225f6-3eb4-7f53-91ca-f3e92efdbd90",
+        "sequence": 34
+      },
+      "last": {
+        "id": "01a225f6-3eb4-7f53-91ca-f3e92efdbd90",
+        "sequence": 34
+      }
+    },
+    "turnId": "01a225f6-32c3-73a9-80a8-d685cf21e70f",
+    "modelId": "muse-wonder-1.0",
+    "usage": {
+      "inputTokens": 34533,
+      "outputTokens": 124,
+      "cachedTokens": 0,
+      "cacheWriteTokens": 0,
+      "cacheReadTokens": 0,
+      "reasoningTokens": 31
+    },
+    "promptTokens": 34533,
+    "totalTokens": 34657,
+    "finishReason": "tool_calls",
+    "durationMs": 3045,
+    "cumulative": {
+      "promptTokens": 34533,
+      "outputTokens": 124,
+      "totalTokens": 34657
+    }
+  },
+  "turnCompleted": {
+    "sessionId": "01a225f6-319f-7461-a364-b439e80c2032",
+    "viewCursor": "v10:01a225f6-319f-7461-a364-b439e80c2032:27",
+    "sourceRange": {
+      "stream": {
+        "kind": "session",
+        "id": "01a225f6-319f-7461-a364-b439e80c2032"
+      },
+      "first": {
+        "id": "01a225f6-6da7-79f2-980a-a4a11d5b01ac",
+        "sequence": 84
+      },
+      "last": {
+        "id": "01a225f6-6da7-79f2-980a-a4a11d5b01ac",
+        "sequence": 84
+      }
+    },
+    "turnId": "01a225f6-32c3-73a9-80a8-d685cf21e70f",
+    "terminal": "completed",
+    "durationMs": 15073,
+    "timeToFirstTokenMs": 11015
+  }
+}

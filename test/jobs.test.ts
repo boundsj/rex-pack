@@ -166,10 +166,9 @@ test("config worker: a named variant of a built-in with its own command, model, 
   assert.deepEqual(w.args("/j").at(-1), "--search");
 });
 
-test("unknown worker and unknown model flag fail with a fix", () => {
+test("unknown worker gives a fix, and Muse has a built-in model flag", () => {
   assert.throws(() => resolveWorker("aider", {}), /unknown worker "aider".*config set aider\.use/);
-  assert.throws(() => resolveWorker("muse", {}, "muse-1"), /config set muse\.modelFlag/);
-  assert.deepEqual(resolveWorker("muse", { workers: { muse: { modelFlag: "--model" } } }, "muse-1").args("/j"), ["--model", "muse-1"]);
+  assert.deepEqual(resolveWorker("muse", {}, "muse-wonder-1.0").args("/j"), ["--model", "muse-wonder-1.0"]);
 });
 
 test("pi: a generic agent with the Rex status extension", async (t) => {

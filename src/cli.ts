@@ -44,7 +44,7 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
 
 Workers run on their CLI's own default model unless -m or a saved default picks one.
 Workers use automatic approval review where supported. Use --approvals ask to ask a person first.
-Grok uses ACP and forwards its permission requests to the worker pane.
+Grok uses ACP. Muse uses its native MSP, with approval requests shown in the worker pane.
 Fields: model, effort, approvals (auto or ask), transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array).
 Run inside a Rex pane (REX_BLOCK set).
 Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited/cancelled, 124 any still running.`;
@@ -107,21 +107,22 @@ function sdkInstalled(): boolean {
 
 async function checkWorker(worker: ReturnType<typeof resolveWorker>, installed: boolean) {
   const provider = worker.adapter.name;
-  if (provider !== "claude" && provider !== "codex" && provider !== "grok") return null;
+  if (provider !== "claude" && provider !== "codex" && provider !== "grok" && provider !== "muse") return null;
   const sdk = provider === "claude" ? { sdkInstalled: sdkInstalled() } : {};
   if (!installed) return { status: "not_installed", ...sdk };
   const claude = provider === "claude";
   const command = worker.command.includes("/") ? resolve(worker.command) : worker.command;
   if (provider === "grok") {
     const workdir = tmpdir();
-    const probe = new AcpSession({ command, workdir, jobDir: workdir, model: null, effort: null }, {
+    const probe = new AcpSession({ command, workdir, jobDir: workdir, model: null, effort: null, approvals: "auto" }, {
       emit: () => {}, request: async () => ({ kind: "cancel" }), policyDecision: () => {},
     }, grokAcp);
     return { status: await probe.checkAuth() };
   }
-  const probe = spawnSync(command, claude ? ["auth", "status", "--json"] : ["login", "status"], {
+  const probe = spawnSync(command, claude ? ["auth", "status", "--json"] : provider === "muse" ? ["usage"] : ["login", "status"], {
     env: claude ? claudeEnvironment(claudeConfigDirEnv()) : process.env,
-    cwd: tmpdir(), encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 128 * 1024,
+    cwd: tmpdir(), encoding: "utf8", timeout: provider === "muse" ? 20_000 : 5_000,
+    killSignal: "SIGKILL", maxBuffer: 128 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   });
   if (probe.error || probe.signal) return { status: "unverified", ...sdk };
@@ -130,7 +131,10 @@ async function checkWorker(worker: ReturnType<typeof resolveWorker>, installed: 
     return { status: signedIn ? "signed_in" : "unverified", ...sdk };
   }
   if (probe.status === 0) return { status: "signed_in" };
-  const signedOut = /^Not logged in\.?$/im.test(`${probe.stdout}\n${probe.stderr}`);
+  const output = `${probe.stdout}\n${probe.stderr}`;
+  const signedOut = provider === "muse"
+    ? /muse usage: not logged in/i.test(output) && !/couldn't read your saved .*credentials/i.test(output)
+    : /^Not logged in\.?$/im.test(output);
   return { status: signedOut ? "signed_out" : "unverified" };
 }
 

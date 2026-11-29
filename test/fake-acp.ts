@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
-const fixture = JSON.parse(readFileSync(new URL("fixtures/grok-acp.json", import.meta.url), "utf8"));
-const sessionId = fixture.session.sessionId;
 const mode = process.argv[2];
 const report = process.argv[3];
+const fixture = JSON.parse(readFileSync(new URL("fixtures/grok-acp.json", import.meta.url), "utf8"));
+const sessionId = fixture.session.sessionId;
 let stage = "initialize";
 let promptId: number;
 let previousId: number;
@@ -28,10 +28,11 @@ function chunk(text: string, session = sessionId): void {
   });
 }
 
-function permission(requestId: number, path?: string, command?: string): void {
+function permission(requestId: number, path?: string, command?: string, bare = false): void {
   send({ id: requestId, method: "session/request_permission", params: {
     sessionId,
-    toolCall: {
+    // Some agents send only the call ID and leave the details to earlier updates.
+    toolCall: bare ? { toolCallId: "call-1" } : {
       toolCallId: "call-1", title: path ? "Write report" : "Run date",
       kind: path ? "edit" : "execute",
       rawInput: path ? { variant: "Write", file_path: path } : { variant: "Bash", command: command ?? "date" },
@@ -67,7 +68,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "session/new":
       assert.equal(stage, "session/new");
-      assert.deepEqual(params, { cwd: process.cwd(), mcpServers: [] });
+      assert.deepEqual(params, {
+        cwd: process.cwd(), mcpServers: [],
+      });
       stage = "ready";
       send({ method: "_x.ai/session/setup", params: { phase: "fixture" } });
       send({ id, result: fixture.session });
@@ -112,7 +115,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     case undefined:
       if (id === 99) {
         assert.deepEqual(error, { code: -32601, message: "Method not supported by rex-pack" });
-        permission(101);
+        send({ method: "session/update", params: { sessionId, update: {
+          sessionUpdate: "tool_call", toolCallId: "call-1", title: "Run date", kind: "execute", status: "pending",
+          rawInput: { command: "date" },
+        } } });
+        permission(101, undefined, undefined, true);
       } else if (id === 101) {
         assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "one-yes" } });
         permission(102, report + ".other");

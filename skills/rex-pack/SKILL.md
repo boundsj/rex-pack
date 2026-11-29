@@ -40,7 +40,7 @@ sign-in without sending a prompt.
   `--approvals ask` on `launch` or `run`, to ask a person first. A launch flag takes
   precedence over the saved value.
 - Grok and Pi never ask before acting, so they refuse `approvals: ask` and act with the
-  user's full permissions.
+  user's full permissions. Muse asks only about actions its sandbox and rules don't cover.
 
 ## Other agents and variants
 
@@ -61,7 +61,7 @@ $RP config set inkling.use pi
 $RP config set inkling.command ~/.local/bin/pi-inkling   # executable script; ends with "$@"
 ```
 
-Write that wrapper only with the user's OK, copying what their alias does. Claude, Codex, and Grok
+Write that wrapper only with the user's OK, copying what their alias does. Claude, Codex, Grok, and Muse
 use structured transports by default. The pane transport uses Rex status from supported CLIs and
 the bundled Pi extension. For any other agent, tell the user it isn't supported. Pi workers
 have no approval prompts and act with the user's full permissions.
