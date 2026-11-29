@@ -5,8 +5,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
-import { Failure, type Capabilities, type Decision, type ProviderSession, type RequestDraft, type SessionHooks } from "../host/session.ts";
+import { Failure, type Capabilities, type ProviderSession, type SessionHooks } from "../host/session.ts";
 import { classifyCodexError } from "./codex-errors.ts";
+import { isApprovalMethod, isLegacyRequest, planRequest, type ApprovalMethod } from "./codex-requests.ts";
 import { JsonRpc, RpcError, RpcTransportError, type RpcId } from "./jsonrpc.ts";
 
 const packageVersion = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
@@ -45,16 +46,6 @@ const completedSchema = z.object({
   threadId: id,
   turn: z.object({ id, status: z.enum(["completed", "interrupted", "failed"]), error: object.nullish() }),
 });
-const questionSchema = z.object({
-  id,
-  question: text,
-  isSecret: z.boolean(),
-  options: z.array(z.object({ label: text })).nullish(),
-});
-const scopeFields = z.object({
-  network: object.nullish(),
-  fileSystem: object.nullish(),
-});
 const toolItem = z.looseObject({ id, type: id, status: optionalText });
 const patches = z.array(z.object({ path: text, kind: z.object({ move_path: optionalText }).optional() }));
 
@@ -71,16 +62,6 @@ function modelError(message: string): Failure {
 function nativeRequestId(value: RpcId): string {
   // Preserve the distinction between server IDs 1 and "1".
   return JSON.stringify(value);
-}
-
-function approvalReply(method: string, decision: Decision): unknown {
-  if (method === "execCommandApproval" || method === "applyPatchApproval") {
-    if (decision.kind === "approve") return { decision: "approved" };
-    if (decision.kind === "cancel") return { decision: "abort" };
-    return { decision: { denied: { rejection: decision.kind === "deny" ? decision.message ?? "" : "" } } };
-  }
-  if (decision.kind === "cancel") return { decision: "cancel" };
-  return { decision: decision.kind === "approve" ? "accept" : "decline" };
 }
 
 const windowSchema = z.object({ usedPercent: z.number(), resetsAt: z.number().nullish() });
@@ -516,103 +497,36 @@ export class CodexSession implements ProviderSession {
       this.hooks.emit({ type: "notice", text: "Codex MCP elicitation declined by policy" });
       return { action: "decline", content: null, _meta: null };
     }
-    switch (method) {
-      case "item/commandExecution/requestApproval":
-      case "item/fileChange/requestApproval":
-      case "item/permissions/requestApproval":
-      case "item/tool/requestUserInput":
-      case "execCommandApproval":
-      case "applyPatchApproval":
-        return new Promise((resolve, reject) => this.enqueue(() => {
-          void this.decide(method, value, requestId, signal).then(resolve, reject);
-        }));
-      default:
-        this.hooks.emit({ type: "notice", text: `Unsupported Codex app-server request (${method})` });
-        throw new RpcError(-32601, "Method not supported by rex-pack");
+    if (!isApprovalMethod(method)) {
+      this.hooks.emit({ type: "notice", text: `Unsupported Codex app-server request (${method})` });
+      throw new RpcError(-32601, "Method not supported by rex-pack");
     }
+    return new Promise((resolve, reject) => this.enqueue(() => {
+      void this.decide(method, value, requestId, signal).then(resolve, reject);
+    }));
   }
 
-  private async decide(method: string, value: unknown, requestId: RpcId, signal: AbortSignal): Promise<unknown> {
+  private async decide(method: ApprovalMethod, value: unknown, requestId: RpcId, signal: AbortSignal): Promise<unknown> {
     if (signal.aborted) return;
     const nativeTurnId = this.activeTurn;
-    const legacy = method === "execCommandApproval" || method === "applyPatchApproval";
     const params = object.parse(value);
-    const matches = legacy ? params.conversationId === this.threadId
+    const matches = isLegacyRequest(method) ? params.conversationId === this.threadId
       : turnRef.safeParse(value).success && params.threadId === this.threadId && params.turnId === nativeTurnId;
     const draft = {
       nativeId: nativeRequestId(requestId), method, blocking: true,
       nativeTurnId: nativeTurnId ?? null,
     };
-    const ask = (details: Omit<RequestDraft, "nativeId" | "method" | "nativeTurnId">) =>
-      nativeTurnId && matches ? this.hooks.request({ ...draft, ...details }, signal) : { kind: "cancel" } as const;
-    const reason = optionalText.parse(params.reason);
-    const why = reason == null ? {} : { reason };
-    switch (method) {
-      case "item/commandExecution/requestApproval":
-      case "execCommandApproval": {
-        const available = legacy ? null : z.array(z.unknown()).nullish().parse(params.availableDecisions);
-        if (available && !available.includes("accept")) {
-          if (nativeTurnId && matches) {
-            this.hooks.policyDecision({ outcome: "deny", method, nativeId: draft.nativeId, nativeTurnId });
-            this.hooks.emit({ type: "notice", text: "Codex command declined because it offers no one-time approval." });
-          }
-          return { decision: "decline" };
-        }
-        const command = legacy
-          ? z.array(text).parse(params.command).map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'").join(" ")
-          : optionalText.parse(params.command);
-        const cwd = optionalText.parse(params.cwd);
-        const extra = [params.additionalPermissions, params.networkApprovalContext].filter((part) => part != null);
-        const title = params.kind === "writeStdin" ? "Send terminal input" : "Run command";
-        return approvalReply(method, await ask({
-          kind: "command", blocking: true, title, ...why,
-          ...(command == null ? {} : { command }),
-          ...(cwd == null ? {} : { cwd }),
-          ...(extra.length ? { reason: [reason, ...extra.map((part) => JSON.stringify(part))].filter(Boolean).join("\n") } : {}),
-        }));
+    const plan = planRequest(method, params, (itemId) => this.filePaths.get(itemId));
+    if (plan.type === "policy") {
+      if (nativeTurnId && matches) {
+        this.hooks.policyDecision({ outcome: "deny", method, nativeId: draft.nativeId, nativeTurnId });
+        this.hooks.emit({ type: "notice", text: plan.notice });
       }
-      case "item/fileChange/requestApproval":
-      case "applyPatchApproval": {
-        const paths = legacy ? Object.keys(object.parse(params.fileChanges))
-          : this.filePaths.get(id.parse(params.itemId));
-        const grantRoot = optionalText.parse(params.grantRoot);
-        return approvalReply(method, await ask({
-          kind: "file_change", blocking: true, title: "Change files", ...why,
-          ...(paths ? { paths } : {}),
-          ...(grantRoot ? { reason: [reason, `Provider requested root: ${grantRoot}`].filter(Boolean).join("\n") } : {}),
-        }));
-      }
-      case "item/permissions/requestApproval": {
-        const profile = scopeFields.parse(params.permissions);
-        const permissions = {
-          ...(profile.network == null ? {} : { network: profile.network }),
-          ...(profile.fileSystem == null ? {} : { fileSystem: profile.fileSystem }),
-        };
-        const decision = await ask({
-          kind: "permission", blocking: true, scope: "turn",
-          title: `Grant permissions for the rest of this turn: ${JSON.stringify(permissions)}`,
-          cwd: text.parse(params.cwd), ...why,
-        });
-        return { permissions: decision.kind === "approve" ? permissions : {}, scope: "turn" };
-      }
-      case "item/tool/requestUserInput": {
-        const questions = z.array(questionSchema).parse(params.questions).map((question) => ({
-          id: question.id, text: question.question, secret: question.isSecret,
-          ...(question.options ? { options: question.options.map(({ label }) => label) } : {}),
-        }));
-        const decision = await ask({
-          kind: "question", blocking: z.boolean().optional().parse(params.isBlocking) ?? true,
-          title: "Codex needs input", questions,
-        });
-        return {
-          answers: decision.kind === "answer"
-            ? Object.fromEntries(questions
-              .filter(({ id }) => Object.hasOwn(decision.answers, id))
-              .map(({ id }) => [id, { answers: [decision.answers[id]] }]))
-            : {},
-        };
-      }
+      return plan.reply;
     }
+    const decision = nativeTurnId && matches
+      ? await this.hooks.request({ ...draft, ...plan.details }, signal) : { kind: "cancel" } as const;
+    return plan.reply(decision);
   }
 }
 
