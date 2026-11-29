@@ -6,10 +6,11 @@ import { z } from "zod";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
 import {
-  Failure, type Capabilities, type ProviderSession, type SessionHooks,
-  type ToolKind, type ToolLines, type ToolTests,
+  Failure, sanitizeToolOptionalFields, ToolLines,
+  type Capabilities, type ProviderSession, type SessionHooks,
+  type ToolKind, type ToolTests,
 } from "../host/session.ts";
-import { countDiffLines, parseTestCounts, safePath, summarizeSafeCommand } from "../host/tool-summary.ts";
+import { collectSafePaths, countDiffLines, parseTestCounts, summarizeSafeCommand } from "../host/tool-summary.ts";
 import { classifyCodexError } from "./codex-errors.ts";
 import { isApprovalMethod, isLegacyRequest, planRequest, type ApprovalMethod } from "./codex-requests.ts";
 import { JsonRpc, RpcError, RpcTransportError, type RpcId } from "./jsonrpc.ts";
@@ -486,7 +487,7 @@ export class CodexSession implements ProviderSession {
     const failed = item.status === "failed" || item.status === "declined";
     this.hooks.emit({
       type: "tool", nativeTurnId, id: item.id, status: started ? "started" : failed ? "failed" : "completed", title,
-      ...codexToolMeta(started, item, title),
+      ...sanitizeToolOptionalFields(codexToolMeta(started, item, title)),
     });
   }
 
@@ -558,18 +559,7 @@ function safeNonNegInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-function collectSafePaths(values: ReadonlyArray<unknown>): string[] {
-  const result: string[] = [];
-  const seen = new Set<string>();
-  for (const value of values) {
-    const p = safePath(value);
-    if (p !== undefined && !seen.has(p)) {
-      seen.add(p);
-      result.push(p);
-    }
-  }
-  return result;
-}
+const CODEX_PATH_ACTIONS = new Set(["read", "search", "listFiles"]);
 
 type CommandActionRecord = Record<string, unknown> & { type: string };
 
@@ -594,7 +584,8 @@ function sumCodexDiffLines(changes: ReadonlyArray<unknown>): ToolLines | undefin
     added += counts.added;
     removed += counts.removed;
   }
-  return { added, removed };
+  const parsed = ToolLines.safeParse({ added, removed });
+  return parsed.success ? parsed.data : undefined;
 }
 
 function codexToolMeta(started: boolean, item: z.infer<typeof toolItem>, title: string): CodexToolMeta {
@@ -613,9 +604,10 @@ function codexToolMeta(started: boolean, item: z.infer<typeof toolItem>, title: 
         } else if (actions.length > 0 && actions.some((action) => action.type === "search")) {
           meta.kind = "search";
           const searchActions = actions.filter((action) => action.type === "search");
+          const pathActions = actions.filter((action) => CODEX_PATH_ACTIONS.has(action.type));
           const actionPaths = collectSafePaths([
             ...searchActions.map((action) => action.path),
-            ...actions.map((action) => action.path),
+            ...pathActions.map((action) => action.path),
           ]);
           if (actionPaths[0] !== undefined) {
             meta.summary = `in ${actionPaths[0]}`;
@@ -633,7 +625,7 @@ function codexToolMeta(started: boolean, item: z.infer<typeof toolItem>, title: 
           meta.kind = cmd.kind;
           if (cmd.summary !== undefined) meta.summary = cmd.summary;
           if (!started && cmd.kind === "test" && typeof item.aggregatedOutput === "string") {
-            const tests = parseTestCounts(item.aggregatedOutput, { complete: false });
+            const tests = parseTestCounts(item.aggregatedOutput, { complete: false, runner: cmd.summary });
             if (tests) meta.tests = tests;
           }
         }

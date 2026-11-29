@@ -76,7 +76,7 @@ test("mapAcpToolCall maps every ACP kind with structured provenance and fixed vo
     toolCallId: "c4",
     kind: "move",
     status: "completed",
-    rawInput: { from: "src/old.ts", to: "src/new.ts" },
+    locations: [{ path: "src/old.ts" }, { path: "src/new.ts" }],
   });
   assert.deepEqual(move, {
     id: "c4",
@@ -91,7 +91,8 @@ test("mapAcpToolCall maps every ACP kind with structured provenance and fixed vo
     toolCallId: "c5",
     kind: "search",
     status: "completed",
-    rawInput: { path: "src/host", query: "PRIVATE_MARKER", pattern: "PRIVATE_MARKER" },
+    locations: [{ path: "src/host" }],
+    rawInput: { query: "PRIVATE_MARKER", pattern: "PRIVATE_MARKER" },
   });
   assert.deepEqual(search, {
     id: "c5",
@@ -293,6 +294,134 @@ test("mapAcpToolCall gates multi-suite test counts on truncated=false while allo
     },
   });
   assert.deepEqual(nodeUnknown.tests, { passed: 4, failed: 0, skipped: 0, total: 4 });
+
+  // Partial Cargo run containing nested Jest/Vitest lines must not report nested counts.
+  const cargoNested = mapAcpToolCall({
+    toolCallId: "t5",
+    kind: "execute",
+    status: "completed",
+    rawInput: { command: "cargo test" },
+    rawOutput: {
+      exitCode: 0,
+      stdout: "Test Suites: 1 passed, 1 total\nTests: 2 passed, 2 total\nTime: 0.1 s\n",
+    },
+  });
+  assert.equal(cargoNested.tests, undefined);
+});
+
+test("mapAcpToolCall never discloses untyped rawInput paths or unrecognized content entries", () => {
+  const moveRaw = mapAcpToolCall({
+    toolCallId: "r1-move-raw",
+    kind: "move",
+    status: "completed",
+    rawInput: {
+      source: "FIELD_MARKER_SRC",
+      target: "FIELD_MARKER_TGT",
+      from: "FIELD_MARKER_FROM",
+      to: "FIELD_MARKER_TO",
+    },
+  });
+  assert.deepEqual(moveRaw, {
+    id: "r1-move-raw",
+    status: "completed",
+    title: "edit",
+    kind: "edit",
+  });
+  asLogTool(moveRaw);
+
+  const moveLocPreferred = mapAcpToolCall({
+    toolCallId: "r1-move-loc",
+    kind: "move",
+    status: "completed",
+    locations: [{ path: "src/old.ts" }, { path: "src/new.ts" }],
+    rawInput: { source: "FIELD_MARKER_SRC", target: "FIELD_MARKER_TGT" },
+  });
+  assert.deepEqual(moveLocPreferred, {
+    id: "r1-move-loc",
+    status: "completed",
+    title: "Moved src/old.ts -> src/new.ts",
+    kind: "edit",
+    summary: "Moved src/old.ts -> src/new.ts",
+    paths: ["src/old.ts", "src/new.ts"],
+  });
+  asLogTool(moveLocPreferred);
+
+  const editUnknownContent = mapAcpToolCall({
+    toolCallId: "r1-edit-content",
+    kind: "edit",
+    status: "completed",
+    content: [
+      { type: "content", path: "FIELD_MARKER_CONTENT" },
+      { type: "custom", path: "FIELD_MARKER_CUSTOM", diff: "@@ -1,1 +1,1 @@\n-a\n+b\n" },
+    ],
+    rawInput: { path: "FIELD_MARKER_RAW", file_path: "FIELD_MARKER_FILE" },
+  });
+  assert.deepEqual(editUnknownContent, {
+    id: "r1-edit-content",
+    status: "completed",
+    title: "edit",
+    kind: "edit",
+  });
+  assert.equal(editUnknownContent.lines, undefined);
+  asLogTool(editUnknownContent);
+
+  const otherRawCases = [
+    mapAcpToolCall({
+      toolCallId: "r1-read-raw",
+      kind: "read",
+      status: "completed",
+      rawInput: { path: "FIELD_MARKER", file_path: "FIELD_MARKER" },
+    }),
+    mapAcpToolCall({
+      toolCallId: "r1-del-raw",
+      kind: "delete",
+      status: "completed",
+      rawInput: { path: "FIELD_MARKER", file_path: "FIELD_MARKER" },
+    }),
+    mapAcpToolCall({
+      toolCallId: "r1-search-raw",
+      kind: "search",
+      status: "completed",
+      rawInput: { path: "FIELD_MARKER", dir: "FIELD_MARKER", directory: "FIELD_MARKER" },
+    }),
+  ];
+  for (const payload of otherRawCases) {
+    assert.ok(!JSON.stringify(payload).includes("FIELD_MARKER"), `leaked rawInput in ${JSON.stringify(payload)}`);
+    asLogTool(payload);
+  }
+});
+
+test("mapAcpToolCall omits out-of-range integers so LogEvent.parse never throws", () => {
+  const overflowMetrics = mapAcpToolCall({
+    toolCallId: "r2-overflow",
+    kind: "execute",
+    status: "completed",
+    rawInput: { command: "npx jest" },
+    rawOutput: {
+      exitCode: 9007199254740992,
+      durationMs: 9007199254740992,
+      stdout: "Test Suites: 1 passed, 1 total\nTests: 9007199254740992 passed, 9007199254740992 total\nTime: 0.1 s\n",
+    },
+    progress: { current: 9007199254740992, total: 9007199254740992, label: "testing" },
+  });
+  assert.deepEqual(overflowMetrics, {
+    id: "r2-overflow",
+    status: "completed",
+    title: "jest",
+    kind: "test",
+    summary: "jest",
+  });
+  asLogTool(overflowMetrics);
+
+  const overflowTotalOnly = mapAcpToolCall({
+    toolCallId: "r2-prog-total",
+    kind: "execute",
+    status: "in_progress",
+    rawInput: { command: "npm run build" },
+    progress: { current: 2, total: 9007199254740992, label: "building" },
+  });
+  assert.deepEqual(overflowTotalOnly.progress, { current: 2, label: "building" });
+  asLogTool(overflowTotalOnly);
 });
 
 test("mapAcpToolCall never leaks PRIVATE_MARKER into title, summary, paths, or progress.label", () => {
@@ -325,7 +454,8 @@ test("mapAcpToolCall never leaks PRIVATE_MARKER into title, summary, paths, or p
       kind: "search",
       status: "completed",
       title: "Search PRIVATE_MARKER",
-      rawInput: { query: "PRIVATE_MARKER", pattern: "PRIVATE_MARKER", path: "src/host" },
+      locations: [{ path: "src/host" }],
+      rawInput: { query: "PRIVATE_MARKER", pattern: "PRIVATE_MARKER", path: "PRIVATE_MARKER" },
     }),
     mapAcpToolCall({
       toolCallId: "s5",

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { sanitizeToolOptionalFields } from "../src/host/session.ts";
 import {
+  collectSafePaths,
   countDiffLines,
   countPatchLines,
   detectTestCommand,
@@ -43,6 +45,22 @@ test("safePath accepts clean filesystem paths and rejects control chars, URLs, a
   assert.equal(safePath("src/\u202ea.ts"), undefined);
   assert.equal(safePath("https://example.com/a.ts"), undefined);
   assert.equal(safePath(null), undefined);
+});
+
+test("collectSafePaths filters unsafe entries and deduplicates while preserving order", () => {
+  assert.deepEqual(
+    collectSafePaths([
+      " src/a.ts ",
+      null,
+      "https://example.com/x",
+      "src/b.ts",
+      "src/a.ts",
+      "bad\npath",
+      "src/c.ts",
+    ]),
+    ["src/a.ts", "src/b.ts", "src/c.ts"],
+  );
+  assert.deepEqual(collectSafePaths([]), []);
 });
 
 test("shortenPath strips workdir prefix first, then home prefix, without matching sibling dirs", () => {
@@ -223,6 +241,7 @@ test("parseTestCounts requires complete=true for multi-suite summed runners (car
   assert.equal(parseTestCounts(goVerbose, { complete: false }), undefined);
   assert.deepEqual(parseTestCounts(goVerbose, { complete: true }), { passed: 1, failed: 1, skipped: 1, total: 3 });
 
+  // Go package summary lines count packages, not tests — never report package counts as tests.
   const goPackages = [
     "ok  \texample.com/pkg/a\t0.123s",
     "ok  \texample.com/pkg/b\t(cached)",
@@ -230,10 +249,94 @@ test("parseTestCounts requires complete=true for multi-suite summed runners (car
     "?   \texample.com/pkg/d\t[no test files]",
   ].join("\n");
   assert.equal(parseTestCounts(goPackages), undefined);
-  assert.deepEqual(parseTestCounts(goPackages, { complete: true }), { passed: 2, failed: 1, total: 3 });
+  assert.equal(parseTestCounts(goPackages, { complete: true }), undefined);
+  assert.equal(parseTestCounts(goPackages, { complete: true, runner: "go test" }), undefined);
 
   assert.equal(parseTestCounts(""), undefined);
   assert.equal(parseTestCounts("plain command output in 0.5s"), undefined);
+});
+
+test("parseTestCounts dispatches by runner and requires final-summary evidence for generic scripts", () => {
+  const partialCargoWithNestedTests = [
+    "running 2 tests",
+    "Tests: 2 passed",
+    "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+  ].join("\n");
+  assert.equal(parseTestCounts(partialCargoWithNestedTests, { complete: false, runner: "cargo test" }), undefined);
+  assert.equal(parseTestCounts(partialCargoWithNestedTests, { complete: false, runner: "npm test" }), undefined);
+  assert.equal(parseTestCounts(partialCargoWithNestedTests, { complete: false }), undefined);
+  assert.deepEqual(
+    parseTestCounts(partialCargoWithNestedTests, { complete: true, runner: "cargo test" }),
+    { passed: 2, failed: 0, skipped: 0, total: 2 },
+  );
+
+  // Nested full Jest block inside a Cargo test must not be interpreted as Cargo results.
+  const cargoWithNestedJest = [
+    "Test Suites: 1 passed, 1 total",
+    "Tests:       2 passed, 2 total",
+    "Time:        0.1 s",
+  ].join("\n");
+  assert.equal(parseTestCounts(cargoWithNestedJest, { complete: false, runner: "cargo test" }), undefined);
+  assert.equal(parseTestCounts(cargoWithNestedJest, { complete: true, runner: "cargo test" }), undefined);
+  assert.equal(parseTestCounts(cargoWithNestedJest, { complete: true, runner: "pytest" }), undefined);
+  assert.equal(parseTestCounts(cargoWithNestedJest, { complete: true, runner: "mocha" }), undefined);
+
+  // Generic package scripts require an actual final summary block at the tail.
+  assert.equal(parseTestCounts("Tests: 2 passed", { runner: "npm test" }), undefined);
+  assert.equal(parseTestCounts("Tests: 2 passed\nstill running...", { runner: "npm test" }), undefined);
+  assert.equal(
+    parseTestCounts("Test Suites: 1 passed, 1 total\nTests: 2 passed, 2 total\nmore output after", { runner: "npm test" }),
+    undefined,
+  );
+  assert.equal(parseTestCounts("2 passed in 0.1s\nmore output after", { runner: "npm test" }), undefined);
+  assert.equal(parseTestCounts("ℹ pass 2", { runner: "npm test" }), undefined);
+});
+
+test("parseTestCounts and sanitizeToolOptionalFields omit out-of-range integers", () => {
+  const jestOverflow = [
+    "Test Suites: 1 passed, 1 total",
+    "Tests:       9007199254740992 passed, 9007199254740992 total",
+    "Time:        0.2 s",
+  ].join("\n");
+  assert.equal(parseTestCounts(jestOverflow, { runner: "jest" }), undefined);
+  assert.equal(parseTestCounts(jestOverflow, { runner: "npm test" }), undefined);
+
+  const vitestOverflow = [
+    " Test Files  1 passed (1)",
+    "      Tests  9007199254740992 passed (9007199254740992)",
+    "   Duration  100ms",
+  ].join("\n");
+  assert.equal(parseTestCounts(vitestOverflow, { runner: "vitest" }), undefined);
+
+  assert.equal(parseTestCounts("9007199254740992 passed in 0.1s", { runner: "pytest" }), undefined);
+  assert.equal(
+    parseTestCounts("9007199254740990 failed, 5 errors in 0.1s", { runner: "pytest" }),
+    undefined,
+  );
+
+  const cargoSumOverflow = [
+    "test result: ok. 9007199254740990 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+    "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+  ].join("\n");
+  assert.equal(parseTestCounts(cargoSumOverflow, { complete: true, runner: "cargo test" }), undefined);
+
+  assert.equal(
+    parseTestCounts("ℹ tests 9007199254740992\nℹ pass 1\n", { runner: "node --test" }),
+    undefined,
+  );
+
+  assert.deepEqual(
+    sanitizeToolOptionalFields({
+      kind: "test",
+      summary: "jest",
+      exitCode: 9007199254740992,
+      durationMs: 9007199254740992,
+      lines: { added: -1, removed: 0 },
+      tests: { passed: 9007199254740992 },
+      progress: { current: 9007199254740992 },
+    }),
+    { kind: "test", summary: "jest" },
+  );
 });
 
 test("countDiffLines is hunk-aware, counts +++/--- content lines, and rejects malformed diffs", () => {
@@ -273,6 +376,12 @@ test("countDiffLines is hunk-aware, counts +++/--- content lines, and rejects ma
   assert.equal(countDiffLines("--- a/f.ts\n+++ b/f.ts\n"), undefined);
   assert.equal(countDiffLines("@@ -1,3 +1,3 @@\n-old\n+new\n"), undefined);
   assert.equal(countDiffLines("@@ -1,1 +1,0 @@\n+unexpected\n"), undefined);
+
+  // A valid first hunk followed by a truncated/malformed second hunk introducer omits the whole metric.
+  assert.equal(countDiffLines("@@ -1,1 +1,1 @@\n-old\n+new\n@@ -3,2 +3\n"), undefined);
+  assert.equal(countDiffLines("@@ -1,1 +1,1 @@\n-old\n+new\n@@ -3,2 +3,2\n"), undefined);
+  assert.equal(countDiffLines("@@ -1,1 +1,1 @@\n-old\n+new\n@@\n"), undefined);
+  assert.equal(countDiffLines("@@ -1,1 +1,1 @@\n-old\n+new\n@"), undefined);
 });
 
 test("countPatchLines counts structured hunk additions and removals including +++/--- content", () => {

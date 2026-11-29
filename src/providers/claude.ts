@@ -9,8 +9,10 @@ import type {
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
 import { safeText } from "../host/render.ts";
-import type {
-  Capabilities, Failure, ProviderSession, RequestDraft, SessionHooks, ToolKind, ToolLines, ToolTests,
+import {
+  sanitizeToolOptionalFields,
+  type Capabilities, type Failure, type ProviderSession, type RequestDraft,
+  type SessionHooks, type ToolKind, type ToolLines, type ToolTests,
 } from "../host/session.ts";
 import {
   countPatchLines, parseTestCounts, redactedUrlOrigin, safePath, summarizeSafeCommand,
@@ -419,9 +421,11 @@ export class ClaudeSession implements ProviderSession {
           this.tools.set(block.id, meta);
           this.hooks.emit({
             type: "tool", nativeTurnId, id: block.id, title: meta.title, status: "started",
-            kind: meta.kind,
-            ...(meta.summary !== undefined ? { summary: meta.summary } : {}),
-            ...(meta.paths !== undefined ? { paths: meta.paths } : {}),
+            ...sanitizeToolOptionalFields({
+              kind: meta.kind,
+              summary: meta.summary,
+              paths: meta.paths,
+            }),
           });
         }
       }
@@ -438,10 +442,12 @@ export class ClaudeSession implements ProviderSession {
         this.hooks.emit({
           type: "tool", nativeTurnId, id: block.tool_use_id, title: meta.title,
           status: block.is_error ? "failed" : "completed",
-          kind: meta.kind,
-          ...(meta.summary !== undefined ? { summary: meta.summary } : {}),
-          ...(meta.paths !== undefined ? { paths: meta.paths } : {}),
-          ...extras,
+          ...sanitizeToolOptionalFields({
+            kind: meta.kind,
+            summary: meta.summary,
+            paths: meta.paths,
+            ...extras,
+          }),
         });
       }
     }
@@ -530,7 +536,8 @@ function claudeToolMeta(name: string, rawInput: unknown): ClaudeToolMeta {
         const limit = safePosInt(input?.limit);
         let summary = filePath;
         if (offset !== undefined && limit !== undefined) {
-          summary = `${filePath} L${offset}-${offset + limit - 1}`;
+          const endLine = offset + limit - 1;
+          if (Number.isSafeInteger(endLine)) summary = `${filePath} L${offset}-${endLine}`;
         } else if (!hasOffset && limit !== undefined) {
           summary = `${filePath} L1-${limit}`;
         }
@@ -674,12 +681,12 @@ function claudeToolCompletion(
             const stdout = typeof result.stdout === "string" ? result.stdout : "";
             const stderr = typeof result.stderr === "string" ? result.stderr : "";
             const combined = stdout && stderr ? `${stdout}\n${stderr}` : stdout || stderr;
-            const tests = parseTestCounts(combined, { complete: !incomplete });
+            const tests = parseTestCounts(combined, { complete: !incomplete, runner: meta.summary });
             if (tests) extras.tests = tests;
           } else {
             const text = toolResultText(block.content);
             if (text.length > 0) {
-              const tests = parseTestCounts(text, { complete: false });
+              const tests = parseTestCounts(text, { complete: false, runner: meta.summary });
               if (tests) extras.tests = tests;
             }
           }

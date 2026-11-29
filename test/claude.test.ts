@@ -7,6 +7,7 @@ import { Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { AccountInfo, ModelInfo, Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { EventLog, readEvents } from "../src/host/eventlog.ts";
 import { LogEvent, type HostSpec } from "../src/host/protocol.ts";
 import { renderEvents, renderRequest } from "../src/host/render.ts";
 import { Failure, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
@@ -35,6 +36,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
   let options!: Options;
   let inputDone: Promise<void> | undefined;
   let onRequest: (draft: RequestDraft, signal: AbortSignal) => Promise<Decision> = async () => ({ kind: "cancel" });
+  let onEmit: ((event: SessionEvent) => void) | undefined;
   let interrupts = 0;
   const query: ClaudeQuery = (params) => {
     options = params.options;
@@ -50,7 +52,10 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
     };
   };
   const session = new ClaudeSession(spec, {
-    emit: (event) => events.push(event),
+    emit: (event) => {
+      onEmit?.(event);
+      events.push(event);
+    },
     policyDecision: (event) => policyDecisions.push(event),
     request: async (draft, signal) => {
       requests.push(draft);
@@ -67,6 +72,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
     get options() { return options; },
     get interrupts() { return interrupts; },
     inputDone: () => inputDone,
+    onEmit: (fn: (event: SessionEvent) => void) => { onEmit = fn; },
     request: (fn: typeof onRequest) => { onRequest = fn; },
     push: (frame: unknown) => output.push(frame),
     fail: () => output.destroy(new Error("fixture process exit")),
@@ -637,10 +643,11 @@ test("Claude tool enrichment enforces diff/test completeness guards and ignores 
     stdout: twoSuiteCargo, stderr: "", interrupted: false,
   });
 
-  // 8. Partial two-suite cargo test with persistedOutputPath/persistedOutputSize -> omit tests.
+  // 8. Partial two-suite cargo test with persistedOutputPath/persistedOutputSize -> omit tests,
+  // even when nested `Tests: 2 passed` appears in stdout.
   pushStart([{ id: "b-cargo-persisted", name: "Bash", input: { command: "cargo test --workspace" } }]);
   pushResults([{ tool_use_id: "b-cargo-persisted" }], {
-    stdout: twoSuiteCargo, stderr: "", interrupted: false,
+    stdout: `Tests: 2 passed\n${twoSuiteCargo}`, stderr: "", interrupted: false,
     persistedOutputPath: "/tmp/out.txt", persistedOutputSize: 98765,
   });
 
@@ -706,4 +713,72 @@ test("Claude tool enrichment enforces diff/test completeness guards and ignores 
   assert.equal(done("m-edit")?.lines, undefined);
   assert.equal(done("m-glob")?.durationMs, undefined);
   assert.equal(done("m-bash")?.tests, undefined);
+});
+
+test("out-of-range optional metrics are omitted without failing the Claude stream", async (t) => {
+  const f = fixture(t);
+  const eventLog = new EventLog(f.spec.jobDir);
+  f.onEmit((event) => {
+    if (event.type === "tool" || event.type === "message" || event.type === "model") {
+      eventLog.append(event);
+    }
+  });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "overflow", id);
+
+  const pushTool = (
+    toolId: string,
+    name: string,
+    input: unknown,
+    toolUseResult?: unknown,
+  ) => {
+    f.push({
+      type: "assistant",
+      user_message_uuid: id,
+      parent_tool_use_id: null,
+      message: { model: "claude-actual", content: [{ type: "tool_use", id: toolId, name, input }] },
+    });
+    f.push({
+      type: "user",
+      user_message_uuid: id,
+      parent_tool_use_id: null,
+      ...(toolUseResult !== undefined ? { tool_use_result: toolUseResult } : {}),
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolId }] },
+    });
+  };
+
+  pushTool("b-jest-overflow", "Bash", { command: "npx jest" }, {
+    stdout: "Test Suites: 1 passed, 1 total\nTests: 9007199254740992 passed, 9007199254740992 total\nTime: 0.1 s\n",
+    stderr: "",
+    interrupted: false,
+  });
+  pushTool("b-cargo-overflow", "Bash", { command: "cargo test" }, {
+    stdout: [
+      "test result: ok. 9007199254740990 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+      "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+    ].join("\n"),
+    stderr: "",
+    interrupted: false,
+  });
+  pushTool("r-next", "Read", { file_path: "/work/next.ts" });
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false });
+  await setImmediate();
+
+  assert.deepEqual(f.endings(), [{ type: "turn.ended", nativeTurnId: id, status: "completed" }]);
+  assert.equal(f.events.some((event) => event.type === "exited"), false);
+
+  const logged = readEvents(f.spec.jobDir).filter(
+    (event): event is Extract<LogEvent, { type: "tool" }> => event.type === "tool",
+  );
+  const done = (toolId: string) => logged.find((event) => event.id === toolId && event.status === "completed");
+
+  assert.equal(done("b-jest-overflow")?.summary, "jest");
+  assert.equal(done("b-jest-overflow")?.tests, undefined);
+  assert.equal(done("b-cargo-overflow")?.summary, "cargo test");
+  assert.equal(done("b-cargo-overflow")?.tests, undefined);
+
+  // The next event after out-of-range optional metrics must still arrive and log cleanly.
+  assert.equal(done("r-next")?.summary, "/work/next.ts");
+  assert.deepEqual(done("r-next")?.paths, ["/work/next.ts"]);
 });

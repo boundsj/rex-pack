@@ -1,10 +1,17 @@
 // Pure ACP tool_call / tool_call_update mapper with fixed-vocabulary disclosure rules.
-import type { SessionEvent, ToolKind, ToolLines, ToolProgress, ToolTests } from "../host/session.ts";
 import {
+  sanitizeToolOptionalFields,
+  ToolLines,
+  type SessionEvent,
+  type ToolKind,
+  type ToolProgress,
+  type ToolTests,
+} from "../host/session.ts";
+import {
+  collectSafePaths,
   countDiffLines,
   parseTestCounts,
   redactedUrlOrigin,
-  safePath,
   safeProgressLabel,
   summarizeSafeCommand,
 } from "../host/tool-summary.ts";
@@ -33,37 +40,19 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function collectSafePaths(values: ReadonlyArray<unknown>): string[] {
-  const result: string[] = [];
-  const seen = new Set<string>();
-  for (const value of values) {
-    const p = safePath(value);
-    if (p !== undefined && !seen.has(p)) {
-      seen.add(p);
-      result.push(p);
-    }
-  }
-  return result;
-}
-
-function rawInputPaths(raw: Record<string, unknown> | undefined, keys: ReadonlyArray<string>): unknown[] {
-  if (!raw) return [];
-  const out: unknown[] = [];
-  for (const key of keys) {
-    const val = raw[key];
-    if (Array.isArray(val)) out.push(...val);
-    else if (val !== undefined) out.push(val);
-  }
-  return out;
+function isDiffContentEntry(
+  entry: unknown,
+): entry is { type: "diff"; path?: string; diff?: string } {
+  return typeof entry === "object" && entry !== null && (entry as { type?: unknown }).type === "diff";
 }
 
 function parseProgress(raw: AcpToolCallInput["progress"]): ToolProgress | undefined {
   if (!raw || typeof raw !== "object") return undefined;
-  if (typeof raw.current !== "number" || !Number.isInteger(raw.current) || raw.current < 0) {
+  if (typeof raw.current !== "number" || !Number.isSafeInteger(raw.current) || raw.current < 0) {
     return undefined;
   }
   const progress: ToolProgress = { current: raw.current };
-  if (typeof raw.total === "number" && Number.isInteger(raw.total) && raw.total > 0) {
+  if (typeof raw.total === "number" && Number.isSafeInteger(raw.total) && raw.total > 0) {
     progress.total = raw.total;
   }
   const label = safeProgressLabel(raw.label);
@@ -73,12 +62,7 @@ function parseProgress(raw: AcpToolCallInput["progress"]): ToolProgress | undefi
 
 function sumEditDiffLines(content: AcpToolCallInput["content"]): ToolLines | undefined {
   if (!Array.isArray(content) || content.length === 0) return undefined;
-  const editEntries = content.filter(
-    (entry) =>
-      entry &&
-      typeof entry === "object" &&
-      (entry.type === "diff" || entry.type === "edit" || entry.diff !== undefined),
-  );
+  const editEntries = content.filter(isDiffContentEntry);
   if (editEntries.length === 0) return undefined;
 
   let added = 0;
@@ -90,23 +74,25 @@ function sumEditDiffLines(content: AcpToolCallInput["content"]): ToolLines | und
     added += counts.added;
     removed += counts.removed;
   }
-  return { added, removed };
+  const parsed = ToolLines.safeParse({ added, removed });
+  return parsed.success ? parsed.data : undefined;
 }
 
 function extractDurationMs(rawOut: Record<string, unknown> | undefined): number | undefined {
   if (!rawOut) return undefined;
   const val = rawOut.durationMs ?? rawOut.duration_ms;
-  return typeof val === "number" && Number.isInteger(val) && val >= 0 ? val : undefined;
+  return typeof val === "number" && Number.isSafeInteger(val) && val >= 0 ? val : undefined;
 }
 
 function extractExecuteOutput(
   rawOutput: unknown,
   isTest: boolean,
+  runner?: string,
 ): { exitCode?: number; durationMs?: number; tests?: ToolTests } {
   const result: { exitCode?: number; durationMs?: number; tests?: ToolTests } = {};
   if (typeof rawOutput === "string") {
     if (isTest) {
-      const tests = parseTestCounts(rawOutput, { complete: false });
+      const tests = parseTestCounts(rawOutput, { complete: false, runner });
       if (tests) result.tests = tests;
     }
     return result;
@@ -116,7 +102,7 @@ function extractExecuteOutput(
   if (!rawOut) return result;
 
   const rawExit = rawOut.exitCode ?? rawOut.exit_code;
-  if (typeof rawExit === "number" && Number.isInteger(rawExit)) {
+  if (typeof rawExit === "number" && Number.isSafeInteger(rawExit)) {
     result.exitCode = rawExit;
   }
 
@@ -137,7 +123,7 @@ function extractExecuteOutput(
     }
     if (outputText.length > 0) {
       const complete = rawOut.truncated === false;
-      const tests = parseTestCounts(outputText, { complete });
+      const tests = parseTestCounts(outputText, { complete, runner });
       if (tests) result.tests = tests;
     }
   }
@@ -164,7 +150,7 @@ export function mapAcpToolCall(
   );
   const contentPaths = collectSafePaths(
     Array.isArray(input.content)
-      ? input.content.map((entry) => (entry && typeof entry === "object" ? entry.path : undefined))
+      ? input.content.filter(isDiffContentEntry).map((entry) => entry.path)
       : [],
   );
 
@@ -184,17 +170,12 @@ export function mapAcpToolCall(
     paths = previous?.paths;
 
     if (kind === "read") {
-      const nextPaths = collectSafePaths([...locPaths, ...rawInputPaths(rawIn, ["path", "file_path", "filePath", "paths"])]);
-      if (nextPaths.length > 0) {
-        paths = nextPaths;
-        summary = nextPaths[0];
+      if (locPaths.length > 0) {
+        paths = locPaths;
+        summary = locPaths[0];
       }
     } else if (kind === "edit") {
-      const nextPaths = collectSafePaths([
-        ...locPaths,
-        ...contentPaths,
-        ...rawInputPaths(rawIn, ["path", "file_path", "filePath", "paths"]),
-      ]);
+      const nextPaths = collectSafePaths([...locPaths, ...contentPaths]);
       if (nextPaths.length > 0) {
         paths = nextPaths;
         if (summary === undefined) summary = nextPaths[0];
@@ -207,10 +188,9 @@ export function mapAcpToolCall(
         lines = previous?.lines;
       }
     } else if (kind === "search") {
-      const nextPaths = collectSafePaths([...locPaths, ...rawInputPaths(rawIn, ["path", "directory", "dir", "cwd", "paths"])]);
-      const firstPath = nextPaths[0];
+      const firstPath = locPaths[0];
       if (firstPath !== undefined) {
-        paths = nextPaths;
+        paths = locPaths;
         summary = `in ${firstPath}`;
       }
     } else if (kind === "test" || kind === "run") {
@@ -219,7 +199,7 @@ export function mapAcpToolCall(
         kind = cmd.kind;
         summary = cmd.summary;
       }
-      const execOut = extractExecuteOutput(input.rawOutput, kind === "test" && status !== "started");
+      const execOut = extractExecuteOutput(input.rawOutput, kind === "test" && status !== "started", summary);
       exitCode = execOut.exitCode;
       durationMs = execOut.durationMs;
       tests = execOut.tests;
@@ -232,18 +212,13 @@ export function mapAcpToolCall(
     switch (rawKind) {
       case "read": {
         kind = "read";
-        const nextPaths = collectSafePaths([...locPaths, ...rawInputPaths(rawIn, ["path", "file_path", "filePath", "paths"])]);
-        paths = nextPaths.length > 0 ? nextPaths : previous?.paths;
-        summary = nextPaths[0] ?? (previous?.kind === "read" ? previous.summary : undefined);
+        paths = locPaths.length > 0 ? locPaths : previous?.paths;
+        summary = locPaths[0] ?? (previous?.kind === "read" ? previous.summary : undefined);
         break;
       }
       case "edit": {
         kind = "edit";
-        const nextPaths = collectSafePaths([
-          ...locPaths,
-          ...contentPaths,
-          ...rawInputPaths(rawIn, ["path", "file_path", "filePath", "paths"]),
-        ]);
+        const nextPaths = collectSafePaths([...locPaths, ...contentPaths]);
         paths = nextPaths.length > 0 ? nextPaths : previous?.paths;
         summary = nextPaths[0] ?? (previous?.kind === "edit" ? previous.summary : undefined);
         if (status === "completed") {
@@ -257,7 +232,7 @@ export function mapAcpToolCall(
       }
       case "delete": {
         kind = "edit";
-        const nextPaths = collectSafePaths([...locPaths, ...rawInputPaths(rawIn, ["path", "file_path", "filePath", "paths"])]);
+        const nextPaths = collectSafePaths([...locPaths, ...contentPaths]);
         const firstPath = nextPaths[0];
         paths = nextPaths.length > 0 ? nextPaths : previous?.paths;
         summary = firstPath !== undefined
@@ -267,17 +242,10 @@ export function mapAcpToolCall(
       }
       case "move": {
         kind = "edit";
-        const fromRaw = rawIn
-          ? (rawIn.from ?? rawIn.source ?? rawIn.old_path ?? rawIn.oldPath ?? rawIn.src)
-          : undefined;
-        const toRaw = rawIn
-          ? (rawIn.to ?? rawIn.destination ?? rawIn.dest ?? rawIn.new_path ?? rawIn.newPath ?? rawIn.target)
-          : undefined;
-        const from = safePath(fromRaw) ?? (locPaths.length >= 2 ? locPaths[0] : undefined);
-        const to = safePath(toRaw) ?? (locPaths.length >= 2 ? locPaths[1] : undefined);
-        const nextPaths = collectSafePaths([from, to, ...locPaths, ...rawInputPaths(rawIn, ["path", "paths"])]);
-        paths = nextPaths.length > 0 ? nextPaths : previous?.paths;
-        summary = from && to
+        const from = locPaths.length >= 2 ? locPaths[0] : undefined;
+        const to = locPaths.length >= 2 ? locPaths[1] : undefined;
+        paths = locPaths.length > 0 ? locPaths : previous?.paths;
+        summary = from !== undefined && to !== undefined
           ? `Moved ${from} -> ${to}`
           : (previous?.kind === "edit" ? previous.summary : undefined);
         break;
@@ -291,7 +259,7 @@ export function mapAcpToolCall(
           kind = previous?.kind === "test" || previous?.kind === "run" ? previous.kind : "run";
           summary = previous?.kind === "test" || previous?.kind === "run" ? previous.summary : undefined;
         }
-        const execOut = extractExecuteOutput(input.rawOutput, kind === "test" && status !== "started");
+        const execOut = extractExecuteOutput(input.rawOutput, kind === "test" && status !== "started", summary);
         exitCode = execOut.exitCode;
         durationMs = execOut.durationMs;
         tests = execOut.tests;
@@ -299,9 +267,8 @@ export function mapAcpToolCall(
       }
       case "search": {
         kind = "search";
-        const nextPaths = collectSafePaths([...locPaths, ...rawInputPaths(rawIn, ["path", "directory", "dir", "cwd", "paths"])]);
-        const firstPath = nextPaths[0];
-        paths = nextPaths.length > 0 ? nextPaths : previous?.paths;
+        const firstPath = locPaths[0];
+        paths = locPaths.length > 0 ? locPaths : previous?.paths;
         summary = firstPath !== undefined
           ? `in ${firstPath}`
           : (previous?.kind === "search" ? previous.summary : undefined);
@@ -341,19 +308,20 @@ export function mapAcpToolCall(
   const parsedProgress = parseProgress(input.progress);
   const progress = parsedProgress ?? (status === "started" ? previous?.progress : undefined);
 
-  const payload: ToolEventPayload = {
+  const optional = sanitizeToolOptionalFields({
+    kind,
+    summary,
+    paths: paths !== undefined && paths.length > 0 ? paths : undefined,
+    exitCode,
+    durationMs,
+    lines,
+    tests,
+    progress,
+  });
+  return {
     id: input.toolCallId,
     status,
-    title: summary ?? kind ?? "tool",
-    kind,
+    title: optional.summary ?? optional.kind ?? "tool",
+    ...optional,
   };
-  if (summary !== undefined) payload.summary = summary;
-  if (paths !== undefined && paths.length > 0) payload.paths = paths;
-  if (exitCode !== undefined) payload.exitCode = exitCode;
-  if (durationMs !== undefined) payload.durationMs = durationMs;
-  if (lines !== undefined) payload.lines = lines;
-  if (tests !== undefined) payload.tests = tests;
-  if (progress !== undefined) payload.progress = progress;
-
-  return payload;
 }

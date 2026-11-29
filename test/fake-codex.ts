@@ -185,6 +185,28 @@ for await (const line of lines) {
             }),
             notify("item/started", {
               ...context,
+              item: {
+                type: "commandExecution", id: "cmd-mixed-search", status: "inProgress",
+                command: "rg needle && helper FIELD_MARKER",
+                commandActions: [
+                  { type: "search", command: "rg needle", query: "needle" },
+                  { type: "unknown", command: "helper FIELD_MARKER", path: "FIELD_MARKER" },
+                ],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-mixed-search", status: "completed",
+                command: "rg needle && helper FIELD_MARKER", exitCode: 0, durationMs: 17,
+                commandActions: [
+                  { type: "search", command: "rg needle", query: "needle" },
+                  { type: "unknown", command: "helper FIELD_MARKER", path: "FIELD_MARKER" },
+                ],
+              },
+            }),
+            notify("item/started", {
+              ...context,
               item: { type: "commandExecution", id: "cmd-cargo", status: "inProgress", command: "cargo test --workspace" },
             }),
             notify("item/completed", {
@@ -194,6 +216,7 @@ for await (const line of lines) {
                 command: "cargo test --workspace", exitCode: 0, durationMs: 4100,
                 aggregatedOutput: [
                   "...truncated...",
+                  "Tests: 2 passed",
                   "test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out",
                   "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
                 ].join("\n"),
@@ -308,6 +331,49 @@ for await (const line of lines) {
                 exitCode: "bad",
                 durationMs: -5,
                 aggregatedOutput: 123,
+              },
+            }),
+            completion(turnId),
+          );
+          break;
+        case "overflow-metrics":
+          write(
+            started,
+            notify("item/started", {
+              ...context,
+              item: { type: "commandExecution", id: "cmd-overflow-jest", status: "inProgress", command: "npx jest" },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-overflow-jest", status: "completed",
+                command: "npx jest",
+                exitCode: 9007199254740992,
+                durationMs: 9007199254740992,
+                aggregatedOutput: "Test Suites: 1 passed, 1 total\nTests: 9007199254740992 passed, 9007199254740992 total\nTime: 0.1 s\n",
+              },
+            }),
+            notify("item/started", {
+              ...context,
+              item: { type: "commandExecution", id: "cmd-overflow-bare", status: "inProgress", command: "npm test" },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-overflow-bare", status: "completed",
+                command: "npm test", exitCode: 0, durationMs: 20,
+                aggregatedOutput: "Tests: 9007199254740992 passed\n",
+              },
+            }),
+            notify("item/started", {
+              ...context,
+              item: { type: "commandExecution", id: "cmd-after", status: "inProgress", command: "git status" },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-after", status: "completed",
+                command: "git status", exitCode: 0, durationMs: 12,
               },
             }),
             completion(turnId),

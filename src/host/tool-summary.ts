@@ -1,5 +1,5 @@
 // Pure fixed-vocabulary extraction for tool metadata (no display formatting or I/O).
-import type { ToolLines, ToolTests } from "./session.ts";
+import { ToolLines, ToolTests } from "./session.ts";
 
 export interface SafeCommandSummary {
   kind: "test" | "run";
@@ -135,6 +135,19 @@ export function safePath(value: unknown): string | undefined {
   if (trimmed.length === 0 || trimmed.length > 260) return undefined;
   if (trimmed.includes("://")) return undefined;
   return trimmed;
+}
+
+export function collectSafePaths(values: ReadonlyArray<unknown>): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const value of values) {
+    const p = safePath(value);
+    if (p !== undefined && !seen.has(p)) {
+      seen.add(p);
+      result.push(p);
+    }
+  }
+  return result;
 }
 
 function stripTrailingSlashes(dir: string): string {
@@ -358,40 +371,76 @@ export function safeProgressLabel(value: unknown): string | undefined {
   return SAFE_PROGRESS_LABELS.has(normalized) ? normalized : undefined;
 }
 
+function parseNonNegSafeInt(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const val = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(val) && val >= 0 ? val : undefined;
+}
+
 function buildToolTests(counts: {
   passed?: number | undefined;
   failed?: number | undefined;
   skipped?: number | undefined;
   total?: number | undefined;
 }): ToolTests | undefined {
-  const result: ToolTests = {};
+  const result: Record<string, unknown> = {};
   if (counts.passed !== undefined) result.passed = counts.passed;
   if (counts.failed !== undefined) result.failed = counts.failed;
   if (counts.skipped !== undefined) result.skipped = counts.skipped;
   if (counts.total !== undefined) result.total = counts.total;
-  return Object.keys(result).length > 0 ? result : undefined;
+  if (Object.keys(result).length === 0) return undefined;
+  const parsed = ToolTests.safeParse(result);
+  return parsed.success ? parsed.data : undefined;
 }
 
 const NODE_SPEC_LINE = /^\s*(ℹ|i)\s+(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+(\d+(?:\.\d+)?)\s*$/;
 const NODE_TAP_LINE = /^#\s+(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+(\d+(?:\.\d+)?)\s*$/;
-const JEST_VITEST_LINE = /^\s*Tests:?\s+(.+)$/;
+const JEST_TESTS_LINE = /^\s*Tests:\s+(.+)$/;
+const JEST_SIBLING_LINE = /^\s*(?:Test Suites|Snapshots|Time):\s+.+$/;
+const VITEST_TESTS_LINE = /^\s*Tests\s+(.+)$/;
+const VITEST_SIBLING_LINE = /^\s*(?:Test Files|Errors|Snapshots|Start at|Duration)\s+.+$/;
 const PYTEST_LINE = /^\s*=*\s*(.+?)\s+in\s+(?:\d+(?:\.\d+)?s|\d+:\d+:\d+)(?:\s*\([^)]*\))?\s*=*\s*$/;
 const PYTEST_ITEM = /^(\d+)\s+([a-zA-Z]+(?:\s+[a-zA-Z]+)?)$/;
+const PYTEST_EXTRA_LABELS = new Set([
+  "warning", "warnings",
+  "xfailed", "xpassed",
+  "deselected", "selected", "collected",
+  "rerun", "reruns",
+  "subtest", "subtests",
+  "subtests passed", "subtests failed",
+]);
 const CARGO_RESULT_LINE = /^\s*test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;/;
 const GO_VERBOSE_LINE = /^---\s+(PASS|FAIL|SKIP):\s+\S+/;
-const GO_PACKAGE_LINE = /^(ok|FAIL)\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\))(?:\s|$)/;
+
+function isTrailingPackageManagerLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length === 0) return true;
+  return (
+    /^npm (?:error|ERR!|notice)\b/.test(trimmed)
+    || /^ELIFECYCLE\b/.test(trimmed)
+    || /^error Command failed\b/.test(trimmed)
+    || /^info Visit https?:\/\//.test(trimmed)
+    || /^error: script /.test(trimmed)
+    || /^Done in \d/.test(trimmed)
+    || /^Ran all test suites\b/.test(trimmed)
+  );
+}
+
+function trimTrailingFooter(lines: string[]): string[] {
+  let end = lines.length;
+  while (end > 0) {
+    const line = lines[end - 1];
+    if (line !== undefined && isTrailingPackageManagerLine(line)) end--;
+    else break;
+  }
+  return lines.slice(0, end);
+}
 
 function parseNodeSummary(lines: string[], kind: "spec" | "tap"): ToolTests | undefined {
   const regex = kind === "spec" ? NODE_SPEC_LINE : NODE_TAP_LINE;
-  let end = -1;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (line !== undefined && regex.test(line)) {
-      end = i;
-      break;
-    }
-  }
-  if (end < 0) return undefined;
+  const end = lines.length - 1;
+  const lastLine = lines[end];
+  if (lastLine === undefined || !regex.test(lastLine)) return undefined;
 
   let start = end;
   while (start > 0) {
@@ -400,7 +449,6 @@ function parseNodeSummary(lines: string[], kind: "spec" | "tap"): ToolTests | un
     else break;
   }
 
-  let usedUnicode = false;
   let total: number | undefined;
   let passed: number | undefined;
   let failed: number | undefined;
@@ -415,90 +463,130 @@ function parseNodeSummary(lines: string[], kind: "spec" | "tap"): ToolTests | un
     matchedSummaryLines++;
     const key = kind === "spec" ? m[2] : m[1];
     const rawVal = kind === "spec" ? m[3] : m[2];
-    if (kind === "spec" && m[1] === "ℹ") usedUnicode = true;
-    if (!key || !rawVal || rawVal.includes(".")) continue;
-    const val = Number.parseInt(rawVal, 10);
-    if (!Number.isSafeInteger(val) || val < 0) continue;
+    if (key !== "tests" && key !== "pass" && key !== "fail" && key !== "skipped") continue;
+    if (!rawVal || rawVal.includes(".")) return undefined;
+    const val = parseNonNegSafeInt(rawVal);
+    if (val === undefined) return undefined;
     if (key === "tests") total = val;
     else if (key === "pass") passed = val;
     else if (key === "fail") failed = val;
     else if (key === "skipped") skipped = val;
   }
 
-  if (kind === "spec" && !usedUnicode) {
-    if (total === undefined || (passed === undefined && failed === undefined && skipped === undefined)) {
-      return undefined;
-    }
+  if (matchedSummaryLines < 2) return undefined;
+  if (total === undefined || (passed === undefined && failed === undefined && skipped === undefined)) {
+    return undefined;
   }
-  if (kind === "tap" && matchedSummaryLines < 2) return undefined;
 
   return buildToolTests({ passed, failed, skipped, total });
 }
 
-function parseJestVitest(lines: string[]): ToolTests | undefined {
+function parseJestVitestBody(body: string): ToolTests | undefined {
+  const passedRaw = /\b(\d+)\s+passed\b/.exec(body)?.[1];
+  const failedRaw = /\b(\d+)\s+failed\b/.exec(body)?.[1];
+  const skippedRaw = /\b(\d+)\s+skipped\b/.exec(body)?.[1];
+  const totalWordRaw = /\b(\d+)\s+total\b/.exec(body)?.[1];
+  const totalParenRaw = /\((\d+)\)\s*$/.exec(body)?.[1];
+  const totalRaw = totalWordRaw ?? totalParenRaw;
+
+  const passed = parseNonNegSafeInt(passedRaw);
+  const failed = parseNonNegSafeInt(failedRaw);
+  const skipped = parseNonNegSafeInt(skippedRaw);
+  const total = parseNonNegSafeInt(totalRaw);
+
+  if (
+    (passedRaw !== undefined && passed === undefined)
+    || (failedRaw !== undefined && failed === undefined)
+    || (skippedRaw !== undefined && skipped === undefined)
+    || (totalRaw !== undefined && total === undefined)
+  ) {
+    return undefined;
+  }
+
+  if (passed === undefined && failed === undefined && skipped === undefined) {
+    return undefined;
+  }
+  return buildToolTests({ passed, failed, skipped, total });
+}
+
+function parseTailBlockSummary(
+  lines: string[],
+  testsLine: RegExp,
+  siblingLine: RegExp,
+): ToolTests | undefined {
+  let testsBody: string | undefined;
+  let hasSibling = false;
+
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
     if (line === undefined) continue;
-    const m = JEST_VITEST_LINE.exec(line);
-    const body = m?.[1];
-    if (!body) continue;
-    const passedRaw = /\b(\d+)\s+passed\b/.exec(body)?.[1];
-    const failedRaw = /\b(\d+)\s+failed\b/.exec(body)?.[1];
-    const skippedRaw = /\b(\d+)\s+skipped\b/.exec(body)?.[1];
-    const totalWordRaw = /\b(\d+)\s+total\b/.exec(body)?.[1];
-    const totalParenRaw = /\((\d+)\)\s*$/.exec(body)?.[1];
-
-    const passed = passedRaw !== undefined ? Number.parseInt(passedRaw, 10) : undefined;
-    const failed = failedRaw !== undefined ? Number.parseInt(failedRaw, 10) : undefined;
-    const skipped = skippedRaw !== undefined ? Number.parseInt(skippedRaw, 10) : undefined;
-    const totalRaw = totalWordRaw ?? totalParenRaw;
-    const total = totalRaw !== undefined ? Number.parseInt(totalRaw, 10) : undefined;
-
-    if (passed !== undefined || failed !== undefined || skipped !== undefined) {
-      return buildToolTests({ passed, failed, skipped, total });
+    if (line.trim().length === 0) continue;
+    const m = testsLine.exec(line);
+    if (m?.[1]) {
+      if (testsBody === undefined) testsBody = m[1];
+      continue;
     }
+    if (siblingLine.test(line)) {
+      hasSibling = true;
+      continue;
+    }
+    break;
   }
-  return undefined;
+
+  if (testsBody === undefined || !hasSibling) return undefined;
+  return parseJestVitestBody(testsBody);
+}
+
+function parseJestSummary(lines: string[]): ToolTests | undefined {
+  return parseTailBlockSummary(lines, JEST_TESTS_LINE, JEST_SIBLING_LINE);
+}
+
+function parseVitestSummary(lines: string[]): ToolTests | undefined {
+  return parseTailBlockSummary(lines, VITEST_TESTS_LINE, VITEST_SIBLING_LINE);
 }
 
 function parsePytest(lines: string[]): ToolTests | undefined {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (line === undefined) continue;
-    const m = PYTEST_LINE.exec(line);
-    const body = m?.[1];
-    if (!body) continue;
-    const parts = body.split(",").map((part) => part.trim()).filter(Boolean);
-    if (parts.length === 0) continue;
+  const line = lines[lines.length - 1];
+  if (line === undefined) return undefined;
+  const m = PYTEST_LINE.exec(line);
+  const body = m?.[1];
+  if (!body) return undefined;
+  const parts = body.split(",").map((part) => part.trim()).filter(Boolean);
+  if (parts.length === 0) return undefined;
 
-    let valid = true;
-    let passed: number | undefined;
-    let failed: number | undefined;
-    let skipped: number | undefined;
+  let passed: number | undefined;
+  let failed: number | undefined;
+  let skipped: number | undefined;
 
-    for (const part of parts) {
-      const item = PYTEST_ITEM.exec(part);
-      const rawCount = item?.[1];
-      const rawLabel = item?.[2];
-      if (rawCount === undefined || rawLabel === undefined) {
-        valid = false;
-        break;
-      }
-      const count = Number.parseInt(rawCount, 10);
-      const label = rawLabel.toLowerCase();
-      if (label === "passed") passed = (passed ?? 0) + count;
-      else if (label === "failed" || label === "error" || label === "errors") failed = (failed ?? 0) + count;
-      else if (label === "skipped") skipped = (skipped ?? 0) + count;
-    }
-
-    if (valid && (passed !== undefined || failed !== undefined || skipped !== undefined)) {
-      return buildToolTests({ passed, failed, skipped });
+  for (const part of parts) {
+    const item = PYTEST_ITEM.exec(part);
+    const rawCount = item?.[1];
+    const rawLabel = item?.[2];
+    if (rawCount === undefined || rawLabel === undefined) return undefined;
+    const count = parseNonNegSafeInt(rawCount);
+    if (count === undefined) return undefined;
+    const label = rawLabel.toLowerCase();
+    if (label === "passed") {
+      passed = (passed ?? 0) + count;
+      if (!Number.isSafeInteger(passed)) return undefined;
+    } else if (label === "failed" || label === "error" || label === "errors") {
+      failed = (failed ?? 0) + count;
+      if (!Number.isSafeInteger(failed)) return undefined;
+    } else if (label === "skipped") {
+      skipped = (skipped ?? 0) + count;
+      if (!Number.isSafeInteger(skipped)) return undefined;
+    } else if (!PYTEST_EXTRA_LABELS.has(label)) {
+      return undefined;
     }
   }
-  return undefined;
+
+  if (passed === undefined && failed === undefined && skipped === undefined) {
+    return undefined;
+  }
+  return buildToolTests({ passed, failed, skipped });
 }
 
-function parseCargoTest(lines: string[], complete: boolean): { matched: boolean; counts?: ToolTests } {
+function parseCargoTest(lines: string[]): { matched: boolean; counts?: ToolTests } {
   let matched = false;
   let passed = 0;
   let failed = 0;
@@ -511,16 +599,25 @@ function parseCargoTest(lines: string[], complete: boolean): { matched: boolean;
     const rawIgnored = m?.[3];
     if (rawPassed === undefined || rawFailed === undefined || rawIgnored === undefined) continue;
     matched = true;
-    if (!complete) return { matched: true };
-    passed += Number.parseInt(rawPassed, 10);
-    failed += Number.parseInt(rawFailed, 10);
-    skipped += Number.parseInt(rawIgnored, 10);
+    const p = parseNonNegSafeInt(rawPassed);
+    const f = parseNonNegSafeInt(rawFailed);
+    const s = parseNonNegSafeInt(rawIgnored);
+    if (p === undefined || f === undefined || s === undefined) return { matched: true };
+    passed += p;
+    failed += f;
+    skipped += s;
+    if (!Number.isSafeInteger(passed) || !Number.isSafeInteger(failed) || !Number.isSafeInteger(skipped)) {
+      return { matched: true };
+    }
   }
   if (!matched) return { matched: false };
-  return { matched: true, counts: { passed, failed, skipped, total: passed + failed + skipped } };
+  const total = passed + failed + skipped;
+  if (!Number.isSafeInteger(total)) return { matched: true };
+  const counts = buildToolTests({ passed, failed, skipped, total });
+  return counts ? { matched: true, counts } : { matched: true };
 }
 
-function parseGoTest(lines: string[], complete: boolean): { matched: boolean; counts?: ToolTests } {
+function parseGoTest(lines: string[]): { matched: boolean; counts?: ToolTests } {
   let verboseMatched = false;
   let passed = 0;
   let failed = 0;
@@ -530,59 +627,88 @@ function parseGoTest(lines: string[], complete: boolean): { matched: boolean; co
     const outcome = GO_VERBOSE_LINE.exec(line)?.[1];
     if (outcome === undefined) continue;
     verboseMatched = true;
-    if (!complete) return { matched: true };
     if (outcome === "PASS") passed++;
     else if (outcome === "FAIL") failed++;
     else if (outcome === "SKIP") skipped++;
   }
-  if (verboseMatched) {
-    return { matched: true, counts: { passed, failed, skipped, total: passed + failed + skipped } };
-  }
-
-  let pkgMatched = false;
-  let pkgPassed = 0;
-  let pkgFailed = 0;
-  for (const line of lines) {
-    const outcome = GO_PACKAGE_LINE.exec(line)?.[1];
-    if (outcome === undefined) continue;
-    pkgMatched = true;
-    if (!complete) return { matched: true };
-    if (outcome === "ok") pkgPassed++;
-    else if (outcome === "FAIL") pkgFailed++;
-  }
-  if (pkgMatched) {
-    return { matched: true, counts: { passed: pkgPassed, failed: pkgFailed, total: pkgPassed + pkgFailed } };
-  }
-  return { matched: false };
+  if (!verboseMatched) return { matched: false };
+  const total = passed + failed + skipped;
+  if (!Number.isSafeInteger(total)) return { matched: true };
+  const counts = buildToolTests({ passed, failed, skipped, total });
+  return counts ? { matched: true, counts } : { matched: true };
 }
 
-// Completeness rule (S5): runners that print a single final summary covering the entire run
-// (node --test spec/TAP, vitest, jest, pytest) are parsed from the output tail even when
-// completeness is unknown (`complete` omitted/false). Runners whose totals must be summed
-// across several per-suite or per-package summaries (cargo test, go test) require
-// `complete === true` so truncated output cannot report false partial totals.
-export function parseTestCounts(output: string, opts: { complete?: boolean } = {}): ToolTests | undefined {
+function hasMultiSuiteOutput(lines: string[]): boolean {
+  for (const line of lines) {
+    if (CARGO_RESULT_LINE.test(line) || GO_VERBOSE_LINE.test(line)) return true;
+  }
+  return false;
+}
+
+// Completeness rule (S5): when the runner is known, dispatch only to its parser and require
+// `complete === true` before interpreting multi-suite runners (cargo test, go test). For
+// generic package scripts (or unknown runner), bail on partial multi-suite output and require
+// evidence of an actual final summary block at the output tail.
+export function parseTestCounts(
+  output: string,
+  opts: { complete?: boolean | undefined; runner?: string | undefined } = {},
+): ToolTests | undefined {
   if (typeof output !== "string" || output.length === 0) return undefined;
   const complete = opts.complete === true;
+  const runner = opts.runner;
   const lines = output.replace(ANSI_ESCAPE, "").replace(/\r\n?/g, "\n").split("\n");
+  const trimmed = trimTrailingFooter(lines);
+  if (trimmed.length === 0) return undefined;
 
-  const nodeSpec = parseNodeSummary(lines, "spec");
+  switch (runner) {
+    case "cargo test":
+      return complete ? parseCargoTest(trimmed).counts : undefined;
+    case "go test":
+      return complete ? parseGoTest(trimmed).counts : undefined;
+    case "node --test":
+      return parseNodeSummary(trimmed, "spec") ?? parseNodeSummary(trimmed, "tap");
+    case "jest":
+      return parseJestSummary(trimmed);
+    case "vitest":
+      return parseVitestSummary(trimmed);
+    case "pytest":
+      return parsePytest(trimmed);
+    case "mocha":
+      return undefined;
+    case "npm test":
+    case "pnpm test":
+    case "yarn test":
+    case "bun test":
+    case undefined:
+      break;
+    default:
+      return undefined;
+  }
+
+  if (!complete && hasMultiSuiteOutput(trimmed)) return undefined;
+
+  const nodeSpec = parseNodeSummary(trimmed, "spec");
   if (nodeSpec) return nodeSpec;
 
-  const nodeTap = parseNodeSummary(lines, "tap");
+  const nodeTap = parseNodeSummary(trimmed, "tap");
   if (nodeTap) return nodeTap;
 
-  const jestVitest = parseJestVitest(lines);
-  if (jestVitest) return jestVitest;
+  const jest = parseJestSummary(trimmed);
+  if (jest) return jest;
 
-  const pytest = parsePytest(lines);
+  const vitest = parseVitestSummary(trimmed);
+  if (vitest) return vitest;
+
+  const pytest = parsePytest(trimmed);
   if (pytest) return pytest;
 
-  const cargo = parseCargoTest(lines, complete);
-  if (cargo.matched) return cargo.counts;
+  if (complete) {
+    const cargo = parseCargoTest(trimmed);
+    if (cargo.matched) return cargo.counts;
 
-  const go = parseGoTest(lines, complete);
-  if (go.matched) return go.counts;
+    const go = parseGoTest(trimmed);
+    if (go.matched) return go.counts;
+  }
 
   return undefined;
 }
@@ -622,22 +748,25 @@ export function countDiffLines(diff: string): ToolLines | undefined {
       continue;
     }
 
-    const header = HUNK_HEADER.exec(line);
-    if (!header) continue;
-    const rawOldCount = header[2];
-    const rawNewCount = header[4];
-    const oldCount = rawOldCount !== undefined ? Number.parseInt(rawOldCount, 10) : 1;
-    const newCount = rawNewCount !== undefined ? Number.parseInt(rawNewCount, 10) : 1;
-    if (!Number.isSafeInteger(oldCount) || !Number.isSafeInteger(newCount) || oldCount < 0 || newCount < 0) {
-      return undefined;
+    if (line.startsWith("@")) {
+      const header = HUNK_HEADER.exec(line);
+      if (!header) return undefined;
+      const rawOldCount = header[2];
+      const rawNewCount = header[4];
+      const oldCount = rawOldCount !== undefined ? Number.parseInt(rawOldCount, 10) : 1;
+      const newCount = rawNewCount !== undefined ? Number.parseInt(rawNewCount, 10) : 1;
+      if (!Number.isSafeInteger(oldCount) || !Number.isSafeInteger(newCount) || oldCount < 0 || newCount < 0) {
+        return undefined;
+      }
+      hunkCount++;
+      oldRem = oldCount;
+      newRem = newCount;
     }
-    hunkCount++;
-    oldRem = oldCount;
-    newRem = newCount;
   }
 
   if (hunkCount === 0 || oldRem !== 0 || newRem !== 0) return undefined;
-  return { added, removed };
+  const parsed = ToolLines.safeParse({ added, removed });
+  return parsed.success ? parsed.data : undefined;
 }
 
 export function countPatchLines(hunks: ReadonlyArray<{ lines: ReadonlyArray<string> }>): ToolLines | undefined {
@@ -652,5 +781,6 @@ export function countPatchLines(hunks: ReadonlyArray<{ lines: ReadonlyArray<stri
       else if (line.startsWith("-")) removed++;
     }
   }
-  return { added, removed };
+  const parsed = ToolLines.safeParse({ added, removed });
+  return parsed.success ? parsed.data : undefined;
 }

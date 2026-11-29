@@ -66,6 +66,39 @@ export const ToolOptionalFields = {
   progress: ToolProgress.exactOptional(),
 } as const;
 
+export const ToolOptionalSchema = z.strictObject(ToolOptionalFields);
+export type ToolOptionalData = z.infer<typeof ToolOptionalSchema>;
+
+type ToolOptionalKey = keyof typeof ToolOptionalFields;
+type SafeParseable = { safeParse(data: unknown): { success: true; data: unknown } | { success: false } };
+
+const toolOptionalEntries: ReadonlyArray<readonly [ToolOptionalKey, SafeParseable]> = [
+  ["kind", ToolOptionalFields.kind],
+  ["summary", ToolOptionalFields.summary],
+  ["paths", ToolOptionalFields.paths],
+  ["exitCode", ToolOptionalFields.exitCode],
+  ["durationMs", ToolOptionalFields.durationMs],
+  ["lines", ToolOptionalFields.lines],
+  ["tests", ToolOptionalFields.tests],
+  ["progress", ToolOptionalFields.progress],
+];
+
+export function sanitizeToolOptionalFields(
+  fields: Partial<Record<ToolOptionalKey, unknown>>,
+): ToolOptionalData {
+  const out: Record<string, unknown> = {};
+  for (const [key, schema] of toolOptionalEntries) {
+    const value = fields[key];
+    if (value === undefined) continue;
+    const parsed = schema.safeParse(value);
+    if (parsed.success && parsed.data !== undefined) {
+      out[key] = parsed.data;
+    }
+  }
+  const checked = ToolOptionalSchema.safeParse(out);
+  return checked.success ? checked.data : {};
+}
+
 export type SessionEvent =
   | { type: "text.delta"; nativeTurnId: string; text: string }
   | { type: "message"; nativeTurnId: string; text: string }
@@ -75,7 +108,7 @@ export type SessionEvent =
       id: string;
       status: "started" | "completed" | "failed";
       title: string;
-    } & z.infer<z.ZodObject<typeof ToolOptionalFields>>)
+    } & ToolOptionalData)
   | { type: "model"; nativeTurnId: string; model: string }
   | { type: "turn.ended"; nativeTurnId: string; status: "completed" | "interrupted" | "failed"; failure?: Failure }
   | { type: "request.withdrawn"; nativeId: string }
