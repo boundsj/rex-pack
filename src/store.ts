@@ -20,7 +20,8 @@ export const Job = z.object({
   parent_block: z.string(),
   block_id: z.string().nullable(),
   provider: z.string(), // the worker kind rex-pack drove (claude, codex, agy, grok, muse)
-  model: z.string(), // the model passed to the CLI, or "cli-default"; for host jobs, wait replaces it with the model the provider reported serving
+  // the model passed to the CLI, or "cli-default"; for host jobs, wait replaces it with the model the provider reported serving
+  model: z.string(),
   label: z.string(),
   workdir: z.string(),
   job_dir: z.string(),
