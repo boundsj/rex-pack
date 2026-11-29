@@ -415,8 +415,12 @@ export function result(ctx: Ctx, target: string | Job): { job: Job; text: string
     if (transport.name === "pane") return { job, text };
     const events = transport.events(job);
     const ended = events.find((event) => event.type === "turn.ended" && event.turn === job.turn);
+    const started = events.find((event) => event.type === "turn.started" && event.turn === job.turn);
+    const turnModel = events.findLast((event) => event.type === "model" && started?.type === "turn.started"
+      && event.nativeTurnId === started.nativeTurnId);
     const ready = events.find((event) => event.type === "session.ready");
-    const model = (ended?.type === "turn.ended" && ended.model) || ready?.model || "unknown";
+    const model = (ended?.type === "turn.ended" && ended.model)
+      || (turnModel?.type === "model" && turnModel.model) || ready?.model || "unknown";
     const body = text.replace(/^\uFEFF?Model:[^\r\n]*(?:\r?\n(?:[ \t]*\r?\n)?|$)/, "");
     return { job, text: `Model: ${model}\n\n${body}` };
   } catch (error) {
@@ -494,8 +498,8 @@ async function closeSettledPaneLocked(ctx: Ctx, observed: ObservedJob) {
     }
   } else if (existed) {
     const live = await transport.live(job);
-    if (live?.alive && (!live.state || live.state === "working" || live.state === "blocked"
-      || Date.parse(live.updated_at ?? "") > Date.parse(job.finished_at ?? ""))) return unchanged;
+    if (live?.alive === null || (live?.alive && (!live.state || live.state === "working" || live.state === "blocked"
+      || Date.parse(live.updated_at ?? "") > Date.parse(job.finished_at ?? "")))) return unchanged;
   }
 
   const stopped = await stopJob(ctx, job);

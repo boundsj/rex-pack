@@ -96,11 +96,12 @@ function matchesAncestor(pattern: string, path: string): boolean {
 
 function editWritePattern(rule: unknown, home: string, base: string, cwd: string): string | null {
   if (typeof rule !== "string") return null;
-  const match = /^Edit(?:\(([\s\S]*)\))?$/.exec(rule.trim());
+  const match = /^(Edit|Write|NotebookEdit|MultiEdit)(?:\(([\s\S]*)\))?$/.exec(rule.trim());
   if (!match) return null;
-  const path = match[1];
+  const [, tool, path] = match;
   if (path === undefined || path === "*") return "/";
-  if (!path || path.startsWith("!")) return null;
+  // Only Edit rules match specific paths across the file-writing tools.
+  if (tool !== "Edit" || !path || path.startsWith("!")) return null;
   if (path.startsWith("//")) return resolve("/", path.slice(2));
   if (path.startsWith("~/")) return resolve(home, path.slice(2));
   if (path.startsWith("/")) return resolve(base, path.slice(1));

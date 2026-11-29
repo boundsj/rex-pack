@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { main } from "../src/cli.ts";
+import { cliRex } from "../src/rex.ts";
 import { createWorktree } from "../src/worktrees.ts";
 import type { Ctx } from "../src/jobs.ts";
 import { Store, type Job, type JobStatus } from "../src/store.ts";
@@ -129,6 +130,32 @@ test("automatic close keeps live panes whose status is missing", async (t) => {
   assert(f.panes.has(job.block_id!));
   f.rex.isAlive = false;
   assert.equal(JSON.parse((await f.run("cleanup", "--done", job.id)).out)[0].pane, "closed");
+});
+
+test("automatic close keeps a working pane when the Rex process query fails", async (t) => {
+  const f = fixture(t);
+  const job = f.add("done");
+  const fakeRex = join(f.ctx.stateDir, "rex");
+  writeFileSync(fakeRex, `#!/bin/sh
+case "$2:$5" in
+  inspect:) exit 0 ;;
+  call:program_status) echo '{"records":[{"app":"codex","state":"working"}]}' ;;
+  call:process) exit 1 ;;
+  close:) echo close >> "$0.calls" ;;
+esac
+`, { mode: 0o700 });
+  const path = process.env.PATH;
+  process.env.PATH = `${f.ctx.stateDir}:${path ?? ""}`;
+  t.after(() => { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; });
+  f.ctx.rex = cliRex("parent");
+
+  const result = await f.run("cleanup", "--done", job.id);
+  assert.equal(result.code, 0, result.err);
+  assert.equal(JSON.parse(result.out)[0].pane, "none");
+  assert.equal(f.ctx.store.get(job.id).block_id, job.block_id);
+  assert.throws(() => readFileSync(`${fakeRex}.calls`), { code: "ENOENT" });
+  const status = await f.run("status", job.id);
+  assert.equal(JSON.parse(status.out).pane.alive, null);
 });
 
 test("bulk cleanup preserves a worktree while its pane is still opening, even with force", async (t) => {

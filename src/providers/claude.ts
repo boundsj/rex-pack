@@ -159,7 +159,7 @@ export class ClaudeSession implements ProviderSession {
       const refusal = checkClaudeAccount(account);
       if (refusal) throw new ClaudeFailure(refusal);
       await this.verifyLoadedSettings(this.query, failed, env);
-      let resolvedModel = model;
+      let resolvedModel: string | null = null;
       if (model !== null) {
         // supportedModels() is advisory. The provider gets the requested model even on a miss.
         const models = await Promise.race([this.query.supportedModels(), failed]);

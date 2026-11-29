@@ -144,7 +144,7 @@ export class PaneTransport implements Transport {
     return closePane(this.rex, job.block_id, this.clock);
   }
 
-  async live(job: Job): Promise<(StatusRecord & { alive: boolean }) | null> {
+  async live(job: Job): Promise<(StatusRecord & { alive: boolean | null }) | null> {
     if (!job.block_id || !(await this.rex.exists(job.block_id))) return null;
     const rec = await this.rex.status(job.block_id);
     return { ...(rec ?? {}), alive: await this.rex.alive(job.block_id) };

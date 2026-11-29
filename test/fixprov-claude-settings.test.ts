@@ -22,6 +22,15 @@ test("Claude checks user, project, local and managed write roots against canonic
   const env = { HOME: home, CLAUDE_CONFIG_DIR: config };
   const settings = () => readClaudeSettings(workdir, env, managed);
 
+  const userSettings = join(config, "settings.json");
+  for (const tool of ["Write", "NotebookEdit", "MultiEdit"]) {
+    for (const grant of [tool, `${tool}(*)`]) {
+      writeFileSync(userSettings, JSON.stringify({ permissions: { allow: [grant] } }));
+      assert.equal(checkClaudeWritableSettings(spec, home, settings())?.code, "claude_host_state_writable", grant);
+    }
+  }
+  rmSync(userSettings);
+
   for (const [path, value] of [
     [join(config, "settings.json"), { permissions: { additionalDirectories: ["~/alias"] } }],
     [join(config, "remote-settings.json"), { permissions: { additionalDirectories: [stateDir] } }],
@@ -45,7 +54,7 @@ test("Claude checks user, project, local and managed write roots against canonic
   writeFileSync(join(config, "settings.json"), JSON.stringify({
     permissions: {
       additionalDirectories: [join(home, "state-sibling")],
-      allow: ["Read(~/state/**)", "Edit(~/state/jobs/**)", "Edit(./src/**)"],
+      allow: ["Read(~/state/**)", "Edit(~/state/jobs/**)", "Edit(./src/**)", "Write(~/state/**)"],
     },
     sandbox: { filesystem: { allowWrite: [join(stateDir, "jobs", "fixture")] } },
   }));

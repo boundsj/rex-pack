@@ -261,7 +261,7 @@ export class HostTransport implements Transport {
           return worker.launchDetail ? { ok: true, block, detail: worker.launchDetail } : { ok: true, block };
         }
         const now = Date.now();
-        const gone = !(await this.rex.alive(block)) || (host !== undefined && !hostAlive(host));
+        const gone = (await this.rex.alive(block)) === false || (host !== undefined && !hostAlive(host));
         if (gone || (!host && now - start >= 30_000) || now >= deadline) {
           throw new Error(gone || !host ? "host failed to start" : "host session readiness timed out");
         }

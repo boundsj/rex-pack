@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import type { AccountInfo, Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { AccountInfo, ModelInfo, Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { HostSpec } from "../src/host/protocol.ts";
 import { renderRequest } from "../src/host/render.ts";
 import { Failure, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
@@ -17,7 +17,9 @@ const rejectsAs = (error: unknown, code: string) => Failure.safeParse(error).dat
 
 const plan: AccountInfo = { apiProvider: "firstParty", subscriptionType: "max" };
 
-function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = plan, overrides: Partial<HostSpec> = {}) {
+function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = plan, overrides: Partial<HostSpec> = {}, models: ModelInfo[] = [{
+  value: "opus", resolvedModel: "claude-opus", displayName: "Opus", description: "Test model",
+}]) {
   const jobDir = mkdtempSync(join(realpathSync(tmpdir()), "rex-claude-"));
   const spec: HostSpec = {
     version: 1, jobId: "test", stateDir: "/state", hostDir: "/state/test",
@@ -42,9 +44,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
     return {
       [Symbol.asyncIterator]: () => output[Symbol.asyncIterator](),
       accountInfo: async () => account,
-      supportedModels: async () => [{
-        value: "opus", resolvedModel: "claude-opus", displayName: "Opus", description: "Test model",
-      }],
+      supportedModels: async () => models,
       interrupt: async () => { interrupts++; return undefined; },
       close: () => { output.push(null); },
     };
@@ -151,9 +151,10 @@ test("effort is validated locally and missing advisory models pass through", asy
   const invalid = fixture(t, plan, { effort: "bogus" });
   await assert.rejects(invalid.session.open(), (error) => rejectsAs(error, "invalid_effort"));
   assert.equal(invalid.options, undefined);
-  const absent = fixture(t, plan, { model: "absent-model" });
-  await absent.session.open();
+  const absent = fixture(t, plan, { model: "absent-model" }, []);
+  const ready = await absent.session.open();
   assert.equal(absent.options.model, "absent-model");
+  assert.equal(ready.model, null);
   assert.ok(absent.events.some((event) => event.type === "notice" && event.text.includes("absent-model")));
 });
 

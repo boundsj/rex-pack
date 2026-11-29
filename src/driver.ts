@@ -84,7 +84,10 @@ export async function start(rex: Rex, o: StartOptions, clock: Clock = realClock)
   let movedAt = 0;
   let trustSeenAt = 0;
   while (clock.now() < deadline) {
-    if (!(await rex.alive(block))) return { ok: false, block, status: "exited", detail: `${o.command} exited during startup` };
+    const alive = await rex.alive(block);
+    if (alive === false || (alive === null && !(await rex.exists(block)))) {
+      return { ok: false, block, status: "exited", detail: `${o.command} exited during startup` };
+    }
     const screen = await rex.screen(block);
     const rec = await rex.status(block);
     const tail = screen.split("\n").slice(-40).join("\n");
@@ -128,7 +131,9 @@ export async function send(rex: Rex, block: string, text: string, kind: Kind | u
   if (flat.startsWith("!")) throw new Error("refusing a prompt that starts with '!': the agent would run it as a shell command; reword it");
   // Claude's session survey takes a leading digit as a rating.
   if (kind === "claude" && /^\d/.test(flat)) throw new Error("refusing a prompt that starts with a digit (claude would take it as a survey rating); reword it");
-  if (!(await rex.alive(block))) throw new Error("the worker has exited");
+  const alive = await rex.alive(block);
+  if (alive === false) throw new Error("the worker has exited");
+  if (alive === null) throw new Error("could not confirm that the worker is running");
   const rec = await rex.status(block);
   // codex reports working from its start until its first turn ends: only its working line means busy.
   const busy =
@@ -169,7 +174,9 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
   let sawWorking = false;
   let approved = "";
   while (true) {
-    if (!(await rex.exists(block)) || !(await rex.alive(block))) return { status: "exited", detail: "the worker's process exited" };
+    if (!(await rex.exists(block)) || (await rex.alive(block)) === false) {
+      return { status: "exited", detail: "the worker's process exited" };
+    }
     const rec = await rex.status(block);
     if (after(rec, o.since)) {
       const msg = rec?.msg ?? "";
