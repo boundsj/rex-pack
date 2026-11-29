@@ -276,13 +276,13 @@ interface Migrated {
 }
 
 /** The effort and speed a worker saves, as fields or as legacy args that rex-pack now reads. */
-function configuredSettings(name: string, provider: string, config?: WorkerConfig, speedOnly = false): Migrated {
+function configuredSettings(name: string, provider: string, config?: WorkerConfig, speedOnly = false, skipSpeed = false): Migrated {
   const args = config?.args ?? [];
   const remaining: string[] = [];
   const effortPairs: string[][] = [];
   const speedPairs: string[][] = [];
   let effort = speedOnly ? undefined : config?.effort;
-  let speed = config?.speed;
+  let speed = skipSpeed ? undefined : config?.speed;
   let argsSpeed: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const flag = args[i]!;
@@ -301,9 +301,11 @@ function configuredSettings(name: string, provider: string, config?: WorkerConfi
       // see above
     } else if (provider === "codex" && flag === "-c") legacy = value?.match(/^model_reasoning_effort=(.+)$/)?.[1];
     if (!speedOnly && provider === "grok" && (flag === "--reasoning-effort" || flag === "--effort") && value && !value.startsWith("-")) legacy = value;
-    if (provider === "codex") {
+    if (skipSpeed) {
+      // The caller already has a speed, so the base worker's speed is not read.
+    } else if (provider === "codex") {
       const joined = /^(?:-c|--config)=(.*)$/s.exec(flag);
-      const compact = flag.startsWith("-c") && flag.length > 2 && flag.slice(2).startsWith("service_tier=");
+      const compact = flag.startsWith("-c") && flag.length > 2 && !flag.startsWith("-c=");
       const text = compact ? flag.slice(2) : joined ? joined[1] : flag === "-c" || flag === "--config" ? value : undefined;
       const match = text !== undefined ? /^service_tier\s*=(.*)$/s.exec(text) : null;
       if (match) {
@@ -311,7 +313,7 @@ function configuredSettings(name: string, provider: string, config?: WorkerConfi
         used = joined || compact ? 1 : 2;
       }
     }
-    if (provider === "claude") {
+    if (!skipSpeed && provider === "claude") {
       const joined = flag.startsWith("--settings=");
       const text = joined ? flag.slice("--settings=".length) : flag === "--settings" ? value : undefined;
       if (text !== undefined && claudeFastMode(text)) {
@@ -384,7 +386,7 @@ export function resolveWorker(
   // Speed is also inherited by a variant (`use`) from the built-in it is a variant of.
   const baseOwner = key !== base.name ? workerConfig(config, base.name) : undefined;
   const saved = configuredSettings(key, base.name, own);
-  const inheritedSettings = configuredSettings(base.name, base.name, inherited);
+  const inheritedSettings = configuredSettings(base.name, base.name, inherited, false, speed !== undefined || saved.speed !== undefined);
   // A variant reads only the base worker's speed, and only when it has no speed of its own.
   const baseSettings = inherited ? inheritedSettings
     : speed === undefined && saved.speed === undefined ? configuredSettings(base.name, base.name, baseOwner, true)

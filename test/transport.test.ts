@@ -429,6 +429,11 @@ test("speed precedence is flag, own saved, then base worker for aliases and vari
   assert.equal(resolveWorker("claude", {}).speed, null);
 });
 
+test("a built-in alias with its own speed ignores the base worker's conflicting speed", () => {
+  const config = { workers: { claude: { speed: "invalid", args: ["--settings", '{"fastMode":true}'] } } };
+  assert.equal(resolveWorker("claude-code", config, undefined, undefined, undefined, "fast").speed, "fast");
+});
+
 test("codex passes any speed as a TOML string and keeps it before --", () => {
   assert.deepEqual(sp(resolveWorker("codex", {}, undefined, "high", undefined, "priority")).slice(-4),
     ["-c", "model_reasoning_effort=high", "-c", 'service_tier="priority"']);
@@ -452,7 +457,7 @@ test("speed is refused where it has no setting, is empty, or is not fast for Cla
 test("legacy speed args migrate for codex and claude", () => {
   for (const args of [
     ["-c", "service_tier=priority"], ["--config", "service_tier=priority"], ["--config=service_tier=priority"],
-    ["-c=service_tier=priority"], ["-c", 'service_tier="priority"'], ["-c", "service_tier='priority'"],
+    ["-c=service_tier=priority"], ["-cservice_tier =priority"], ["-c", 'service_tier="priority"'], ["-c", "service_tier='priority'"],
   ]) {
     const w = resolveWorker("codex", { workers: { codex: { args } } });
     assert.equal(w.speed, "priority", JSON.stringify(args));

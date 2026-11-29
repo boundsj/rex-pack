@@ -70,6 +70,14 @@ const fastNotice = new RegExp(
   "is",
 );
 
+// Recovery notices ("Fast limit reset · now using fast mode") are not downgrades.
+const fastRecoveryNotice = /cooldown[\s_-]*expired|limit\s+reset|now\s+using\s+fast|resumed|re-?enabled/i;
+
+function isFastDowngradeNotice(frame: { key: string; text: string }): boolean {
+  if (fastRecoveryNotice.test(frame.key) || fastRecoveryNotice.test(frame.text)) return false;
+  return fastNotice.test(frame.key) || fastNotice.test(frame.text);
+}
+
 function speedFailure(failure: Failure): ClaudeFailure {
   return new ClaudeFailure(failure);
 }
@@ -475,6 +483,14 @@ export class ClaudeSession implements ProviderSession {
       this.receiveResult(frame);
       return;
     }
+    if (this.fast && frame.type === "system" && frame.subtype === "notification" && !this.active
+      && isFastDowngradeNotice(frame)) {
+      const text = safeText(frame.text).replace(/\s+/g, " ").trim().slice(0, 200) || frame.key;
+      this.speedRefused = {
+        class: "model_unavailable", code: "speed_downgraded", retryable: false,
+        message: `Claude fast mode was downgraded between turns: ${text}.`,
+      };
+    }
     const ids = ("user_message_uuids" in frame || "user_message_uuid" in frame) ? sentIds(frame) : [];
     const turn = this.active;
     if (ids.length) this.echoed = turn && ids.includes(turn.id) ? turn.id : ids.at(-1)!;
@@ -485,8 +501,7 @@ export class ClaudeSession implements ProviderSession {
       && frame.event.delta.type === "text_delta") {
       this.hooks.emit({ type: "text.delta", nativeTurnId, text: frame.event.delta.text });
     }
-    if (this.fast && frame.type === "system" && frame.subtype === "notification"
-      && (fastNotice.test(frame.key) || fastNotice.test(frame.text))) {
+    if (this.fast && frame.type === "system" && frame.subtype === "notification" && isFastDowngradeNotice(frame)) {
       turn.speedFallback ??= safeText(frame.text).replace(/\s+/g, " ").trim().slice(0, 200) || frame.key;
     }
     if (frame.type === "rate_limit_event" && frame.rate_limit_info.status === "rejected") {
@@ -558,6 +573,16 @@ export class ClaudeSession implements ProviderSession {
     const status = "api_error_status" in frame && typeof frame.api_error_status === "number" ? frame.api_error_status : undefined;
     const interrupted = frame.terminal_reason === "aborted_streaming" || frame.terminal_reason === "aborted_tools"
       || (turn.interrupted && hasEcho && frame.is_error && code === undefined && status === undefined);
+    if (this.fast && ((frame.fast_mode_state !== undefined && frame.fast_mode_state !== "on")
+      || frame.fast_mode_disabled_reason)) {
+      const st = frame.fast_mode_state;
+      const rs = frame.fast_mode_disabled_reason;
+      this.speedRefused = {
+        class: "model_unavailable", code: "speed_downgraded",
+        retryable: st === "cooldown" || rs === "pending" || rs === "network_error",
+        message: `Claude fast mode is not available: fast_mode_state ${st ?? "unknown"}${rs ? `: ${rs}` : ""}.`,
+      };
+    }
     if (hasEcho && interrupted) {
       this.finishTurn("interrupted");
     } else if (!hasEcho || frame.is_error || frame.subtype !== "success") {
@@ -580,17 +605,20 @@ export class ClaudeSession implements ProviderSession {
         const missing = state === undefined && reason === undefined && turn.speedFallback === undefined
           && nonFastUsages.length === 0;
         const reportedSpeed = turn.usageSpeeds.size === 1 && turn.usageSpeeds.has("standard") ? "standard" : null;
-        const extra = [reason ? `fast_mode_state ${state ?? "unknown"}: ${reason}` : undefined, turn.speedFallback]
-          .filter((x) => x !== undefined);
-        let detail: string;
-        if (hasFastUsage && nonFastUsages.length > 0) {
-          detail = [`mixed response speeds (${[...turn.usageSpeeds].join(", ")})`, ...extra].join("; ");
-        } else if (reason) detail = `fast_mode_state ${state ?? "unknown"}: ${reason}`;
-        else if (turn.speedFallback) detail = turn.speedFallback;
-        else if (nonFastUsages.length > 0) detail = `usage speed ${nonFastUsages.join(", ")}`;
-        else if (state !== undefined) detail = `fast_mode_state ${state}`;
-        else detail = "fast_mode_state missing on result";
-        const speedNote = missing ? detail : `fast mode fell back to standard speed (${detail})`;
+        const stateText = state !== undefined && state !== "on" ? state : undefined;
+        const stateReason = reason ? `${stateText ?? "off"}: ${reason}` : stateText;
+        let speedNote: string;
+        if (missing) speedNote = "fast_mode_state missing on result";
+        else if (hasFastUsage && nonFastUsages.length > 0) {
+          speedNote = [`mixed response speeds (${[...turn.usageSpeeds].join(", ")})`,
+            stateReason ? `fast mode ${stateReason}` : undefined, turn.speedFallback]
+            .filter((x) => x !== undefined).join("; ");
+        } else if (reportedSpeed === "standard") {
+          speedNote = `fast mode fell back to standard speed (${stateReason ?? turn.speedFallback ?? "usage speed standard"})`;
+        } else if (nonFastUsages.length > 0) {
+          speedNote = `unexpected response speed (${nonFastUsages.join(", ")})${stateReason ? `; fast mode ${stateReason}` : ""}`;
+        } else if (stateReason) speedNote = `fast mode ${stateReason}`;
+        else speedNote = `fast mode fallback reported (${turn.speedFallback})`;
         const failure: Failure = {
           class: "model_unavailable", code: missing ? "speed_unavailable" : "speed_downgraded",
           retryable: state === "cooldown" || reason === "pending" || reason === "network_error",
