@@ -31,6 +31,8 @@ export interface Ctx {
   skipInstallCheck?: boolean;
   /** Tests override each provider's `cliDecisions` gate for structured launches. */
   hostOptions?: ConstructorParameters<typeof HostTransport>[2];
+  /** The folder the parent agent ran rex-pack from (default: this process's working folder). */
+  cwd?: string;
 }
 
 /** The configured state folder, before anything creates or resolves it. */
@@ -195,6 +197,8 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
       },
       // A worktree rex-pack just made for this job is a folder made for the task, so trust it.
       trust: !!(opts.trust || wt),
+      // The parent agent is already working here, so a worker joining it shares that intent.
+      inParentFolder: !wt && startDir === realpathSync(ctx.cwd ?? process.cwd()),
       trustHooks: opts.trustHooks ?? false,
       ...(opts.launchTimeoutMs !== undefined ? { timeoutMs: opts.launchTimeoutMs } : {}),
     });

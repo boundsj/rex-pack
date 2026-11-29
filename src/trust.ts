@@ -83,13 +83,16 @@ function upTo(workdir: string, root: string): string[] {
  * - claude: the folder and each folder above it up to its checkout, then the main repository.
  * - grok: only the main repository's root (the folder itself outside a repository); entries for
  *   a worktree or a subfolder are ignored.
- * - muse: the folder, then its checkout. A worktree doesn't inherit its main repository's trust.
+ * - muse: the folder, then its checkout. A worktree doesn't inherit its main repository's trust,
+ *   except (rex-pack's own rule) the worktree the parent agent is working in.
  */
-function trustKeys(provider: HostSpec["provider"], workdir: string): string[] {
+function trustKeys(provider: HostSpec["provider"], workdir: string, inParentFolder: boolean): string[] {
   const roots = gitTrustRoots(workdir);
   const keys =
     provider === "grok" ? [roots ? roots.main ?? roots.checkout : workdir]
-    : provider === "muse" ? [workdir, ...(roots ? [roots.checkout] : [])]
+    // Muse alone doesn't extend a repository's trust to its worktrees. rex-pack does, for the
+    // worktree the parent agent is working in, since the user already has an agent working there.
+    : provider === "muse" ? [workdir, ...(roots ? [roots.checkout] : []), ...(inParentFolder && roots?.main ? [roots.main] : [])]
     : provider === "claude" ? [...(roots ? upTo(workdir, roots.checkout) : [workdir]), ...(roots?.main ? [roots.main] : [])]
     : [workdir, ...(roots ? [roots.checkout] : []), ...(roots?.main ? [roots.main] : [])];
   return [...new Set(keys)];
@@ -130,9 +133,10 @@ function firstDecision(keys: string[], saved: Map<string, boolean>): boolean {
  */
 export function recordsFolderTrust(
   provider: HostSpec["provider"], configHome: string, workdir: string, configDirEnv: string | null = null,
+  { inParentFolder = false }: { inParentFolder?: boolean } = {},
 ): boolean {
   try {
-    const keys = trustKeys(provider, workdir);
+    const keys = trustKeys(provider, workdir, inParentFolder);
     if (provider === "claude") {
       const state = jsonFile(configDirEnv ? join(configDirEnv, ".claude.json") : join(homedir(), ".claude.json"));
       const projects = state?.projects as Record<string, { hasTrustDialogAccepted?: boolean }> | undefined;

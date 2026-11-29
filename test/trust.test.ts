@@ -127,6 +127,26 @@ test("muse: the folder or its checkout counts, but a worktree doesn't inherit it
   assert.equal(recordsFolderTrust("muse", home, join(main, "src")), false);
 });
 
+test("muse: rex-pack trusts the worktree the parent agent is working in, when Muse trusts its repository", (t) => {
+  const { root, main, inside, beside, home } = repo(t);
+  const xdg = process.env.XDG_CONFIG_HOME;
+  delete process.env.XDG_CONFIG_HOME;
+  t.after(() => { if (xdg !== undefined) process.env.XDG_CONFIG_HOME = xdg; });
+  const parent = { inParentFolder: true };
+  const museTrust = (projects: Record<string, string>) => writeFileSync(join(home, "trust.json"), JSON.stringify({
+    schema_version: 1, projects: Object.fromEntries(Object.entries(projects).map(([path, decision]) => [path, { decision }])) }));
+  museTrust({ [main]: "trusted" });
+  assert.equal(recordsFolderTrust("muse", home, inside, null, parent), true);
+  assert.equal(recordsFolderTrust("muse", home, join(beside, "src"), null, parent), true);
+  assert.equal(recordsFolderTrust("muse", home, beside), false, "only the parent's own folder");
+  // Never more than that: a saved no wins, and a folder outside any trusted repository stays untrusted.
+  museTrust({ [main]: "trusted", [beside]: "untrusted" });
+  assert.equal(recordsFolderTrust("muse", home, beside, null, parent), false);
+  museTrust({});
+  assert.equal(recordsFolderTrust("muse", home, inside, null, parent), false);
+  assert.equal(recordsFolderTrust("muse", home, root, null, parent), false);
+});
+
 test("codex hooks: a worktree sees the main checkout's hooks, which Codex loads for it", (t) => {
   const { main, beside, home } = repo(t);
   assert.equal(hasProjectHooks("codex", join(beside, "src"), home), false);

@@ -11,6 +11,8 @@ export interface LaunchSpec {
   opened: (block: string) => void;
   trust: boolean;
   trustHooks: boolean;
+  /** The worker runs in the folder the parent agent ran rex-pack from. */
+  inParentFolder?: boolean;
   timeoutMs?: number;
 }
 

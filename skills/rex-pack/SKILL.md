@@ -68,23 +68,26 @@ have no approval prompts and act with the user's full permissions.
 
 ## Workflow
 
-1. **Pick where workers run.** By default they work in your current directory and branch
-   (omit `-d`), side by side. Give each worker its own files in its task so edits don't collide;
-   read-only work (review, research) always shares safely. Workers there leave git state alone;
-   you review, integrate, and commit.
-   Use `--worktree` only when the user asks for separate worktrees, or when two tasks must edit
-   the same files. rex-pack then makes a worktree on branch `rex-pack/<job>` from your checkout's
-   current commit, and the worker commits there. Never make workers' worktrees yourself with
-   `git worktree`: rex-pack can clean up only what it made. Uncommitted changes in your checkout
-   are not in the worktree (launch's `detail` warns); commit first if the worker needs them.
+1. **Pick where workers run.** There are two choices, and neither involves `git worktree` or `-d`:
+   - **Join you (the default).** Run rex-pack from the folder you are working in and omit `-d`,
+     even when that folder is your own worktree. Workers then see your uncommitted changes. Give
+     each worker its own files in its task so edits don't collide; read-only work (review,
+     research) always shares safely. Workers there leave git state alone; you review, integrate,
+     and commit.
+   - **A separate copy: `--worktree`.** Use it when the user asks for separate worktrees, or when
+     two tasks must edit the same files. rex-pack makes a worktree on branch `rex-pack/<job>` from
+     your checkout's current commit, trusts it, and the worker commits there. Uncommitted changes
+     are not in it (launch's `detail` warns); commit first if the worker needs them.
+
+   Never make a worker's worktree yourself with `git worktree` and point `-d` at it: rex-pack can
+   clean up only what it made, and some workers refuse a folder they weren't told to trust.
 2. **Write a self-contained task.** The worker knows nothing of this conversation: state the goal,
    files it owns, constraints, and what "done" means. rex-pack wraps it in a brief that requires a
    full report file and tells the worker it may share the folder.
 3. **Launch.** Use `--trust` only for a directory you made for the task or the user's own project.
-   A git worktree of a repository the worker's CLI already trusts needs no `--trust` for Claude,
-   Codex, and Grok. Muse trusts each worktree separately. If a launch is refused as untrusted in a
-   folder you made for the task, launch it again there with `--trust` rather than moving the job
-   to another checkout.
+   Workers that join you in a worktree of a repository their CLI already trusts need no `--trust`.
+   If a launch is refused as untrusted in a folder you made for the task, launch it again there
+   with `--trust` rather than moving the job to another checkout.
    Project hooks require a separate decision. Use `--trust-hooks` only when the user explicitly
    approves running those hooks.
    ```sh
