@@ -11,7 +11,8 @@ and no launchd or cron job.
 
 1. `src/prune.ts` holds the logic. `cli.ts` adds the `prune` command and help line.
 2. Every check is read-only, so `--dry-run` changes nothing (no row reconciliation, no socket
-   removal, no reaping). `liveStatus` is not used, since it writes.
+   removal, no reaping, no git). `liveStatus` is not used, since it writes. A preview opens the
+   database read-only and creates no state; a missing state folder gives an empty report.
 3. A job is a candidate when its last activity is older than the cutoff: the row's times and,
    for host jobs, the newest event in its log (this catches turns started in the worker pane).
    A row still `running` or `blocked` whose host logged the turn's end counts as finished then.
@@ -25,13 +26,15 @@ and no launchd or cron job.
    - its ID is not a plain folder name, or `job_dir` is not `<state>/jobs/<id>`
 5. Prune refuses to run if Rex can't confirm the caller's pane, or if the state, `jobs/`, or
    `hosts/` folder is a link.
-6. A real run checks each job again under its pane lock, deletes the row only if it is unchanged,
-   then removes the folders. A folder left behind has no row and a later prune sweeps it.
-7. Orphan sweeps: `hosts/<id>` with no row (rechecked just before removal) and no live host or
-   provider; `jobs/<id>` with no row, older than the cutoff and at least 10 minutes old (launch
-   makes the folder just before the row). VACUUM runs on every real prune and reports whether the
-   WAL checkpoint finished.
-8. Hosts remove their own token and socket on exit, including startup failures.
+6. A real run checks each job again under its pane lock, deletes the row only if every column
+   still matches, then removes the folders. A failed DELETE or folder removal goes to `errors`
+   (exit 1) with the path to remove by hand. Rows with an unparseable time are kept.
+7. Orphan sweep, host folders only: `hosts/<id>` that no current row's job or host folder overlaps
+   and whose host and provider are gone. Orphan `jobs/<id>` folders are out of scope. VACUUM
+   runs on every real prune and reports whether the WAL checkpoint finished.
+8. Hosts remove their own token and socket on exit, and on a startup failure after the host has
+   claimed the job (exclusive event log create). A failure before that, such as unresolved trust,
+   leaves the token for prune.
 9. `launch` writes one line to stderr when the prunable state (`jobs/`, `hosts/`,
    `jobs.sqlite*`) passes 500 MB. stdout stays pure JSON.
 10. `--dry-run` lists what would go and the bytes freed, and changes nothing.

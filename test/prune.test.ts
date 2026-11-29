@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
+import { chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -12,7 +13,7 @@ import { socketIdentity } from "../src/host/control.ts";
 import { EventLog } from "../src/host/eventlog.ts";
 import { hostDirectory, processInfo } from "../src/host/hoststate.ts";
 import { durationMs, type Ctx } from "../src/jobs.ts";
-import { prune, pruneHint } from "../src/prune.ts";
+import { diskUsage, prune, pruneHint } from "../src/prune.ts";
 import { Store, type Job, type JobStatus } from "../src/store.ts";
 import { createWorktree } from "../src/worktrees.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
@@ -148,7 +149,7 @@ test("never prunes a job whose worktree cleanup kept, or has not removed yet", a
   const report = await run(f.ctx);
   assert.deepEqual(report.jobs.map((j) => j.id), ["cleaned"]);
   const kept = Object.fromEntries(report.kept.map((k) => [k.id, k.reason]));
-  assert.match(kept.unmerged!, /^worktree kept by cleanup: not yet in .*: work\.txt$/);
+  assert.match(kept.unmerged!, /is still recorded; run `rex-pack cleanup unmerged` first/);
   assert.match(kept["not-cleaned"]!, /is still recorded; run `rex-pack cleanup not-cleaned` first/);
   assert(existsSync(unmerged.workdir));
 });
@@ -387,33 +388,14 @@ test("review #6: the row goes first, so a failed delete leaves the job whole", a
   const f = fixture(t);
   const job = f.add("stuck", { host: "dead" });
   const store = f.store as Store & { delete?: unknown };
-  store.deleteIf = () => { throw new Error("database is locked"); };
+  store.deleteIfUnchanged = () => { throw new Error("database is locked"); };
   store.delete = () => { throw new Error("database is locked"); };
+  store.deleteIf = () => { throw new Error("database is locked"); };
   const report = await run(f.ctx);
   assert.deepEqual(report.jobs, []);
-  assert.match(report.kept[0]!.reason, /could not delete the row: database is locked/);
+  assert.match(report.errors.join("\n"), /stuck: the row could not be deleted, so the job is kept: database is locked/);
   assert(existsSync(join(job.job_dir, "result.md")));
   assert(existsSync(hostDirectory(f.stateDir, job.id)));
-});
-
-test("review #6: folders left without a row are swept later, but not a launch in progress", async (t) => {
-  const f = fixture(t);
-  const clock = f.ctx.clock as FakeClock;
-  const leftover = join(f.stateDir, "jobs", "leftover");
-  mkdirSync(leftover);
-  writeFileSync(join(leftover, "result.md"), "x");
-  const then = new Date(clock.t - 40 * DAY);
-  utimesSync(leftover, then, then);
-  f.hostFolder("leftover", false);
-  const launching = join(f.stateDir, "jobs", "launching-now");
-  mkdirSync(launching);
-  const nowish = new Date(clock.t);
-  utimesSync(launching, nowish, nowish);
-  const report = await run(f.ctx, 0);
-  assert.deepEqual(report.orphan_jobs.map((o) => o.id), ["leftover"]);
-  assert.deepEqual(report.orphan_hosts.map((o) => o.id), ["leftover"]);
-  assert.equal(existsSync(leftover), false);
-  assert(existsSync(launching));
 });
 
 test("review #7: a live or unconfirmed provider group keeps a dead host's job and folder", async (t) => {
@@ -471,4 +453,209 @@ test("review #10: a checkpoint a reader blocks is reported, and a later prune re
   assert.equal(retry.jobs.length, 0);
   assert.equal(retry.database?.wal_checkpoint, "done");
   assert(retry.database!.after < blocked.database!.after, JSON.stringify([blocked.database, retry.database]));
+});
+
+// Round-2 review regressions.
+
+test("round 2 A: no orphan job folder sweep, and the host sweep skips folders a row overlaps", async (t) => {
+  const f = fixture(t);
+  const clock = f.ctx.clock as FakeClock;
+  const strayJob = join(f.stateDir, "jobs", "stray");
+  mkdirSync(strayJob);
+  const then = new Date(clock.t - 40 * DAY);
+  utimesSync(strayJob, then, then);
+  // A kept row whose stored folder sits inside a host folder with no row of its own name.
+  f.hostFolder("claimed", false);
+  f.add("odd", { status: "running", jobDir: join(f.stateDir, "hosts", "claimed", "inner") });
+  // A kept row with a nested ID, whose host folder is inside hosts/nest.
+  const nested = join(f.stateDir, "hosts", "nest", "child");
+  mkdirSync(nested, { recursive: true });
+  f.add("nest/child", { status: "running", jobDir: join(f.stateDir, "jobs", "nest", "child") });
+  f.hostFolder("free", false);
+
+  const report = await run(f.ctx, 0);
+  assert.deepEqual(report.orphan_hosts.map((h) => h.id), ["free"]);
+  assert(existsSync(strayJob), "out-of-scope orphan job folder was removed");
+  assert(existsSync(join(f.stateDir, "hosts", "claimed", "inner")));
+  assert(existsSync(nested));
+});
+
+test("round 2 B: an unparseable timestamp keeps the row", async (t) => {
+  const f = fixture(t);
+  const job = f.add("bad-time", { daysAgo: 1 });
+  f.store.update(job.id, { sent_at: "not a date", created_at: "also bad" });
+  const report = await run(f.ctx, 0.5);
+  assert.deepEqual(report.jobs, []);
+  assert.equal(report.kept[0]!.reason, "created_at is not a valid time: also bad");
+  assert(existsSync(job.job_dir));
+  assert.deepEqual(f.ids(), ["bad-time"]);
+});
+
+test("round 2 D: dry run on missing state creates nothing, a linked root is refused, preview opens read-only", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-prune-cli-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const saved = { state: process.env.REX_PACK_STATE_DIR, block: process.env.REX_BLOCK };
+  t.after(() => {
+    if (saved.state === undefined) delete process.env.REX_PACK_STATE_DIR; else process.env.REX_PACK_STATE_DIR = saved.state;
+    if (saved.block === undefined) delete process.env.REX_BLOCK; else process.env.REX_BLOCK = saved.block;
+  });
+  process.env.REX_BLOCK = "block:test";
+  let out = "";
+  let err = "";
+  const stdout = { write: (s: string) => { out += s; return true; } };
+  const stderr = { write: (s: string) => { err += s; return true; } };
+  process.env.REX_PACK_STATE_DIR = join(root, "missing");
+  assert.equal(await main(["prune", "--dry-run"], { stdout, stderr }), 0, err);
+  assert.deepEqual(JSON.parse(out).jobs, []);
+  assert.equal(existsSync(join(root, "missing")), false);
+
+  const real = join(root, "real");
+  mkdirSync(join(real, "jobs"), { recursive: true });
+  symlinkSync(real, join(root, "link"));
+  process.env.REX_PACK_STATE_DIR = join(root, "link");
+  assert.equal(await main(["prune", "--dry-run"], { stdout, stderr }), 2);
+  assert.match(err, /link is not a plain folder; nothing was pruned/);
+
+  // An older database without the added columns: a read-only preview reads it and changes nothing.
+  const old = join(real, "jobs.sqlite");
+  const db = new DatabaseSync(old);
+  db.exec(`CREATE TABLE jobs (id TEXT PRIMARY KEY, parent_block TEXT NOT NULL, block_id TEXT, provider TEXT NOT NULL,
+    model TEXT NOT NULL, label TEXT NOT NULL, workdir TEXT NOT NULL, job_dir TEXT NOT NULL, status TEXT NOT NULL,
+    detail TEXT, created_at TEXT NOT NULL, sent_at TEXT, finished_at TEXT)`);
+  db.exec(`INSERT INTO jobs VALUES ('a', 'p', NULL, 'codex', 'm', 'a', '/w', '/j', 'done', NULL, '2020-01-01T00:00:00.000Z', NULL, '2020-01-01T00:00:00.000Z')`);
+  const columns = () => db.prepare("PRAGMA table_info(jobs)").all().length;
+  const before = columns();
+  const store = Store.readOnly(old);
+  assert.equal(store.list()[0]!.transport, "pane");
+  store.close();
+  assert.equal(columns(), before);
+  db.close();
+});
+
+test("round 2 D: a recorded worktree is kept without running git", async (t) => {
+  const f = fixture(t);
+  const notGit = join(f.root, "not-git");
+  mkdirSync(notGit);
+  f.add("wt", { worktree: { workdir: notGit, branch: "rex-pack/wt", origin_dir: notGit, base_commit: "abc" } });
+  const report = await run(f.ctx, 30, true);
+  assert.equal(report.kept[0]!.reason, `worktree ${notGit} is still recorded; run \`rex-pack cleanup wt\` first`);
+});
+
+test("round 2 E: a column change during the final check stops the delete", async (t) => {
+  const f = fixture(t);
+  const job = f.add("racy", { pane: true });
+  f.panes.delete(job.block_id!);
+  let calls = 0;
+  const exists = f.rex.exists;
+  f.rex.exists = async (block?: string) => {
+    if (block === job.block_id && ++calls === 2) f.store.update(job.id, { sent_at: new Date((f.ctx.clock as FakeClock).t - DAY).toISOString() });
+    return exists(block);
+  };
+  const report = await run(f.ctx);
+  assert.deepEqual(report.jobs, []);
+  assert(existsSync(job.job_dir));
+  assert.deepEqual(f.ids(), ["racy"]);
+});
+
+test("round 2 F: a failed DELETE exits 1, failed removals name the path and credit only freed bytes", async (t) => {
+  const f = fixture(t);
+  f.add("stuck");
+  const store = f.store as Store & Record<string, unknown>;
+  const original = store.deleteIfUnchanged.bind(store);
+  store.deleteIfUnchanged = () => { throw new Error("constraint failed"); };
+  let out = "";
+  const stdout = { write: (s: string) => { out += s; return true; } };
+  assert.equal(await main(["prune"], { ctx: () => f.ctx, stdout }), 1);
+  assert.match(JSON.parse(out).errors[0], /stuck: the row could not be deleted/);
+  store.deleteIfUnchanged = original;
+
+  // A job folder that can't be fully removed after its row is deleted.
+  const job = f.add("sticky");
+  const locked = join(job.job_dir, "locked");
+  mkdirSync(locked);
+  writeFileSync(join(locked, "file"), "x".repeat(50_000));
+  chmodSync(locked, 0o500);
+  const full = diskUsage(job.job_dir);
+  const report = await run(f.ctx);
+  chmodSync(locked, 0o700);
+  const sticky = report.jobs.find((j) => j.id === "sticky")!;
+  assert(sticky, JSON.stringify(report));
+  assert(report.errors.some((e) => e.startsWith(`${job.job_dir} is left; remove it by hand`)), JSON.stringify(report.errors));
+  assert(sticky.bytes < full, `credited ${sticky.bytes} of ${full}`);
+  assert.equal(report.bytes, report.jobs.reduce((sum, j) => sum + j.bytes, 0));
+  assert(existsSync(join(locked, "file")));
+  assert(!f.ids().includes("sticky"));
+});
+
+test("round 2 F: a socket that can't be unlinked keeps its host folder and identity", async (t) => {
+  const f = fixture(t);
+  const clock = f.ctx.clock as FakeClock;
+  const sockDir = realpathSync(mkdtempSync("/tmp/rp-sock-"));
+  t.after(() => { chmodSync(sockDir, 0o700); rmSync(sockDir, { recursive: true, force: true }); });
+  const socket = join(sockDir, "s.sock");
+  const server = createServer();
+  server.listen(socket);
+  await once(server, "listening");
+  t.after(() => new Promise<void>((done) => server.close(() => done())));
+  const dir = hostDirectory(f.stateDir, "orphan-sock");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "socket-identity"), socketIdentity(socket)!);
+  new EventLog(dir).append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001", socketPath: socket }, ago(clock, 40));
+  chmodSync(sockDir, 0o500);
+  const report = await run(f.ctx);
+  assert.deepEqual(report.orphan_hosts, []);
+  assert.match(report.errors.join("\n"), /orphan-sock: its socket could not be removed, so the folder is kept/);
+  assert(existsSync(join(dir, "socket-identity")));
+});
+
+test("round 2 F: two prunes at once don't trip over each other", async (t) => {
+  const f = fixture(t);
+  for (let i = 0; i < 5; i++) f.add(`job-${i}`, { host: "dead" });
+  for (let i = 0; i < 5; i++) f.hostFolder(`orphan-${i}`, false);
+  const [a, b] = await Promise.all([run(f.ctx), run(f.ctx)]);
+  assert.deepEqual([...a.errors, ...b.errors], []);
+  assert.equal(a.jobs.length + b.jobs.length, 5);
+  assert.deepEqual(f.ids(), []);
+  assert.deepEqual(readdirSync(join(f.stateDir, "hosts")), []);
+});
+
+test("round 2 G: a pending send needs its own CLI acceptance, and status comes from the latest end", async (t) => {
+  const f = fixture(t);
+  const clock = f.ctx.clock as FakeClock;
+  const write = (id: string, events: object[]) => {
+    const path = join(hostDirectory(f.stateDir, id), "events.jsonl");
+    const head = readFileSync(path, "utf8").split("\n").filter(Boolean);
+    writeFileSync(path, [...head, ...events.map((e, i) => JSON.stringify({ ...e, seq: head.length + i + 1, at: ago(clock, 40) }))].join("\n") + "\n");
+  };
+  const pending = f.add("pending", { host: "dead" });
+  f.store.update(pending.id, { pending_command_id: "c2" });
+  write(pending.id, [
+    { type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" }, ended(1),
+    { type: "turn.accepted", turn: 2, commandId: "p2", by: "pane" }, ended(2),
+  ]);
+  const failed = f.add("failed-pane-turn", { host: "dead" });
+  write(failed.id, [
+    { type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" }, ended(1),
+    { type: "turn.accepted", turn: 2, commandId: "p2", by: "pane" },
+    { type: "turn.ended", turn: 2, status: "failed", report: null, failure: { class: "transport", code: null, message: "boom", retryable: false } },
+  ]);
+  const report = await run(f.ctx, 30, true);
+  assert.equal(report.kept.find((k) => k.id === "pending")?.reason, "a send to this job is unfinished");
+  assert.deepEqual(report.jobs.map((j) => [j.id, j.status]), [["failed-pane-turn", "error"]]);
+});
+
+test("round 2 H: a reused process-group number doesn't keep a job forever", async (t) => {
+  const f = fixture(t);
+  const clock = f.ctx.clock as FakeClock;
+  const child = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+  t.after(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch {} });
+  await new Promise((r) => setTimeout(r, 50));
+  const job = f.add("reused", { host: "dead" });
+  const path = join(hostDirectory(f.stateDir, job.id), "events.jsonl");
+  // The recorded leader started at another time, so the live group with that number is a different one.
+  writeFileSync(path, readFileSync(path, "utf8") + JSON.stringify({
+    type: "provider.spawned", pid: child.pid, pgid: child.pid, startedAt: "Mon Jan  1 00:00:00 2001", seq: 2, at: ago(clock, 40),
+  }) + "\n");
+  const report = await run(f.ctx, 30, true);
+  assert.deepEqual(report.jobs.map((j) => j.id), ["reused"]);
 });

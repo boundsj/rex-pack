@@ -78,6 +78,13 @@ function decodeJob(row: Record<string, unknown>): Job {
 export class Store {
   private db: DatabaseSync;
 
+  /** Read-only: no journal-mode change, no table creation or migration. For previews. */
+  static readOnly(path: string): Store {
+    const store = Object.create(Store.prototype) as Store;
+    store.db = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
+    return store;
+  }
+
   constructor(path: string) {
     // busy_timeout first: parallel `rex-pack launch` processes open the file at the same moment.
     this.db = new DatabaseSync(path, { timeout: 5000 });
@@ -163,17 +170,21 @@ export class Store {
     return rows.map(decodeJob);
   }
 
-  find(id: string): Job | null {
-    const row = this.db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(id);
-    return row ? decodeJob(row) : null;
+  /** The row exactly as stored, to delete it later only if no column has changed. */
+  snapshot(id: string): Record<string, SQLInputValue> | null {
+    return (this.db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(id) as Record<string, SQLInputValue> | undefined) ?? null;
   }
 
-  /** Delete the row only if it still matches what the caller checked. Returns whether it did. */
-  deleteIf(job: Job): boolean {
-    const { changes } = this.db.prepare(
-      `DELETE FROM jobs WHERE id = ? AND status = ? AND turn IS ? AND event_seq = ? AND block_id IS ?
-         AND branch IS ? AND pending_command_id IS ? AND finished_at IS ?`,
-    ).run(job.id, job.status, job.turn, job.event_seq, job.block_id, job.branch, job.pending_command_id, job.finished_at);
+  static decode(row: Record<string, unknown>): Job {
+    return decodeJob(row);
+  }
+
+  /** Delete the row only if every column still matches the snapshot. Returns whether it did. */
+  deleteIfUnchanged(snapshot: Record<string, SQLInputValue>): boolean {
+    const columns = Object.keys(snapshot);
+    if (!columns.every((col) => /^[a-z_]+$/.test(col))) throw new Error("unexpected column name");
+    const { changes } = this.db.prepare(`DELETE FROM jobs WHERE ${columns.map((col) => `${col} IS ?`).join(" AND ")}`)
+      .run(...columns.map((col) => snapshot[col] ?? null));
     return Number(changes) === 1;
   }
 

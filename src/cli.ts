@@ -2,13 +2,13 @@
 // rex-pack CLI: launch workers, wait for them, read their results. Output is JSON unless noted.
 import { parseArgs } from "node:util";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { cliRex } from "./rex.ts";
-import { DEFAULT_PRUNE_AGE, prune, pruneHint } from "./prune.ts";
-import { cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, durationMs, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type ObservedJob } from "./jobs.ts";
+import { DEFAULT_PRUNE_AGE, emptyReport, prune, pruneHint } from "./prune.ts";
+import { cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, durationMs, stateRoot, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type ObservedJob } from "./jobs.ts";
 import { Approvals, configPath, loadConfig, saveConfig, setField } from "./config.ts";
 import type { Decision } from "./host/session.ts";
 import { AcpSession } from "./providers/acp.ts";
@@ -59,6 +59,23 @@ function ctx(): Ctx {
   if (!parentBlock) throw new Error("REX_BLOCK is not set: run inside a Rex pane (or prefix with REX_BLOCK=…)");
   const stateDir = defaultStateDir();
   return { store: new Store(join(stateDir, "jobs.sqlite")), rex: cliRex(parentBlock), stateDir, parentBlock, config: loadConfig() };
+}
+
+/**
+ * The context for prune, which must not create or migrate state. Null when there is no state yet.
+ * The configured folder itself must not be a link, checked before anything resolves it.
+ */
+function pruneCtx(dryRun: boolean): Ctx | null {
+  const parentBlock = process.env.REX_BLOCK;
+  if (!parentBlock) throw new Error("REX_BLOCK is not set: run inside a Rex pane (or prefix with REX_BLOCK=…)");
+  const root = stateRoot();
+  const entry = lstatSync(root, { throwIfNoEntry: false });
+  if (!entry) return null;
+  if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`${root} is not a plain folder; nothing was pruned`);
+  const stateDir = realpathSync(root);
+  const db = join(stateDir, "jobs.sqlite");
+  if (!existsSync(db)) return null;
+  return { store: dryRun ? Store.readOnly(db) : new Store(db), rex: cliRex(parentBlock), stateDir, parentBlock, config: loadConfig() };
 }
 
 function exitFor(jobs: Pick<Job, "status">[]): number {
@@ -350,7 +367,15 @@ async function dispatch(
         args: rest, options: { "older-than": { type: "string" }, "dry-run": { type: "boolean" } },
       });
       const olderThanMs = durationMs(v["older-than"] ?? DEFAULT_PRUNE_AGE);
-      const report = await prune(context(), { olderThanMs, dryRun: v["dry-run"] ?? false });
+      const dryRun = v["dry-run"] ?? false;
+      const owned = context === ctx;
+      const c = owned ? pruneCtx(dryRun) : context();
+      let report;
+      try {
+        report = c ? await prune(c, { olderThanMs, dryRun }) : emptyReport(Date.now() - olderThanMs, dryRun);
+      } finally {
+        if (owned) c?.store.close();
+      }
       print(report);
       return report.errors.length ? 1 : 0;
     }

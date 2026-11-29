@@ -33,8 +33,13 @@ export interface Ctx {
   hostOptions?: ConstructorParameters<typeof HostTransport>[2];
 }
 
+/** The configured state folder, before anything creates or resolves it. */
+export function stateRoot(): string {
+  return process.env.REX_PACK_STATE_DIR ?? join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "rex-pack");
+}
+
 export function defaultStateDir(): string {
-  const base = process.env.REX_PACK_STATE_DIR ?? join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "rex-pack");
+  const base = stateRoot();
   mkdirSync(join(base, "jobs"), { recursive: true, mode: 0o700 });
   return realpathSync(base);
 }

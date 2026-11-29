@@ -358,10 +358,10 @@ test("a host removes its socket and token when it exits, and keeps its log and r
   }
 });
 
-test("a host that fails to start removes its token and leaves another listener's socket", async (t) => {
+test("a host that fails to bind removes its token and leaves another listener's socket", async (t) => {
   const root = realpathSync(mkdtempSync("/tmp/t3-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  for (const failure of ["socket in use", "untrusted"] as const) {
+  for (const failure of ["socket in use"] as const) {
     const state = join(root, failure.replace(" ", "-"), "state");
     const id = `test-${randomUUID().slice(0, 8)}`;
     const hostDir = hostDirectory(state, id);
@@ -379,7 +379,7 @@ test("a host that fails to start removes its token and leaves another listener's
     const specPath = join(hostDir, "spec.json");
     writeFileSync(specPath, JSON.stringify({
       version: 1, jobId: id, stateDir: state, hostDir, jobDir, workdir, provider: "codex", command: process.execPath,
-      model: null, effort: null, trust: { folder: failure !== "untrusted", hooks: true, reason: "" },
+      model: null, effort: null, trust: { folder: true, hooks: true, reason: "" },
       configHome: root, configDirEnv: root, cliDecisions: false,
     }));
     // The fake provider keeps Codex's extra /tmp roots out of the state check.
@@ -391,12 +391,28 @@ test("a host that fails to start removes its token and leaves another listener's
     child.stderr.on("data", (data: Buffer) => { error += data.toString(); });
     const [code] = await once(child, "close");
     assert.equal(code, 1, error);
-    assert.match(error, failure === "socket in use" ? /EADDRINUSE/ : /trust has not been resolved/);
+    assert.match(error, /EADDRINUSE/);
     assert.equal(existsSync(join(hostDir, "token")), false, `${failure}: token left behind`);
-    if (failure === "socket in use") {
-      assert(statSync(socket).isSocket(), "another listener's socket was removed");
-    }
+    assert(statSync(socket).isSocket(), "another listener's socket was removed");
   }
+});
+
+test("a second start of a running job fails and leaves the first host's token and socket", async (t) => {
+  const f = fixture(t, { turns: [{ report: "first" }] }, { shortPath: true });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const child = spawn(process.execPath, [
+    "--experimental-strip-types", "src/host/main.ts", "--spec", join(f.hostDir, "spec.json"), "--fake", join(f.root, "fake.json"),
+  ]);
+  child.stdin.end();
+  let error = "";
+  child.stderr.on("data", (data: Buffer) => { error += data.toString(); });
+  const [code] = await once(child, "close");
+  assert.equal(code, 1);
+  assert.match(error, /EEXIST/);
+  assert(existsSync(join(f.hostDir, "token")), "second start removed the first host's token");
+  assert(existsSync(join(f.hostDir, "host.sock")), "second start removed the first host's socket");
+  assert.deepEqual(await f.rpc({ op: "hello" }), { ok: true, value: { ready: true } });
+  assert.equal((await f.wait(await f.send())).status, "done");
 });
 
 test("request sequence, duplicate decision, provider withdrawal, and nonblocking input", async (t) => {
