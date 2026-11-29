@@ -6,6 +6,7 @@ import {
   countDiffLines,
   countPatchLines,
   detectTestCommand,
+  isNoMatchSearchCommand,
   parseTestCounts,
   redactedUrlOrigin,
   safePath,
@@ -224,7 +225,7 @@ test("parseTestCounts requires complete=true for multi-suite summed runners (car
   ].join("\n");
   assert.equal(parseTestCounts(cargoOut), undefined);
   assert.equal(parseTestCounts(cargoOut, { complete: false }), undefined);
-  assert.deepEqual(parseTestCounts(cargoOut, { complete: true }), { passed: 7, failed: 2, skipped: 1, total: 10 });
+  assert.deepEqual(parseTestCounts(cargoOut, { complete: true, runner: "cargo test" }), { passed: 7, failed: 2, skipped: 1, total: 10 });
 
   const goVerbose = [
     "=== RUN   TestAlpha",
@@ -239,7 +240,7 @@ test("parseTestCounts requires complete=true for multi-suite summed runners (car
   ].join("\n");
   assert.equal(parseTestCounts(goVerbose), undefined);
   assert.equal(parseTestCounts(goVerbose, { complete: false }), undefined);
-  assert.deepEqual(parseTestCounts(goVerbose, { complete: true }), { passed: 1, failed: 1, skipped: 1, total: 3 });
+  assert.deepEqual(parseTestCounts(goVerbose, { complete: true, runner: "go test" }), { passed: 1, failed: 1, skipped: 1, total: 3 });
 
   // Go package summary lines count packages, not tests — never report package counts as tests.
   const goPackages = [
@@ -393,4 +394,161 @@ test("countPatchLines counts structured hunk additions and removals including ++
     { added: 3, removed: 2 },
   );
   assert.equal(countPatchLines([]), undefined);
+});
+
+test("isNoMatchSearchCommand confirms simple rg/grep commands and rejects listings or compound commands", () => {
+  assert.equal(isNoMatchSearchCommand("rg needle src/host"), true);
+  assert.equal(isNoMatchSearchCommand("/usr/bin/grep -rn 'a;b' src 2>/dev/null"), true);
+  assert.equal(isNoMatchSearchCommand("/bin/zsh -lc 'cd /work && rg \"foo|bar\" src 2>&1'"), true);
+  assert.equal(isNoMatchSearchCommand("LC_ALL=C egrep -q pattern src/a.ts"), true);
+  assert.equal(isNoMatchSearchCommand("git grep needle src"), true);
+
+  assert.equal(isNoMatchSearchCommand("ls /missing"), false);
+  assert.equal(isNoMatchSearchCommand("find src -name missing"), false);
+  assert.equal(isNoMatchSearchCommand("rg needle && helper"), false);
+  assert.equal(isNoMatchSearchCommand("rg needle | head -n 5"), false);
+  assert.equal(isNoMatchSearchCommand("rg needle; ls /missing"), false);
+  assert.equal(isNoMatchSearchCommand('rg "$(false)" src'), false);
+  assert.equal(isNoMatchSearchCommand("rg 'unclosed"), false);
+  assert.equal(isNoMatchSearchCommand("git status"), false);
+
+  assert.deepEqual(sanitizeToolOptionalFields({ kind: "search", noMatches: true }), { kind: "search", noMatches: true });
+  assert.deepEqual(sanitizeToolOptionalFields({ kind: "search", noMatches: false }), { kind: "search" });
+});
+
+test("parseTestCounts rejects partial totals from generic scripts and quiet Go runs (R6)", () => {
+  // Complete generic package script with passing Rust tests followed by a failing browser suite.
+  const rustThenBrowserFailure = [
+    "running 2 tests",
+    "test a ... ok",
+    "test b ... ok",
+    "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+    "Running browser suite...",
+    "Error: browser assertion failed",
+  ].join("\n");
+  assert.equal(parseTestCounts(rustThenBrowserFailure, { complete: true, runner: "npm test" }), undefined);
+  assert.equal(parseTestCounts(rustThenBrowserFailure, { complete: true, runner: "pnpm test" }), undefined);
+  assert.equal(parseTestCounts(rustThenBrowserFailure, { complete: true }), undefined);
+
+  // Generic package script with earlier Cargo output followed by a Jest summary must not emit partial Jest-only counts.
+  const rustThenJest = [
+    "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+    "Test Suites: 1 passed, 1 total",
+    "Tests:       3 passed, 3 total",
+    "Time:        0.2 s",
+  ].join("\n");
+  assert.equal(parseTestCounts(rustThenJest, { complete: true, runner: "npm test" }), undefined);
+
+  // Quiet Go run: one passing package (not enumerated) and one failing test record in another package.
+  const quietGoMixedPackages = [
+    "ok  \texample.com/pkg/a\t0.123s",
+    "--- FAIL: TestBroken (0.01s)",
+    "    broken_test.go:10: expected 1, got 2",
+    "FAIL",
+    "FAIL\texample.com/pkg/b\t0.020s",
+    "FAIL",
+  ].join("\n");
+  assert.equal(parseTestCounts(quietGoMixedPackages, { complete: true, runner: "go test" }), undefined);
+  assert.equal(parseTestCounts(quietGoMixedPackages, { complete: true }), undefined);
+
+  // Quiet single-package Go failure emits --- FAIL without === RUN; passing tests were never enumerated.
+  const quietGoSinglePackage = [
+    "--- FAIL: TestBroken (0.01s)",
+    "    broken_test.go:10: boom",
+    "FAIL",
+    "FAIL\texample.com/pkg/b\t0.020s",
+  ].join("\n");
+  assert.equal(parseTestCounts(quietGoSinglePackage, { complete: true, runner: "go test" }), undefined);
+
+  // Verbose package followed by a package that failed to build must omit totals.
+  const goBuildFailed = [
+    "=== RUN   TestOk",
+    "--- PASS: TestOk (0.00s)",
+    "PASS",
+    "ok  \texample.com/pkg/a\t0.010s",
+    "FAIL\texample.com/pkg/b [build failed]",
+  ].join("\n");
+  assert.equal(parseTestCounts(goBuildFailed, { complete: true, runner: "go test" }), undefined);
+
+  // Fully enumerated multi-package verbose Go run (with a no-test-files package) emits full counts.
+  const verboseGoMultiPkg = [
+    "=== RUN   TestOne",
+    "--- PASS: TestOne (0.00s)",
+    "PASS",
+    "ok  \texample.com/pkg/a\t0.010s",
+    "?   \texample.com/pkg/empty\t[no test files]",
+    "=== RUN   TestTwo",
+    "--- FAIL: TestTwo (0.01s)",
+    "FAIL",
+    "FAIL\texample.com/pkg/b\t0.020s",
+  ].join("\n");
+  assert.deepEqual(
+    parseTestCounts(verboseGoMultiPkg, { complete: true, runner: "go test" }),
+    { passed: 1, failed: 1, skipped: 0, total: 2 },
+  );
+});
+
+test("parseTestCounts parses Node 26 spec reporter failure-details output while keeping strict generic checks (R12)", () => {
+  const node26Failure = [
+    "✖ fails (1.23ms)",
+    "ℹ tests 1",
+    "ℹ suites 0",
+    "ℹ pass 0",
+    "ℹ fail 1",
+    "ℹ cancelled 0",
+    "ℹ skipped 0",
+    "ℹ todo 0",
+    "ℹ duration_ms 12.345",
+    "",
+    "\x1b[31m✖ failing tests:\x1b[39m",
+    "",
+    "test at test/example.test.ts:4:1",
+    "✖ fails (1.23ms)",
+    "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+    "  1 !== 2",
+    "      at TestContext.<anonymous> (file:///work/test/example.test.ts:5:10)",
+  ].join("\n");
+  assert.deepEqual(
+    parseTestCounts(node26Failure, { runner: "node --test" }),
+    { passed: 0, failed: 1, skipped: 0, total: 1 },
+  );
+  assert.deepEqual(
+    parseTestCounts(`${node26Failure}\nnpm error Lifecycle script \`test\` failed with error\n`, { runner: "npm test" }),
+    { passed: 0, failed: 1, skipped: 0, total: 1 },
+  );
+
+  // Minimal summary immediately before failing tests boundary.
+  const minimalFailure = [
+    "ℹ tests 1",
+    "ℹ fail 1",
+    "✖ failing tests:",
+    "✖ boom (0.4ms)",
+    "  Error: boom",
+    "      at test.ts:1:1",
+  ].join("\n");
+  assert.deepEqual(parseTestCounts(minimalFailure, { runner: "node --test" }), { failed: 1, total: 1 });
+
+  // Unrecognized script output after the failure-details section must be rejected for generic scripts.
+  const genericWithTrailingScript = [
+    minimalFailure,
+    "Running second suite...",
+    "Second suite failed",
+  ].join("\n");
+  assert.equal(parseTestCounts(genericWithTrailingScript, { runner: "npm test" }), undefined);
+  assert.equal(parseTestCounts(genericWithTrailingScript), undefined);
+
+  // Zero-failure summary followed by a failing-tests header is inconsistent and must be rejected.
+  const inconsistentHeader = [
+    "ℹ tests 2",
+    "ℹ pass 2",
+    "ℹ fail 0",
+    "✖ failing tests:",
+    "✖ bogus (0.1ms)",
+  ].join("\n");
+  assert.equal(parseTestCounts(inconsistentHeader, { runner: "node --test" }), undefined);
+  assert.equal(parseTestCounts(inconsistentHeader, { runner: "npm test" }), undefined);
+
+  // Without the failure-details boundary, trailing unrecognized output is still rejected.
+  assert.equal(parseTestCounts("ℹ tests 2\nℹ pass 2\nmore output after", { runner: "node --test" }), undefined);
+  assert.equal(parseTestCounts("ℹ tests 2\nℹ pass 2\nmore output after", { runner: "npm test" }), undefined);
 });

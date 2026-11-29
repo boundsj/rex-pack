@@ -113,6 +113,29 @@ for await (const line of createInterface({ input: process.stdin })) {
         requestApproval({ ...fixture.approvalRequest.subject, workspaceRoot: process.cwd() }, true);
       }
       if (text === "report") requestApproval({ kind: "fileAccess", access: "write", path: report, toolName: "write_file" });
+      if (text === "tools") {
+        const emitTool = (
+          itemId: string,
+          fields: { tool?: string; fallbackText?: string },
+          finalStatus = "completed",
+        ) => {
+          turnNotice("item/started", { item: { kind: "toolCall", itemId, turnId, status: "inProgress", ...fields } });
+          turnNotice("item/completed", { item: { kind: "toolCall", itemId, turnId, status: finalStatus, ...fields } });
+        };
+        emitTool("m-read", { tool: "read_file", fallbackText: "Read /work/PRIVATE_MARKER" });
+        emitTool("m-write", { tool: "write_file", fallbackText: "Write /work/a.ts" });
+        emitTool("m-del", { tool: "delete_file" });
+        emitTool("m-move", { tool: "move_file" });
+        emitTool("m-bash", { tool: "bash", fallbackText: "Run echo PRIVATE_MARKER" });
+        emitTool("m-grep", { tool: "grep", fallbackText: "Search PRIVATE_MARKER" });
+        emitTool("m-web-search", { tool: "web_search", fallbackText: "PRIVATE_MARKER" });
+        emitTool("m-web-fetch", { tool: "web_fetch", fallbackText: "https://example.test/PRIVATE_MARKER" });
+        emitTool("m-agent", { tool: "agent", fallbackText: "PRIVATE_MARKER" });
+        emitTool("m-mcp", { tool: "mcp__github__list_prs" });
+        emitTool("m-unknown", { tool: "custom_secret", fallbackText: "PRIVATE_MARKER" }, "failed");
+        emitTool("m-fallback-only", { fallbackText: "PRIVATE_MARKER" });
+        finish();
+      }
       break;
     }
     case undefined:

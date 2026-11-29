@@ -6,7 +6,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { processInfo, reapGroup, within, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
 import {
-  Failure, transportFailure, type ProviderSession, type RequestDraft, type SessionHooks,
+  Failure, sanitizeToolOptionalFields, transportFailure,
+  type ProviderSession, type RequestDraft, type SessionHooks, type ToolKind, type ToolOptionalData,
 } from "../host/session.ts";
 import { z } from "zod";
 import { JsonRpc, RpcError, RpcTransportError } from "./jsonrpc.ts";
@@ -453,6 +454,7 @@ export class MuseSession implements ProviderSession {
             this.hooks.emit({ type: "tool", nativeTurnId: turn.id, id: item.itemId,
               status: started ? "started" : item.status === "completed" ? "completed" : "failed",
               title: item.fallbackText ?? item.tool ?? "Muse tool call",
+              ...museToolMeta(item.tool, item.fallbackText),
             });
           }
         });
@@ -536,5 +538,95 @@ export class MuseSession implements ProviderSession {
       // A native stop or a newer requirement may win while our click is in flight.
       if (race !== "approvalAlreadyResolved" && race !== "approvalRequirementStale") throw error;
     }
+  }
+}
+
+const UNSAFE_TOOL_NAME_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+
+const MUSE_TOOL_KINDS = new Map<string, { kind: ToolKind; summary?: string }>([
+  ["read", { kind: "read" }],
+  ["read_file", { kind: "read" }],
+  ["readfile", { kind: "read" }],
+  ["view", { kind: "read" }],
+  ["view_file", { kind: "read" }],
+  ["open_file", { kind: "read" }],
+  ["edit", { kind: "edit" }],
+  ["edit_file", { kind: "edit" }],
+  ["editfile", { kind: "edit" }],
+  ["write", { kind: "edit" }],
+  ["write_file", { kind: "edit" }],
+  ["writefile", { kind: "edit" }],
+  ["create_file", { kind: "edit" }],
+  ["replace_in_file", { kind: "edit" }],
+  ["search_replace", { kind: "edit" }],
+  ["str_replace_editor", { kind: "edit" }],
+  ["multi_edit", { kind: "edit" }],
+  ["multiedit", { kind: "edit" }],
+  ["notebook_edit", { kind: "edit" }],
+  ["notebookedit", { kind: "edit" }],
+  ["apply_patch", { kind: "edit" }],
+  ["patch", { kind: "edit" }],
+  ["delete", { kind: "edit", summary: "Deleted file" }],
+  ["delete_file", { kind: "edit", summary: "Deleted file" }],
+  ["remove_file", { kind: "edit", summary: "Deleted file" }],
+  ["move", { kind: "edit", summary: "Moved file" }],
+  ["move_file", { kind: "edit", summary: "Moved file" }],
+  ["rename_file", { kind: "edit", summary: "Moved file" }],
+  ["bash", { kind: "run" }],
+  ["shell", { kind: "run" }],
+  ["sh", { kind: "run" }],
+  ["exec", { kind: "run" }],
+  ["execute", { kind: "run" }],
+  ["run", { kind: "run" }],
+  ["run_command", { kind: "run" }],
+  ["command", { kind: "run" }],
+  ["terminal", { kind: "run" }],
+  ["grep", { kind: "search" }],
+  ["ripgrep", { kind: "search" }],
+  ["rg", { kind: "search" }],
+  ["glob", { kind: "search" }],
+  ["find", { kind: "search" }],
+  ["find_files", { kind: "search" }],
+  ["search", { kind: "search" }],
+  ["search_files", { kind: "search" }],
+  ["code_search", { kind: "search" }],
+  ["list_dir", { kind: "search" }],
+  ["list_files", { kind: "search" }],
+  ["ls", { kind: "search" }],
+  ["web_search", { kind: "web" }],
+  ["websearch", { kind: "web" }],
+  ["search_web", { kind: "web" }],
+  ["web_fetch", { kind: "web", summary: "URL" }],
+  ["webfetch", { kind: "web", summary: "URL" }],
+  ["fetch", { kind: "web", summary: "URL" }],
+  ["fetch_url", { kind: "web", summary: "URL" }],
+  ["agent", { kind: "agent" }],
+  ["task", { kind: "agent" }],
+  ["subagent", { kind: "agent" }],
+  ["spawn_agent", { kind: "agent" }],
+  ["delegate", { kind: "agent" }],
+]);
+
+function museToolMeta(tool?: string, fallbackText?: string): ToolOptionalData {
+  try {
+    const raw = tool ?? fallbackText;
+    if (typeof raw !== "string") return sanitizeToolOptionalFields({ kind: "other" });
+    const trimmed = raw.trim();
+    const known = MUSE_TOOL_KINDS.get(trimmed.toLowerCase());
+    if (known) {
+      return sanitizeToolOptionalFields(known);
+    }
+    if (tool !== undefined && tool.startsWith("mcp__") && !UNSAFE_TOOL_NAME_CHARS.test(tool)) {
+      const rest = tool.slice(5);
+      const sep = rest.indexOf("__");
+      const server = sep > 0 ? rest.slice(0, sep) : "";
+      const name = sep > 0 ? rest.slice(sep + 2) : "";
+      if (server.length > 0 && name.length > 0) {
+        return sanitizeToolOptionalFields({ kind: "other", summary: `${server}/${name}` });
+      }
+    }
+    return sanitizeToolOptionalFields({ kind: "other" });
+  } catch {
+    return {};
   }
 }

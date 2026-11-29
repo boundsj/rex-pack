@@ -81,9 +81,9 @@ test("mapAcpToolCall maps every ACP kind with structured provenance and fixed vo
   assert.deepEqual(move, {
     id: "c4",
     status: "completed",
-    title: "Moved src/old.ts -> src/new.ts",
+    title: "Moved file",
     kind: "edit",
-    summary: "Moved src/old.ts -> src/new.ts",
+    summary: "Moved file",
     paths: ["src/old.ts", "src/new.ts"],
   });
 
@@ -324,8 +324,9 @@ test("mapAcpToolCall never discloses untyped rawInput paths or unrecognized cont
   assert.deepEqual(moveRaw, {
     id: "r1-move-raw",
     status: "completed",
-    title: "edit",
+    title: "Moved file",
     kind: "edit",
+    summary: "Moved file",
   });
   asLogTool(moveRaw);
 
@@ -339,9 +340,9 @@ test("mapAcpToolCall never discloses untyped rawInput paths or unrecognized cont
   assert.deepEqual(moveLocPreferred, {
     id: "r1-move-loc",
     status: "completed",
-    title: "Moved src/old.ts -> src/new.ts",
+    title: "Moved file",
     kind: "edit",
-    summary: "Moved src/old.ts -> src/new.ts",
+    summary: "Moved file",
     paths: ["src/old.ts", "src/new.ts"],
   });
   asLogTool(moveLocPreferred);
@@ -471,4 +472,47 @@ test("mapAcpToolCall never leaks PRIVATE_MARKER into title, summary, paths, or p
     assert.ok(!JSON.stringify(payload).includes("PRIVATE_MARKER"), `leaked sentinel in ${JSON.stringify(payload)}`);
     asLogTool(payload);
   }
+});
+
+test("mapAcpToolCall uses a generic move label instead of guessing endpoints from locations (R13)", () => {
+  const moveWithRelated = mapAcpToolCall({
+    toolCallId: "r13-move",
+    kind: "move",
+    status: "completed",
+    locations: [{ path: "/related" }, { path: "/old" }, { path: "/new" }],
+  });
+  assert.deepEqual(moveWithRelated, {
+    id: "r13-move",
+    status: "completed",
+    title: "Moved file",
+    kind: "edit",
+    summary: "Moved file",
+    paths: ["/related", "/old", "/new"],
+  });
+  assert.ok(!moveWithRelated.summary?.includes("->"));
+  asLogTool(moveWithRelated);
+
+  // Sparse completion after a move retains the generic move label and updates paths.
+  const moveStart = mapAcpToolCall({
+    toolCallId: "r13-move-sparse",
+    kind: "move",
+    status: "in_progress",
+  });
+  const moveDone = mapAcpToolCall(
+    {
+      toolCallId: "r13-move-sparse",
+      status: "completed",
+      locations: [{ path: "/old" }, { path: "/new" }],
+    },
+    moveStart,
+  );
+  assert.deepEqual(moveDone, {
+    id: "r13-move-sparse",
+    status: "completed",
+    title: "Moved file",
+    kind: "edit",
+    summary: "Moved file",
+    paths: ["/old", "/new"],
+  });
+  asLogTool(moveDone);
 });

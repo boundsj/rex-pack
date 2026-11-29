@@ -371,6 +371,65 @@ export function safeProgressLabel(value: unknown): string | undefined {
   return SAFE_PROGRESS_LABELS.has(normalized) ? normalized : undefined;
 }
 
+const NO_MATCH_SEARCH_EXECUTABLES = new Set(["rg", "grep", "egrep", "fgrep"]);
+
+function hasShellCompoundSyntax(cmd: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === "`" || (ch === "$" && cmd[i + 1] === "(")) {
+        return true;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (
+      ch === ";" || ch === "|" || ch === "\n" || ch === "\r"
+      || ch === "(" || ch === ")" || ch === "`"
+      || (ch === "$" && cmd[i + 1] === "(")
+    ) {
+      return true;
+    }
+    if (ch === "&") {
+      const prev = i > 0 ? cmd[i - 1] : undefined;
+      const next = cmd[i + 1];
+      if ((prev === ">" || prev === "<") && next !== undefined && /[0-9-]/.test(next)) continue;
+      return true;
+    }
+  }
+  return quote !== null;
+}
+
+export function isNoMatchSearchCommand(raw: string): boolean {
+  if (typeof raw !== "string") return false;
+  const cmd = unwrapShellCommand(raw);
+  if (cmd.length === 0 || hasShellCompoundSyntax(cmd)) return false;
+  const tokens = leadingTokens(cmd, 2);
+  const first = tokens[0];
+  if (!first) return false;
+  const exe = executableName(first);
+  if (NO_MATCH_SEARCH_EXECUTABLES.has(exe)) return true;
+  return exe === "git" && tokens[1] === "grep";
+}
+
 function parseNonNegSafeInt(raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
   const val = Number.parseInt(raw, 10);
@@ -394,6 +453,8 @@ function buildToolTests(counts: {
 }
 
 const NODE_SPEC_LINE = /^\s*(ℹ|i)\s+(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+(\d+(?:\.\d+)?)\s*$/;
+const NODE_SPEC_FAILING_HEADER = /^\s*✖\s+failing tests:\s*$/;
+const NODE_SPEC_FAILURE_DETAIL_LINE = /^\s*(?:test at\s+|[✖▶]\s+)/;
 const NODE_TAP_LINE = /^#\s+(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+(\d+(?:\.\d+)?)\s*$/;
 const JEST_TESTS_LINE = /^\s*Tests:\s+(.+)$/;
 const JEST_SIBLING_LINE = /^\s*(?:Test Suites|Snapshots|Time):\s+.+$/;
@@ -410,7 +471,13 @@ const PYTEST_EXTRA_LABELS = new Set([
   "subtests passed", "subtests failed",
 ]);
 const CARGO_RESULT_LINE = /^\s*test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;/;
-const GO_VERBOSE_LINE = /^---\s+(PASS|FAIL|SKIP):\s+\S+/;
+const CARGO_TAIL_LINE = /^(?:error:\s+(?:test|doctest|\d+\s+targets?)\s+failed\b|\s+`--[a-zA-Z0-9_-]+`)/;
+const GO_RUN_LINE = /^=== RUN\s+(\S+)\s*$/;
+const GO_VERBOSE_LINE = /^---\s+(PASS|FAIL|SKIP):\s+(\S+)/;
+const GO_OK_PKG_LINE = /^ok[ ]*\t\S+/;
+const GO_FAIL_PKG_LINE = /^FAIL\t\S+/;
+const GO_NO_FILES_PKG_LINE = /^\?[ ]*\t\S+/;
+const GO_TAIL_LINE = /^(?:ok[ ]*\t\S+|FAIL\t\S+|\?[ ]*\t\S+|PASS|FAIL|exit status \d+|---\s+(?:PASS|FAIL|SKIP):\s+\S+.*)$/;
 
 function isTrailingPackageManagerLine(line: string): boolean {
   const trimmed = line.trim();
@@ -436,11 +503,67 @@ function trimTrailingFooter(lines: string[]): string[] {
   return lines.slice(0, end);
 }
 
-function parseNodeSummary(lines: string[], kind: "spec" | "tap"): ToolTests | undefined {
+function findNodeSpecSummaryEnd(
+  lines: string[],
+  knownNodeRunner: boolean,
+): { end: number; hasFailureSection: boolean } | undefined {
+  const lastIdx = lines.length - 1;
+  const lastLine = lines[lastIdx];
+  if (lastLine !== undefined && NODE_SPEC_LINE.test(lastLine)) {
+    return { end: lastIdx, hasFailureSection: false };
+  }
+
+  let boundary = -1;
+  for (let i = lastIdx; i >= 0; i--) {
+    const line = lines[i];
+    if (line !== undefined && NODE_SPEC_FAILING_HEADER.test(line)) {
+      boundary = i;
+      break;
+    }
+  }
+  if (boundary <= 0) return undefined;
+
+  let hasDetailLine = false;
+  for (let i = boundary + 1; i <= lastIdx; i++) {
+    const line = lines[i];
+    if (line === undefined || line.trim().length === 0) continue;
+    hasDetailLine = true;
+    if (!knownNodeRunner && !NODE_SPEC_FAILURE_DETAIL_LINE.test(line) && !/^\s+\S/.test(line)) {
+      return undefined;
+    }
+  }
+  if (!hasDetailLine) return undefined;
+
+  let end = boundary - 1;
+  while (end >= 0) {
+    const line = lines[end];
+    if (line !== undefined && line.trim().length === 0) end--;
+    else break;
+  }
+  if (end < 0) return undefined;
+  const summaryLast = lines[end];
+  if (summaryLast === undefined || !NODE_SPEC_LINE.test(summaryLast)) return undefined;
+  return { end, hasFailureSection: true };
+}
+
+function parseNodeSummary(
+  lines: string[],
+  kind: "spec" | "tap",
+  knownNodeRunner = false,
+): ToolTests | undefined {
   const regex = kind === "spec" ? NODE_SPEC_LINE : NODE_TAP_LINE;
-  const end = lines.length - 1;
-  const lastLine = lines[end];
-  if (lastLine === undefined || !regex.test(lastLine)) return undefined;
+  let end: number;
+  let hasFailureSection = false;
+  if (kind === "spec") {
+    const located = findNodeSpecSummaryEnd(lines, knownNodeRunner);
+    if (!located) return undefined;
+    end = located.end;
+    hasFailureSection = located.hasFailureSection;
+  } else {
+    end = lines.length - 1;
+    const lastLine = lines[end];
+    if (lastLine === undefined || !regex.test(lastLine)) return undefined;
+  }
 
   let start = end;
   while (start > 0) {
@@ -453,6 +576,7 @@ function parseNodeSummary(lines: string[], kind: "spec" | "tap"): ToolTests | un
   let passed: number | undefined;
   let failed: number | undefined;
   let skipped: number | undefined;
+  let cancelled: number | undefined;
   let matchedSummaryLines = 0;
 
   for (let i = start; i <= end; i++) {
@@ -463,7 +587,9 @@ function parseNodeSummary(lines: string[], kind: "spec" | "tap"): ToolTests | un
     matchedSummaryLines++;
     const key = kind === "spec" ? m[2] : m[1];
     const rawVal = kind === "spec" ? m[3] : m[2];
-    if (key !== "tests" && key !== "pass" && key !== "fail" && key !== "skipped") continue;
+    if (key !== "tests" && key !== "pass" && key !== "fail" && key !== "skipped" && key !== "cancelled") {
+      continue;
+    }
     if (!rawVal || rawVal.includes(".")) return undefined;
     const val = parseNonNegSafeInt(rawVal);
     if (val === undefined) return undefined;
@@ -471,10 +597,14 @@ function parseNodeSummary(lines: string[], kind: "spec" | "tap"): ToolTests | un
     else if (key === "pass") passed = val;
     else if (key === "fail") failed = val;
     else if (key === "skipped") skipped = val;
+    else if (key === "cancelled") cancelled = val;
   }
 
   if (matchedSummaryLines < 2) return undefined;
   if (total === undefined || (passed === undefined && failed === undefined && skipped === undefined)) {
+    return undefined;
+  }
+  if (hasFailureSection && (failed ?? 0) === 0 && (cancelled ?? 0) === 0) {
     return undefined;
   }
 
@@ -618,20 +748,73 @@ function parseCargoTest(lines: string[]): { matched: boolean; counts?: ToolTests
 }
 
 function parseGoTest(lines: string[]): { matched: boolean; counts?: ToolTests } {
+  let sawGoMarker = false;
   let verboseMatched = false;
   let passed = 0;
   let failed = 0;
   let skipped = 0;
+  let testsSinceLastPkg = 0;
+  const pendingTopLevel = new Map<string, number>();
 
   for (const line of lines) {
-    const outcome = GO_VERBOSE_LINE.exec(line)?.[1];
-    if (outcome === undefined) continue;
-    verboseMatched = true;
-    if (outcome === "PASS") passed++;
-    else if (outcome === "FAIL") failed++;
-    else if (outcome === "SKIP") skipped++;
+    const runMatch = GO_RUN_LINE.exec(line);
+    if (runMatch?.[1] !== undefined) {
+      sawGoMarker = true;
+      const name = runMatch[1];
+      if (!name.includes("/")) {
+        pendingTopLevel.set(name, (pendingTopLevel.get(name) ?? 0) + 1);
+      }
+      continue;
+    }
+
+    const verbMatch = GO_VERBOSE_LINE.exec(line);
+    if (verbMatch?.[1] !== undefined && verbMatch[2] !== undefined) {
+      sawGoMarker = true;
+      const outcome = verbMatch[1];
+      const name = verbMatch[2];
+      const pending = pendingTopLevel.get(name) ?? 0;
+      if (pending <= 0) {
+        return { matched: true };
+      }
+      if (pending === 1) pendingTopLevel.delete(name);
+      else pendingTopLevel.set(name, pending - 1);
+      verboseMatched = true;
+      testsSinceLastPkg++;
+      if (outcome === "PASS") passed++;
+      else if (outcome === "FAIL") failed++;
+      else if (outcome === "SKIP") skipped++;
+      continue;
+    }
+
+    if (GO_OK_PKG_LINE.test(line)) {
+      sawGoMarker = true;
+      if (pendingTopLevel.size > 0) return { matched: true };
+      if (testsSinceLastPkg === 0 && !line.includes("[no tests to run]")) {
+        return { matched: true };
+      }
+      testsSinceLastPkg = 0;
+      continue;
+    }
+
+    if (GO_FAIL_PKG_LINE.test(line)) {
+      sawGoMarker = true;
+      if (pendingTopLevel.size > 0) return { matched: true };
+      if (line.includes("[build failed]") || line.includes("[setup failed]") || testsSinceLastPkg === 0) {
+        return { matched: true };
+      }
+      testsSinceLastPkg = 0;
+      continue;
+    }
+
+    if (GO_NO_FILES_PKG_LINE.test(line)) {
+      sawGoMarker = true;
+      if (pendingTopLevel.size > 0) return { matched: true };
+      testsSinceLastPkg = 0;
+    }
   }
-  if (!verboseMatched) return { matched: false };
+
+  if (!verboseMatched) return { matched: sawGoMarker };
+  if (pendingTopLevel.size > 0) return { matched: true };
   const total = passed + failed + skipped;
   if (!Number.isSafeInteger(total)) return { matched: true };
   const counts = buildToolTests({ passed, failed, skipped, total });
@@ -640,15 +823,39 @@ function parseGoTest(lines: string[]): { matched: boolean; counts?: ToolTests } 
 
 function hasMultiSuiteOutput(lines: string[]): boolean {
   for (const line of lines) {
-    if (CARGO_RESULT_LINE.test(line) || GO_VERBOSE_LINE.test(line)) return true;
+    if (
+      CARGO_RESULT_LINE.test(line)
+      || GO_RUN_LINE.test(line)
+      || GO_VERBOSE_LINE.test(line)
+      || GO_OK_PKG_LINE.test(line)
+      || GO_FAIL_PKG_LINE.test(line)
+    ) {
+      return true;
+    }
   }
   return false;
 }
 
-// Completeness rule (S5): when the runner is known, dispatch only to its parser and require
+function isCargoTail(lines: string[]): boolean {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (line === undefined || line.trim().length === 0) continue;
+    if (CARGO_RESULT_LINE.test(line)) return true;
+    if (CARGO_TAIL_LINE.test(line)) continue;
+    return false;
+  }
+  return false;
+}
+
+function isGoTail(lines: string[]): boolean {
+  const last = lines[lines.length - 1];
+  return last !== undefined && GO_TAIL_LINE.test(last);
+}
+
+// Completeness rule (S5/R6): when the runner is known, dispatch only to its parser and require
 // `complete === true` before interpreting multi-suite runners (cargo test, go test). For
-// generic package scripts (or unknown runner), bail on partial multi-suite output and require
-// evidence of an actual final summary block at the output tail.
+// generic package scripts, require an attributable single-runner final summary at the tail and
+// never fall back to whole-output Cargo/Go scans.
 export function parseTestCounts(
   output: string,
   opts: { complete?: boolean | undefined; runner?: string | undefined } = {},
@@ -666,7 +873,7 @@ export function parseTestCounts(
     case "go test":
       return complete ? parseGoTest(trimmed).counts : undefined;
     case "node --test":
-      return parseNodeSummary(trimmed, "spec") ?? parseNodeSummary(trimmed, "tap");
+      return parseNodeSummary(trimmed, "spec", true) ?? parseNodeSummary(trimmed, "tap", true);
     case "jest":
       return parseJestSummary(trimmed);
     case "vitest":
@@ -685,12 +892,24 @@ export function parseTestCounts(
       return undefined;
   }
 
-  if (!complete && hasMultiSuiteOutput(trimmed)) return undefined;
+  const genericScript = runner !== undefined;
+  if (hasMultiSuiteOutput(trimmed)) {
+    if (genericScript || !complete) return undefined;
+    if (isCargoTail(trimmed)) {
+      const cargo = parseCargoTest(trimmed);
+      if (cargo.matched) return cargo.counts;
+    }
+    if (isGoTail(trimmed)) {
+      const go = parseGoTest(trimmed);
+      if (go.matched) return go.counts;
+    }
+    return undefined;
+  }
 
-  const nodeSpec = parseNodeSummary(trimmed, "spec");
+  const nodeSpec = parseNodeSummary(trimmed, "spec", false);
   if (nodeSpec) return nodeSpec;
 
-  const nodeTap = parseNodeSummary(trimmed, "tap");
+  const nodeTap = parseNodeSummary(trimmed, "tap", false);
   if (nodeTap) return nodeTap;
 
   const jest = parseJestSummary(trimmed);
@@ -701,14 +920,6 @@ export function parseTestCounts(
 
   const pytest = parsePytest(trimmed);
   if (pytest) return pytest;
-
-  if (complete) {
-    const cargo = parseCargoTest(trimmed);
-    if (cargo.matched) return cargo.counts;
-
-    const go = parseGoTest(trimmed);
-    if (go.matched) return go.counts;
-  }
 
   return undefined;
 }

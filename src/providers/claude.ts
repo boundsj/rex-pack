@@ -506,6 +506,7 @@ type ClaudeToolExtras = {
   durationMs?: number;
   lines?: ToolLines;
   tests?: ToolTests;
+  noMatches?: true;
 };
 
 const UNSAFE_NAME_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
@@ -639,6 +640,33 @@ function extractClaudeEditLines(
   return undefined;
 }
 
+function isClaudeGrepNoMatches(result: Record<string, unknown>): boolean {
+  if (result.filePath !== undefined || result.stdout !== undefined) return false;
+  if (result.timedOut === true) return false;
+  if (result.numFiles !== 0 || !Array.isArray(result.filenames) || result.filenames.length !== 0) {
+    return false;
+  }
+  if (result.numMatches !== undefined && result.numMatches !== 0) return false;
+  if (result.numLines !== undefined && result.numLines !== 0) return false;
+  if (result.totalFiles !== undefined && result.totalFiles !== 0) return false;
+  if (result.totalLines !== undefined && result.totalLines !== 0) return false;
+  if (result.appliedOffset !== undefined && result.appliedOffset !== 0 && result.totalFiles !== 0) {
+    return false;
+  }
+  if (result.content !== undefined && result.content !== "") return false;
+  return true;
+}
+
+function isClaudeGlobNoMatches(result: Record<string, unknown>): boolean {
+  if (result.filePath !== undefined || result.stdout !== undefined) return false;
+  if (result.timedOut === true || result.truncated === true) return false;
+  if (result.numFiles !== 0 || !Array.isArray(result.filenames) || result.filenames.length !== 0) {
+    return false;
+  }
+  if (result.totalMatches !== undefined && result.totalMatches !== 0) return false;
+  return true;
+}
+
 function claudeToolCompletion(
   meta: ClaudeToolMeta,
   block: { is_error?: boolean | undefined; content?: unknown },
@@ -692,6 +720,8 @@ function claudeToolCompletion(
           }
         }
       }
+    } else if (meta.title === "Grep" && !block.is_error && result !== undefined) {
+      if (isClaudeGrepNoMatches(result)) extras.noMatches = true;
     } else if (
       meta.title === "Glob"
       && result !== undefined
@@ -700,6 +730,7 @@ function claudeToolCompletion(
     ) {
       const durationMs = safeNonNegInt(result.durationMs);
       if (durationMs !== undefined) extras.durationMs = durationMs;
+      if (!block.is_error && isClaudeGlobNoMatches(result)) extras.noMatches = true;
     }
     return extras;
   } catch {

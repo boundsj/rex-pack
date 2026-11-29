@@ -782,3 +782,115 @@ test("out-of-range optional metrics are omitted without failing the Claude strea
   assert.equal(done("r-next")?.summary, "/work/next.ts");
   assert.deepEqual(done("r-next")?.paths, ["/work/next.ts"]);
 });
+
+test("Claude sets noMatches only for confirmed zero-match search results (R11) and parses failed Node 26 runs (R12)", async (t) => {
+  const f = fixture(t);
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "no-matches", id);
+
+  const callTool = (
+    toolId: string,
+    name: string,
+    input: unknown,
+    result: { content?: unknown; is_error?: boolean; tool_use_result?: unknown } = {},
+  ) => {
+    f.push({
+      type: "assistant",
+      user_message_uuid: id,
+      parent_tool_use_id: null,
+      message: { model: "claude-actual", content: [{ type: "tool_use", id: toolId, name, input }] },
+    });
+    f.push({
+      type: "user",
+      user_message_uuid: id,
+      parent_tool_use_id: null,
+      ...(result.tool_use_result !== undefined ? { tool_use_result: result.tool_use_result } : {}),
+      message: {
+        role: "user",
+        content: [{
+          type: "tool_result",
+          tool_use_id: toolId,
+          ...(result.content !== undefined ? { content: result.content } : {}),
+          ...(result.is_error !== undefined ? { is_error: result.is_error } : {}),
+        }],
+      },
+    });
+  };
+
+  callTool("g-empty-files", "Grep", { path: "/work/src", pattern: "nope" }, {
+    tool_use_result: { mode: "files_with_matches", numFiles: 0, filenames: [] },
+  });
+  callTool("g-empty-content", "Grep", { path: "/work/src", pattern: "nope" }, {
+    tool_use_result: { mode: "content", numFiles: 0, filenames: [], content: "", numLines: 0 },
+  });
+  callTool("g-hit", "Grep", { path: "/work/src", pattern: "hit" }, {
+    tool_use_result: { mode: "files_with_matches", numFiles: 1, filenames: ["/work/src/a.ts"] },
+  });
+  callTool("g-err", "Grep", { path: "/work/missing", pattern: "hit" }, {
+    is_error: true,
+    content: "No such file or directory",
+    tool_use_result: { mode: "files_with_matches", numFiles: 0, filenames: [] },
+  });
+  callTool("g-timeout", "Grep", { path: "/work/src", pattern: "slow" }, {
+    tool_use_result: { mode: "files_with_matches", numFiles: 0, filenames: [], timedOut: true },
+  });
+  callTool("glob-empty", "Glob", { path: "/work/src", pattern: "*.nope" }, {
+    tool_use_result: { durationMs: 15, numFiles: 0, filenames: [], truncated: false },
+  });
+  callTool("glob-truncated", "Glob", { path: "/work/src", pattern: "*.nope" }, {
+    tool_use_result: { durationMs: 15, numFiles: 0, filenames: [], truncated: true },
+  });
+  callTool("bash-exit1", "Bash", { command: "ls /missing" }, {
+    is_error: true,
+    content: "Exit code 1\nls: /missing: No such file or directory",
+  });
+  callTool("node-fail", "Bash", { command: "node --test test/a.test.ts" }, {
+    is_error: true,
+    content: "Exit code 1",
+    tool_use_result: {
+      stdout: [
+        "✖ boom (1.0ms)",
+        "ℹ tests 1",
+        "ℹ suites 0",
+        "ℹ pass 0",
+        "ℹ fail 1",
+        "ℹ cancelled 0",
+        "ℹ skipped 0",
+        "ℹ todo 0",
+        "ℹ duration_ms 5.2",
+        "",
+        "✖ failing tests:",
+        "",
+        "test at test/a.test.ts:1:1",
+        "✖ boom (1.0ms)",
+        "  AssertionError [ERR_ASSERTION]: 1 !== 2",
+      ].join("\n"),
+      stderr: "",
+      interrupted: false,
+    },
+  });
+
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false });
+  await setImmediate();
+
+  const tools = f.events.filter((event): event is Extract<SessionEvent, { type: "tool" }> => event.type === "tool");
+  for (const [index, event] of tools.entries()) {
+    LogEvent.parse({ seq: index + 1, at: "2026-11-28T00:00:00.000Z", ...event });
+  }
+  const done = (toolId: string) => tools.find((event) => event.id === toolId && event.status !== "started");
+
+  assert.equal(done("g-empty-files")?.noMatches, true);
+  assert.equal(done("g-empty-content")?.noMatches, true);
+  assert.equal(done("g-hit")?.noMatches, undefined);
+  assert.equal(done("g-err")?.status, "failed");
+  assert.equal(done("g-err")?.noMatches, undefined);
+  assert.equal(done("g-timeout")?.noMatches, undefined);
+  assert.equal(done("glob-empty")?.noMatches, true);
+  assert.equal(done("glob-empty")?.durationMs, 15);
+  assert.equal(done("glob-truncated")?.noMatches, undefined);
+  assert.equal(done("bash-exit1")?.status, "failed");
+  assert.equal(done("bash-exit1")?.exitCode, 1);
+  assert.equal(done("bash-exit1")?.noMatches, undefined);
+  assert.deepEqual(done("node-fail")?.tests, { passed: 0, failed: 1, skipped: 0, total: 1 });
+});

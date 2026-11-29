@@ -242,12 +242,8 @@ export function mapAcpToolCall(
       }
       case "move": {
         kind = "edit";
-        const from = locPaths.length >= 2 ? locPaths[0] : undefined;
-        const to = locPaths.length >= 2 ? locPaths[1] : undefined;
         paths = locPaths.length > 0 ? locPaths : previous?.paths;
-        summary = from !== undefined && to !== undefined
-          ? `Moved ${from} -> ${to}`
-          : (previous?.kind === "edit" ? previous.summary : undefined);
+        summary = "Moved file";
         break;
       }
       case "execute": {

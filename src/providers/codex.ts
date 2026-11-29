@@ -10,7 +10,9 @@ import {
   type Capabilities, type ProviderSession, type SessionHooks,
   type ToolKind, type ToolTests,
 } from "../host/session.ts";
-import { collectSafePaths, countDiffLines, parseTestCounts, summarizeSafeCommand } from "../host/tool-summary.ts";
+import {
+  collectSafePaths, countDiffLines, isNoMatchSearchCommand, parseTestCounts, summarizeSafeCommand,
+} from "../host/tool-summary.ts";
 import { classifyCodexError } from "./codex-errors.ts";
 import { isApprovalMethod, isLegacyRequest, planRequest, type ApprovalMethod } from "./codex-requests.ts";
 import { JsonRpc, RpcError, RpcTransportError, type RpcId } from "./jsonrpc.ts";
@@ -543,6 +545,7 @@ type CodexToolMeta = {
   durationMs?: number;
   lines?: ToolLines;
   tests?: ToolTests;
+  noMatches?: true;
 };
 
 const UNSAFE_NAME_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
@@ -594,6 +597,7 @@ function codexToolMeta(started: boolean, item: z.infer<typeof toolItem>, title: 
     switch (item.type) {
       case "commandExecution": {
         const actions = parseCommandActions(item.commandActions);
+        let confirmedSearchOnly = false;
         if (actions.length > 0 && actions.every((action) => action.type === "read")) {
           meta.kind = "read";
           const actionPaths = collectSafePaths(actions.map((action) => action.path));
@@ -603,6 +607,11 @@ function codexToolMeta(started: boolean, item: z.infer<typeof toolItem>, title: 
           }
         } else if (actions.length > 0 && actions.some((action) => action.type === "search")) {
           meta.kind = "search";
+          confirmedSearchOnly = actions.every(
+            (action) =>
+              action.type === "search"
+              && (typeof action.command !== "string" || isNoMatchSearchCommand(action.command)),
+          ) && isNoMatchSearchCommand(title);
           const searchActions = actions.filter((action) => action.type === "search");
           const pathActions = actions.filter((action) => CODEX_PATH_ACTIONS.has(action.type));
           const actionPaths = collectSafePaths([
@@ -632,6 +641,9 @@ function codexToolMeta(started: boolean, item: z.infer<typeof toolItem>, title: 
         if (!started) {
           const exitCode = safeInt(item.exitCode);
           if (exitCode !== undefined) meta.exitCode = exitCode;
+          if (confirmedSearchOnly && exitCode === 1 && item.status !== "declined") {
+            meta.noMatches = true;
+          }
           const durationMs = safeNonNegInt(item.durationMs);
           if (durationMs !== undefined) meta.durationMs = durationMs;
         }

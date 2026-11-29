@@ -489,11 +489,39 @@ test("enriches Codex tool events with allowlisted metadata while preserving titl
     exitCode: 0, durationMs: 22,
   });
 
+  // Confirmed rg/grep search exit 1 sets noMatches while preserving provider status, title, and exitCode (R11).
+  assert.deepEqual(byKey("cmd-search-empty", "failed"), {
+    type: "tool", nativeTurnId, id: "cmd-search-empty", status: "failed",
+    title: "rg PRIVATE_MARKER src/host",
+    kind: "search", summary: "in src/host", paths: ["src/host"],
+    exitCode: 1, durationMs: 18, noMatches: true,
+  });
+  // Search exit 2 (error) and non-rg/grep searches do not set noMatches.
+  assert.deepEqual(byKey("cmd-search-err", "failed"), {
+    type: "tool", nativeTurnId, id: "cmd-search-err", status: "failed",
+    title: "rg '[' src/host",
+    kind: "search", summary: "in src/host", paths: ["src/host"],
+    exitCode: 2, durationMs: 9,
+  });
+  assert.deepEqual(byKey("cmd-search-find", "failed"), {
+    type: "tool", nativeTurnId, id: "cmd-search-find", status: "failed",
+    title: "find src/host -name missing",
+    kind: "search", summary: "in src/host", paths: ["src/host"],
+    exitCode: 1, durationMs: 9,
+  });
+
   assert.deepEqual(byKey("cmd-list", "completed"), {
     type: "tool", nativeTurnId, id: "cmd-list", status: "completed",
     title: "ls src/providers",
     kind: "search", summary: "files in src/providers", paths: ["src/providers"],
     exitCode: 0, durationMs: 5,
+  });
+  // Listing a missing directory exits 1 and must NOT set noMatches (R11).
+  assert.deepEqual(byKey("cmd-list-fail", "failed"), {
+    type: "tool", nativeTurnId, id: "cmd-list-fail", status: "failed",
+    title: "ls /missing-dir",
+    kind: "search", summary: "files in /missing-dir", paths: ["/missing-dir"],
+    exitCode: 1, durationMs: 7,
   });
 
   assert.deepEqual(byKey("cmd-test", "completed"), {
@@ -522,6 +550,13 @@ test("enriches Codex tool events with allowlisted metadata while preserving titl
     title: "rg needle && helper FIELD_MARKER",
     kind: "search",
     exitCode: 0, durationMs: 17,
+  });
+  // Mixed search + other command exiting 1 must NOT set noMatches (R11).
+  assert.deepEqual(byKey("cmd-mixed-search-fail", "failed"), {
+    type: "tool", nativeTurnId, id: "cmd-mixed-search-fail", status: "failed",
+    title: "rg needle && helper FIELD_MARKER",
+    kind: "search",
+    exitCode: 1, durationMs: 11,
   });
 
   // Partial two-suite cargo test omits tests even when output contains nested `Tests: 2 passed`.

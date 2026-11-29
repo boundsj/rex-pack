@@ -64,6 +64,7 @@ export const ToolOptionalFields = {
   lines: ToolLines.exactOptional(),
   tests: ToolTests.exactOptional(),
   progress: ToolProgress.exactOptional(),
+  noMatches: z.literal(true).exactOptional(),
 } as const;
 
 export const ToolOptionalSchema = z.strictObject(ToolOptionalFields);
@@ -81,6 +82,7 @@ const toolOptionalEntries: ReadonlyArray<readonly [ToolOptionalKey, SafeParseabl
   ["lines", ToolOptionalFields.lines],
   ["tests", ToolOptionalFields.tests],
   ["progress", ToolOptionalFields.progress],
+  ["noMatches", ToolOptionalFields.noMatches],
 ];
 
 export function sanitizeToolOptionalFields(

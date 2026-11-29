@@ -143,6 +143,38 @@ for await (const line of lines) {
             notify("item/started", {
               ...context,
               item: {
+                type: "commandExecution", id: "cmd-search-empty", status: "inProgress",
+                command: "rg PRIVATE_MARKER src/host",
+                commandActions: [{ type: "search", command: "rg PRIVATE_MARKER src/host", query: "PRIVATE_MARKER", path: "src/host" }],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-search-empty", status: "failed",
+                command: "rg PRIVATE_MARKER src/host", exitCode: 1, durationMs: 18,
+                commandActions: [{ type: "search", command: "rg PRIVATE_MARKER src/host", query: "PRIVATE_MARKER", path: "src/host" }],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-search-err", status: "failed",
+                command: "rg '[' src/host", exitCode: 2, durationMs: 9,
+                commandActions: [{ type: "search", command: "rg '[' src/host", query: "[", path: "src/host" }],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-search-find", status: "failed",
+                command: "find src/host -name missing", exitCode: 1, durationMs: 9,
+                commandActions: [{ type: "search", command: "find src/host -name missing", path: "src/host" }],
+              },
+            }),
+            notify("item/started", {
+              ...context,
+              item: {
                 type: "commandExecution", id: "cmd-list", status: "inProgress",
                 command: "ls src/providers",
                 commandActions: [{ type: "listFiles", command: "ls src/providers", path: "src/providers" }],
@@ -154,6 +186,14 @@ for await (const line of lines) {
                 type: "commandExecution", id: "cmd-list", status: "completed",
                 command: "ls src/providers", exitCode: 0, durationMs: 5,
                 commandActions: [{ type: "listFiles", command: "ls src/providers", path: "src/providers" }],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-list-fail", status: "failed",
+                command: "ls /missing-dir", exitCode: 1, durationMs: 7,
+                commandActions: [{ type: "listFiles", command: "ls /missing-dir", path: "/missing-dir" }],
               },
             }),
             notify("item/started", {
@@ -199,6 +239,17 @@ for await (const line of lines) {
               item: {
                 type: "commandExecution", id: "cmd-mixed-search", status: "completed",
                 command: "rg needle && helper FIELD_MARKER", exitCode: 0, durationMs: 17,
+                commandActions: [
+                  { type: "search", command: "rg needle", query: "needle" },
+                  { type: "unknown", command: "helper FIELD_MARKER", path: "FIELD_MARKER" },
+                ],
+              },
+            }),
+            notify("item/completed", {
+              ...context,
+              item: {
+                type: "commandExecution", id: "cmd-mixed-search-fail", status: "failed",
+                command: "rg needle && helper FIELD_MARKER", exitCode: 1, durationMs: 11,
                 commandActions: [
                   { type: "search", command: "rg needle", query: "needle" },
                   { type: "unknown", command: "helper FIELD_MARKER", path: "FIELD_MARKER" },
