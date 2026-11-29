@@ -286,9 +286,13 @@ test("pane answers questions in order, then accepts approval keys for an approva
   const single = {
     ...first, nativeId: "single", questions: [{ id: "q3", text: "Final answer?", secret: false }],
   };
+  const decline = {
+    ...first, nativeId: "decline", title: "Decline settings",
+    questions: [{ id: "q4", text: "Decline first?", secret: false }, { id: "q5", text: "Decline second?", secret: true }],
+  };
   const terminal = spawnSync("python3", ["-c", "import pty"]).status === 0;
   if (!terminal) t.diagnostic("Python 3 PTY unavailable, using pipe input");
-  const f = fixture(t, { turns: [{ requests: [first, single, commandRequest], report: "{decisions}" }] }, { terminal });
+  const f = fixture(t, { turns: [{ requests: [first, single, commandRequest, decline], report: "{decisions}" }] }, { terminal });
   assert.equal((await f.launch()).ok, true, f.screen());
   const row = await f.send();
   await until(() => f.screen().includes("Question 1 of 2") ? true : undefined);
@@ -303,8 +307,16 @@ test("pane answers questions in order, then accepts approval keys for an approva
   await f.rex.type(f.pane, "n\n");
   await until(() => f.screen().includes("y to approve") ? true : undefined);
   await f.rex.type(f.pane, "n no approval\n");
+  await until(() => f.screen().includes("Decline first?") ? true : undefined);
+  await f.rex.type(f.pane, "n\n");
+  await until(() => f.screen().includes("Decline second?") ? true : undefined);
+  await f.rex.type(f.pane, "/decline\n");
   assert.equal((await f.wait(row)).status, "done");
-  assert.equal(f.report(1), "answer,answer,deny");
+  assert.equal(f.report(1), "answer,answer,deny,deny");
+  const declined = f.events().find((event) => event.type === "request.opened" && event.request.title === "Decline settings");
+  assert(declined?.type === "request.opened");
+  assert(f.events().some((event) => event.type === "request.resolved" && event.id === declined.request.id
+    && event.by === "pane" && event.outcome === "deny"));
   assert(!f.screen().includes(secret));
   assert(!readFileSync(join(f.hostDir, "events.jsonl"), "utf8").includes(secret));
   assert(!readFileSync(join(f.jobDir, "screen.txt"), "utf8").includes(secret));
@@ -498,23 +510,6 @@ test("Codex checks the repository root for hooks before opening a nested pane", 
   if (!outcome.ok) assert.match(outcome.detail, /--trust-hooks/);
   assert.equal(f.job.block_id, null);
   assert.equal((await f.launch(true, true)).ok, true);
-});
-
-test("a pane question can be declined without interrupting the turn", async (t) => {
-  const question = {
-    ...commandRequest, kind: "question", title: "Choose",
-    questions: [{ id: "q1", text: "First?", secret: false }, { id: "q2", text: "Second?", secret: true }],
-  };
-  const f = fixture(t, { turns: [{ requests: [question], report: "{decisions}" }] });
-  assert.equal((await f.launch()).ok, true);
-  const row = await f.send();
-  await until(() => f.screen().includes("First?") ? true : undefined);
-  await f.rex.type(f.pane, "n\n");
-  await until(() => f.screen().includes("Second?") ? true : undefined);
-  await f.rex.type(f.pane, "/decline\n");
-  assert.equal((await f.wait(row)).status, "done");
-  assert.equal(f.report(1), "deny");
-  assert(f.events().some((event) => event.type === "request.resolved" && event.by === "pane" && event.outcome === "deny"));
 });
 
 test("stop removes a dead host's recorded fallback socket and preserves its replacement", async (t) => {

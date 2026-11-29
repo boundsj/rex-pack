@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
 import { loadConfig, saveConfig, setField, type Config } from "../src/config.ts";
 import { HostSpec, LogEvent, SocketRequest } from "../src/host/protocol.ts";
 import { saveScreen, screenPath } from "../src/jobfiles.ts";
@@ -94,26 +93,6 @@ test("the config round-trips effort and transport and dispatches to the structur
   assert.equal(launched.status, "blocked");
   assert.match(launched.detail ?? "", /folder is untrusted/);
   assert.equal(rex.opened.length, 0);
-});
-
-test("launch and run parse effort and trust-hooks from the CLI", (t) => {
-  const { ctx, workdir } = setup(t);
-  const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-  for (const [command, effortFlag] of [["launch", "-e"], ["run", "--effort"]] as const) {
-    const result = spawnSync(process.execPath, [
-      "--experimental-strip-types", cli, command, "-w", "agy", "-t", "x", effortFlag, "high", "--trust-hooks",
-    ], {
-      cwd: workdir,
-      encoding: "utf8",
-      env: {
-        REX_BLOCK: ctx.parentBlock,
-        REX_PACK_STATE_DIR: ctx.stateDir,
-        REX_PACK_CONFIG: join(workdir, "absent.json"),
-      },
-    });
-    assert.equal(result.status, 2);
-    assert.match(result.stderr, /doesn't know how .* selects effort/);
-  }
 });
 
 test("a pane wait from an earlier prompt cannot finish a newer prompt", async (t) => {

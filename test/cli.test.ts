@@ -115,6 +115,11 @@ test("decisions require JOB and REQ; pane jobs direct the user to the pane", asy
     assert.equal(reply.code, 2);
     assert.match(reply.err, /answer it in the worker pane/);
   }
+  for (const args of [["launch", "-e", "high"], ["run", "--effort", "high"]]) {
+    const reply = await f.run([args[0]!, "-w", "agy", "-t", "x", ...args.slice(1), "--trust-hooks"]);
+    assert.equal(reply.code, 2);
+    assert.match(reply.err, /doesn't know how .* selects effort/);
+  }
   assert.equal((await f.run(["result", id])).code, 1);
   assert.equal((await f.run(["wait", id, "--timeout", "0ms"])).code, 124);
   assert.equal((await f.run(["cancel", id])).code, 0);

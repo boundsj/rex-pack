@@ -108,7 +108,7 @@ test("an unconfirmed settled close preserves its pane ID and reports failure", a
   assert.equal(f.ctx.store.get(job.id).status, "done");
 });
 
-test("automatic close keeps native panes with active work or a newer completion", async (t) => {
+test("automatic close keeps live panes with active work, a newer completion, or no status", async (t) => {
   const f = fixture(t);
   const job = f.add("done");
   f.ctx.store.update(job.id, { finished_at: "2026-01-01T00:00:00.001Z" });
@@ -117,11 +117,6 @@ test("automatic close keeps native panes with active work or a newer completion"
     assert.equal((await f.run("cleanup", "--done", job.id)).code, 0);
     assert(f.panes.has(job.block_id!));
   }
-});
-
-test("automatic close keeps live panes whose status is missing", async (t) => {
-  const f = fixture(t);
-  const job = f.add("done");
   f.rex.rec = null;
   const result = await f.run("cleanup", "--done", job.id);
   assert.equal(result.code, 0, result.err);

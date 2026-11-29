@@ -114,15 +114,10 @@ test("SDK setup leaves the config override unset for the default home", async (t
   assert.equal(Object.hasOwn(f.options.env!, "CLAUDE_CONFIG_DIR"), false);
 });
 
-test("each rejected account closes the prompt iterator with zero sends", async (t) => {
+test("a refused account closes the prompt iterator with zero sends", async (t) => {
+  // test/claude-auth.test.ts covers the full classification table.
   for (const account of [
-    {},
     { ...plan, apiKeySource: "ANTHROPIC_API_KEY" },
-    { apiProvider: "firstParty", tokenSource: "ANTHROPIC_AUTH_TOKEN" },
-    { ...plan, apiKeySource: "apiKeyHelper" },
-    { ...plan, apiKeySource: "/login managed key" },
-    { apiProvider: "bedrock" },
-    { apiProvider: "gateway" },
     { ...plan, tokenSource: "unknown" },
   ] as const) {
     const f = fixture(t, account);
