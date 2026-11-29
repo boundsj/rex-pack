@@ -17,6 +17,8 @@ import { HostSpec } from "../src/host/protocol.ts";
 import { briefPath, resultPath, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
 import type { OpenPane } from "../src/rex.ts";
 import { Store } from "../src/store.ts";
+import { UsageSelectionError } from "../src/usage/accounts.ts";
+import { UsageReportSchema, type UsageReport } from "../src/usage/types.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 
 const command = {
@@ -657,4 +659,88 @@ test("a ready speed is not copied onto a turn that reported none", async (t) => 
   assert.equal("speed" in ended || "speed_note" in ended, false);
   assert.deepEqual([job.requested_speed, job.speed, job.speed_note], ["fast", null, null]);
   assert.equal(splitRun(run.out).text, "Model: fake-model\n\nbody");
+});
+
+// ---- rex-pack usage ----
+
+const usageReport: UsageReport = {
+  version: 1,
+  generatedAt: "2026-11-29T12:00:00.000Z",
+  groups: [{
+    title: "claude", provider: "claude", workers: [{ name: "claude", model: "cli-default" }],
+    status: "ok", plan: "Max", reason: null, source: "claude sdk",
+    readAt: "2026-11-29T12:00:00.000Z", asOf: null, flags: [], minLeftPercent: 42,
+    windows: [{
+      id: "five_hour", label: "5-hour", kind: "5h", durationMins: 300, scope: null,
+      usedPercent: 58, leftPercent: 42, resetsAt: "2026-11-29T15:00:00.000Z",
+    }],
+  }],
+};
+
+async function runUsage(argv: string[], extra: { isTTY?: boolean; env?: NodeJS.ProcessEnv; usage?: (c: Config, o: unknown) => Promise<UsageReport>; config?: () => Config } = {}) {
+  let out = "";
+  let err = "";
+  const calls: unknown[] = [];
+  const code = await main(["usage", ...argv], {
+    ctx: () => { throw new Error("ctx must not be called"); },
+    loadConfig: extra.config ?? (() => ({ workers: {} }) as Config),
+    usage: (async (c: Config, o: unknown) => { calls.push(o); return (extra.usage ?? (async () => usageReport))(c, o); }) as never,
+    env: extra.env ?? {},
+    stdout: { write: (chunk) => { out += String(chunk); return true; }, isTTY: extra.isTTY ?? false, columns: 80 },
+    stderr: { write: (chunk) => { err += String(chunk); return true; } },
+  });
+  return { code, out, err, calls };
+}
+
+test("usage --json prints a valid report without needing ctx", async () => {
+  const r = await runUsage(["--json"]);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(UsageReportSchema.parse(JSON.parse(r.out)), usageReport);
+});
+
+test("usage chart is plain ASCII on a non-TTY, colored with FORCE_COLOR, and NO_COLOR wins", async () => {
+  const plain = await runUsage([]);
+  assert.equal(plain.code, 0, plain.err);
+  assert.doesNotMatch(plain.out, /\x1b/);
+  assert.match(plain.out, /^[\n\x20-\x7e]*$/);
+  const forced = await runUsage([], { env: { FORCE_COLOR: "1" } });
+  assert.match(forced.out, /\x1b/);
+  const none = await runUsage([], { env: { FORCE_COLOR: "1", NO_COLOR: "1" } });
+  assert.doesNotMatch(none.out, /\x1b/);
+  const ascii = await runUsage(["--ascii"], { isTTY: true });
+  assert.match(ascii.out, /^[\n\x20-\x7e]*$/);
+});
+
+test("usage rejects a bad --timeout with a fixed message", async () => {
+  for (const bad of ["nope", "0", "30d", "50ms"]) {
+    const r = await runUsage(["--timeout", bad]);
+    assert.equal(r.code, 2);
+    assert.equal(r.err, "rex-pack: usage: --timeout must be between 100ms and 10m\n");
+    assert.equal(r.calls.length, 0);
+  }
+  const ok = await runUsage(["--timeout", "5s"]);
+  assert.equal(ok.code, 0);
+  assert.equal((ok.calls[0] as { timeoutMs: number }).timeoutMs, 5000);
+});
+
+test("usage passes worker names and reports unknown workers without leaking", async () => {
+  const ok = await runUsage(["claude", "codex", "--json"]);
+  assert.deepEqual((ok.calls[0] as { names: string[] }).names, ["claude", "codex"]);
+  const bad = await runUsage(["sk-secret-worker"], { usage: async () => { throw new UsageSelectionError(); } });
+  assert.equal(bad.code, 2);
+  assert.equal(bad.err, "rex-pack: usage: unknown worker\n");
+  assert.doesNotMatch(bad.out + bad.err, /sk-secret/);
+  const badConfig = await runUsage([], { config: () => { throw new Error("sk-secret in config"); } });
+  assert.equal(badConfig.code, 2);
+  assert.equal(badConfig.err, "rex-pack: usage: invalid rex-pack config\n");
+  const badArgs = await runUsage(["--bogus"]);
+  assert.equal(badArgs.err, "rex-pack: usage: invalid arguments\n");
+});
+
+test("help lists usage and the usage config field", async () => {
+  let out = "";
+  assert.equal(await main(["help"], { stdout: { write: (c) => { out += String(c); return true; } } }), 0);
+  assert.match(out, /rex-pack usage \[WORKER\.\.\.\]/);
+  assert.match(out, /usage \(local\)/);
+  assert.match(out, /--speed SPEED/);
 });

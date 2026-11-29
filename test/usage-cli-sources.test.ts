@@ -1,0 +1,235 @@
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { agyUsage, grokUsage, museUsage, piUsage } from "../src/usage/cli-sources.ts";
+import type { SourceContext, UsageAccount } from "../src/usage/types.ts";
+
+const FIXTURES = join(import.meta.dirname, "fixtures", "usage");
+const agyFixture = readFileSync(join(FIXTURES, "agy-usage.json"), "utf8").trim();
+const museFixture = readFileSync(join(FIXTURES, "muse-usage.json"), "utf8").trim();
+
+function tmp(t: { after: (fn: () => void) => void }): string {
+  const dir = mkdtempSync(join(tmpdir(), "usage-cli-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function script(dir: string, name: string, body: string): { path: string; log: string } {
+  const path = join(dir, name);
+  const log = join(dir, `${name}.argv`);
+  writeFileSync(path, `#!/bin/sh\necho "$*" >> '${log}'\n${body}\n`);
+  chmodSync(path, 0o700);
+  return { path, log };
+}
+
+const argv = (log: string): string[] => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
+
+function account(provider: UsageAccount["provider"], command: string | null, extra: Partial<UsageAccount> = {}): UsageAccount {
+  return {
+    key: "k", provider, title: provider, command, configDir: null, customCommand: false,
+    hasExtraArgs: false, workers: [{ name: provider, model: null }], declared: null, ...extra,
+  };
+}
+
+function ctx(signal: AbortSignal = new AbortController().signal, timeoutMs = 10_000): SourceContext {
+  return { timeoutMs, signal, now: () => Date.parse("2026-11-29T20:00:00Z"), env: { ...process.env } };
+}
+
+/** agy fake: prints `version` for --version; for -p prints stdout file contents, exits `code`. */
+function fakeAgy(dir: string, version: string, payload: string, code = 0, stderr = "") {
+  const data = join(dir, "payload.json");
+  writeFileSync(data, payload);
+  return script(dir, "agy",
+    `case "$1" in --version) echo '${version}'; exit 0;; esac\ncat '${data}'\n` +
+    (stderr ? `echo '${stderr}' >&2\n` : "") + `exit ${code}`);
+}
+
+test("agy: exact argv, 4 buckets, semantic ids, precision, epoch-0", async (t) => {
+  const dir = tmp(t);
+  const agy = fakeAgy(dir, "agy 1.5.20", agyFixture);
+  const reading = await agyUsage(account("agy", agy.path), ctx());
+  assert.deepEqual(argv(agy.log), ["--version", "-p /usage --output-format json"]);
+  assert.equal(reading.status, "ok");
+  assert.equal(reading.plan, null);
+  assert.equal(reading.asOf, null);
+  assert.equal(reading.source, "agy /usage");
+  assert.equal(reading.windows.length, 4);
+  assert.deepEqual(reading.windows.map((w) => w.id), [
+    "agy:group:1:weekly", "agy:group:1:5h", "agy:group:2:weekly", "agy:group:2:5h",
+  ]);
+  assert.deepEqual(reading.windows.map((w) => w.label), ["Gemini wk", "Gemini 5h", "Claude+GPT wk", "Claude+GPT 5h"]);
+  assert.ok(reading.windows.every((w) => w.label.length <= 14));
+  const five = reading.windows[1]!;
+  assert.equal(five.leftPercent, 58);
+  assert.equal(five.usedPercent, 42);
+  assert.equal(five.scope, "Gemini Models");
+  assert.equal(reading.windows[0]!.resetsAt, "2026-12-03T15:26:58.000Z");
+  assert.equal(reading.windows[2]!.resetsAt, null);
+  assert.doesNotMatch(JSON.stringify(reading), /gemini-5h|3p-weekly/);
+});
+
+test("agy: old or odd versions never run -p", async (t) => {
+  for (const version of ["1.1.10", "1.1.11-rc.1", "agy 1.1.11 extra", "garbage"]) {
+    const dir = tmp(t);
+    const agy = fakeAgy(dir, version, agyFixture);
+    const reading = await agyUsage(account("agy", agy.path), ctx());
+    assert.equal(reading.status, "unknown", version);
+    assert.equal(reading.windows.length, 0);
+    assert.deepEqual(argv(agy.log), ["--version"], version);
+  }
+  const dir = tmp(t);
+  const agy = fakeAgy(dir, "v1.1.11", agyFixture);
+  assert.equal((await agyUsage(account("agy", agy.path), ctx())).status, "ok");
+});
+
+test("agy: failing --version never runs -p", async (t) => {
+  const dir = tmp(t);
+  const agy = script(dir, "agy", "echo 1.5.20\nexit 1");
+  const reading = await agyUsage(account("agy", agy.path), ctx());
+  assert.equal(reading.status, "unknown");
+  assert.deepEqual(argv(agy.log), ["--version"]);
+});
+
+test("agy: custom wrapper command never spawns", async (t) => {
+  const dir = tmp(t);
+  const agy = fakeAgy(dir, "1.5.20", agyFixture);
+  const reading = await agyUsage(account("agy", agy.path, { customCommand: true }), ctx());
+  assert.equal(reading.status, "unknown");
+  assert.equal(reading.reason, "custom agy command isn't probed for safety.");
+  assert.deepEqual(argv(agy.log), []);
+});
+
+test("agy: mixed valid and invalid buckets are partial", async (t) => {
+  const dir = tmp(t);
+  const body = JSON.parse(agyFixture);
+  body.command.data.groups[0].buckets[0].remaining_fraction = 1.5;
+  const agy = fakeAgy(dir, "1.5.20", JSON.stringify(body));
+  const reading = await agyUsage(account("agy", agy.path), ctx());
+  assert.equal(reading.status, "partial");
+  assert.equal(reading.reason, "some usage windows were unavailable.");
+  assert.equal(reading.windows.length, 3);
+});
+
+test("agy: tripwire discards data", async (t) => {
+  for (const mutate of [
+    (b: any) => { b.num_turns = 1; },
+    (b: any) => { b.usage.total_tokens = 5; },
+    (b: any) => { b.command.name = "other"; },
+  ]) {
+    const dir = tmp(t);
+    const body = JSON.parse(agyFixture);
+    mutate(body);
+    const agy = fakeAgy(dir, "1.5.20", JSON.stringify(body));
+    const reading = await agyUsage(account("agy", agy.path), ctx());
+    assert.equal(reading.status, "unknown");
+    assert.equal(reading.windows.length, 0);
+    assert.equal(reading.reason, "agy answered /usage with a model turn, so rex-pack ignored it.");
+  }
+});
+
+test("agy: exit 2 distinguishes API key mode", async (t) => {
+  const dirA = tmp(t);
+  const withKey = await agyUsage(account("agy", fakeAgy(dirA, "1.5.20", "", 2, "using GEMINI_API_KEY").path), ctx());
+  assert.equal(withKey.reason, "agy uses an API key: no account quota.");
+  const dirB = tmp(t);
+  const without = await agyUsage(account("agy", fakeAgy(dirB, "1.5.20", "", 2, "boom").path), ctx());
+  assert.equal(without.reason, "couldn't read usage.");
+});
+
+test("muse: fixture maps plan, windows, asOf", async (t) => {
+  const dir = tmp(t);
+  writeFileSync(join(dir, "m.json"), museFixture);
+  const muse = script(dir, "muse", `cat '${join(dir, "m.json")}'`);
+  const reading = await museUsage(account("muse", muse.path), ctx());
+  assert.deepEqual(argv(muse.log), ["usage --json"]);
+  assert.equal(reading.status, "ok");
+  assert.equal(reading.plan, "Muse Code High Usage");
+  assert.equal(reading.asOf, new Date(1795985640000).toISOString());
+  assert.deepEqual(reading.windows.map((w) => [w.id, w.label, w.leftPercent]), [
+    ["muse:window", "window", 99], ["muse:weekly", "weekly", 92],
+  ]);
+  assert.equal(reading.windows[1]!.durationMins, 10080);
+  assert.equal(reading.windows[0]!.resetsAt, new Date(1795990200000).toISOString());
+  assert.equal(reading.source, "muse usage");
+});
+
+test("muse: partial, null allowance, not logged in, non-JSON", async (t) => {
+  const run = async (body: string, code = 0) => {
+    const dir = tmp(t);
+    writeFileSync(join(dir, "o"), body);
+    return museUsage(account("muse", script(dir, "muse", `cat '${join(dir, "o")}'\nexit ${code}`).path), ctx());
+  };
+  const bad = JSON.parse(museFixture);
+  bad.allowance.weekly.usedPercent = -3;
+  const partial = await run(JSON.stringify(bad));
+  assert.equal(partial.status, "partial");
+  assert.equal(partial.windows.length, 1);
+  assert.equal((await run('{"schemaVersion":1,"allowance":null,"reason":"x","hint":null}')).reason, "Muse reported no allowance.");
+  assert.equal((await run("muse usage: not logged in", 1)).reason, "Muse is not signed in.");
+  assert.equal((await run("<html>")).reason, "couldn't read usage.");
+  assert.equal((await run('{"schemaVersion":2,"allowance":null}')).reason, "couldn't read usage.");
+});
+
+test("grok: documented refusals and unverified JSON", async (t) => {
+  const run = async (body: string, code: number) => {
+    const dir = tmp(t);
+    writeFileSync(join(dir, "o"), body);
+    const grok = script(dir, "grok", `cat '${join(dir, "o")}'\nexit ${code}`);
+    const reading = await grokUsage(account("grok", grok.path), ctx());
+    assert.deepEqual(argv(grok.log), ["usage --json"]);
+    return reading;
+  };
+  assert.equal((await run("grok usage can't show your plan's usage here yet. Run /usage inside grok instead.", 1)).reason,
+    "grok shows plan usage only inside its TUI (/usage).");
+  assert.equal((await run("Usage limits are managed by your team.", 0)).reason, "grok usage limits are managed by your team.");
+  assert.equal((await run("Error: not logged in", 1)).reason, "grok is not signed in.");
+  assert.equal((await run('{"plan":"x"}', 0)).reason, "grok's usage format isn't verified yet.");
+  assert.equal((await run("weird", 1)).reason, "couldn't read usage.");
+});
+
+test("pi: spawns nothing", async () => {
+  const reading = await piUsage(account("pi", "/nonexistent/pi"), ctx());
+  assert.equal(reading.status, "unknown");
+  assert.equal(reading.reason, "pi doesn't report usage.");
+  assert.equal(reading.source, null);
+});
+
+test("abort kills the child process group", async (t) => {
+  const dir = tmp(t);
+  const pidFile = join(dir, "pid");
+  const muse = script(dir, "muse", `echo $$ > '${pidFile}'\nsleep 30 &\nwait`);
+  const controller = new AbortController();
+  const pending = museUsage(account("muse", muse.path), ctx(controller.signal));
+  for (let i = 0; i < 200 && !(existsSync(pidFile) && readFileSync(pidFile, "utf8").trim()); i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  controller.abort();
+  const reading = await pending;
+  assert.equal(reading.status, "unknown");
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  assert.throws(() => process.kill(-pid, 0), { code: "ESRCH" });
+});
+
+test("timeout kills the child and reports unknown", async (t) => {
+  const dir = tmp(t);
+  const muse = script(dir, "muse", "exec sleep 30");
+  const started = Date.now();
+  const reading = await museUsage(account("muse", muse.path), ctx(new AbortController().signal, 200));
+  assert.equal(reading.status, "unknown");
+  assert.ok(Date.now() - started < 5000);
+});
+
+test("stderr secrets never reach the reading", async (t) => {
+  const dir = tmp(t);
+  const secret = "person@example.test sk-secret1234567890";
+  for (const [source, provider] of [[agyUsage, "agy"], [museUsage, "muse"], [grokUsage, "grok"]] as const) {
+    const d = join(dir, provider);
+    (await import("node:fs")).mkdirSync(d);
+    const bin = script(d, provider, `echo '${secret}' >&2\nif [ "$1" = "--version" ]; then echo 1.5.20; exit 0; fi\nexit 1`);
+    const reading = await source(account(provider, bin.path), ctx());
+    assert.doesNotMatch(JSON.stringify(reading), /person@example|sk-secret/);
+  }
+});

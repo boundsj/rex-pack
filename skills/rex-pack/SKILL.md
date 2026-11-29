@@ -18,6 +18,14 @@ $RP workers
 `neon` and `gemini` mean `agy`. Use `$RP workers --check` to check Claude, Codex, and Grok
 sign-in without sending a prompt.
 
+Before a big parallel run, check headroom with `$RP usage --json` (it reads only what each CLI
+reports and never starts a turn). For the worker and model you plan to use, look at fresh
+account-wide windows (`scope === null`) and any scoped window matching the target model. An
+unrelated model-scoped window (say Fable) says nothing about whether Sonnet or Opus is low. If an
+applicable window has under 20% left (`leftPercent`) or the group has the `blocked` flag, tell the
+user and suggest another worker. Treat `unknown`, `stale`, and `partial` readings honestly: say
+what could not be read, never guess.
+
 ## Models
 
 - **Default: don't pass a model.** The worker runs on whatever its CLI is set up to use, or on a
@@ -75,6 +83,7 @@ with a wrapper script on disk, since launches can't run shell functions:
 ```sh
 $RP config set inkling.use pi
 $RP config set inkling.command ~/.local/bin/pi-inkling   # executable script; ends with "$@"
+$RP config set inkling.usage local                       # `$RP usage` reports "local model: no limits"
 ```
 
 Write that wrapper only with the user's OK, copying what their alias does. Claude, Codex, Grok, and Muse
@@ -84,7 +93,7 @@ have no approval prompts and act with the user's full permissions.
 
 ## Workflow
 
-1. **Pick where workers run.** There are two choices, and neither involves `git worktree` or `-d`:
+1. **Pick where workers run.** (Before a big parallel run, glance at `$RP usage` for headroom.) There are two choices, and neither involves `git worktree` or `-d`:
    - **Join you (the default).** Run rex-pack from the folder you are working in and omit `-d`,
      even when that folder is your own worktree. Workers then see your uncommitted changes. Give
      each worker its own files in its task so edits don't collide; read-only work (review,

@@ -15,6 +15,7 @@ import { AcpSession } from "./providers/acp.ts";
 import { checkClaudeAuthStatus, claudeConfigDirEnv, claudeEnvironment } from "./providers/claude-auth.ts";
 import { grokAcp, listWorkers, resolveWorker } from "./workers.ts";
 import { Store, type Job } from "./store.ts";
+import { MAX_USAGE_TIMEOUT_MS, MIN_USAGE_TIMEOUT_MS, UsageSelectionError, chartOptions, renderUsageChart, usage } from "./usage/index.ts";
 
 const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
 
@@ -43,6 +44,9 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
                                              Delete finished jobs older than the cutoff (job folder, host
                                              folder, database row), then VACUUM. Keeps running or blocked
                                              jobs, open panes, and worktrees cleanup kept. --dry-run lists them.
+  rex-pack usage [WORKER...] [--json] [--no-color] [--ascii] [--timeout 20s]
+                                             How much each worker has left (5-hour, weekly, per model).
+                                             Reads only what each CLI reports; never starts a turn.
   rex-pack config                            Show the config file and its path
   rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
   rex-pack config unset WORKER[.FIELD]       Remove a setting (or a whole worker entry)
@@ -50,7 +54,8 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
 Workers run on their CLI's own default model unless -m or a saved default picks one.
 Workers use automatic approval review where supported. Use --approvals ask to ask a person first.
 Grok uses ACP. Muse uses its native MSP, with approval requests shown in the worker pane.
-Fields: model, effort, speed, approvals (auto or ask), transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array).
+Fields: model, effort, speed, approvals (auto or ask), transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array),
+usage (local).
 Run inside a Rex pane (REX_BLOCK set).
 Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited/cancelled, 124 any still running.`;
 
@@ -115,7 +120,9 @@ const launchOpts = {
 
 interface CliDeps {
   ctx?: () => Ctx;
-  stdout?: Pick<NodeJS.WriteStream, "write">;
+  stdout?: Pick<NodeJS.WriteStream, "write"> & { isTTY?: boolean; columns?: number };
+  usage?: typeof usage;
+  env?: NodeJS.ProcessEnv;
   stderr?: Pick<NodeJS.WriteStream, "write">;
   loadConfig?: typeof loadConfig;
 }
@@ -166,7 +173,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
   const stdout = deps.stdout ?? process.stdout;
   const stderr = deps.stderr ?? process.stderr;
   try {
-    return await dispatch(argv, deps.ctx ?? ctx, stdout, stderr, deps.loadConfig ?? loadConfig);
+    return await dispatch(argv, deps.ctx ?? ctx, stdout, stderr, deps.loadConfig ?? loadConfig, deps);
   } catch (error) {
     stderr.write(`rex-pack: ${error instanceof Error ? error.message : String(error)}\n`);
     return 2;
@@ -175,7 +182,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
 
 async function dispatch(
   argv: string[], context: () => Ctx, stdout: NonNullable<CliDeps["stdout"]>,
-  stderr: NonNullable<CliDeps["stderr"]>, readConfig: typeof loadConfig,
+  stderr: NonNullable<CliDeps["stderr"]>, readConfig: typeof loadConfig, deps: CliDeps = {},
 ): Promise<number> {
   const print = (value: unknown) => stdout.write(JSON.stringify(value, null, 2) + "\n");
   const [cmd, ...rest] = argv;
@@ -188,6 +195,60 @@ async function dispatch(
       print(values.check ? await Promise.all(workers.map(async (worker) => ({
         ...worker, check: await checkWorker(resolveWorker(worker.name, config), worker.installed),
       }))) : workers);
+      return 0;
+    }
+
+    case "usage": {
+      let parsed;
+      try {
+        parsed = parseArgs({
+          args: rest, allowPositionals: true,
+          options: { json: { type: "boolean" }, "no-color": { type: "boolean" }, ascii: { type: "boolean" }, timeout: { type: "string" } },
+        });
+      } catch {
+        stderr.write("rex-pack: usage: invalid arguments\n");
+        return 2;
+      }
+      const { values, positionals } = parsed;
+      let timeoutMs: number | undefined;
+      if (values.timeout !== undefined) {
+        try {
+          timeoutMs = durationMs(values.timeout);
+        } catch {
+          timeoutMs = Number.NaN;
+        }
+        if (!Number.isFinite(timeoutMs) || timeoutMs < MIN_USAGE_TIMEOUT_MS || timeoutMs > MAX_USAGE_TIMEOUT_MS) {
+          stderr.write("rex-pack: usage: --timeout must be between 100ms and 10m\n");
+          return 2;
+        }
+      }
+      let config;
+      try {
+        config = readConfig();
+      } catch {
+        stderr.write("rex-pack: usage: invalid rex-pack config\n");
+        return 2;
+      }
+      const env = deps.env ?? process.env;
+      let report;
+      try {
+        report = await (deps.usage ?? usage)(config, {
+          ...(positionals.length ? { names: positionals } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          env,
+        });
+      } catch (error) {
+        if (error instanceof UsageSelectionError) {
+          stderr.write("rex-pack: usage: unknown worker\n");
+          return 2;
+        }
+        throw error;
+      }
+      if (values.json) print(report);
+      else {
+        const opts = chartOptions(env, stdout, { noColor: values["no-color"], ascii: values.ascii });
+        stdout.write(renderUsageChart(report, { ...opts, now: Date.now() }) + "\n");
+      }
       return 0;
     }
 
