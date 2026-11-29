@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
 import type { HostSpec } from "./host/protocol.ts";
 
@@ -67,14 +67,31 @@ export function gitTrustRoots(dir: string): { checkout: string; main: string | n
   }
 }
 
+/** workdir and each folder above it, up to and including root. */
+function upTo(workdir: string, root: string): string[] {
+  const rel = relative(root, workdir);
+  if (rel.startsWith("..") || isAbsolute(rel)) return [workdir];
+  const dirs = [workdir];
+  for (let dir = workdir; dir !== root; dir = dirname(dir)) dirs.push(dirname(dir));
+  return dirs;
+}
+
 /**
- * The folders whose saved trust applies to workdir, most specific first. Codex and Claude both
- * count a linked worktree of a trusted repository as trusted, so their lists end at its main root.
+ * The folders whose saved trust applies to workdir, most specific first, matching each CLI's own
+ * lookup (checked against their source or a live probe of the CLI):
+ * - codex: the folder, its checkout, then the main repository of a linked worktree.
+ * - claude: the folder and each folder above it up to its checkout, then the main repository.
+ * - grok: only the main repository's root (the folder itself outside a repository); entries for
+ *   a worktree or a subfolder are ignored.
+ * - muse: the folder, then its checkout. A worktree doesn't inherit its main repository's trust.
  */
 function trustKeys(provider: HostSpec["provider"], workdir: string): string[] {
-  if (provider !== "codex" && provider !== "claude") return [workdir];
   const roots = gitTrustRoots(workdir);
-  const keys = [workdir, ...(provider === "codex" && roots ? [roots.checkout] : []), ...(roots?.main ? [roots.main] : [])];
+  const keys =
+    provider === "grok" ? [roots ? roots.main ?? roots.checkout : workdir]
+    : provider === "muse" ? [workdir, ...(roots ? [roots.checkout] : [])]
+    : provider === "claude" ? [...(roots ? upTo(workdir, roots.checkout) : [workdir]), ...(roots?.main ? [roots.main] : [])]
+    : [workdir, ...(roots ? [roots.checkout] : []), ...(roots?.main ? [roots.main] : [])];
   return [...new Set(keys)];
 }
 
@@ -100,30 +117,40 @@ function tomlTrust(config: string, grok: boolean): Map<string, boolean> {
   return saved;
 }
 
-export function recordsFolderTrust(provider: HostSpec["provider"], configHome: string, workdir: string): boolean {
+/** The first saved decision among keys, most specific first: whether it trusts the folder. */
+function firstDecision(keys: string[], saved: Map<string, boolean>): boolean {
+  const key = keys.find((k) => saved.has(k));
+  return key !== undefined && saved.get(key) === true;
+}
+
+/**
+ * Whether the worker's CLI has saved trust for workdir. configDirEnv is the CLI's config variable
+ * as the worker will see it: Claude keeps its state in $CLAUDE_CONFIG_DIR/.claude.json when that
+ * is set, and in ~/.claude.json (not ~/.claude/.claude.json) when it isn't.
+ */
+export function recordsFolderTrust(
+  provider: HostSpec["provider"], configHome: string, workdir: string, configDirEnv: string | null = null,
+): boolean {
   try {
     const keys = trustKeys(provider, workdir);
     if (provider === "claude") {
-      const state = jsonFile(join(configHome, ".claude.json"))
-        ?? (configHome === join(homedir(), ".claude") ? jsonFile(join(homedir(), ".claude.json")) : undefined);
+      const state = jsonFile(configDirEnv ? join(configDirEnv, ".claude.json") : join(homedir(), ".claude.json"));
       const projects = state?.projects as Record<string, { hasTrustDialogAccepted?: boolean }> | undefined;
+      // Claude takes any accepted entry along the way; it has no saved "untrusted".
       return keys.some((key) => projects?.[key]?.hasTrustDialogAccepted === true);
     }
     if (provider === "muse") {
       const directory = process.env.XDG_CONFIG_HOME ? join(process.env.XDG_CONFIG_HOME, "muse") : configHome;
-      const state = jsonFile(join(directory, "trust.json"));
-      const projects = state?.projects as Record<string, { decision?: string }> | undefined;
-      return projects?.[workdir]?.decision === "trusted";
+      const projects = jsonFile(join(directory, "trust.json"))?.projects as Record<string, { decision?: string }> | undefined;
+      const saved = new Map(Object.entries(projects ?? {}).filter(([, p]) => typeof p?.decision === "string")
+        .map(([path, p]) => [path, p.decision === "trusted"] as const));
+      return firstDecision(keys, saved);
     }
 
     // Recognize trust entries written by the CLI. Other spellings require explicit trust.
     const grok = provider === "grok";
     const config = optionalFile(join(configHome, grok ? "trusted_folders.toml" : "config.toml"));
-    if (!config) return false;
-    const saved = tomlTrust(config, grok);
-    // Like Codex, the most specific saved decision wins, so an untrusted worktree stays untrusted.
-    const decision = keys.find((key) => saved.has(key));
-    return decision !== undefined && saved.get(decision) === true;
+    return !!config && firstDecision(keys, tomlTrust(config, grok));
   } catch {
     // Missing or unreadable trust evidence requires explicit consent.
   }

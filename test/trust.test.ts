@@ -67,20 +67,64 @@ test("codex: the most specific saved decision wins, so an untrusted worktree sta
   assert.equal(recordsFolderTrust("codex", home, inside), false);
 });
 
-test("claude: a worktree of a trusted repository is trusted; grok and muse still need the exact folder", (t) => {
+test("claude: a worktree or subfolder of a trusted repository is trusted", (t) => {
   const { main, inside, beside, home } = repo(t);
   writeFileSync(join(home, ".claude.json"), JSON.stringify({ projects: { [main]: { hasTrustDialogAccepted: true } } }));
-  assert.equal(recordsFolderTrust("claude", home, inside), true);
-  assert.equal(recordsFolderTrust("claude", home, beside), true);
-  writeFileSync(join(home, "trusted_folders.toml"), `[folders.${JSON.stringify(main)}]\ntrusted = true\n`);
-  assert.equal(recordsFolderTrust("grok", home, main), true);
+  for (const dir of [main, join(main, "src"), inside, beside, join(beside, "src")]) {
+    assert.equal(recordsFolderTrust("claude", home, dir, home), true, dir);
+  }
+  writeFileSync(join(home, ".claude.json"), JSON.stringify({ projects: { [join(main, "src")]: { hasTrustDialogAccepted: true } } }));
+  mkdirSync(join(main, "src", "deep"));
+  assert.equal(recordsFolderTrust("claude", home, join(main, "src", "deep"), home), true);
+  assert.equal(recordsFolderTrust("claude", home, main, home), false);
+});
+
+test("claude: without CLAUDE_CONFIG_DIR, saved trust is read from ~/.claude.json, never ~/.claude/.claude.json", (t) => {
+  const { main, home } = repo(t);
+  const saved = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => { process.env.HOME = saved; });
+  mkdirSync(join(home, ".claude"));
+  // A stray file a run with CLAUDE_CONFIG_DIR=~/.claude leaves behind, with no projects.
+  writeFileSync(join(home, ".claude", ".claude.json"), JSON.stringify({ userID: "x" }));
+  writeFileSync(join(home, ".claude.json"), JSON.stringify({ projects: { [main]: { hasTrustDialogAccepted: true } } }));
+  assert.equal(recordsFolderTrust("claude", join(home, ".claude"), main, null), true);
+  assert.equal(recordsFolderTrust("claude", join(home, ".claude"), main, join(home, ".claude")), false);
+});
+
+test("grok: only the main repository's entry counts, for its subfolders and worktrees alike", (t) => {
+  const { root, main, inside, beside, home } = repo(t);
+  const grokTrust = (entries: Record<string, boolean>) => writeFileSync(join(home, "trusted_folders.toml"),
+    Object.entries(entries).map(([path, on]) => `[folders.${JSON.stringify(path)}]\ntrusted = ${on}\n`).join("\n"));
+  grokTrust({ [main]: true });
+  for (const dir of [main, join(main, "src"), inside, beside, join(beside, "src")]) {
+    assert.equal(recordsFolderTrust("grok", home, dir), true, dir);
+  }
+  grokTrust({ [main]: true, [beside]: false });
+  assert.equal(recordsFolderTrust("grok", home, beside), true);
+  grokTrust({ [main]: false, [beside]: true, [join(main, "src")]: true });
   assert.equal(recordsFolderTrust("grok", home, beside), false);
-  writeFileSync(join(home, "trust.json"), JSON.stringify({ projects: { [main]: { decision: "trusted" } } }));
+  assert.equal(recordsFolderTrust("grok", home, join(main, "src")), false);
+  grokTrust({ [root]: true });
+  assert.equal(recordsFolderTrust("grok", home, root), true);
+});
+
+test("muse: the folder or its checkout counts, but a worktree doesn't inherit its main repository's trust", (t) => {
+  const { main, inside, beside, home } = repo(t);
   const xdg = process.env.XDG_CONFIG_HOME;
   delete process.env.XDG_CONFIG_HOME;
   t.after(() => { if (xdg !== undefined) process.env.XDG_CONFIG_HOME = xdg; });
+  const museTrust = (entries: Record<string, string>) => writeFileSync(join(home, "trust.json"), JSON.stringify({
+    schema_version: 1, projects: Object.fromEntries(Object.entries(entries).map(([path, decision]) => [path, { decision }])) }));
+  museTrust({ [main]: "trusted" });
   assert.equal(recordsFolderTrust("muse", home, main), true);
+  assert.equal(recordsFolderTrust("muse", home, join(main, "src")), true);
+  assert.equal(recordsFolderTrust("muse", home, inside), false);
   assert.equal(recordsFolderTrust("muse", home, beside), false);
+  museTrust({ [beside]: "trusted" });
+  assert.equal(recordsFolderTrust("muse", home, join(beside, "src")), true);
+  museTrust({ [main]: "trusted", [join(main, "src")]: "untrusted" });
+  assert.equal(recordsFolderTrust("muse", home, join(main, "src")), false);
 });
 
 test("codex hooks: a worktree sees the main checkout's hooks, which Codex loads for it", (t) => {
