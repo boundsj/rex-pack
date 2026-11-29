@@ -51,7 +51,10 @@ function isNonPlanAuth(info: z.infer<typeof AccountInfoSchema> | null): boolean 
   if (!info) return false;
   const { apiProvider, apiKeySource, subscriptionType } = info;
   if (apiProvider !== undefined && apiProvider !== null && apiProvider !== "firstParty") return true;
-  if (typeof apiKeySource === "string" && apiKeySource.trim() !== "" && apiKeySource !== "none") return true;
+  // Only known key sources count; "oauth", "none" and unfamiliar values still get their limits read.
+  if (typeof apiKeySource === "string" && /^(?:user|project|org|temporary)$|managed\s+key|api[_ -]?key/i.test(apiKeySource.trim())) {
+    return true;
+  }
   return typeof subscriptionType === "string" && /^api[_ -]?key$/i.test(subscriptionType.trim());
 }
 
@@ -113,11 +116,10 @@ function mapWindows(limits: z.infer<typeof LimitsSchema>): { windows: UsageWindo
 
   const scoped = limits.model_scoped;
   // Absent coverage is incomplete; an empty array is a complete, empty answer.
-  if (scoped === undefined) dropped++;
-  if (scoped !== null && scoped !== undefined) {
-    if (!Array.isArray(scoped)) {
-      dropped++;
-    } else {
+  if (!Array.isArray(scoped)) {
+    dropped++;
+  } else {
+    {
       const seen = new Set(windows.map((w) => w.scope?.toLowerCase()).filter((s): s is string => !!s));
       scoped.forEach((raw, index) => {
         const parsed = ScopedSchema.safeParse(raw);
@@ -217,16 +219,16 @@ export function createClaudeUsage(deps: ClaudeUsageDeps = {}): UsageSource {
           events.emit("exit", code, null);
         });
         proc.child.on("error", (error) => events.emit("error", error));
-        const pid = proc.child.pid;
         const spawned = {
           stdin: proc.stdin as NonNullable<SupervisedChild["stdin"]>,
           stdout: proc.stdout,
           get killed() { return state.killed; },
           get exitCode() { return state.exitCode; },
-          kill: (signal: NodeJS.Signals): boolean => {
+          // The reaper alone signals the group (TERM, then KILL while the leader is verified alive).
+          kill: (_signal: NodeJS.Signals): boolean => {
             state.killed = true;
-            if (pid === undefined) return false;
-            try { process.kill(-pid, signal); return true; } catch { return false; }
+            void proc.reap().catch(() => {});
+            return true;
           },
           on: (event: string, listener: (...args: never[]) => void) => { events.on(event, listener as never); },
           once: (event: string, listener: (...args: never[]) => void) => { events.once(event, listener as never); },

@@ -199,18 +199,42 @@ test("pi: spawns nothing", async () => {
 test("abort kills the child process group", async (t) => {
   const dir = tmp(t);
   const pidFile = join(dir, "pid");
-  const muse = script(dir, "muse", `echo $$ > '${pidFile}'\nsleep 30 &\nwait`);
+  const helperFile = join(dir, "helper");
+  const muse = script(dir, "muse", `echo $$ > '${pidFile}'\nsleep 30 &\necho $! > '${helperFile}'\nwait`);
   const controller = new AbortController();
   const pending = museUsage(account("muse", muse.path), ctx(controller.signal));
   for (let i = 0; i < 200 && !(existsSync(pidFile) && readFileSync(pidFile, "utf8").trim()); i++) {
     await new Promise((r) => setTimeout(r, 25));
   }
+  for (let i = 0; i < 200 && !(existsSync(helperFile) && readFileSync(helperFile, "utf8").trim()); i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
   const pid = Number(readFileSync(pidFile, "utf8").trim());
+  const helper = Number(readFileSync(helperFile, "utf8").trim());
+  assert.ok(helper > 0);
   controller.abort();
   const reading = await pending;
   assert.equal(reading.status, "unknown");
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
-  assert.throws(() => process.kill(-pid, 0), { code: "ESRCH" });
+  assert.throws(() => process.kill(helper, 0), { code: "ESRCH" });
+});
+
+test("TERM-resistant helpers are killed even when the read succeeds", async (t) => {
+  const dir = tmp(t);
+  const quiet = join(dir, "quiet");
+  const holder = join(dir, "holder");
+  const body = `sh -c "trap '' TERM; echo \\$\\$ > '${quiet}'; sleep 5" </dev/null >/dev/null 2>&1 &\n` +
+    `sh -c "trap '' TERM; echo \\$\\$ > '${holder}'; sleep 5" </dev/null 2>/dev/null &\n` +
+    `for i in 1 2 3 4 5 6 7 8 9 10 20 30 40 50; do [ -s '${quiet}' ] && [ -s '${holder}' ] && break; sleep 0.1; done\n` +
+    `echo '${museFixture.replace(/'/g, "'\\''")}'\nexit 0`;
+  const muse = script(dir, "muse", body);
+  const reading = await museUsage(account("muse", muse.path), ctx());
+  assert.equal(reading.status, "ok");
+  for (const file of [quiet, holder]) {
+    const helper = Number(readFileSync(file, "utf8").trim());
+    assert.ok(helper > 0, file);
+    assert.throws(() => process.kill(helper, 0), { code: "ESRCH" }, `helper ${helper} is gone`);
+  }
 });
 
 test("timeout kills the child and reports unknown", async (t) => {
@@ -251,6 +275,18 @@ test("agy: --version timeout never runs -p", async (t) => {
   const reading = await agyUsage(account("agy", agy.path), ctx(new AbortController().signal, 200));
   assert.equal(reading.status, "unknown");
   assert.deepEqual(argv(agy.log), ["--version"]);
+});
+
+test("agy: exit 2 with generic API-key text is not an API-key account", async (t) => {
+  const reading = await agyUsage(account("agy", fakeAgy(tmp(t), "1.5.20", "", 2, "For API key setup, see --help").path), ctx());
+  assert.equal(reading.reason, "couldn't read usage.");
+});
+
+test("agy: exit 2 with an affirmative API-key diagnostic", async (t) => {
+  for (const text of ["GEMINI_API_KEY is set", "using GEMINI_API_KEY", "Usage is not available with an API key", "/usage cannot be used with an API key"]) {
+    const reading = await agyUsage(account("agy", fakeAgy(tmp(t), "1.5.20", "", 2, text).path), ctx());
+    assert.equal(reading.reason, "agy uses an API key: no account quota.", text);
+  }
 });
 
 test("agy: exit 2 with a negated API-key diagnostic is not an API-key account", async (t) => {

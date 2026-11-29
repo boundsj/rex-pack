@@ -41,7 +41,23 @@ export interface SupervisedChild {
   reap(): Promise<void>;
 }
 
-const SUPERVISOR_SCRIPT = '"$@" <&3 3<&- 4>&-; code=$?; printf \'%s\\n\' "$code" >&4; read _ 2>/dev/null; exit "$code"';
+// The supervisor survives SIGTERM (a non-empty trap, so the command still gets the default action)
+// and idles on the control pipe: it exits on EOF (parent gone), but a signal-interrupted `read`
+// (status > 128) keeps it looping. That keeps the verified leader alive until `reapGroup` escalates
+// to SIGKILL, which takes down TERM-resistant helpers and the supervisor together.
+const SUPERVISOR_SCRIPT = [
+  "trap ':' TERM INT",
+  '"$@" <&3 3<&- 4>&-',
+  "code=$?",
+  'printf \'%s\\n\' "$code" >&4',
+  "exec 4>&-",
+  "while true; do",
+  "  read _ && continue",
+  "  rc=$?",
+  '  [ "$rc" -le 128 ] && break',
+  "done",
+  'exit "$code"',
+].join("\n");
 
 const DRAIN_GRACE_MS = 150;
 
@@ -79,13 +95,17 @@ export function spawnSupervised(
   let reaping: Promise<void> | undefined;
   const reap = (): Promise<void> => (reaping ??= reapOnce());
   const reapOnce = async (): Promise<void> => {
-    try { child.stdin?.destroy(); } catch { /* already closed */ }
-    control?.destroy();
-    const killed = identity
-      ? await reapGroup(identity, 500, true, () => exited).catch(() => false)
-      : false;
-    if (!killed && pid !== undefined && !exited) {
-      try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
+    try {
+      // The leader must stay alive (control pipe open) until the group is gone.
+      const killed = identity
+        ? await reapGroup(identity, 200, true, () => exited).catch(() => false)
+        : false;
+      if (!killed && pid !== undefined && !exited) {
+        try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    } finally {
+      try { child.stdin?.destroy(); } catch { /* already closed */ }
+      control?.destroy();
     }
   };
   // Once the command is gone, give buffered output a moment to drain, then take down whatever it
@@ -225,7 +245,14 @@ function agyVersion(stdout: string): RegExpExecArray | null {
   return AGY_VERSION_RE.exec(trimmed);
 }
 
-const AGY_API_KEY_RE = /GEMINI_API_KEY|api[ _-]?key/i;
+/** Affirmative diagnostics only: agy says an API key is in use, or the quota view needs a login. */
+const AGY_API_KEY_RE = new RegExp([
+  String.raw`GEMINI_API_KEY\s+(?:is|was)\s+set\b`,
+  String.raw`\busing\s+(?:a|an|the)?\s*(?:GEMINI_API_KEY|api[ _-]?key)\b`,
+  String.raw`\bnot\s+available\s+(?:with|when\s+using)\s+(?:a|an|the)?\s*(?:GEMINI_API_KEY|api[ _-]?key)\b`,
+  String.raw`\bcannot\s+be\s+used\s+with\s+[^\n]*api[ _-]?key`,
+  String.raw`\bapi[ _-]?key\s+mode\s+(?:is\s+)?(?:active|enabled|in\s+use)\b`,
+].join("|"), "i");
 const AGY_API_KEY_NEGATED_RE = /\b(?:disabled|not set|unset|missing|not using|without|no api key)\b/i;
 
 function atLeast(parts: number[], min: number[]): boolean {

@@ -216,6 +216,24 @@ test("absent model_scoped is partial; an empty array is complete", async () => {
   assert.equal((await fake(empty).source(account, context())).status, "ok");
 });
 
+test("model_scoped: null is incomplete but keeps valid sibling rows", async () => {
+  const nulled = structuredClone(full) as { rate_limits: Record<string, unknown> };
+  nulled.rate_limits.model_scoped = null;
+  const reading = await fake(nulled).source(account, context());
+  assert.equal(reading.status, "partial");
+  assert.equal(reading.reason, "some usage windows were unavailable.");
+  assert.ok(reading.windows.some((w) => w.id === "five_hour"));
+  assert.ok(reading.windows.some((w) => w.id === "seven_day"));
+});
+
+test("oauth and unfamiliar key sources still read plan limits", async () => {
+  for (const apiKeySource of ["oauth", "something-new", ""]) {
+    const reading = await fake(full, { apiProvider: "firstParty", subscriptionType: "max", apiKeySource }).source(account, context());
+    assert.equal(reading.status, "ok", apiKeySource);
+    assert.ok(reading.windows.length > 0);
+  }
+});
+
 test("a malformed non-null reset keeps the window and marks partial", async () => {
   const bad = structuredClone(full);
   (bad.rate_limits.five_hour as { resets_at: unknown }).resets_at = "soon";
@@ -256,12 +274,12 @@ for await (const line of createInterface({ input: process.stdin })) {
   const f = JSON.parse(line);
   if (f.type !== "control_request") continue;
   const reply = (response) => process.stdout.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: f.request_id, response } }) + "\\n");
-  if (f.request.subtype === "initialize") reply({ commands: [], models: [], account: { apiProvider: "firstParty", subscriptionType: "max" } });
+  if (f.request.subtype === "initialize") reply({ commands: [], models: [], account: { apiProvider: "firstParty", subscriptionType: "max", apiKeySource: process.env.FAKE_KEY_SOURCE ?? "none" } });
   else if (f.request.subtype === "get_usage" && mode !== "hang") reply({ subscription_type: "max", rate_limits_available: true, rate_limits: { five_hour: { utilization: 10, resets_at: "2099-01-01T00:00:00Z" }, model_scoped: [] } });
 }
 `;
 
-function sdkFixture(t: TestContext, mode: string) {
+function sdkFixture(t: TestContext, mode: string, keySource = "none") {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), "rex-usage-sdk-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const command = join(dir, "claude");
@@ -269,7 +287,7 @@ function sdkFixture(t: TestContext, mode: string) {
   chmodSync(command, 0o700);
   const acct: UsageAccount = { ...account, command, configDir: dir };
   const ctx = (signal?: AbortSignal): SourceContext => ({
-    ...context(signal), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", FAKE_DIR: dir, FAKE_MODE: mode },
+    ...context(signal), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", FAKE_DIR: dir, FAKE_MODE: mode, FAKE_KEY_SOURCE: keySource },
   });
   const read = (file: string) => (existsSync(join(dir, file)) ? readFileSync(join(dir, file), "utf8") : "");
   const frames = () => read("frames.jsonl").split("\n").filter(Boolean).map((l) => JSON.parse(l));
@@ -297,6 +315,14 @@ test("real SDK: zero turns, skip_behaviors, clean exit and cleanup", async (t) =
   assert.equal(usage?.request.skip_behaviors, true);
   assert.equal(await pidDead(f.pid()), true);
   assert.equal(existsSync(f.cwd()), false);
+});
+
+test("real SDK: apiKeySource oauth on a max plan still returns windows", async (t) => {
+  const f = sdkFixture(t, "ok", "oauth");
+  const reading = await createClaudeUsage()(f.acct, f.ctx());
+  assert.equal(reading.status, "ok");
+  assert.deepEqual(reading.windows.map((w) => w.id), ["five_hour"]);
+  assert.ok(f.frames().some((frame) => frame.request?.subtype === "get_usage"));
 });
 
 test("real SDK: aborting a hung get_usage settles and cleans up", async (t) => {
