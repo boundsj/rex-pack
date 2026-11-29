@@ -17,7 +17,7 @@ function source(value: unknown): string {
     ? JSON.stringify(value) : "unrecognized";
 }
 
-function signIn(code: string, message: string): Failure {
+export function signIn(code: string, message: string): Failure {
   return { class: "sign_in", message, code, retryable: false };
 }
 
