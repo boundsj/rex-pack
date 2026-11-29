@@ -26,6 +26,10 @@ export const grokAcp = {
   reportWriteTarget: (input: Record<string, unknown>) =>
     input.variant === "Write" || input.variant === "SearchReplace" ? input.file_path : undefined,
 } as const;
+export const museAcp = {
+  modes: { auto: "onRequest", ask: "promptUnmatched" },
+  addJobDirectory: true,
+} as const;
 
 /** The driver's --kind values. */
 export type Kind = "claude" | "codex" | "grok" | "gemini" | "muse";
@@ -44,7 +48,7 @@ export interface Adapter {
   effortArgs?: (effort: string) => string[];
   /** Map the approval setting to pane arguments, honoring explicit native arguments. */
   approvalArgs?: (approvals: Approvals, args: string[]) => string[];
-  /** Set when the agent never asks before acting, so `approvals: ask` cannot be honored. */
+  /** Set when the agent cannot honor `approvals: ask`. */
   neverAsks?: boolean;
   /** Args that make the job folder writable, so the worker can write its report there. */
   jobDirArgs?: (jobDir: string) => string[];
@@ -154,7 +158,10 @@ export const adapters: Record<string, Adapter> = {
     label: "Muse",
     kind: "muse",
     command: "muse",
-    // Muse is not installed here, so its approval flags are unknown.
+    structured: "muse",
+    modelFlag: "--model",
+    // Muse 1.4.25 runs unmatched actions through its own reviewer in ACP ask mode.
+    neverAsks: true,
     args: [],
     approveWritesInJobDir: false,
     tested: false,
@@ -237,7 +244,7 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
   const pickedEffort = effort ?? saved.effort ?? inheritedEffort.effort;
   const pickedApprovals = approvals ?? own.approvals ?? inherited?.approvals ?? "auto";
   if (pickedApprovals === "ask" && base.neverAsks) {
-    throw new Error(`worker "${name}" never asks before acting, so approvals ask is unavailable; it acts with your full permissions`);
+    throw new Error(`worker "${name}" does not provide ask-first approvals, so approvals ask is unavailable`);
   }
   const supportsStructured = base.structured !== undefined;
   const requested = own.transport ?? inherited?.transport ?? (supportsStructured ? "structured" : "pane");
@@ -263,6 +270,9 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
   }
   const effortArgs = base.effortArgs;
   if (pickedEffort === "") throw new Error("effort must not be empty");
+  if (pickedEffort && base.name === "muse") {
+    throw new Error("Muse ACP does not support -e or a rex-pack effort setting; use the effort saved in Muse");
+  }
   if (pickedEffort && !effortArgs) {
     throw new Error(`rex-pack doesn't know how ${base.label} selects effort; remove the effort setting or pass its native flag in args`);
   }

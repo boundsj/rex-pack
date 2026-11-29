@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 
-const fixture = JSON.parse(readFileSync(new URL("fixtures/grok-acp.json", import.meta.url), "utf8"));
-const sessionId = fixture.session.sessionId;
 const mode = process.argv[2];
 const report = process.argv[3];
+const muse = mode.startsWith("muse-");
+const fixture = JSON.parse(readFileSync(new URL(muse ? "fixtures/muse-acp.json" : "fixtures/grok-acp.json", import.meta.url), "utf8"));
+const sessionId = fixture.session.sessionId;
 let stage = "initialize";
 let promptId: number;
 let previousId: number;
@@ -55,7 +57,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.equal(stage, "initialize");
       assert.deepEqual(params.clientCapabilities, {});
       assert.equal(params.protocolVersion, 1);
-      stage = "authenticate";
+      if (muse) {
+        assert.deepEqual(process.argv.slice(4), ["acp", "--disable-request-user-input", "--trust-workspace"]);
+      }
+      stage = muse ? "session/new" : "authenticate";
       send({ id, result: fixture.initialize });
       break;
     case "authenticate":
@@ -67,14 +72,25 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "session/new":
       assert.equal(stage, "session/new");
-      assert.deepEqual(params, { cwd: process.cwd(), mcpServers: [] });
+      assert.deepEqual(params, {
+        cwd: process.cwd(), mcpServers: [], ...(muse ? { additionalDirectories: [dirname(report)] } : {}),
+      });
       stage = "ready";
-      send({ method: "_x.ai/session/setup", params: { phase: "fixture" } });
+      if (!muse) send({ method: "_x.ai/session/setup", params: { phase: "fixture" } });
       send({ id, result: fixture.session });
+      break;
+    case "session/set_mode":
+      assert(muse);
+      assert.equal(stage, "ready");
+      assert.deepEqual(params, { sessionId, modeId: mode === "muse-ask" ? "promptUnmatched" : "onRequest" });
+      stage = "mode-selected";
+      send({ id, result: {} });
       break;
     case "session/set_config_option": {
       assert.equal(stage, "ready");
-      assert.deepEqual(params, step === 0
+      assert.deepEqual(params, muse
+        ? { sessionId, configId: "model", value: "muse-ember-1.0" }
+        : step === 0
         ? { sessionId, configId: "model", value: "grok-4.6" }
         : { sessionId, configId: "reasoning_effort", value: "low" });
       step++;
@@ -83,14 +99,24 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     }
     case "session/prompt": {
-      assert.equal(stage, "ready");
+      assert.equal(stage, muse ? "mode-selected" : "ready");
       assert.equal(params.sessionId, sessionId);
       const [{ type, text }] = params.prompt;
       assert.equal(type, "text");
       promptId = id;
       if (mode === "exit") process.exit(19);
       if (mode === "config") assert.equal(step, 2);
-      if (text === "permissions") {
+      if (muse && text === "report") {
+        writeFileSync(report, "OK\n");
+        finish();
+      } else if (muse && text === "date") {
+        permission(101);
+      } else if (muse && text === "sign in") {
+        send({ id, error: { code: -32000, message: "Authentication required", data: { methodId: "muse-login" } } });
+      } else if (muse && text === "limit") {
+        send({ id, error: { code: -32603, message: "Usage limit reached",
+          data: { quota: { limitKind: "window", resetsAtMs: Date.parse("2026-11-29T10:00:00Z") } } } });
+      } else if (text === "permissions") {
         chunk("hello ");
         chunk("ignore", "different-session");
         send({ id: 99, method: "_x.ai/unknown", params: {} });
@@ -115,7 +141,8 @@ for await (const line of createInterface({ input: process.stdin })) {
         permission(101);
       } else if (id === 101) {
         assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "one-yes" } });
-        permission(102, report + ".other");
+        if (muse) finish();
+        else permission(102, report + ".other");
       } else if (id === 102) {
         assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "one-no" } });
         permission(103, report);

@@ -59,8 +59,11 @@ test("effort saved by field or legacy pair follows alias and variant precedence"
   assert.throws(() => resolveWorker("claude", { workers: { claude: { effort: "high", args: ["--effort", "low"] } } },
     undefined, "medium"), /sets effort high but its args set effort low/);
   for (const worker of Object.keys(adapters)) {
-    assert.equal(resolveWorker(worker, {}).transport, ["claude", "codex", "grok"].includes(worker) ? "structured" : "pane");
+    assert.equal(resolveWorker(worker, {}).transport, ["claude", "codex", "grok", "muse"].includes(worker) ? "structured" : "pane");
   }
+  assert.equal(resolveWorker("muse", {}, "muse-wonder-1.0").model, "muse-wonder-1.0");
+  assert.throws(() => resolveWorker("muse", {}, undefined, "low"), /Muse ACP does not support -e/);
+  assert.throws(() => resolveWorker("muse", { workers: { muse: { effort: "low" } } }), /Muse ACP does not support -e/);
 });
 
 test("approval precedence is the launch flag, worker config, and then automatic review", () => {
@@ -70,7 +73,7 @@ test("approval precedence is the launch flag, worker config, and then automatic 
   assert.equal(resolveWorker("claude-code", config).approvals, "ask");
   assert.equal(resolveWorker("opus", config).approvals, "auto");
   assert.equal(resolveWorker("claude", config, undefined, undefined, "auto").approvals, "auto");
-  for (const name of ["grok", "pi"]) {
+  for (const name of ["grok", "muse", "pi"]) {
     assert.equal(resolveWorker(name, {}).approvals, "auto");
     assert.throws(() => resolveWorker(name, {}, undefined, undefined, "ask"), /approvals ask is unavailable/);
   }

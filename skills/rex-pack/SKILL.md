@@ -34,13 +34,14 @@ sign-in without sending a prompt.
   and from the worker's report for pane jobs. Mention it if it differs from what the user asked for.
 - Use `-e EFFORT` on `launch` or `run` when the user specifies reasoning effort. To save a
   default at their request, use `$RP config set WORKER.effort EFFORT`. A launch flag takes
-  precedence over the saved value.
+  precedence over the saved value. Muse uses its own saved effort.
 - Workers use their agent's automatic approval mode by default where supported. Set
   `approvals: ask` for a worker with `$RP config set WORKER.approvals ask`, or pass
   `--approvals ask` on `launch` or `run`, to ask a person first. A launch flag takes
   precedence over the saved value.
 - Grok and Pi never ask before acting, so they refuse `approvals: ask` and act with the
-  user's full permissions.
+  user's full permissions. Muse ACP also refuses `approvals: ask` because the provider's
+  reviewer can act without a person.
 
 ## Other agents and variants
 
@@ -61,7 +62,7 @@ $RP config set inkling.use pi
 $RP config set inkling.command ~/.local/bin/pi-inkling   # executable script; ends with "$@"
 ```
 
-Write that wrapper only with the user's OK, copying what their alias does. Claude, Codex, and Grok
+Write that wrapper only with the user's OK, copying what their alias does. Claude, Codex, Grok, and Muse
 use structured transports by default. The pane transport uses Rex status from supported CLIs and
 the bundled Pi extension. For any other agent, tell the user it isn't supported. Pi workers
 have no approval prompts and act with the user's full permissions.

@@ -12,10 +12,12 @@ import { isCanonicalReportPath, logReportWrite } from "./policy.ts";
 export interface AcpAgent {
   args: readonly string[];
   cachedAuthMethod?: string;
+  modes?: Record<HostSpec["approvals"], string>;
+  addJobDirectory?: boolean;
   reportWriteTarget?: (input: Record<string, unknown>) => unknown;
 }
 
-type SessionSpec = Pick<HostSpec, "command" | "workdir" | "jobDir" | "model" | "effort">;
+type SessionSpec = Pick<HostSpec, "command" | "workdir" | "jobDir" | "model" | "effort" | "approvals">;
 
 const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string };
 const id = z.string().min(1);
@@ -23,6 +25,9 @@ const record = z.record(z.string(), z.unknown());
 const initialization = z.object({
   protocolVersion: z.number(),
   authMethods: z.array(z.object({ id })).default([]),
+  agentCapabilities: z.object({
+    sessionCapabilities: z.object({ additionalDirectories: z.object({}).optional() }).optional(),
+  }).optional(),
 });
 const selectValue = z.object({ value: id });
 const selectOption = z.object({
@@ -36,6 +41,7 @@ const configOptions = z.array(z.unknown()).default([]);
 const newSession = z.object({
   sessionId: id,
   configOptions,
+  modes: z.object({ currentModeId: id, availableModes: z.array(z.object({ id })) }).nullish(),
   models: z.object({ currentModelId: id }).nullish(),
 });
 const updateSchema = z.object({ sessionId: id, update: record });
@@ -80,7 +86,17 @@ function classify(error: unknown, fallback: Failure["class"] = "provider"): Fail
   }
   const code = error instanceof RpcError ? String(error.code) : null;
   const message = error instanceof Error ? error.message : "ACP agent failed";
-  if (fallback === "sign_in" || code === "-32000" || /auth.required|not (?:logged|signed) in|unauthenticated|unauthorized/i.test(message)) {
+  const data = record.safeParse(error instanceof RpcError ? error.data : null).data ?? {};
+  const quota = record.safeParse(data.quota).data;
+  if (code === "429" || quota || /usage[_ -]?limit|rate[_ -]?limit|(?:allowance|quota) (?:is |has been )?(?:exhausted|exceeded)/i.test(message)) {
+    const reset = quota?.resetsAtMs ?? data.resetAt ?? data.reset_at
+      ?? /\bresets?\s+(?:at\s+)?(\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d))/i.exec(message)?.[1];
+    const time = typeof reset === "number" ? new Date(reset) : typeof reset === "string" ? new Date(reset) : null;
+    return { class: "usage_limit", message, code, retryable: true,
+      ...(time && Number.isFinite(time.getTime()) ? { resetAt: time.toISOString() } : {}) };
+  }
+  if (fallback === "sign_in" || code === "-32000" || data.kind === "authRequired"
+    || /auth.required|muse[- ]login|not (?:logged|signed) in|unauthenticated|unauthorized/i.test(message)) {
     return { class: "sign_in", message: "ACP sign-in is required. Sign in with the worker CLI.", code, retryable: false };
   }
   return { class: fallback, message, code, retryable: false };
@@ -117,7 +133,7 @@ export class AcpSession implements ProviderSession {
     return { approvals: true, questions: false, interrupt: true, modelList: this.modelList };
   }
 
-  private async connect(authOnly = false): Promise<{ rpc: JsonRpc; authenticated: boolean }> {
+  private async connect(authOnly = false) {
     if (this.child || this.closing) throw new RpcTransportError("ACP session can only be opened once");
     const rpc = this.spawnAgent();
     const timeout = authOnly ? 4_000 : undefined;
@@ -128,7 +144,7 @@ export class AcpSession implements ProviderSession {
     }, timeout), "initialize");
     if (init.protocolVersion !== 1) throw new RpcTransportError(`Unsupported ACP version ${init.protocolVersion}`);
     const methodId = this.agent.cachedAuthMethod;
-    if (!methodId) return { rpc, authenticated: false };
+    if (!methodId) return { rpc, init, authenticated: false };
     if (!init.authMethods.some((method) => method.id === methodId)) {
       throw classify(new Error("Cached authentication is unavailable"), "sign_in");
     }
@@ -137,7 +153,7 @@ export class AcpSession implements ProviderSession {
     } catch (error) {
       throw classify(error, error instanceof RpcError ? "sign_in" : "provider");
     }
-    return { rpc, authenticated: true };
+    return { rpc, init, authenticated: true };
   }
 
   async checkAuth(): Promise<"signed_in" | "signed_out" | "unverified"> {
@@ -152,9 +168,12 @@ export class AcpSession implements ProviderSession {
 
   async open(): Promise<{ model: string | null; account: null; effective: Record<string, unknown> }> {
     try {
-      const { rpc } = await this.connect();
+      const { rpc, init } = await this.connect();
+      const addJobDirectory = this.agent.addJobDirectory
+        && init.agentCapabilities?.sessionCapabilities?.additionalDirectories !== undefined;
       const ready = checked(newSession, await rpc.call("session/new", {
         cwd: this.spec.workdir, mcpServers: [],
+        ...(addJobDirectory ? { additionalDirectories: [this.spec.jobDir] } : {}),
       }), "session/new");
       let config = options(ready.configOptions);
       this.modelList = config.some((option) => option.category === "model" || option.id === "model") ? "authoritative" : "none";
@@ -182,6 +201,13 @@ export class AcpSession implements ProviderSession {
           throw { class: "model_unavailable", message: `ACP did not select ${configId} ${value}`, code: null, retryable: false } satisfies Failure;
         }
       }
+      const modeId = this.agent.modes?.[this.spec.approvals];
+      if (modeId) {
+        if (!ready.modes?.availableModes.some((mode) => mode.id === modeId)) {
+          throw new Error(`ACP does not offer approval mode ${modeId}`);
+        }
+        await rpc.call("session/set_mode", { sessionId: ready.sessionId, modeId });
+      }
       this.sessionId = ready.sessionId;
       return {
         model: config.find((option) => option.category === "model" || option.id === "model")?.currentValue
@@ -190,6 +216,7 @@ export class AcpSession implements ProviderSession {
         effective: {
           protocolVersion: 1, cwd: this.spec.workdir,
           reasoningEffort: config.find((option) => option.category === "thought_level" || option.id === "reasoning_effort")?.currentValue ?? null,
+          ...(modeId ? { approvalMode: modeId } : {}),
         },
       };
     } catch (error) {

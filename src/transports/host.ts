@@ -114,7 +114,7 @@ export class HostTransport implements Transport {
       if (!provider) throw new Error(`${worker.adapter.label} has no structured transport`);
       const { configVariable, configDirectory } = providers[provider];
       const workdir = realpathSync(job.workdir);
-      const configDir = process.env[configVariable];
+      const configDir = configVariable ? process.env[configVariable] : undefined;
       const configDirEnv = configDir ? resolve(configDir) : configDir ?? null;
       const configHome = resolve(configDirEnv || join(homedir(), configDirectory));
       const folder = trust || recordsFolderTrust(provider, configHome, workdir);

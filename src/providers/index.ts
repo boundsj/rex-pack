@@ -1,13 +1,13 @@
 import type { HostSpec } from "../host/protocol.ts";
 import type { ProviderSession, SessionHooks } from "../host/session.ts";
-import { grokAcp } from "../workers.ts";
+import { grokAcp, museAcp } from "../workers.ts";
 import { AcpSession } from "./acp.ts";
 import { ClaudeSession } from "./claude.ts";
 import { createCodexSession } from "./codex.ts";
 
 interface Provider {
   cliDecisions: boolean;
-  configVariable: string;
+  configVariable?: string;
   configDirectory: string;
   create(spec: HostSpec, hooks: SessionHooks): ProviderSession;
 }
@@ -21,4 +21,12 @@ export const providers: Readonly<Record<HostSpec["provider"], Readonly<Provider>
     create: createCodexSession },
   grok: { cliDecisions: false, configVariable: "GROK_HOME", configDirectory: ".grok",
     create: (spec, hooks) => new AcpSession(spec, hooks, grokAcp) },
+  muse: { cliDecisions: false, configDirectory: ".config/muse",
+    create: (spec, hooks) => new AcpSession(spec, hooks, {
+      ...museAcp,
+      args: [
+        "acp", "--disable-request-user-input",
+        ...(spec.trust.folder ? ["--trust-workspace"] : []),
+      ],
+    }) },
 };

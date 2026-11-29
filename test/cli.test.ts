@@ -361,19 +361,22 @@ test("workers --check calls passive commands and suppresses account output", asy
   });
   const codex = join(f.root, "codex");
   const claude = join(f.root, "claude");
+  const muse = join(f.root, "muse");
   writeFileSync(codex, '#!/bin/sh\n[ "$*" = "login status" ] || exit 2\necho "person@example.test" >&2\n', { mode: 0o700 });
   writeFileSync(claude, '#!/bin/sh\n[ "$*" = "auth status --json" ] || exit 2\n' +
     '[ -z "${CLAUDE_CONFIG_DIR+x}" ] || exit 3\n' +
     `echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro","email":"person@example.test"}'\n`, { mode: 0o700 });
-  const config = { workers: { codex: { command: codex }, claude: { command: claude } } };
+  writeFileSync(muse, '#!/bin/sh\n[ "$*" = "usage" ] || exit 2\necho "Window: 1% used"\n', { mode: 0o700 });
+  const config = { workers: { codex: { command: codex }, claude: { command: claude }, muse: { command: muse } } };
   const listed = await f.run(["workers"], config);
   assert.equal(listed.code, 0);
   assert.equal(JSON.parse(listed.out).some((worker: { check?: object }) => "check" in worker), false);
   const checked = await f.run(["workers", "--check"], config);
   assert.equal(checked.code, 0, checked.err);
   assert.doesNotMatch(checked.out + checked.err, /person@example/);
+  assert.doesNotMatch(checked.out + checked.err, /Window: 1% used/);
   const workers = JSON.parse(checked.out);
-  for (const name of ["claude", "codex"]) {
+  for (const name of ["claude", "codex", "muse"]) {
     assert.equal(workers.find((worker: { name: string }) => worker.name === name).check.status, "signed_in");
   }
 });
