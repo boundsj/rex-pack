@@ -365,7 +365,7 @@ export class HostTransport implements Transport {
   }
 }
 
-function providerExitUnconfirmed(events: LogEvent[]): boolean {
+export function providerExitUnconfirmed(events: LogEvent[]): boolean {
   return events.findLast((event) => event.type === "provider.spawn_unverified" || event.type === "session.exited")
     ?.type === "provider.spawn_unverified";
 }

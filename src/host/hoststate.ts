@@ -9,8 +9,11 @@ import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { HostSpec } from "./protocol.ts";
 
+/** A job ID rex-pack could have made: one plain path component. */
+export const isJobId = (id: string): boolean => /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id);
+
 export function hostDirectory(stateDir: string, id: string): string {
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id)) throw new Error("invalid job ID");
+  if (!isJobId(id)) throw new Error("invalid job ID");
   return join(stateDir, "hosts", id);
 }
 

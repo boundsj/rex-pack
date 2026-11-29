@@ -1,0 +1,392 @@
+// Removing old job state, only when someone asks for it. Nothing here runs on its own.
+//
+// Every check is read-only, so a dry run changes nothing, and anything prune can't confirm keeps
+// the job. A real run checks each job again under its pane lock, deletes the row only if no column
+// changed, and removes the job's folders after that.
+import { lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { join, relative, resolve, isAbsolute, sep } from "node:path";
+import { recordedSocketIdentity, socketIdentity } from "./host/control.ts";
+import { readEvents } from "./host/eventlog.ts";
+import { hostAlive, isJobId, paneLockDirectory } from "./host/hoststate.ts";
+import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "./host/protocol.ts";
+import { nonTerminal, takeLock, worktreeOf, type Ctx } from "./jobs.ts";
+import type { Rex } from "./rex.ts";
+import { Store, type Job, type JobStatus } from "./store.ts";
+import { providerExitUnconfirmed } from "./transports/host.ts";
+
+export const DEFAULT_PRUNE_AGE = "30d";
+export const PRUNE_HINT_BYTES = 500 * 1024 * 1024;
+
+export interface PrunedJob {
+  id: string;
+  status: JobStatus;
+  finished_at: string;
+  bytes: number;
+}
+
+export interface KeptJob {
+  id: string;
+  status: JobStatus;
+  reason: string;
+}
+
+export interface PruneReport {
+  dry_run: boolean;
+  cutoff: string;
+  /** Jobs removed, or that would be removed on a dry run. */
+  jobs: PrunedJob[];
+  /** Jobs older than the cutoff that prune leaves alone, and why. */
+  kept: KeptJob[];
+  /** Host folders with no job row and no live host or provider. */
+  orphan_hosts: { id: string; bytes: number }[];
+  /** Folder space freed (on a dry run, the space the folders use). The database shrinks separately. */
+  bytes: number;
+  /** `bytes` for people, e.g. "about 12.4 MB". */
+  size: string;
+  /** Database size before and after VACUUM. `wal_checkpoint` is "busy" when a reader held it off. */
+  database: { before: number; after: number; wal_checkpoint: "done" | "busy" } | null;
+  /** Anything prune tried and failed to do, with the path to remove by hand if one is left. */
+  errors: string[];
+}
+
+/** Disk use of a file or folder tree, in bytes (allocated blocks, as `du` counts them). */
+export function diskUsage(path: string): number {
+  let entry;
+  try {
+    entry = lstatSync(path);
+  } catch {
+    return 0;
+  }
+  let total = entry.blocks * 512;
+  if (entry.isDirectory()) {
+    let names: string[] = [];
+    try {
+      names = readdirSync(path);
+    } catch {}
+    for (const name of names) total += diskUsage(join(path, name));
+  }
+  return total;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+const databaseFiles = (stateDir: string) => ["jobs.sqlite", "jobs.sqlite-wal", "jobs.sqlite-shm"].map((f) => join(stateDir, f));
+const databaseBytes = (stateDir: string) => databaseFiles(stateDir).reduce((sum, f) => sum + diskUsage(f), 0);
+
+/** The state prune can shrink: job and host folders and the database. Worktrees are left out. */
+export function prunableBytes(stateDir: string): number {
+  return diskUsage(join(stateDir, "jobs")) + diskUsage(join(stateDir, "hosts")) + databaseBytes(stateDir);
+}
+
+/** One line for `launch` once the state passes the threshold, else null. */
+export function pruneHint(stateDir: string, threshold = PRUNE_HINT_BYTES): string | null {
+  const bytes = prunableBytes(stateDir);
+  if (bytes < threshold) return null;
+  return `rex-pack state is ${Math.round(bytes / (1024 * 1024))} MB; \`rex-pack prune\` frees old jobs.`;
+}
+
+/** The report when there is no state to look at. */
+export function emptyReport(cutoff: number, dryRun: boolean): PruneReport {
+  return {
+    dry_run: dryRun, cutoff: new Date(cutoff).toISOString(), jobs: [], kept: [], orphan_hosts: [],
+    bytes: 0, size: "about 0 B", database: null, errors: [],
+  };
+}
+
+const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT";
+const inside = (parent: string, path: string) => {
+  const rel = relative(parent, path);
+  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep));
+};
+
+async function paneState(rex: Rex, block: string): Promise<"open" | "gone" | "unknown"> {
+  try {
+    // Without a three-way lookup, "not listed" can't be told apart from "Rex failed".
+    if (!rex.lookup) return (await rex.exists(block)) ? "open" : "unknown";
+    return await rex.lookup(block);
+  } catch {
+    return "unknown";
+  }
+}
+
+type Spawned = Extract<LogEvent, { type: "provider.spawned" }>;
+
+/**
+ * Whether the provider's process group may still be running: any group that answers signal 0
+ * (or EPERM) counts. Recorded start times are local wall-clock strings, so they can't prove the
+ * number was reused. A reused number keeps an old job until that group exits.
+ */
+function groupLive(group: Spawned): boolean {
+  try {
+    process.kill(-group.pgid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/** Read-only look at a host folder: the log, and why the folder must stay, if it must. */
+function hostEvidence(hostDir: string): { events: LogEvent[]; live: string | null } {
+  let events: LogEvent[];
+  try {
+    events = readEvents(hostDir);
+  } catch (error) {
+    return { events: [], live: `host log can't be read: ${message(error)}` };
+  }
+  const started = events.find((event) => event.type === "host.started");
+  if (started && hostAlive(started)) return { events, live: "host process is still running" };
+  if (providerExitUnconfirmed(events)) return { events, live: "provider exit is unconfirmed" };
+  const group = events.findLast((event) => event.type === "provider.spawned");
+  if (group && groupLive(group)) return { events, live: `provider process group ${group.pgid} is still running` };
+  return { events, live: null };
+}
+
+/** Remove the socket the dead host recorded, if it is still that socket. Throws if the unlink fails. */
+function removeDeadSocket(hostDir: string, events: LogEvent[]): void {
+  const started = events.find((event) => event.type === "host.started");
+  if (!started) return;
+  const path = started.socketPath ?? join(hostDir, "host.sock");
+  const expected = recordedSocketIdentity(hostDir);
+  if (expected && socketIdentity(path) === expected) rmSync(path, { force: true });
+}
+
+/** Remove a folder tree and report the space actually freed. */
+function removeTree(path: string): { freed: number; error?: string } {
+  const before = diskUsage(path);
+  try {
+    rmSync(path, { recursive: true, force: true });
+    return { freed: before };
+  } catch (error) {
+    return { freed: Math.max(0, before - diskUsage(path)), error: `${path} is left; remove it by hand: ${message(error)}` };
+  }
+}
+
+/** A turn's job status from its end event, the way the host transport maps it. */
+function endStatus(ended: Extract<LogEvent, { type: "turn.ended" }>): JobStatus {
+  if (ended.status === "completed") return ended.report ? "done" : "no_result";
+  if (ended.failure?.code === SHUTDOWN_CODE) return "cancelled";
+  if (ended.failure?.code === PANE_SHUTDOWN_CODE) return "exited";
+  return "error";
+}
+
+type Verdict =
+  | { keep: string; status: JobStatus }
+  | { keep?: undefined; status: JobStatus; at: number };
+
+/** Whether prune may remove this row, and when the job last did anything. Read-only. */
+async function judge(ctx: Ctx, job: Job): Promise<Verdict> {
+  const keep = (reason: string, status = job.status): Verdict => ({ keep: reason, status });
+  if (!isJobId(job.id)) return keep("job ID is not a plain folder name");
+  for (const [field, value] of [["created_at", job.created_at], ["sent_at", job.sent_at], ["finished_at", job.finished_at]] as const) {
+    if (value !== null && !Number.isFinite(Date.parse(value))) return keep(`${field} is not a valid time: ${value}`);
+  }
+  if (job.job_dir !== join(ctx.stateDir, "jobs", job.id)) return keep(`job folder ${job.job_dir} is not ${join(ctx.stateDir, "jobs", job.id)}`);
+  if (job.status === "launching") return keep("job is launching");
+  const wt = worktreeOf(job);
+  if (wt) return keep(`worktree ${wt.path} is still recorded; run \`rex-pack cleanup ${job.id}\` first`);
+
+  let status: JobStatus = job.status;
+  let at = Math.max(...[job.created_at, job.sent_at, job.finished_at].filter((t) => t !== null).map(Date.parse));
+  if (job.transport === "pane" && job.pending_command_id) return keep("a send to this job is unfinished");
+  if (job.transport === "host") {
+    const { events, live } = hostEvidence(join(ctx.stateDir, "hosts", job.id));
+    if (live) return keep(live);
+    const accepted = events.filter((event) => event.type === "turn.accepted");
+    const endOf = (turn: number) => events.find((event) => event.type === "turn.ended" && event.turn === turn);
+    let latest = Math.max(job.turn ?? 0, ...accepted.map((event) => event.turn));
+    if (job.pending_command_id) {
+      // Only the CLI acceptance of this exact command, and its end, settle a pending send.
+      const mine = accepted.find((event) => event.by === "cli" && event.commandId === job.pending_command_id);
+      if (!mine || !endOf(mine.turn)) return keep("a send to this job is unfinished");
+      latest = Math.max(latest, mine.turn);
+    }
+    const ended = endOf(latest);
+    if (latest > (job.turn ?? 0) || status === "running" || status === "blocked") {
+      if (ended?.type !== "turn.ended") {
+        return keep(latest > (job.turn ?? 0) ? `turn ${latest} from the worker pane has not ended` : `job is ${status}`);
+      }
+      status = endStatus(ended);
+    }
+    for (const event of events) at = Math.max(at, Date.parse(event.at));
+  }
+  if (nonTerminal.some((s) => s === status)) return keep(`job is ${status}`, status);
+  if (!Number.isFinite(at)) return keep("no valid time to compare with the cutoff", status);
+
+  if (job.block_id) {
+    const pane = await paneState(ctx.rex, job.block_id);
+    if (pane === "open") return keep(`pane ${job.block_id} is still open`, status);
+    if (pane === "unknown") return keep(`Rex could not confirm pane ${job.block_id} is closed`, status);
+  }
+  for (const dir of [job.job_dir, join(ctx.stateDir, "hosts", job.id)]) {
+    const entry = lstatSync(dir, { throwIfNoEntry: false });
+    if (entry && !entry.isDirectory()) return keep(`${dir} is not a plain folder`, status);
+  }
+  return { status, at };
+}
+
+/** The state folder must be canonical, and its jobs and hosts folders real folders, not links elsewhere. */
+function checkRoots(stateDir: string): void {
+  if (realpathSync(stateDir) !== stateDir) throw new Error(`state folder ${stateDir} is not a canonical path; nothing was pruned`);
+  for (const name of ["jobs", "hosts"]) {
+    const entry = lstatSync(join(stateDir, name), { throwIfNoEntry: false });
+    if (entry && (entry.isSymbolicLink() || !entry.isDirectory())) {
+      throw new Error(`${join(stateDir, name)} is not a plain folder; nothing was pruned`);
+    }
+  }
+}
+
+/** A host folder that any current row's job or host folder overlaps is not an orphan. */
+function claimedByRow(ctx: Ctx, dir: string): boolean {
+  try {
+    return ctx.store.list().some((row) =>
+      [resolve(row.job_dir), resolve(ctx.stateDir, "hosts", row.id)].some((path) => inside(path, dir) || inside(dir, path)));
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Remove finished jobs last active before now minus olderThanMs: the row, then the job and host
+ * folders. Then remove host folders no row claims whose process is gone, and VACUUM.
+ */
+export async function prune(ctx: Ctx, { olderThanMs, dryRun }: { olderThanMs: number; dryRun: boolean }): Promise<PruneReport> {
+  checkRoots(ctx.stateDir);
+  // A Rex that can't answer would make every pane look closed.
+  if (await paneState(ctx.rex, ctx.parentBlock) !== "open") {
+    throw new Error(`Rex did not confirm this pane (${ctx.parentBlock}) exists, so open worker panes can't be checked; nothing was pruned`);
+  }
+  const cutoff = (ctx.now?.() ?? new Date()).getTime() - olderThanMs;
+  const report = emptyReport(cutoff, dryRun);
+
+  for (const row of ctx.store.list()) {
+    // The row's own times are a lower bound on its last activity, so newer rows can be skipped.
+    // An unparseable time makes this NaN, which is never skipped here and is kept by judge.
+    const own = Math.max(...[row.created_at, row.sent_at, row.finished_at].filter((t) => t !== null).map(Date.parse));
+    if (own >= cutoff) continue;
+    let verdict: Verdict;
+    try {
+      verdict = await judge(ctx, row);
+    } catch (error) {
+      verdict = { keep: `could not check: ${message(error)}`, status: row.status };
+    }
+    if (verdict.keep === undefined && verdict.at >= cutoff) {
+      verdict = { keep: `active after the cutoff, at ${new Date(verdict.at).toISOString()}`, status: verdict.status };
+    }
+    if (verdict.keep !== undefined) {
+      report.kept.push({ id: row.id, status: verdict.status, reason: verdict.keep });
+      continue;
+    }
+    const entry = { id: row.id, status: verdict.status, finished_at: new Date(verdict.at).toISOString(), bytes: 0 };
+    if (dryRun) {
+      entry.bytes = diskUsage(row.job_dir) + diskUsage(join(ctx.stateDir, "hosts", row.id));
+    } else {
+      const outcome = await removeJob(ctx, row.id, cutoff);
+      report.errors.push(...outcome.errors);
+      if (outcome.kept) report.kept.push({ id: row.id, status: row.status, reason: outcome.kept });
+      if (!outcome.deleted) continue;
+      entry.bytes = outcome.freed;
+    }
+    report.jobs.push(entry);
+    report.bytes += entry.bytes;
+  }
+
+  const hosts = join(ctx.stateDir, "hosts");
+  let names: string[] = [];
+  try {
+    names = readdirSync(hosts);
+  } catch (error) {
+    if (!missing(error)) report.errors.push(`${hosts}: ${message(error)}`);
+  }
+  for (const id of names.filter(isJobId)) {
+    const dir = join(hosts, id);
+    try {
+      if (!lstatSync(dir).isDirectory()) continue;
+      const { events, live } = hostEvidence(dir);
+      // Asked again for each folder: launch writes the row before it makes the host folder.
+      if (live || report.jobs.some((j) => j.id === id) || claimedByRow(ctx, dir)) continue;
+      if (dryRun) {
+        const bytes = diskUsage(dir);
+        report.orphan_hosts.push({ id, bytes });
+        report.bytes += bytes;
+        continue;
+      }
+      try {
+        removeDeadSocket(dir, events);
+      } catch (error) {
+        // Keep the folder, and with it the socket identity, so a later prune can retry.
+        report.errors.push(`${dir}: its socket could not be removed, so the folder is kept: ${message(error)}`);
+        continue;
+      }
+      const removed = removeTree(dir);
+      if (removed.error) report.errors.push(removed.error);
+      report.orphan_hosts.push({ id, bytes: removed.freed });
+      report.bytes += removed.freed;
+    } catch (error) {
+      if (!missing(error)) report.errors.push(`${dir}: ${message(error)}`); // ENOENT: another prune got there first.
+    }
+  }
+
+  report.size = `about ${formatBytes(report.bytes)}`;
+  if (!dryRun) {
+    const before = databaseBytes(ctx.stateDir);
+    let checkpoint: "done" | "busy" = "busy";
+    try {
+      checkpoint = ctx.store.vacuum() ? "done" : "busy";
+    } catch (error) {
+      report.errors.push(`VACUUM: ${message(error)}`);
+    }
+    report.database = { before, after: databaseBytes(ctx.stateDir), wal_checkpoint: checkpoint };
+  }
+  return report;
+}
+
+/** Check the job again under its pane lock, delete the row if no column changed, then its folders. */
+async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
+  deleted: boolean; freed: number; errors: string[]; kept?: string;
+}> {
+  const result = { deleted: false, freed: 0, errors: [] as string[] };
+  let release: () => void;
+  try {
+    release = await takeLock(paneLockDirectory(ctx.stateDir, id));
+  } catch (error) {
+    return { ...result, kept: `job is locked by another rex-pack command: ${message(error)}` };
+  }
+  let job: Job;
+  try {
+    const snapshot = ctx.store.snapshot(id);
+    if (!snapshot) return result; // Another prune removed it.
+    job = Store.decode(snapshot);
+    const verdict = await judge(ctx, job);
+    if (verdict.keep !== undefined) return { ...result, kept: verdict.keep };
+    if (verdict.at >= cutoff) return { ...result, kept: "became active during prune" };
+    if (!ctx.store.deleteIfUnchanged(snapshot)) return { ...result, kept: "the row changed during prune" };
+  } catch (error) {
+    return { ...result, errors: [`${id}: the row could not be deleted, so the job is kept: ${message(error)}`] };
+  } finally {
+    release();
+  }
+
+  // The row is gone. Report anything left, with its path, so it can be removed by hand.
+  result.deleted = true;
+  const hostDir = join(ctx.stateDir, "hosts", id);
+  let removeHost = true;
+  try {
+    removeDeadSocket(hostDir, readEvents(hostDir));
+  } catch (error) {
+    if (!missing(error)) {
+      removeHost = false;
+      result.errors.push(`${hostDir}: its socket could not be removed, so the folder is kept for a later prune: ${message(error)}`);
+    }
+  }
+  for (const dir of removeHost ? [job.job_dir, hostDir] : [job.job_dir]) {
+    const removed = removeTree(dir);
+    result.freed += removed.freed;
+    if (removed.error) result.errors.push(removed.error);
+  }
+  return result;
+}

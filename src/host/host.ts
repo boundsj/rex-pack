@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, rmdirSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, rmdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface, type Key } from "node:readline";
 import { Writable } from "node:stream";
-import { serveControl } from "./control.ts";
+import { removeLiveFiles, serveControl } from "./control.ts";
 import { EventLog } from "./eventlog.ts";
 import { detectRenderOptions, type RenderOptions } from "./format.ts";
-import { gitBranch, paneLockDirectory, processInfo, reapGroup, snapshot, socketFor, within, type GroupIdentity } from "./hoststate.ts";
+import { gitBranch, hostDirectory, paneLockDirectory, processInfo, reapGroup, snapshot, socketFor, within, type GroupIdentity } from "./hoststate.ts";
 import {
   createViewState,
   reduceEvent,
@@ -72,8 +72,27 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("invalid host token");
   const startedAt = processInfo(process.pid)?.startedAt;
   if (!startedAt) throw new Error("cannot identify host process");
+  if (realpathSync(spec.hostDir) !== hostDirectory(realpathSync(spec.stateDir), spec.jobId)) {
+    throw new Error("hostDir must be the job's private state directory");
+  }
+  // The exclusive create claims the job: a second start of the same job fails here and touches nothing.
   const log = new EventLog(spec.hostDir);
   const socketPath = socketFor(spec.hostDir, spec.jobId);
+  try {
+    await runClaimed(spec, factory, options, token, startedAt, log, socketPath);
+  } catch (error) {
+    // This process owns the folder now. The socket goes only if this host recorded it.
+    try {
+      removeLiveFiles(spec.hostDir, socketPath);
+    } catch {}
+    throw error;
+  }
+}
+
+async function runClaimed(
+  spec: HostSpec, factory: Factory, options: { openTimeoutMs?: number },
+  token: string, startedAt: string, log: EventLog, socketPath: string,
+): Promise<void> {
   const commands = new Map<string, Acceptance>();
   const pending = new Set<RequestEntry>();
   const shownRequests = new Map<string, RequestEntry>();
@@ -612,6 +631,11 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       }
       process.stdin.pause();
       await control.close();
+      try {
+        removeLiveFiles(spec.hostDir, socketPath);
+      } catch {
+        // Leftover files are tidied by `rex-pack prune`.
+      }
       finish();
     })();
     return shutdownWork;

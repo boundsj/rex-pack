@@ -78,6 +78,18 @@ function decodeJob(row: Record<string, unknown>): Job {
 export class Store {
   private db: DatabaseSync;
 
+  /**
+   * Read-only: no journal-mode change, no table creation or migration. For previews. SQLite still
+   * creates empty -shm and -wal sidecar files for a WAL database that no other process has open,
+   * because a WAL reader needs the shared-memory index. Avoiding that would take immutable=1 (which
+   * ignores the WAL and can miss rows) or exclusive locking (which blocks other rex-pack commands).
+   */
+  static readOnly(path: string): Store {
+    const store = Object.create(Store.prototype) as Store;
+    store.db = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
+    return store;
+  }
+
   constructor(path: string) {
     // busy_timeout first: parallel `rex-pack launch` processes open the file at the same moment.
     this.db = new DatabaseSync(path, { timeout: 5000 });
@@ -161,6 +173,34 @@ export class Store {
       ? this.db.prepare(`SELECT * FROM jobs WHERE parent_block = ? ORDER BY created_at`).all(parentBlock)
       : this.db.prepare(`SELECT * FROM jobs ORDER BY created_at`).all();
     return rows.map(decodeJob);
+  }
+
+  /** The row exactly as stored, to delete it later only if no column has changed. */
+  snapshot(id: string): Record<string, SQLInputValue> | null {
+    return (this.db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(id) as Record<string, SQLInputValue> | undefined) ?? null;
+  }
+
+  static decode(row: Record<string, unknown>): Job {
+    return decodeJob(row);
+  }
+
+  /** Delete the row only if every column still matches the snapshot. Returns whether it did. */
+  deleteIfUnchanged(snapshot: Record<string, SQLInputValue>): boolean {
+    const columns = Object.keys(snapshot);
+    if (!columns.every((col) => /^[a-z_]+$/.test(col))) throw new Error("unexpected column name");
+    const { changes } = this.db.prepare(`DELETE FROM jobs WHERE ${columns.map((col) => `${col} IS ?`).join(" AND ")}`)
+      .run(...columns.map((col) => snapshot[col] ?? null));
+    return Number(changes) === 1;
+  }
+
+  /**
+   * Rebuild the file so deleted rows give back disk space, then fold the WAL into it. Returns false
+   * when a reader kept the checkpoint from finishing, so some space comes back only on a later run.
+   */
+  vacuum(): boolean {
+    this.db.exec("VACUUM");
+    const result = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+    return Number(result?.busy ?? 1) === 0;
   }
 
   close(): void {
