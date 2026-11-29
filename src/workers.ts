@@ -42,6 +42,10 @@ export interface Adapter {
   modelFlag?: string;
   /** Map the selected effort to pane arguments. */
   effortArgs?: (effort: string) => string[];
+  /** Check a speed value before any pane opens. */
+  validateSpeed?: (speed: string) => void;
+  /** Map the selected speed to pane arguments. Present only when the CLI has a speed setting. */
+  speedArgs?: (speed: string) => string[];
   /** Map the approval setting to pane arguments, honoring explicit native arguments. */
   approvalArgs?: (approvals: Approvals, args: string[]) => string[];
   /** Set when the agent cannot honor `approvals: ask`. */
@@ -81,6 +85,12 @@ export const adapters: Record<string, Adapter> = {
     structured: "claude",
     modelFlag: "--model",
     effortArgs: (effort) => ["--effort", effort],
+    // Claude fast mode is a boolean setting. The pane launcher adds the --settings argument itself,
+    // after it has refused any --settings the user passed.
+    validateSpeed: (speed) => {
+      if (speed !== "fast") throw new Error("Claude speed must be fast (Claude offers fast mode only)");
+    },
+    speedArgs: () => [],
     approvalArgs: (approvals, args) => approvals === "auto" && !hasFlag(args, "--permission-mode")
       ? ["--permission-mode", "auto"] : [],
     jobDirArgs: (d) => ["--add-dir", d],
@@ -96,6 +106,8 @@ export const adapters: Record<string, Adapter> = {
     structured: "codex",
     modelFlag: "-m",
     effortArgs: (effort) => ["-c", `model_reasoning_effort=${effort}`],
+    // A TOML string, so "true" or "1" are never read as a boolean or number.
+    speedArgs: (speed) => ["-c", `service_tier=${JSON.stringify(speed)}`],
     approvalArgs: codexApprovalArgs,
     jobDirArgs: (d) => ["--add-dir", d],
     // workspace-write lets codex write in its cwd and the job folder without asking; anything else
@@ -181,9 +193,12 @@ export interface Worker {
   /** Picked model, or null for the CLI's own default. */
   model: string | null;
   effort: string | null;
+  speed: string | null;
   approvals: Approvals;
   transport: "pane" | "structured";
   launchDetail: string | null;
+  /** Advice about args that were read as settings, or null. Also part of launchDetail. */
+  migration: string | null;
   /** Args after `--` for the driver. */
   args: (jobDir: string) => string[];
 }
@@ -192,18 +207,98 @@ function adapterFor(name: string): Adapter | undefined {
   return adapters[aliases[name] ?? name];
 }
 
-function configuredEffort(name: string, provider: string, config?: WorkerConfig) {
+/** Decode the value of a Codex `-c service_tier=VALUE` override, which is TOML. */
+function tomlString(raw: string, source: string): string {
+  const text = raw.trim();
+  let decoded: string | undefined;
+  if (text.startsWith('"')) {
+    try {
+      const value: unknown = JSON.parse(text);
+      if (typeof value === "string") decoded = value;
+    } catch {
+      // Reported below.
+    }
+  } else if (text.length >= 2 && text.startsWith("'") && text.endsWith("'") && !text.slice(1, -1).includes("'")) {
+    decoded = text.slice(1, -1);
+  } else if (/^[A-Za-z0-9_.-]+$/.test(text)) {
+    decoded = text;
+  }
+  if (!decoded) throw new Error(`${source} sets service_tier to ${raw}, which rex-pack cannot read as a string; use a plain value like priority or move it to the speed setting`);
+  return decoded;
+}
+
+function claudeFastMode(raw: string): boolean {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+    const keys = Object.keys(value);
+    return keys.length === 1 && keys[0] === "fastMode" && (value as Record<string, unknown>).fastMode === true;
+  } catch {
+    return false;
+  }
+}
+
+interface Migrated {
+  effort: string | undefined;
+  speed: string | undefined;
+  /** Args left after the migrated settings are removed. */
+  args: string[];
+  effortPairs: string[][];
+  speedPairs: string[][];
+}
+
+/** The effort and speed a worker saves, as fields or as legacy args that rex-pack now reads. */
+function configuredSettings(name: string, provider: string, config?: WorkerConfig): Migrated {
   const args = config?.args ?? [];
   const remaining: string[] = [];
-  const pairs: string[][] = [];
+  const effortPairs: string[][] = [];
+  const speedPairs: string[][] = [];
   let effort = config?.effort;
+  let speed = config?.speed;
+  let argsSpeed: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const flag = args[i]!;
+    if (flag === "--") {
+      remaining.push(...args.slice(i));
+      break;
+    }
     const value = args[i + 1];
     let legacy: string | undefined;
+    let legacySpeed: string | undefined;
+    let used = 2;
     if (provider === "claude" && flag === "--effort" && value && !value.startsWith("-")) legacy = value;
     if (provider === "codex" && flag === "-c") legacy = value?.match(/^model_reasoning_effort=(.+)$/)?.[1];
     if (provider === "grok" && (flag === "--reasoning-effort" || flag === "--effort") && value && !value.startsWith("-")) legacy = value;
+    if (provider === "codex") {
+      const joined = /^(?:-c|--config)=(.*)$/s.exec(flag);
+      const text = joined ? joined[1] : flag === "-c" || flag === "--config" ? value : undefined;
+      const match = text !== undefined ? /^service_tier\s*=(.*)$/s.exec(text) : null;
+      if (match) {
+        legacySpeed = tomlString(match[1]!, `worker "${name}" args`);
+        used = joined ? 1 : 2;
+      }
+    }
+    if (provider === "claude") {
+      const joined = flag.startsWith("--settings=");
+      const text = joined ? flag.slice("--settings=".length) : flag === "--settings" ? value : undefined;
+      if (text !== undefined && claudeFastMode(text)) {
+        legacySpeed = "fast";
+        used = joined ? 1 : 2;
+      }
+    }
+    if (legacySpeed !== undefined) {
+      if (config?.speed !== undefined && config.speed !== legacySpeed) {
+        throw new Error(`worker "${name}" sets speed ${config.speed} but its args set speed ${legacySpeed}; make the values agree or remove the speed setting from args`);
+      }
+      if (argsSpeed !== undefined && argsSpeed !== legacySpeed) {
+        throw new Error(`worker "${name}" args set speed ${argsSpeed} and ${legacySpeed}; keep one`);
+      }
+      argsSpeed = legacySpeed;
+      speed = legacySpeed;
+      speedPairs.push(args.slice(i, i + used));
+      i += used - 1;
+      continue;
+    }
     if (!legacy) {
       remaining.push(flag);
       continue;
@@ -212,14 +307,33 @@ function configuredEffort(name: string, provider: string, config?: WorkerConfig)
       throw new Error(`worker "${name}" sets effort ${config.effort} but its args set effort ${legacy}; make the values agree or remove the effort pair from args`);
     }
     effort = legacy;
-    pairs.push([flag, value!]);
+    effortPairs.push([flag, value!]);
     i++;
   }
-  return { effort, args: remaining, pairs };
+  return { effort, speed, args: remaining, effortPairs, speedPairs };
+}
+
+function migrationAdvice(owner: string, m: Migrated): string | null {
+  const effort = m.effortPairs.length && m.effort ? m.effort : undefined;
+  const speed = m.speedPairs.length && m.speed ? m.speed : undefined;
+  if (!effort && !speed) return null;
+  const pairs = JSON.stringify([...m.effortPairs, ...m.speedPairs].flat());
+  const read = [effort ? `effort ${effort}` : "", speed ? `speed ${speed}` : ""].filter(Boolean).join(" and ");
+  const argsKey = shellArgument(`${owner}.args`);
+  const commands = [
+    ...(effort ? [`rex-pack config set ${shellArgument(`${owner}.effort`)} ${shellArgument(effort)}`] : []),
+    ...(speed ? [`rex-pack config set ${shellArgument(`${owner}.speed`)} ${shellArgument(speed)}`] : []),
+    m.args.length
+      ? `rex-pack config set ${argsKey} ${shellArgument(JSON.stringify(m.args))}`
+      : `rex-pack config unset ${argsKey}`,
+  ];
+  return `${owner}: args ${pairs} were read as ${read}; run: ${commands.join(" && ")}`;
 }
 
 /** Explicit model, effort and approvals take precedence over the saved defaults. */
-export function resolveWorker(name: string, config: Config, model?: string, effort?: string, approvals?: Approvals): Worker {
+export function resolveWorker(
+  name: string, config: Config, model?: string, effort?: string, approvals?: Approvals, speed?: string,
+): Worker {
   const key = name.toLowerCase();
   const own: WorkerConfig = workerConfig(config, key) ?? {};
   const base = own.use ? adapterFor(own.use) : adapterFor(key);
@@ -234,9 +348,13 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
   // The config default only applies to the worker it was set on, or a built-in's default to its aliases.
   const inherited = !own.use && key !== base.name ? workerConfig(config, base.name) : undefined;
   const picked = model ?? own.model ?? inherited?.model;
-  const saved = configuredEffort(key, base.name, own);
-  const inheritedEffort = configuredEffort(base.name, base.name, inherited);
-  const pickedEffort = effort ?? saved.effort ?? inheritedEffort.effort;
+  // Speed is also inherited by a variant (`use`) from the built-in it is a variant of.
+  const baseOwner = key !== base.name ? workerConfig(config, base.name) : undefined;
+  const saved = configuredSettings(key, base.name, own);
+  const inheritedSettings = configuredSettings(base.name, base.name, inherited);
+  const baseSettings = inherited ? inheritedSettings : configuredSettings(base.name, base.name, baseOwner);
+  const pickedEffort = effort ?? saved.effort ?? inheritedSettings.effort;
+  const pickedSpeed = speed ?? saved.speed ?? baseSettings.speed;
   const pickedApprovals = approvals ?? own.approvals ?? inherited?.approvals ?? "auto";
   if (pickedApprovals === "ask" && base.neverAsks) {
     throw new Error(`worker "${name}" does not provide ask-first approvals, so approvals ask is unavailable`);
@@ -247,26 +365,26 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
     throw new Error(`worker "${name}" has no structured transport; set ${key}.transport to pane`);
   }
   const transport = saved.args.length ? "pane" : requested;
-  const migration = saved.pairs.length ? saved : inheritedEffort;
-  const migrationKey = saved.pairs.length ? key : base.name;
   const detail: string[] = [];
   if (supportsStructured && requested === "structured" && saved.args.length) {
     detail.push(`${key}: additional args require the pane transport`);
   }
-  if (migration.pairs.length && migration.effort) {
-    const pairs = JSON.stringify(migration.pairs.flat());
-    const effortKey = shellArgument(`${migrationKey}.effort`);
-    const argsKey = shellArgument(`${migrationKey}.args`);
-    const command = `rex-pack config set ${effortKey} ${shellArgument(migration.effort)}`;
-    const argsCommand = migration.args.length
-      ? `rex-pack config set ${argsKey} ${shellArgument(JSON.stringify(migration.args))}`
-      : `rex-pack config unset ${argsKey}`;
-    detail.push(`${migrationKey}: args ${pairs} were read as effort ${migration.effort}; run: ${command} && ${argsCommand}`);
-  }
+  const advice = [
+    migrationAdvice(key, saved),
+    key !== base.name ? migrationAdvice(base.name, baseSettings) : null,
+  ].filter((m): m is string => m !== null);
+  detail.push(...advice);
   const effortArgs = base.effortArgs;
   if (pickedEffort === "") throw new Error("effort must not be empty");
   if (pickedEffort && !effortArgs) {
     throw new Error(`rex-pack doesn't know how ${base.label} selects effort; remove the effort setting or pass its native flag in args`);
+  }
+  if (pickedSpeed === "") throw new Error("speed must not be empty");
+  if (pickedSpeed) {
+    if (!base.speedArgs) {
+      throw new Error(`rex-pack doesn't know how ${base.label} selects speed; remove the speed setting or pass its native flag in args`);
+    }
+    base.validateSpeed?.(pickedSpeed);
   }
   const modelFlag = own.modelFlag ?? base.modelFlag;
   if (picked && !modelFlag) {
@@ -280,17 +398,28 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
     command: own.command ?? base.command,
     model: picked ?? null,
     effort: pickedEffort ?? null,
+    speed: pickedSpeed ?? null,
     approvals: pickedApprovals,
     transport,
     launchDetail: detail.join("; ") || null,
-    args: (jobDir) => [
-      ...(picked && modelFlag ? [modelFlag, picked] : []),
-      ...base.args,
-      ...(base.approvalArgs?.(pickedApprovals, saved.args) ?? []),
-      ...(base.jobDirArgs?.(jobDir) ?? []),
-      ...saved.args,
-      ...(pickedEffort && effortArgs ? effortArgs(pickedEffort) : []),
-    ],
+    migration: advice.join("; ") || null,
+    args: (jobDir) => {
+      // Options go before a `--` end-of-options separator in the saved args. Speed comes last so it wins.
+      const sep = saved.args.indexOf("--");
+      const user = sep < 0 ? saved.args : saved.args.slice(0, sep);
+      const tail = sep < 0 ? [] : saved.args.slice(sep);
+      return [
+        ...(picked && modelFlag ? [modelFlag, picked] : []),
+        ...base.args,
+        ...(base.approvalArgs?.(pickedApprovals, saved.args) ?? []),
+        ...(base.jobDirArgs?.(jobDir) ?? []),
+        ...user,
+        ...(pickedEffort && effortArgs ? effortArgs(pickedEffort) : []),
+        ...(pickedSpeed && base.speedArgs ? base.speedArgs(pickedSpeed) : []),
+        ...tail,
+
+      ];
+    },
   };
 }
 

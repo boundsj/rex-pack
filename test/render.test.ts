@@ -1350,3 +1350,43 @@ test("header and finish cards fit their content so a narrower pane does not refl
     assert.equal(widths.size, 1, card);
   }
 });
+
+test("header shows requested speed while pending and the confirmed speed once ready", () => {
+  const opts = { width: 100, color: false, utf8: true };
+  const pending = renderHeader({ ...SAMPLE_HEADER, effort: "high", speed: "fast", speedPending: true }, opts);
+  assert.match(pending, /🧠 high {2}·  ⚡ fast \(requested\) {2}·/);
+  const confirmed = renderHeader({ ...SAMPLE_HEADER, speed: "fast", speedPending: false }, opts);
+  assert.match(confirmed, /⚡ fast {2}·/);
+  assert.doesNotMatch(confirmed, /requested/);
+  assert.doesNotMatch(renderHeader({ ...SAMPLE_HEADER, speed: null }, opts), /⚡/);
+  assert.doesNotMatch(renderHeader(SAMPLE_HEADER, opts), /⚡/);
+  assert.match(renderHeader({ ...SAMPLE_HEADER, speed: "fast", speedPending: true }, { ...opts, utf8: false }), /fast \(requested\)/);
+  assert.equal(renderHeader({ ...SAMPLE_HEADER, speed: "fa\nst\x1b[31m" }, opts).includes("\x1b"), false);
+});
+
+test("session.ready replaces the requested speed with the confirmed one, or drops it when unreported", () => {
+  const at = "2026-01-01T00:00:00.000Z";
+  const header = { ...SAMPLE_HEADER, speed: "fast", speedPending: true };
+  const ready = (extra: object) => LogEvent.parse({ seq: 1, at, type: "session.ready", model: "m", account: null, effective: {}, ...extra });
+  const confirmed = reduceEvent(createViewState(header), ready({ speed: "fast" }));
+  assert.deepEqual([confirmed.state.header.speed, confirmed.state.header.speedPending], ["fast", false]);
+  const unreported = reduceEvent(createViewState(header), ready({}));
+  assert.deepEqual([unreported.state.header.speed, unreported.state.header.speedPending], [null, false]);
+});
+
+test("the event transcript shows speed on ready and turn end, and legacy events render unchanged", () => {
+  const at = "2026-01-01T00:00:00.000Z";
+  const events = [
+    { seq: 1, at, type: "session.ready", model: "m", account: null, effective: {}, speed: "fast" },
+    { seq: 2, at, type: "turn.ended", turn: 1, status: "completed", report: null, speed: "fast", speed_note: "cooldown" },
+    { seq: 3, at, type: "turn.ended", turn: 2, status: "completed", report: null, speed: null },
+    { seq: 4, at, type: "session.ready", model: "m", account: null, effective: {} },
+    { seq: 5, at, type: "turn.ended", turn: 3, status: "completed", report: null },
+  ].map((event) => LogEvent.parse(event));
+  const lines = renderEvents(events).split("\n");
+  assert.match(lines[0]!, /Ready · m · speed fast$/);
+  assert.match(lines[1]!, /Turn 1 completed · speed fast · cooldown$/);
+  assert.match(lines[2]!, /Turn 2 completed$/);
+  assert.match(lines[3]!, /Ready · m$/);
+  assert.match(lines[4]!, /Turn 3 completed$/);
+});

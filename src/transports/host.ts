@@ -97,7 +97,10 @@ export class HostTransport implements Transport {
     const model = (ended?.type === "turn.ended" && ended.model)
       || (turnModel?.type === "model" && turnModel.model) || ready?.model || "unknown";
     const body = text.replace(/^\uFEFF?Model:[^\r\n]*(?:\r?\n(?:[ \t]*\r?\n)?|$)/, "");
-    return `Model: ${model}\n\n${body}`;
+    const speedLine = ended?.type !== "turn.ended" ? "" : ended.speed
+      ? `\nSpeed: ${ended.speed}${ended.speed_note ? ` (${ended.speed_note})` : ""}`
+      : ended.speed_note ? `\nSpeed: unverified (${ended.speed_note})` : "";
+    return `Model: ${model}${job.effort ? `\nEffort: ${job.effort}` : ""}${speedLine}\n\n${body}`;
   }
 
   private async call(job: Job, op: ControlOperation, events = this.events(job), timeoutMs = 2000): Promise<unknown> {
@@ -131,6 +134,7 @@ export class HostTransport implements Transport {
       const spec = HostSpec.parse({
         version: 1, jobId: job.id, stateDir, hostDir, workdir, jobDir: realpathSync(job.job_dir),
         provider, command, model: worker.model, effort: worker.effort, approvals: worker.approvals,
+        ...(worker.speed !== null ? { speed: worker.speed } : {}),
         trust: { folder, hooks, reason: trust ? "explicit folder trust or rex-pack worktree" : "saved folder trust" },
         configHome, configDirEnv, cliDecisions: this.options.cliDecisions?.(provider) ?? providers[provider].cliDecisions,
         ...(worker.name ? { worker: worker.name } : {}),
@@ -214,7 +218,9 @@ export class HostTransport implements Transport {
     const turn = job.turn;
     const ended = events.find((event) => event.type === "turn.ended" && event.turn === turn);
     if (ended?.type !== "turn.ended") return;
-    const base = { turn, seq: ended.seq, ...(ended.model ? { model: ended.model } : {}), requests: [] };
+    const base = { turn, seq: ended.seq, ...(ended.model ? { model: ended.model } : {}),
+      ...(ended.speed !== undefined ? { speed: ended.speed } : {}),
+      ...(ended.speed_note !== undefined ? { speedNote: ended.speed_note } : {}), requests: [] };
     if (ended.status === "completed") {
       if (!ended.report) {
         return { ...base, status: "no_result", detail: `the turn ended without writing a fresh ${join(job.job_dir, "result.md")}` };

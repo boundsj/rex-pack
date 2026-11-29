@@ -25,7 +25,7 @@ export class PaneTransport implements Transport {
     const preflightDir = worker.adapter.name === "claude"
       ? mkdtempSync(join(dirname(job.job_dir), ".claude-preflight-")) : null;
     const report = preflightDir && join(preflightDir, "failure.json");
-    const pane = report ? claudePaneCommand(worker.command, args, report) : { command: worker.command, args };
+    const pane = report ? claudePaneCommand(worker.command, args, report, worker.speed) : { command: worker.command, args };
     let started: LaunchOutcome;
     try {
       started = await start(this.rex, {

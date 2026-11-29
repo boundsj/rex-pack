@@ -31,3 +31,13 @@ test("config rejects unknown fields and bad files", () => {
   writeFileSync(path, JSON.stringify({ workers: { claude: { modle: "x" } } }));
   assert.throws(() => loadConfig(path), /modle/);
 });
+
+test("speed is a config field that round-trips and appears in the field list", () => {
+  const path = tmp();
+  let c = setField({}, "codex.speed", "priority");
+  saveConfig(c, path);
+  assert.deepEqual(loadConfig(path), { workers: { codex: { speed: "priority" } } });
+  c = setField(c, "codex.speed", undefined);
+  assert.deepEqual(c, { workers: {} });
+  assert.throws(() => setField({}, "codex.nope", "x"), /fields: .*speed/);
+});

@@ -40,6 +40,11 @@ export const Job = z.object({
   origin_dir: z.string().nullable().default(null),
   branch: z.string().nullable().default(null),
   base_commit: z.string().nullable().default(null),
+  // Requested at launch. speed and speed_note are what the provider reported for the current turn.
+  effort: z.string().nullable().default(null),
+  requested_speed: z.string().nullable().default(null),
+  speed: z.string().nullable().default(null),
+  speed_note: z.string().nullable().default(null),
 });
 export type Job = z.infer<typeof Job>;
 
@@ -53,6 +58,10 @@ const ADDED_COLUMNS = {
   pending_command_id: "TEXT",
   event_seq: "INTEGER NOT NULL DEFAULT 0",
   failure: "TEXT",
+  effort: "TEXT",
+  requested_speed: "TEXT",
+  speed: "TEXT",
+  speed_note: "TEXT",
 } as const;
 
 type JobFields = Partial<Omit<Job, "id">>;
@@ -131,9 +140,11 @@ export class Store {
     this.db
       .prepare(
         `INSERT INTO jobs (id, parent_block, block_id, provider, model, label, workdir, job_dir, status, detail, created_at, sent_at, finished_at,
-                           origin_dir, branch, base_commit, transport, turn, command_id, pending_command_id, event_seq, failure)
+                           origin_dir, branch, base_commit, transport, turn, command_id, pending_command_id, event_seq, failure,
+                           effort, requested_speed, speed, speed_note)
          VALUES (:id, :parent_block, :block_id, :provider, :model, :label, :workdir, :job_dir, :status, :detail, :created_at, :sent_at, :finished_at,
-                 :origin_dir, :branch, :base_commit, :transport, :turn, :command_id, :pending_command_id, :event_seq, :failure)`,
+                 :origin_dir, :branch, :base_commit, :transport, :turn, :command_id, :pending_command_id, :event_seq, :failure,
+                 :effort, :requested_speed, :speed, :speed_note)`,
       )
       .run({ ...encodeFields(job), id: job.id });
   }

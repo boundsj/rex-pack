@@ -112,3 +112,20 @@ test("Claude wrapper strips credential selectors and forwards the arguments", (t
   });
   assert.equal(output, "auth\nstatus\n--json\n");
 });
+
+test("pane settings check refuses every user --settings, and the typed speed adds the canonical one after it", async () => {
+  const { withClaudeSpeed } = await import("../src/providers/claude-pane.ts");
+  for (const args of [
+    ["--settings", '{"fastMode":true}'], ['--settings={"fastMode":true}'], ["--settings", "/tmp/s.json"],
+    ["--settings", '{"env":{"A":"b"}}'], ["--settings", '{"apiKeyHelper":"x"}'],
+    ["--verbose", "--settings", "a", "--settings=b"],
+  ]) {
+    assert.equal(checkClaudePaneSettings(args, [])?.code, "auth_settings_override", JSON.stringify(args));
+  }
+  const clean = ["--verbose", "--", "task"];
+  assert.equal(checkClaudePaneSettings(clean, []), null);
+  assert.deepEqual(withClaudeSpeed(clean, "fast"), ["--verbose", "--settings", '{"fastMode":true}', "--", "task"]);
+  assert.deepEqual(withClaudeSpeed(["--verbose"], "fast"), ["--verbose", "--settings", '{"fastMode":true}']);
+  assert.deepEqual(withClaudeSpeed(["--verbose"], undefined), ["--verbose"]);
+  assert.throws(() => withClaudeSpeed([], "priority"), /fast/);
+});

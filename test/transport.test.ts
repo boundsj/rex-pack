@@ -404,3 +404,185 @@ test("control socket takes one authenticated frame and answers with one reply li
   assert.deepEqual(await callControl(hostDir, socketPath, { op: "hello" }, 2000), { ready: true });
   await assert.rejects(callControl(hostDir, socketPath, { op: "shutdown" }, 2000), RejectedOperation);
 });
+
+const sp = (w: ReturnType<typeof resolveWorker>) => w.args("/j");
+
+test("speed precedence is flag, own saved, then base worker for aliases and variants", () => {
+  const config: Config = { workers: {
+    codex: { speed: "priority", effort: "high", model: "m1", args: ["--search"] },
+    mine: { use: "codex" },
+    own: { use: "codex", speed: "flex" },
+  } };
+  assert.equal(resolveWorker("codex", config).speed, "priority");
+  assert.equal(resolveWorker("codex", config, undefined, undefined, undefined, "fast").speed, "fast");
+  assert.equal(resolveWorker("mine", config).speed, "priority");
+  assert.equal(resolveWorker("own", config).speed, "flex");
+  assert.equal(resolveWorker("own", config, undefined, undefined, undefined, "fast").speed, "fast");
+  // A variant inherits only the speed.
+  const variant = resolveWorker("mine", config);
+  assert.equal(variant.effort, null);
+  assert.equal(variant.model, null);
+  assert.ok(!sp(variant).includes("--search"));
+  assert.ok(!sp(variant).includes("model_reasoning_effort=high"));
+  const alias = resolveWorker("claude-code", { workers: { claude: { speed: "fast" } } });
+  assert.equal(alias.speed, "fast");
+  assert.equal(resolveWorker("claude", {}).speed, null);
+});
+
+test("codex passes any speed as a TOML string and keeps it before --", () => {
+  assert.deepEqual(sp(resolveWorker("codex", {}, undefined, "high", undefined, "priority")).slice(-4),
+    ["-c", "model_reasoning_effort=high", "-c", 'service_tier="priority"']);
+  assert.deepEqual(sp(resolveWorker("codex", {}, undefined, undefined, undefined, "true")).slice(-2), ["-c", 'service_tier="true"']);
+  assert.deepEqual(sp(resolveWorker("codex", {}, undefined, undefined, undefined, 'a "b"')).slice(-2), ["-c", 'service_tier="a \\"b\\""']);
+  const w = resolveWorker("codex", { workers: { codex: { args: ["--search", "--", "-x"] } } }, undefined, "low", undefined, "flex");
+  assert.deepEqual(sp(w).slice(-7), ["--search", "-c", "model_reasoning_effort=low", "-c", 'service_tier="flex"', "--", "-x"]);
+});
+
+test("speed is refused where it has no setting, is empty, or is not fast for Claude", () => {
+  for (const name of ["agy", "pi", "grok", "muse"]) {
+    assert.throws(() => resolveWorker(name, {}, undefined, undefined, undefined, "fast"), /doesn't know how .* selects speed/, name);
+  }
+  assert.throws(() => resolveWorker("claude", {}, undefined, undefined, undefined, "priority"), /Claude speed must be fast/);
+  assert.throws(() => resolveWorker("codex", {}, undefined, undefined, undefined, ""), /speed must not be empty/);
+  const claude = resolveWorker("claude", {}, undefined, undefined, undefined, "fast");
+  assert.equal(claude.speed, "fast");
+  assert.ok(!sp(claude).some((a) => a.startsWith("--settings")));
+});
+
+test("legacy speed args migrate for codex and claude", () => {
+  for (const args of [
+    ["-c", "service_tier=priority"], ["--config", "service_tier=priority"], ["--config=service_tier=priority"],
+    ["-c=service_tier=priority"], ["-c", 'service_tier="priority"'], ["-c", "service_tier='priority'"],
+  ]) {
+    const w = resolveWorker("codex", { workers: { codex: { args } } });
+    assert.equal(w.speed, "priority", JSON.stringify(args));
+    assert.equal(w.transport, "structured");
+    assert.match(w.migration ?? "", /rex-pack config set codex\.speed priority && rex-pack config unset codex\.args/);
+  }
+  assert.equal(resolveWorker("codex", { workers: { codex: { args: ["-c", 'service_tier="a b"'] } } }).speed, "a b");
+  assert.throws(() => resolveWorker("codex", { workers: { codex: { args: ["-c", "service_tier=[1,2]"] } } }), /cannot read/);
+  assert.throws(() => resolveWorker("codex", { workers: { codex: { args: ["-c", 'service_tier="oops'] } } }), /cannot read/);
+  for (const args of [["--settings", '{"fastMode":true}'], ['--settings={"fastMode":true}']]) {
+    const w = resolveWorker("claude", { workers: { claude: { args } } });
+    assert.equal(w.speed, "fast");
+    assert.equal(w.transport, "structured");
+    assert.deepEqual(sp(w), ["--permission-mode", "auto", "--add-dir", "/j"]);
+  }
+  for (const value of ["/tmp/s.json", '{"fastMode":true,"env":{}}', '{"fastMode":false}', "[true]"]) {
+    const w = resolveWorker("claude", { workers: { claude: { args: ["--settings", value] } } });
+    assert.equal(w.speed, null);
+    assert.equal(w.transport, "pane");
+    assert.ok(sp(w).includes(value));
+  }
+  // After --, args are not options.
+  const after = resolveWorker("codex", { workers: { codex: { args: ["--", "-c", "service_tier=fast"] } } });
+  assert.equal(after.speed, null);
+});
+
+test("speed args conflicts are refused", () => {
+  assert.throws(() => resolveWorker("codex", { workers: { codex: { speed: "flex", args: ["-c", "service_tier=priority"] } } }),
+    /sets speed flex but its args set speed priority/);
+  assert.throws(() => resolveWorker("codex", { workers: { codex: { args: ["-c", "service_tier=a", "--config=service_tier=b"] } } }),
+    /set speed a and b/);
+});
+
+test("effort and speed migrate together, per owner, without hiding either", () => {
+  const both = resolveWorker("codex", { workers: { codex: {
+    args: ["-c", "model_reasoning_effort=high", "--search", "-c", "service_tier=priority"],
+  } } });
+  assert.equal(both.effort, "high");
+  assert.equal(both.speed, "priority");
+  assert.equal(both.transport, "pane");
+  assert.match(both.migration ?? "", /read as effort high and speed priority; run: rex-pack config set codex\.effort high && rex-pack config set codex\.speed priority && rex-pack config set codex\.args '\["--search"\]'/);
+  const mixed = resolveWorker("mine", { workers: {
+    codex: { args: ["-c", "service_tier=priority"] },
+    mine: { use: "codex", args: ["-c", "model_reasoning_effort=low"] },
+  } });
+  assert.equal(mixed.speed, "priority");
+  assert.equal(mixed.effort, "low");
+  assert.match(mixed.migration ?? "", /mine: .*config set mine\.effort low .*; codex: .*config set codex\.speed priority && rex-pack config unset codex\.args/);
+});
+
+test("pane launch passes the requested speed to the Claude pane wrapper and records it as unconfirmed", async (t) => {
+  const { ctx, rex, workdir } = setup(t, { workers: { claude: { transport: "pane" } } });
+  const configHome = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = join(workdir, "claude-config");
+  t.after(() => {
+    if (configHome === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = configHome;
+  });
+  const fast = await launch(ctx, { worker: "claude", task: "x", workdir, effort: "high", speed: "fast" });
+  assert.equal(fast.transport, "pane");
+  const args = rex.opened[0]!.args;
+  // wrapper argv: ... report, speed, command, ...claude args
+  assert.equal(args[args.indexOf(join(workdir, "claude")) - 1], "fast", JSON.stringify(args));
+  assert.deepEqual([fast.effort, fast.requested_speed, fast.speed, fast.speed_note], ["high", "fast", null, null]);
+  const plain = await launch(ctx, { worker: "claude", task: "x", workdir });
+  const plainArgs = rex.opened[1]!.args;
+  assert.equal(plainArgs[plainArgs.indexOf(join(workdir, "claude")) - 1], "", JSON.stringify(plainArgs));
+  assert.deepEqual([plain.effort, plain.requested_speed, plain.speed], [null, null, null]);
+});
+
+test("host specs take an optional speed, and old specs and event logs without speed still parse", () => {
+  const base = {
+    version: 1, jobId: "job", stateDir: "/state", hostDir: "/state/hosts/job", jobDir: "/state/jobs/job", workdir: "/work",
+    provider: "codex", command: "/bin/worker", model: null, effort: null, trust: { folder: true, hooks: true, reason: "test" },
+    configHome: "/config", configDirEnv: null, cliDecisions: false,
+  };
+  assert.equal("speed" in HostSpec.parse(base), false);
+  assert.equal(HostSpec.parse({ ...base, speed: "priority" }).speed, "priority");
+  assert.equal(HostSpec.safeParse({ ...base, speed: "" }).success, false);
+  assert.equal(HostSpec.safeParse({ ...base, speed: null }).success, false);
+  assert.equal(HostSpec.safeParse({ ...base, speed: undefined }).success, false);
+  const at = "2026-01-01T00:00:00.000Z";
+  const legacyReady = LogEvent.parse({ seq: 1, at, type: "session.ready", model: "m", account: null, effective: {} });
+  assert.equal("speed" in legacyReady, false);
+  const legacyEnded = LogEvent.parse({ seq: 2, at, type: "turn.ended", turn: 1, status: "completed", report: null });
+  assert.equal("speed" in legacyEnded || "speed_note" in legacyEnded, false);
+  const ended = LogEvent.parse({ seq: 3, at, type: "turn.ended", turn: 1, status: "completed", report: null, speed: null, speed_note: "x" });
+  assert.deepEqual(ended.type === "turn.ended" && [ended.speed, ended.speed_note], [null, "x"]);
+});
+
+test("HostTransport.report adds Effort and Speed only from the pinned turn's evidence", (t) => {
+  const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-report-speed-")));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const transport = new HostTransport(new FakeRex(new FakeClock()), stateDir);
+  const cases: { name: string; ready: object; ended: object; effort: string | null; expected: string }[] = [
+    { name: "nothing extra is byte-identical", ready: {}, ended: {}, effort: null, expected: "Model: m\n\nbody" },
+    { name: "ready speed alone is not turn evidence", ready: { speed: "fast" }, ended: {}, effort: null, expected: "Model: m\n\nbody" },
+    { name: "effort only", ready: {}, ended: {}, effort: "high", expected: "Model: m\nEffort: high\n\nbody" },
+    { name: "confirmed speed", ready: {}, ended: { speed: "fast" }, effort: "high", expected: "Model: m\nEffort: high\nSpeed: fast\n\nbody" },
+    { name: "speed with note", ready: {}, ended: { speed: "fast", speed_note: "cooldown" }, effort: null,
+      expected: "Model: m\nSpeed: fast (cooldown)\n\nbody" },
+    { name: "null speed with note", ready: {}, ended: { speed: null, speed_note: "cooldown" }, effort: null,
+      expected: "Model: m\nSpeed: unverified (cooldown)\n\nbody" },
+    { name: "null speed alone says nothing", ready: {}, ended: { speed: null }, effort: null, expected: "Model: m\n\nbody" },
+  ];
+  for (const [index, c] of cases.entries()) {
+    const id = `speed-${index}`;
+    const hostDir = join(stateDir, "hosts", id);
+    mkdirSync(join(hostDir, "turns", "1"), { recursive: true });
+    const events = [
+      { type: "session.ready", model: "m", account: null, effective: {}, ...c.ready },
+      { type: "turn.ended", turn: 1, status: "completed", report: null, ...c.ended },
+    ];
+    writeFileSync(join(hostDir, "events.jsonl"), events
+      .map((event, i) => JSON.stringify(LogEvent.parse({ seq: i + 1, at: "2026-01-01T00:00:00.000Z", ...event })) + "\n").join(""));
+    writeFileSync(join(hostDir, "turns", "1", "result.md"), "body");
+    assert.equal(transport.report({ id, turn: 1, effort: c.effort } as Job), c.expected, c.name);
+  }
+});
+
+test("a legacy job row without effort or speed reports exactly as before", (t) => {
+  const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-report-legacy-")));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const transport = new HostTransport(new FakeRex(new FakeClock()), stateDir);
+  const hostDir = join(stateDir, "hosts", "old");
+  mkdirSync(join(hostDir, "turns", "1"), { recursive: true });
+  writeFileSync(join(hostDir, "events.jsonl"), [
+    { seq: 1, at: "2026-01-01T00:00:00.000Z", type: "session.ready", model: "m", account: null, effective: {} },
+    { seq: 2, at: "2026-01-01T00:00:01.000Z", type: "turn.ended", turn: 1, status: "completed", report: null },
+  ].map((event) => JSON.stringify(event) + "\n").join(""));
+  writeFileSync(join(hostDir, "turns", "1", "result.md"), "body");
+  assert.equal(transport.report({ id: "old", turn: 1 } as Job), "Model: m\n\nbody");
+});

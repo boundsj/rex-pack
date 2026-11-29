@@ -19,7 +19,7 @@ import { Store, type Job } from "./store.ts";
 const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
 
   rex-pack workers [--check]                 List workers and models. --check probes sign-in without starting a turn.
-  rex-pack launch -w WORKER [-d DIR] (-t TASK | -f TASK_FILE) [-m MODEL] [-e EFFORT] [--approvals auto|ask] [-l LABEL] [--trust] [--trust-hooks] [--worktree]
+  rex-pack launch -w WORKER [-d DIR] (-t TASK | -f TASK_FILE) [-m MODEL] [-e EFFORT] [--speed SPEED] [--approvals auto|ask] [-l LABEL] [--trust] [--trust-hooks] [--worktree]
                                              Open a worker pane, send the brief, print the job (JSON).
                                              DIR defaults to the current directory; workers may share it.
                                              --worktree: run in a new worktree from DIR's checkout instead.
@@ -50,7 +50,7 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
 Workers run on their CLI's own default model unless -m or a saved default picks one.
 Workers use automatic approval review where supported. Use --approvals ask to ask a person first.
 Grok uses ACP. Muse uses its native MSP, with approval requests shown in the worker pane.
-Fields: model, effort, approvals (auto or ask), transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array).
+Fields: model, effort, speed, approvals (auto or ask), transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array).
 Run inside a Rex pane (REX_BLOCK set).
 Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited/cancelled, 124 any still running.`;
 
@@ -104,6 +104,7 @@ const launchOpts = {
   "task-file": { type: "string", short: "f" },
   model: { type: "string", short: "m" },
   effort: { type: "string", short: "e" },
+  speed: { type: "string" },
   approvals: { type: "string" },
   label: { type: "string", short: "l" },
   trust: { type: "boolean" },
@@ -224,6 +225,8 @@ async function dispatch(
         task,
         ...(v.model ? { model: v.model } : {}),
         ...(v.effort !== undefined ? { effort: v.effort } : {}),
+        ...(v.speed !== undefined ? { speed: v.speed } : {}),
+        notice: (message) => { stderr.write(`rex-pack: ${message}\n`); },
         ...(approvals.data !== undefined ? { approvals: approvals.data } : {}),
         ...(v.label ? { label: v.label } : {}),
         ...(v.trust ? { trust: true } : {}),

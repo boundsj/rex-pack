@@ -25,26 +25,36 @@ function claudePaneProbe(command: string, args: string[], env: NodeJS.ProcessEnv
   return probe.status === 0 ? null : signIn("auth_status_failed", "Claude auth status failed.");
 }
 
+/** Add rex-pack's own fast mode setting. Only call this after the user's args passed the --settings check. */
+export function withClaudeSpeed(args: string[], speed: string | undefined): string[] {
+  if (!speed) return args;
+  if (speed !== "fast") throw new Error("Claude speed must be fast (Claude offers fast mode only)");
+  const separator = args.indexOf("--");
+  const options = ["--settings", JSON.stringify({ fastMode: true })];
+  return separator < 0 ? [...args, ...options] : [...args.slice(0, separator), ...options, ...args.slice(separator)];
+}
+
 // The command a Rex pane runs: this module, which probes Claude and then execs it.
 export function claudePaneCommand(
-  command: string, args: string[], report: string,
+  command: string, args: string[], report: string, speed?: string | null,
 ): { command: string; args: string[] } {
   const entry = fileURLToPath(import.meta.url);
   return {
     command: process.execPath,
     args: [...(entry.endsWith(".ts") ? ["--experimental-strip-types"] : []),
-      entry, JSON.stringify(claudeConfigDirEnv()), process.env.PATH ?? "/usr/bin:/bin", report, command, ...args],
+      entry, JSON.stringify(claudeConfigDirEnv()), process.env.PATH ?? "/usr/bin:/bin", report, speed ?? "", command, ...args],
   };
 }
 
 // Run inside the Rex pane. Probe and exec share the command, cwd and environment.
 if (import.meta.main) {
-  const [configDirArg, path, report, command, ...args] = process.argv.slice(2);
-  if (configDirArg === undefined || path === undefined || !report || !command) {
+  const [configDirArg, path, report, speed, command, ...args] = process.argv.slice(2);
+  if (configDirArg === undefined || path === undefined || !report || speed === undefined || !command) {
     throw new Error("missing Claude pane launch arguments");
   }
   const configDirEnv = JSON.parse(configDirArg) as string | null;
   const env = claudeEnvironment(configDirEnv, { ...process.env, PATH: path });
+  // The probe sees only the user's args. The speed setting is added after it passes.
   const failure = claudePaneProbe(command, args, env);
   if (failure) {
     try {
@@ -56,6 +66,6 @@ if (import.meta.main) {
     process.exitCode = 1;
   } else {
     if (!process.execve) throw new Error("Claude pane launch requires execve");
-    process.execve("/usr/bin/env", ["env", "--", command, ...args], env);
+    process.execve("/usr/bin/env", ["env", "--", command, ...withClaudeSpeed(args, speed || undefined)], env);
   }
 }

@@ -3,7 +3,7 @@ import { z } from "zod";
 
 export interface ProviderSession {
   readonly capabilities: Capabilities;
-  open(): Promise<{ model: string | null; account: string | null; effective: Record<string, unknown> }>;
+  open(): Promise<{ model: string | null; account: string | null; effective: Record<string, unknown>; speed?: string | null }>;
   // The host calls this only when no turn is active.
   startTurn(turn: number, text: string, commandId: string): Promise<{ nativeTurnId: string; effective: Record<string, unknown> }>;
   interrupt(): Promise<void>;
@@ -112,7 +112,7 @@ export type SessionEvent =
       title: string;
     } & ToolOptionalData)
   | { type: "model"; nativeTurnId: string; model: string }
-  | { type: "turn.ended"; nativeTurnId: string; status: "completed" | "interrupted" | "failed"; failure?: Failure }
+  | { type: "turn.ended"; nativeTurnId: string; status: "completed" | "interrupted" | "failed"; failure?: Failure; speed?: string | null; speedNote?: string | null }
   | { type: "request.withdrawn"; nativeId: string }
   | { type: "spawned"; pid: number; pgid: number; startedAt: string }
   | { type: "spawn.unverified" }

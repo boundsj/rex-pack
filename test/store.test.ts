@@ -97,3 +97,32 @@ test("pending host command IDs survive reopening and guard against stale writers
   assert.equal(other.updateIf("old", { turn: null, maxSeq: 0, pendingCommandId: "pending" },
     { pending_command_id: null }).pending_command_id, null);
 });
+
+test("migration adds effort and speed columns, round-trips them, and read-only opens an old file without them", (t) => {
+  const path = oldDatabase(t);
+  // Read-only skips migrations, so the decoder must default the missing columns.
+  const ro = Store.readOnly(path);
+  const before = ro.get("old");
+  assert.deepEqual([before.effort, before.requested_speed, before.speed, before.speed_note], [null, null, null, null]);
+  assert.deepEqual(ro.list().map((row) => row.id), ["old"]);
+  ro.close();
+  const columns = () => {
+    using db = new DatabaseSync(path);
+    return db.prepare("PRAGMA table_info(jobs)").all().map((col) => col.name);
+  };
+  for (const col of ["effort", "requested_speed", "speed", "speed_note"]) assert.ok(!columns().includes(col), col);
+
+  const store = new Store(path);
+  t.after(() => store.close());
+  for (const col of ["effort", "requested_speed", "speed", "speed_note"]) assert.ok(columns().includes(col), col);
+  const old = store.get("old");
+  assert.deepEqual([old.effort, old.requested_speed, old.speed, old.speed_note], [null, null, null, null]);
+  store.insert({ ...old, id: "new", effort: "high", requested_speed: "fast", speed: null, speed_note: null });
+  assert.deepEqual(
+    (({ effort, requested_speed, speed, speed_note }) => [effort, requested_speed, speed, speed_note])(store.get("new")),
+    ["high", "fast", null, null],
+  );
+  const updated = store.update("new", { speed: "fast", speed_note: "note" });
+  assert.deepEqual([updated.speed, updated.speed_note, updated.requested_speed, updated.effort], ["fast", "note", "fast", "high"]);
+  assert.equal(store.update("new", { speed: null }).speed, null);
+});

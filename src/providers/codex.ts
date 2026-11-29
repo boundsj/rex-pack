@@ -39,12 +39,15 @@ const threadSchema = z.object({
   approvalPolicy: z.union([text, object]),
   approvalsReviewer: id,
   reasoningEffort: optionalText,
+  serviceTier: optionalText,
 });
 const modelListSchema = z.object({
   data: z.array(z.object({
     id,
     model: id,
     supportedReasoningEfforts: z.array(z.object({ reasoningEffort: id })),
+    serviceTiers: z.array(z.object({ id })).optional(),
+    additionalSpeedTiers: z.array(text).optional(),
   })),
   nextCursor: id.nullish(),
 });
@@ -64,6 +67,15 @@ function checked<T>(schema: z.ZodType<T>, value: unknown, method: string): T {
 
 function modelError(message: string): Failure {
   return { class: "model_unavailable", message, code: null, retryable: false };
+}
+
+function speedFailure(code: "speed_unavailable" | "speed_downgraded", message: string): Failure {
+  return { class: "model_unavailable", message, code, retryable: false };
+}
+
+// Codex documents "fast" as the legacy spelling of the "priority" tier.
+function satisfiesSpeed(requested: string, tier: string | null): boolean {
+  return tier !== null && tier !== "" && (tier === requested || (requested === "fast" && tier === "priority"));
 }
 
 function nativeRequestId(value: RpcId): string {
@@ -98,17 +110,25 @@ export class CodexSession implements ProviderSession {
   private stderrTail = "";
   private exited = false;
   private readonly filePaths = new Map<string, string[]>();
+  private readonly requestedSpeed: string | null;
+  private currentServiceTier: string | null = null;
+  private turnSpeedNote: string | undefined;
+  private startupSettings: { threadId: string; serviceTier: string | null | undefined }[] = [];
+  private catalog: z.infer<typeof modelListSchema>["data"] | undefined;
 
   constructor(spec: HostSpec, hooks: SessionHooks) {
     this.spec = spec;
     this.hooks = hooks;
+    this.requestedSpeed = spec.speed ?? null;
   }
 
   get capabilities(): Capabilities {
     return { approvals: true, questions: true, interrupt: true, modelList: this.modelList };
   }
 
-  async open(): Promise<{ model: string; account: string | null; effective: Record<string, unknown> }> {
+  async open(): Promise<{
+    model: string; account: string | null; effective: Record<string, unknown>; speed?: string | null;
+  }> {
     if (this.child || this.closing) {
       throw classifyCodexError(new RpcTransportError("Codex session can only be opened once"));
     }
@@ -136,6 +156,7 @@ export class CodexSession implements ProviderSession {
         approvalPolicy: "on-request",
         approvalsReviewer,
         sandbox: "workspace-write",
+        ...(this.requestedSpeed !== null ? { serviceTier: this.requestedSpeed } : {}),
       }), "thread/start");
       if (thread.approvalPolicy !== "on-request" || thread.approvalsReviewer !== approvalsReviewer
         || thread.sandbox.type !== "workspaceWrite" || thread.sandbox.networkAccess !== false) {
@@ -144,11 +165,23 @@ export class CodexSession implements ProviderSession {
           code: null, retryable: false,
         } satisfies Failure;
       }
-      const warnings = await this.validateModel(rpc, thread);
+      // Settings notifications can arrive in the same chunk as the thread/start response.
+      this.currentServiceTier = thread.serviceTier || null;
+      for (const entry of this.startupSettings) {
+        if (entry.threadId === thread.thread.id && entry.serviceTier !== undefined) {
+          this.currentServiceTier = entry.serviceTier;
+        }
+      }
+      this.startupSettings = [];
       this.threadId = thread.thread.id;
+      if (this.requestedSpeed !== null && !satisfiesSpeed(this.requestedSpeed, this.currentServiceTier)) {
+        throw await this.speedUnavailable(rpc, thread.model);
+      }
+      const warnings = await this.validateModel(rpc, thread);
       this.threadModel = thread.model;
       return {
         model: thread.model,
+        ...(this.requestedSpeed !== null || this.currentServiceTier !== null ? { speed: this.currentServiceTier } : {}),
         account: account?.planType ?? account?.type ?? null,
         effective: {
           userAgent: server.userAgent,
@@ -158,6 +191,7 @@ export class CodexSession implements ProviderSession {
           approvalsReviewer: thread.approvalsReviewer,
           sandbox: thread.sandbox,
           reasoningEffort: thread.reasoningEffort ?? null,
+          ...(this.currentServiceTier !== null ? { serviceTier: this.currentServiceTier } : {}),
           ...(warnings.length > 0 ? { warnings } : {}),
         },
       };
@@ -180,6 +214,10 @@ export class CodexSession implements ProviderSession {
       throw {
         class: "provider", message: "A Codex turn is already active", code: null, retryable: false,
       } satisfies Failure;
+    }
+    if (this.requestedSpeed !== null && !satisfiesSpeed(this.requestedSpeed, this.currentServiceTier)) {
+      throw speedFailure("speed_unavailable", `Codex service tier ${this.requestedSpeed} is no longer applied`
+        + ` (now ${this.currentServiceTier ?? "none"}). No turn was sent.`);
     }
     const effective = {
       ...(this.spec.effort === null ? {} : { effort: this.spec.effort }),
@@ -330,9 +368,8 @@ export class CodexSession implements ProviderSession {
     this.finishServer(child.exitCode, child.signalCode);
   }
 
-  private async validateModel(rpc: JsonRpc, thread: z.infer<typeof threadSchema>): Promise<string[]> {
-    if (this.spec.model === null && this.spec.effort === null) return [];
-    const warnings: string[] = [];
+  private async loadCatalog(rpc: JsonRpc): Promise<z.infer<typeof modelListSchema>["data"]> {
+    if (this.catalog) return this.catalog;
     let cursor: string | null | undefined;
     const seen = new Set<string>();
     const models: z.infer<typeof modelListSchema>["data"] = [];
@@ -347,6 +384,29 @@ export class CodexSession implements ProviderSession {
         seen.add(cursor);
       }
     } while (cursor);
+    this.catalog = models;
+    return models;
+  }
+
+  // The catalog only adds context. A lookup failure must not hide the speed error.
+  private async speedUnavailable(rpc: JsonRpc, model: string): Promise<Failure> {
+    let offers = "";
+    try {
+      const entry = (await this.loadCatalog(rpc)).find((m) => m.id === model || m.model === model);
+      const tiers = [...new Set([...(entry?.serviceTiers ?? []).map((tier) => tier.id), ...(entry?.additionalSpeedTiers ?? [])])];
+      if (tiers.length > 0) offers = ` (offers: ${tiers.join(", ")})`;
+    } catch {
+      // Ignore.
+    }
+    return speedFailure("speed_unavailable",
+      `Codex did not apply service tier ${this.requestedSpeed} to model ${model}`
+      + ` (applied: ${this.currentServiceTier ?? "none"})${offers}`);
+  }
+
+  private async validateModel(rpc: JsonRpc, thread: z.infer<typeof threadSchema>): Promise<string[]> {
+    if (this.spec.model === null && this.spec.effort === null) return [];
+    const warnings: string[] = [];
+    const models = await this.loadCatalog(rpc);
     const authoritative = thread.modelProvider === "openai";
     this.modelList = authoritative ? "authoritative" : "advisory";
     const check = (message: string) => {
@@ -418,12 +478,37 @@ export class CodexSession implements ProviderSession {
     });
   }
 
+  private applySettings(value: unknown): void {
+    const parsed = z.object({ threadId: id, threadSettings: object }).safeParse(value);
+    if (!parsed.success) return;
+    const { threadId, threadSettings } = parsed.data;
+    let tier: string | null | undefined;
+    if ("serviceTier" in threadSettings) {
+      const raw = threadSettings.serviceTier;
+      tier = typeof raw === "string" && raw !== "" ? raw : null;
+    }
+    if (!this.threadId) {
+      if (this.startupSettings.length < 64) this.startupSettings.push({ threadId, serviceTier: tier });
+      return;
+    }
+    if (threadId !== this.threadId || tier === undefined) return;
+    this.currentServiceTier = tier;
+    if (this.requestedSpeed !== null && this.activeTurn && !satisfiesSpeed(this.requestedSpeed, tier)) {
+      this.turnSpeedNote ??= tier === null ? "Codex cleared service tier mid-turn"
+        : `Codex changed service tier to ${tier} mid-turn`;
+    }
+  }
+
   private dispatchNotification(method: string, value: unknown): void {
     if (method === "serverRequest/resolved") {
       const { requestId, threadId } = z.object({ requestId: z.union([text, z.number()]), threadId: id }).parse(value);
       if (threadId === this.threadId && this.rpc?.withdraw(requestId)) {
         this.hooks.emit({ type: "request.withdrawn", nativeId: nativeRequestId(requestId) });
       }
+      return;
+    }
+    if (method === "thread/settings/updated") {
+      this.applySettings(value);
       return;
     }
     if (!this.activeTurn) return;
@@ -435,13 +520,28 @@ export class CodexSession implements ProviderSession {
       const { turn } = completedSchema.parse(value);
       this.activeTurn = undefined;
       this.filePaths.clear();
+      // Snapshot speed evidence at the native boundary, before any async classification.
+      const note = this.turnSpeedNote;
+      this.turnSpeedNote = undefined;
+      const tier = this.currentServiceTier;
+      const speedFields: { speed?: string | null; speedNote?: string | null } =
+        this.requestedSpeed !== null
+          ? note !== undefined ? { speed: null, speedNote: note }
+            : tier !== null ? { speed: tier }
+              : { speed: null, speedNote: "Codex did not confirm the service tier" }
+          : tier !== null ? { speed: tier } : {};
       if (turn.status === "failed") {
         this.terminal = this.failure(turn.error).then((failure) => {
           this.terminal = undefined;
-          this.hooks.emit({ type: "turn.ended", nativeTurnId, status: "failed", failure });
+          this.hooks.emit({ type: "turn.ended", nativeTurnId, status: "failed", failure, ...speedFields });
+        });
+      } else if (turn.status === "completed" && note !== undefined) {
+        this.hooks.emit({
+          type: "turn.ended", nativeTurnId, status: "failed",
+          failure: speedFailure("speed_downgraded", note), ...speedFields,
         });
       } else {
-        this.hooks.emit({ type: "turn.ended", nativeTurnId, status: turn.status });
+        this.hooks.emit({ type: "turn.ended", nativeTurnId, status: turn.status, ...speedFields });
       }
       return;
     }
