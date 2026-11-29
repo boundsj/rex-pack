@@ -3,6 +3,9 @@ import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { CallerDecision, Failure, PolicyDecision, RequestDraft } from "./session.ts";
 
+export const SHUTDOWN_CODE = "host_shutdown"; // Set by the CLI's shutdown.
+export const PANE_SHUTDOWN_CODE = "host_pane_shutdown";
+
 const absolutePath = z.string().refine(isAbsolute, "expected an absolute path");
 const turnNumber = z.int().positive();
 const sequence = z.int().positive();

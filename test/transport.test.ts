@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { loadConfig, saveConfig, setField, type Config } from "../src/config.ts";
+import { callControl, MAX_SOCKET_FRAME, RejectedOperation, serveControl } from "../src/host/control.ts";
 import { HostSpec, LogEvent, SocketRequest } from "../src/host/protocol.ts";
 import { saveScreen, screenPath } from "../src/jobfiles.ts";
 import { cleanup, followUp, launch, transportFor, wait, type Ctx } from "../src/jobs.ts";
@@ -262,4 +264,39 @@ test("saveScreen replaces the file, keeps 400 lines, and gives up on a hung pane
   await saveScreen(rex, hung, null);
   assert.equal(existsSync(screenPath(hung)), false);
   assert.deepEqual(readdirSync(join(root, "jobs")).filter((name) => name.startsWith(".screen-")), []);
+});
+
+test("control socket takes one authenticated frame and answers with one reply line", async (t) => {
+  const hostDir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-control-")));
+  t.after(() => rmSync(hostDir, { recursive: true, force: true }));
+  const token = "ab".repeat(32);
+  writeFileSync(join(hostDir, "token"), token + "\n", { mode: 0o600 });
+  const socketPath = join(hostDir, "host.sock");
+  const control = await serveControl(socketPath, hostDir, token, (op) => {
+    if (op.op === "hello") return { ready: true };
+    if (op.op === "interrupt") return;
+    throw new Error("not handled");
+  });
+  t.after(() => control.close());
+  const exchange = (payload: string) => new Promise<unknown>((resolve, reject) => {
+    let reply = "";
+    const connection = createConnection(socketPath);
+    connection.setEncoding("utf8");
+    connection.once("connect", () => connection.write(payload));
+    connection.on("data", (chunk: string) => { reply += chunk; });
+    connection.once("error", reject);
+    connection.once("close", () => resolve(JSON.parse(reply)));
+  });
+  const frame = (op: Record<string, unknown>) => JSON.stringify({ token, ...op }) + "\n";
+
+  assert.deepEqual(await exchange(frame({ op: "hello" })), { ok: true, value: { ready: true } });
+  assert.deepEqual(await exchange(frame({ op: "interrupt" })), { ok: true });
+  assert.deepEqual(await exchange(frame({ op: "hello", token: "0".repeat(64) })), { ok: false, error: "invalid host token" });
+  assert.deepEqual(await exchange(frame({ op: "unknown" })), { ok: false, error: "invalid host request" });
+  assert.deepEqual(await exchange(frame({ op: "shutdown" })), { ok: false, error: "not handled" });
+  assert.deepEqual(await exchange(frame({ op: "hello" }) + frame({ op: "hello" })), { ok: false, error: "expected one JSONL frame" });
+  assert.deepEqual(await exchange("x".repeat(MAX_SOCKET_FRAME + 1)), { ok: false, error: "expected one JSONL frame" });
+
+  assert.deepEqual(await callControl(hostDir, socketPath, { op: "hello" }, 2000), { ready: true });
+  await assert.rejects(callControl(hostDir, socketPath, { op: "shutdown" }, 2000), RejectedOperation);
 });

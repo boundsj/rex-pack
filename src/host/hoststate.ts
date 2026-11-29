@@ -14,6 +14,8 @@ export function hostDirectory(stateDir: string, id: string): string {
   return join(stateDir, "hosts", id);
 }
 
+export const paneLockDirectory = (stateDir: string, jobId: string): string => join(stateDir, `${jobId}.pane.lock`);
+
 function inside(parent: string, path: string): boolean {
   const rel = relative(parent, path);
   return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep));
@@ -159,7 +161,14 @@ export async function reapGroup(
 async function groupGone(pgid: number, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   // macOS reports EPERM for a group whose members are all zombies; keep polling until ESRCH.
-  const present = () => { try { return signal(-pgid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "EPERM") return true; throw error; } };
+  const present = () => {
+    try {
+      return signal(-pgid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EPERM") return true;
+      throw error;
+    }
+  };
   while (present()) {
     if (Date.now() >= deadline) return false;
     await sleep(25);

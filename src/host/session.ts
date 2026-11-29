@@ -83,3 +83,5 @@ export const Failure = z.strictObject({
   resetAt: z.string().exactOptional(),
 });
 export type Failure = z.infer<typeof Failure>;
+
+export const transportFailure = (message: string): Failure => ({ class: "transport", message, code: null, retryable: true });

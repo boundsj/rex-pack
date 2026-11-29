@@ -1,17 +1,16 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { callControl, RejectedOperation, recordedSocketIdentity, socketIdentity, type ControlOperation } from "../host/control.ts";
 import { readEvents } from "../host/eventlog.ts";
-import { MAX_SOCKET_FRAME, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, socketIdentity, socketIdentityPath, transportFailure } from "../host/host.ts";
 import { hostAlive, hostDirectory, reapGroup, snapshot, snapshotPath, validateState, within } from "../host/hoststate.ts";
-import { HostSpec, PendingRequest, type LogEvent, type SocketRequest } from "../host/protocol.ts";
+import { HostSpec, PANE_SHUTDOWN_CODE, PendingRequest, SHUTDOWN_CODE, type LogEvent } from "../host/protocol.ts";
 import { renderEvents } from "../host/render.ts";
-import type { Decision } from "../host/session.ts";
+import { transportFailure, type Decision } from "../host/session.ts";
 import { providers } from "../providers/index.ts";
 import type { Rex } from "../rex.ts";
 import { saveScreen } from "../jobfiles.ts";
@@ -20,27 +19,11 @@ import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../trans
 import { hasProjectHooks, recordsFolderTrust } from "../trust.ts";
 import { resolveCommand } from "../workers.ts";
 
-type WithoutToken<T> = T extends SocketRequest ? Omit<T, "token"> : never;
-type Operation = WithoutToken<SocketRequest>;
 type AcceptedEvent = Extract<LogEvent, { type: "turn.accepted" }>;
 const Acceptance = z.object({ turn: z.int().positive(), sentAt: z.number() });
-const Reply = z.discriminatedUnion("ok", [
-  z.object({ ok: z.literal(true), value: z.unknown().optional() }),
-  z.object({ ok: z.literal(false), error: z.string() }),
-]);
 
 interface HostOptions {
   cliDecisions?: (provider: HostSpec["provider"]) => boolean;
-}
-
-export class RejectedOperation extends Error {}
-
-function optionalFile(path: string): string | undefined {
-  try {
-    return readFileSync(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
 }
 
 function requestsFrom(events: LogEvent[]): PendingRequest[] {
@@ -117,45 +100,11 @@ export class HostTransport implements Transport {
     return `Model: ${model}\n\n${body}`;
   }
 
-  private async call(job: Job, op: Operation, events = this.events(job), timeoutMs = 2000): Promise<unknown> {
+  private async call(job: Job, op: ControlOperation, events = this.events(job), timeoutMs = 2000): Promise<unknown> {
     const started = events.find((event) => event.type === "host.started");
     if (!started) throw new Error("host has not started");
     const hostDir = this.directory(job);
-    const path = started.socketPath ?? join(hostDir, "host.sock");
-    const expected = optionalFile(socketIdentityPath(hostDir));
-    if (expected && socketIdentity(path) !== expected) throw new Error("host socket identity changed");
-    const token = readFileSync(join(hostDir, "token"), "utf8").trim();
-    return new Promise((resolve, reject) => {
-      const connection = createConnection(path);
-      const timer = setTimeout(() => finish(new Error("host socket timed out")), timeoutMs);
-      let reply = "";
-      function finish(error: Error | null, value?: unknown): void {
-        clearTimeout(timer);
-        connection.destroy();
-        if (error) reject(error);
-        else resolve(value);
-      }
-      connection.setEncoding("utf8");
-      connection.once("connect", () => connection.write(JSON.stringify({ ...op, token }) + "\n"));
-      connection.on("data", (chunk: string) => {
-        reply += chunk;
-        if (reply.length > MAX_SOCKET_FRAME) {
-          finish(new Error("host reply too large"));
-          return;
-        }
-        const lf = reply.indexOf("\n");
-        if (lf < 0) return;
-        try {
-          const data = Reply.parse(JSON.parse(reply.slice(0, lf)));
-          if (data.ok) finish(null, data.value);
-          else finish(new RejectedOperation(data.error));
-        } catch (error) {
-          finish(error as Error);
-        }
-      });
-      connection.once("error", (error) => finish(error));
-      connection.once("end", () => finish(new Error("host closed before replying")));
-    });
+    return callControl(hostDir, started.socketPath ?? join(hostDir, "host.sock"), op, timeoutMs);
   }
 
   async launch(job: Job, { worker, anchor, split, opened, trust, trustHooks, timeoutMs }: LaunchSpec): Promise<LaunchOutcome> {
@@ -278,7 +227,7 @@ export class HostTransport implements Transport {
     if (!started || hostAlive(started)) return;
     const directory = this.directory(job);
     const path = started.socketPath ?? join(directory, "host.sock");
-    const expected = optionalFile(socketIdentityPath(directory));
+    const expected = recordedSocketIdentity(directory);
     if (expected && socketIdentity(path) === expected) rmSync(path, { force: true });
   }
 

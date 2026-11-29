@@ -1,26 +1,15 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
-import { createServer, type Socket } from "node:net";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, rmdirSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface, type Key } from "node:readline";
 import { Writable } from "node:stream";
-import { z } from "zod";
+import { serveControl } from "./control.ts";
 import { EventLog } from "./eventlog.ts";
-import { processInfo, reapGroup, snapshot, socketFor, within, type GroupIdentity } from "./hoststate.ts";
+import { paneLockDirectory, processInfo, reapGroup, snapshot, socketFor, within, type GroupIdentity } from "./hoststate.ts";
 import { renderQuestionPrompt, renderRequest, safeText, statusOsc } from "./render.ts";
-import { SocketRequest, type HostSpec, type PendingRequest } from "./protocol.ts";
-import { Failure, type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks } from "./session.ts";
+import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type HostSpec, type PendingRequest } from "./protocol.ts";
+import { Failure, transportFailure, type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks } from "./session.ts";
 
-export const SHUTDOWN_CODE = "host_shutdown"; // Set by the CLI's shutdown.
-export const PANE_SHUTDOWN_CODE = "host_pane_shutdown";
-export const socketIdentityPath = (hostDir: string): string => join(hostDir, "socket-identity");
-export function socketIdentity(path: string): string | null {
-  const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  return entry?.isSocket() ? `${entry.dev}:${entry.ino}:${entry.birthtimeNs}` : null;
-}
-export const MAX_SOCKET_FRAME = 4 * 1024 * 1024;
-export const transportFailure = (message: string): Failure => ({ class: "transport", message, code: null, retryable: true });
-export const paneLockDirectory = (stateDir: string, jobId: string): string => join(stateDir, `${jobId}.pane.lock`);
 type Source = "cli" | "pane" | "policy" | "provider" | "turn_end" | "stop" | "death";
 type Terminal = Extract<SessionEvent, { type: "turn.ended" }>;
 type NativeEvent = Extract<SessionEvent, { nativeTurnId: string }>;
@@ -76,7 +65,6 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
   const pending = new Set<RequestEntry>();
   const shownRequests = new Map<string, RequestEntry>();
   const resolved = new Map<string, Source>();
-  const clients = new Set<Socket>();
   const output = (text: string) => process.stdout.write(text);
   const status = (state: Parameters<typeof statusOsc>[0]) => output(statusOsc(state));
 
@@ -400,65 +388,29 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
       rl.close();
       process.stdin.removeListener("keypress", captureRequest);
       process.stdin.pause();
-      for (const client of clients) client.end();
-      server.close(finish);
+      await control.close();
+      finish();
     })();
     return shutdownWork;
   }
 
-  const server = createServer((client) => {
-    clients.add(client);
-    client.on("close", () => clients.delete(client));
-    client.on("error", () => client.destroy());
-    client.setTimeout(2000, () => client.destroy());
-    let frame = Buffer.alloc(0);
-    let handled = false;
-    client.on("data", (chunk: Buffer) => {
-      if (handled) return;
-      frame = Buffer.concat([frame, chunk]);
-      const lf = frame.indexOf(10);
-      if (lf < 0 && frame.length <= MAX_SOCKET_FRAME) return;
-      handled = true;
-      const reply = (data: unknown) => client.end(JSON.stringify(data) + "\n");
-      try {
-        if (lf < 0 || lf > MAX_SOCKET_FRAME || lf + 1 !== frame.length) throw new Error("expected one JSONL frame");
-        const op = SocketRequest.parse(JSON.parse(frame.subarray(0, lf).toString("utf8")));
-        if (!timingSafeEqual(Buffer.from(op.token, "hex"), Buffer.from(token, "hex"))) throw new Error("invalid host token");
-        switch (op.op) {
-          case "hello": reply({ ok: true, value: { ready: open && !stopping && !exited } }); break;
-          case "send": reply({ ok: true, value: accept(op.text, op.commandId, "cli") }); break;
-          case "respond":
-            if (!spec.cliDecisions) throw new Error("answer it in the worker pane");
-            if (stopping) throw new Error("host is stopping");
-            reply({ ok: true, value: decide(op.id, op.seq, op.decision, "cli") });
-            break;
-          case "interrupt":
-            ctrlC();
-            reply({ ok: true });
-            break;
-          case "shutdown":
-            reply({ ok: true });
-            void shutdown("cli");
-            break;
-        }
-      } catch (error) {
-        reply({ ok: false, error: error instanceof z.ZodError ? "invalid host request" : (error as Error).message });
-      }
-    });
+  const control = await serveControl(socketPath, spec.hostDir, token, (op) => {
+    switch (op.op) {
+      case "hello": return { ready: open && !stopping && !exited };
+      case "send": return accept(op.text, op.commandId, "cli");
+      case "respond":
+        if (!spec.cliDecisions) throw new Error("answer it in the worker pane");
+        if (stopping) throw new Error("host is stopping");
+        return decide(op.id, op.seq, op.decision, "cli");
+      case "interrupt":
+        ctrlC();
+        return;
+      case "shutdown":
+        // Start shutting down only after serveControl has written the reply.
+        queueMicrotask(() => void shutdown("cli"));
+        return;
+    }
   });
-
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(socketPath, () => {
-      server.removeListener("error", reject);
-      resolve();
-    });
-  });
-  // The default path is under a private directory. The fallback needs its own mode.
-  chmodSync(socketPath, 0o600);
-  const identity = socketIdentity(socketPath);
-  if (!identity) throw new Error("cannot identify host socket");
-  writeFileSync(socketIdentityPath(spec.hostDir), identity, { mode: 0o600, flag: "wx" });
   log.append({
     type: "host.started", pid: process.pid, startedAt,
     ...(socketPath !== join(spec.hostDir, "host.sock") ? { socketPath } : {}),
