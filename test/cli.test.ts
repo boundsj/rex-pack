@@ -737,6 +737,32 @@ test("usage passes worker names and reports unknown workers without leaking", as
   assert.equal(badArgs.err, "rex-pack: usage: invalid arguments\n");
 });
 
+test("usage hides unexpected errors in text and json modes", async () => {
+  for (const argv of [[], ["--json"]]) {
+    const r = await runUsage(argv, { usage: async () => { throw new Error("sk-secret-token-1234567890 person@example.test"); } });
+    assert.equal(r.code, 1);
+    assert.equal(r.err, "rex-pack: usage: couldn't read usage\n");
+    assert.equal(r.out, "");
+    assert.doesNotMatch(r.out + r.err, /sk-secret|person@example/);
+  }
+});
+
+test("usage forwards an abort signal and exits 130 on SIGINT", async () => {
+  let signal: AbortSignal | undefined;
+  const pending = runUsage(["--json"], {
+    usage: (_c, o) => new Promise<UsageReport>((resolve) => {
+      signal = (o as { signal: AbortSignal }).signal;
+      signal.addEventListener("abort", () => resolve(usageReport));
+    }),
+  });
+  await new Promise((r) => setImmediate(r));
+  process.emit("SIGINT");
+  const r = await pending;
+  assert.equal(signal!.aborted, true);
+  assert.equal(r.code, 130);
+  assert.equal(r.out, "");
+});
+
 test("help lists usage and the usage config field", async () => {
   let out = "";
   assert.equal(await main(["help"], { stdout: { write: (c) => { out += String(c); return true; } } }), 0);

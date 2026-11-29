@@ -25,6 +25,7 @@ export type UsageOptions = {
   cwd?: string;
   now?: () => number;
   sources?: SourceRegistry;
+  signal?: AbortSignal | undefined;
 };
 
 export function usage(config: Config, opts: UsageOptions = {}): Promise<UsageReport> {
@@ -35,5 +36,6 @@ export function usage(config: Config, opts: UsageOptions = {}): Promise<UsageRep
     ...(opts.env ? { env: opts.env } : {}),
     ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
     ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
   });
 }

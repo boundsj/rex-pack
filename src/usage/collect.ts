@@ -15,26 +15,38 @@ export interface CollectUsageOptions {
   env?: NodeJS.ProcessEnv;
   cwd?: string | undefined;
   now?: () => number;
+  signal?: AbortSignal | undefined;
 }
 
 const TIMED_OUT = Symbol("timed out");
+const INTERRUPTED = Symbol("interrupted");
 
 async function probe(
-  account: UsageAccount, opts: CollectUsageOptions, env: NodeJS.ProcessEnv, now: () => number, readAt: string,
+  account: UsageAccount, opts: CollectUsageOptions, env: NodeJS.ProcessEnv, now: () => number,
 ): Promise<UsageReading> {
+  const stamp = () => new Date(now()).toISOString();
   if (account.declared === "local") {
-    return { status: "local", plan: null, windows: [], reason: null, source: "config", readAt, asOf: null, flags: [] };
+    return { status: "local", plan: null, windows: [], reason: null, source: "config", readAt: stamp(), asOf: null, flags: [] };
   }
-  if (account.command === null) return unknownReading("not installed.", null, readAt);
-  if (account.hasExtraArgs) return unknownReading("worker has custom args; usage not probed.", null, readAt);
+  if (account.command === null) return unknownReading("not installed.", null, stamp());
+  if (account.hasExtraArgs) return unknownReading("worker has custom args; usage not probed.", null, stamp());
+  if (opts.signal?.aborted) return unknownReading("interrupted.", null, stamp());
 
   const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
-  const deadline = new Promise<typeof TIMED_OUT>((done) => {
+  let onAbort: (() => void) | undefined;
+  const deadline = new Promise<typeof TIMED_OUT | typeof INTERRUPTED>((done) => {
     timer = setTimeout(() => {
       controller.abort();
       done(TIMED_OUT);
     }, opts.timeoutMs);
+    if (opts.signal) {
+      onAbort = () => {
+        controller.abort();
+        done(INTERRUPTED);
+      };
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
   });
   try {
     const reading = (async () => opts.sources[account.provider](account, {
@@ -42,16 +54,19 @@ async function probe(
     }))();
     reading.catch(() => {}); // a late rejection after the deadline must not be unhandled
     const result = await Promise.race([reading, deadline]);
-    if (result === TIMED_OUT) return unknownReading(`no answer within ${formatTimeout(opts.timeoutMs)}.`, null, readAt);
-    return result;
+    if (result === TIMED_OUT) return unknownReading(`no answer within ${formatTimeout(opts.timeoutMs)}.`, null, stamp());
+    if (result === INTERRUPTED) return unknownReading("interrupted.", null, stamp());
+    return result.readAt ? result : { ...result, readAt: stamp() };
   } catch {
-    return unknownReading("couldn't read usage.", null, readAt);
+    return unknownReading("couldn't read usage.", null, stamp());
   } finally {
     clearTimeout(timer);
+    if (onAbort) opts.signal?.removeEventListener("abort", onAbort);
   }
 }
 
-function finish(account: UsageAccount, reading: UsageReading, now: number, readAt: string): UsageGroup {
+function finish(account: UsageAccount, reading: UsageReading, now: number): UsageGroup {
+  const readAt = reading.readAt ?? new Date(now).toISOString();
   const title = sanitizeConfigText(account.title);
   const workers = account.workers.map((w) => ({
     name: sanitizeConfigText(w.name), model: sanitizeConfigText(w.model ?? CLI_DEFAULT),
@@ -92,8 +107,7 @@ export async function collectUsage(config: Config, opts: CollectUsageOptions): P
   const now = opts.now ?? Date.now;
   let accounts = usageAccounts(config, { env, cwd: opts.cwd });
   if (opts.names && opts.names.length > 0) accounts = filterUsageAccounts(accounts, config, opts.names);
-  const readAt = new Date(now()).toISOString();
   const groups = await Promise.all(accounts.map(async (account) =>
-    finish(account, await probe(account, opts, env, now, readAt), now(), readAt)));
+    finish(account, await probe(account, opts, env, now), now())));
   return UsageReportSchema.parse({ version: 1, generatedAt: new Date(now()).toISOString(), groups });
 }

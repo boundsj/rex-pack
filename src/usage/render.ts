@@ -297,7 +297,18 @@ function renderRow(row: Row, lay: Layout, o: ChartOptions, C: number): string[] 
   const lines = [`  ${label}${pctBare}${row.out ? ` ${outMark}` : ""}`];
   if (row.time) {
     const withWord = `resets ${row.time}`;
-    lines.push(`  ${dim(2 + displayWidth(withWord) <= C ? withWord : row.time, o.color)}`);
+    if (2 + displayWidth(withWord) <= C) {
+      lines.push(`  ${dim(withWord, o.color)}`);
+    } else if (2 + displayWidth(row.time) <= C) {
+      lines.push(`  ${dim(row.time, o.color)}`);
+    } else {
+      // Date prefix and clock on separate lines so the clock is never clipped.
+      const tokens = row.time.split(" ");
+      const clock = tokens.slice(-2).join(" ");
+      const date = tokens.slice(0, -2).join(" ");
+      if (date) lines.push(`  ${dim(date, o.color)}`);
+      lines.push(`  ${dim(clock, o.color)}`);
+    }
   }
   if (lay.bar > 0) lines.push(`  ${bar}`);
   return lines;
@@ -307,23 +318,42 @@ function renderRow(row: Row, lay: Layout, o: ChartOptions, C: number): string[] 
 // Groups
 // ---------------------------------------------------------------------------------------------
 
-function provenance(g: UsageGroup, o: ChartOptions): string {
-  const parts: string[] = [];
+function provenanceParts(g: UsageGroup, o: ChartOptions): { source: string; read: string; asOf: string } {
   const source = plainText(g.source, o.utf8);
-  if (source) parts.push(source);
   const readMs = g.readAt === null ? NaN : Date.parse(g.readAt);
   const asOfMs = g.asOf === null ? NaN : Date.parse(g.asOf);
-  let times = "";
+  let read = "";
+  let asOf = "";
   if (Number.isFinite(readMs)) {
-    times = clockText(readMs, o.timeZone);
-    if (Number.isFinite(asOfMs) && Math.abs(asOfMs - readMs) > 60_000) {
-      times += ` (as of ${clockText(asOfMs, o.timeZone)})`;
-    }
+    read = clockText(readMs, o.timeZone);
+    if (Number.isFinite(asOfMs) && Math.abs(asOfMs - readMs) > 60_000) asOf = `(as of ${clockText(asOfMs, o.timeZone)})`;
   } else if (Number.isFinite(asOfMs)) {
-    times = `as of ${clockText(asOfMs, o.timeZone)}`;
+    asOf = `as of ${clockText(asOfMs, o.timeZone)}`;
   }
-  if (times) parts.push(times);
-  return parts.join(o.utf8 ? " · " : " - ");
+  return { source, read, asOf };
+}
+
+function provenance(g: UsageGroup, o: ChartOptions): string {
+  const { source, read, asOf } = provenanceParts(g, o);
+  const times = [read, asOf].filter(Boolean).join(" ");
+  return [source, times].filter(Boolean).join(o.utf8 ? " · " : " - ");
+}
+
+/** Provenance lines (indented). Splits source / read time / as-of so the read time is never clipped. */
+function provenanceLines(g: UsageGroup, o: ChartOptions, C: number): string[] {
+  const whole = provenance(g, o);
+  if (!whole) return [];
+  if (2 + displayWidth(whole) <= C) return [`  ${whole}`];
+  const { source, read, asOf } = provenanceParts(g, o);
+  const out: string[] = [];
+  if (source) out.push(...indentWrapped(source, C).map((l) => l));
+  const times = [read, asOf].filter(Boolean).join(" ");
+  if (times && 2 + displayWidth(times) <= C) out.push(`  ${times}`);
+  else {
+    if (read) out.push(...indentWrapped(read, C));
+    if (asOf) out.push(...indentWrapped(asOf, C));
+  }
+  return out;
 }
 
 function workerEntries(g: UsageGroup, o: ChartOptions): string[] {
@@ -360,18 +390,25 @@ function renderGroup(g: UsageGroup, rows: Row[], lay: Layout, o: ChartOptions, C
     left += `  ${dim(`(${plan})`, o.color)}`;
     leftPlain += `  (${plan})`;
   }
-  for (const f of flags) {
-    left += `  ${paint(f, sgr("33"), o.color)}`;
-    leftPlain += `  ${f}`;
-  }
-
+  const flagsPlain = flags.join("  ");
   const right = provenance(g, o);
-  if (right && displayWidth(leftPlain) + 2 + displayWidth(right) <= C) {
-    const gap = " ".repeat(C - displayWidth(leftPlain) - displayWidth(right));
-    lines.push(`${left}${gap}${dim(right, o.color)}`);
+  if (flags.length === 0 || displayWidth(leftPlain) + 2 + displayWidth(flagsPlain) <= C) {
+    for (const f of flags) {
+      left += `  ${paint(f, sgr("33"), o.color)}`;
+      leftPlain += `  ${f}`;
+    }
+    if (right && displayWidth(leftPlain) + 2 + displayWidth(right) <= C) {
+      const gap = " ".repeat(C - displayWidth(leftPlain) - displayWidth(right));
+      lines.push(`${left}${gap}${dim(right, o.color)}`);
+    } else {
+      lines.push(left);
+      for (const l of provenanceLines(g, o, C)) lines.push(dim(l, o.color));
+    }
   } else {
+    // Flags would clip: keep them on their own wrapped line(s).
     lines.push(left);
-    if (right) lines.push(`  ${dim(right, o.color)}`);
+    for (const l of indentWrapped(flags.join(" "), C)) lines.push(paint(l, sgr("33"), o.color));
+    for (const l of provenanceLines(g, o, C)) lines.push(dim(l, o.color));
   }
 
   if (g.status === "local") {

@@ -1,6 +1,7 @@
 // One-shot CLI usage sources: agy, Muse, Grok, and Pi (no I/O beyond read-only child processes).
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
 import { tmpdir } from "node:os";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import {
@@ -18,65 +19,140 @@ interface RunResult {
   aborted: boolean;
 }
 
-function runReadOnly(command: string, args: string[], ctx: SourceContext): Promise<RunResult> {
+/**
+ * A command run under a tiny `/bin/sh` supervisor that stays alive as the process-group leader
+ * until the parent reaps it. The group id therefore cannot be recycled while helpers the command
+ * left behind (even ones with redirected pipes) are still running, so `reapGroup` can always
+ * signal the whole group.
+ *
+ * fd 0 = control pipe (the supervisor blocks reading it), fd 3 = the command's stdin (a pipe, closed at
+ * once unless `pipeStdin`), fd 4 = the supervisor writes the command's exit code there.
+ */
+export interface SupervisedChild {
+  child: ChildProcess;
+  stdin: Writable | null;
+  stdout: Readable;
+  stderr: Readable;
+  /** Resolves with the command's exit code once the command has ended (null when unknown). */
+  ended: Promise<number | null>;
+  /** True once the supervisor process itself has exited. */
+  isExited(): boolean;
+  /** Kill the whole group (command and every descendant) and wait for it to go away. */
+  reap(): Promise<void>;
+}
+
+const SUPERVISOR_SCRIPT = '"$@" <&3 3<&- 4>&-; code=$?; printf \'%s\\n\' "$code" >&4; read _ 2>/dev/null; exit "$code"';
+
+const DRAIN_GRACE_MS = 150;
+
+export function spawnSupervised(
+  command: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv; pipeStdin: boolean },
+): SupervisedChild {
+  const child = spawn("/bin/sh", ["-c", SUPERVISOR_SCRIPT, "_", command, ...args], {
+    cwd: opts.cwd, env: opts.env, detached: true,
+    stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
+  });
+  const pid = child.pid;
+  let exited = false;
+  let identity: GroupIdentity | null = null;
+  if (pid !== undefined) {
+    try {
+      const info = processInfo(pid);
+      if (info) identity = { pid, pgid: info.pgid, startedAt: info.startedAt };
+    } catch { /* fall back to a plain group kill */ }
+  }
+  const control = child.stdio[4] as Readable | null | undefined;
+  const ended = new Promise<number | null>((resolve) => {
+    let buffer = "";
+    control?.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString("utf8");
+      const newline = buffer.indexOf("\n");
+      if (newline >= 0) {
+        const parsed = Number(buffer.slice(0, newline));
+        resolve(Number.isInteger(parsed) ? parsed : null);
+      }
+    });
+    control?.on("error", () => {});
+    child.on("error", () => { exited = true; resolve(null); });
+    child.on("exit", (status) => { exited = true; resolve(status); });
+  });
+  let reaping: Promise<void> | undefined;
+  const reap = (): Promise<void> => (reaping ??= reapOnce());
+  const reapOnce = async (): Promise<void> => {
+    try { child.stdin?.destroy(); } catch { /* already closed */ }
+    control?.destroy();
+    const killed = identity
+      ? await reapGroup(identity, 500, true, () => exited).catch(() => false)
+      : false;
+    if (!killed && pid !== undefined && !exited) {
+      try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+  };
+  // Once the command is gone, give buffered output a moment to drain, then take down whatever it
+  // left behind. This also closes the pipes a lingering helper would otherwise hold open.
+  void ended.then(async () => {
+    await new Promise<void>((done) => {
+      const timer = setTimeout(done, DRAIN_GRACE_MS);
+      child.stdout?.once("end", () => { clearTimeout(timer); done(); });
+    });
+    await reap();
+  });
+  const stdinSocket = (child.stdio[3] as Writable | null | undefined) ?? null;
+  stdinSocket?.on("error", () => {});
+  // One-shot commands read EOF immediately.
+  if (!opts.pipeStdin) stdinSocket?.end();
+  const stdinStream = opts.pipeStdin ? stdinSocket : null;
+  return {
+    child, stdin: stdinStream, stdout: child.stdout as Readable, stderr: child.stderr as Readable,
+    ended, isExited: () => exited, reap,
+  };
+}
+
+function runReadOnly(
+  command: string, args: string[], ctx: SourceContext, envOverrides: Record<string, string | null> = {},
+): Promise<RunResult> {
   return new Promise((resolve) => {
     const env: NodeJS.ProcessEnv = {};
     for (const [key, value] of Object.entries(ctx.env)) {
       if (!key.startsWith("REX_PACK_")) env[key] = value;
     }
+    for (const [key, value] of Object.entries(envOverrides)) {
+      if (value === null) delete env[key];
+      else env[key] = value;
+    }
     let out = "";
     let err = "";
     let outBytes = 0;
     let errBytes = 0;
-    let exited = false;
     let finished = false;
     let aborted = false;
     let code: number | null = null;
-    let identity: GroupIdentity | null = null;
     let timer: NodeJS.Timeout | undefined;
+    let drain: NodeJS.Timeout | undefined;
 
     if (ctx.signal.aborted) {
       resolve({ code: null, stdout: "", stderr: "", aborted: true });
       return;
     }
-    let child: ReturnType<typeof spawn>;
+    let sup: SupervisedChild;
     try {
-      child = spawn(command, args, { cwd: tmpdir(), env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+      sup = spawnSupervised(command, args, { cwd: tmpdir(), env, pipeStdin: false });
     } catch {
       resolve({ code: null, stdout: "", stderr: "", aborted: false });
       return;
-    }
-    const pid = child.pid;
-    if (pid !== undefined) {
-      try {
-        const info = processInfo(pid);
-        if (info) identity = { pid, pgid: info.pgid, startedAt: info.startedAt };
-      } catch { /* fall back to a plain group kill */ }
     }
 
     const finish = (): void => {
       if (finished) return;
       finished = true;
       if (timer) clearTimeout(timer);
+      if (drain) clearTimeout(drain);
       ctx.signal.removeEventListener("abort", onAbort);
-      child.stdout?.removeAllListeners("data");
-      child.stderr?.removeAllListeners("data");
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      const done = () => resolve({ code, stdout: out, stderr: err, aborted });
-      if (exited && !aborted) {
-        done();
-        return;
-      }
-      const killed = identity
-        ? reapGroup(identity, 500, true, () => exited).catch(() => false)
-        : Promise.resolve(false);
-      void killed.then((ok) => {
-        if (!ok && pid !== undefined && !exited) {
-          try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
-        }
-        done();
-      });
+      sup.stdout.removeAllListeners("data");
+      sup.stderr.removeAllListeners("data");
+      sup.stdout.destroy();
+      sup.stderr.destroy();
+      void sup.reap().catch(() => {}).then(() => resolve({ code, stdout: out, stderr: err, aborted }));
     };
     const stop = (): void => {
       aborted = true;
@@ -88,24 +164,32 @@ function runReadOnly(command: string, args: string[], ctx: SourceContext): Promi
     ctx.signal.addEventListener("abort", onAbort, { once: true });
     timer = setTimeout(stop, Math.max(1, ctx.timeoutMs));
 
-    child.stdout?.on("data", (chunk: Buffer) => {
+    let ended = 0;
+    const streamEnded = (): void => {
+      ended++;
+      if (ended === 2 && commandDone) finish();
+    };
+    let commandDone = false;
+    sup.stdout.on("data", (chunk: Buffer) => {
       outBytes += chunk.length;
       if (outBytes > CAP_BYTES) return stop();
       out += chunk.toString("utf8");
     });
-    child.stderr?.on("data", (chunk: Buffer) => {
+    sup.stderr.on("data", (chunk: Buffer) => {
       errBytes += chunk.length;
       if (errBytes > CAP_BYTES) return stop();
       err += chunk.toString("utf8");
     });
-    child.on("error", () => {
-      exited = true;
-      finish();
-    });
-    child.on("close", (status) => {
-      exited = true;
+    sup.stdout.on("end", streamEnded);
+    sup.stderr.on("end", streamEnded);
+    sup.stdout.on("error", () => {});
+    sup.stderr.on("error", () => {});
+    void sup.ended.then((status) => {
       code = status;
-      finish();
+      commandDone = true;
+      // Output is already in the pipes; a helper holding them open must not stall the read.
+      if (ended === 2) finish();
+      else drain = setTimeout(finish, DRAIN_GRACE_MS);
     });
   });
 }
@@ -129,7 +213,20 @@ function parseJson(text: string): unknown {
 // ---------------------------------------------------------------------------------------------
 
 const AGY_SOURCE = "agy /usage";
-const AGY_VERSION_RE = /^(?:agy\s+)?v?(\d+)\.(\d+)\.(\d+)$/;
+const AGY_VERSION_RE = /^(?:agy[ \t]+)?v?(\d+)\.(\d+)\.(\d+)$/;
+const AGY_KNOWN_WINDOWS = new Map<string, [string, number, string]>([
+  ["5h", ["5h", 300, "5h"]], ["weekly", ["weekly", 10080, "wk"]], ["daily", ["day", 1440, "day"]], ["day", ["day", 1440, "day"]],
+]);
+
+/** Exactly one stable version line: only surrounding spaces and trailing newlines are tolerated. */
+function agyVersion(stdout: string): RegExpExecArray | null {
+  const trimmed = stdout.replace(/^[ \t]+/, "").replace(/[ \t\r\n]+$/, "");
+  if (/[\r\n]/.test(trimmed)) return null;
+  return AGY_VERSION_RE.exec(trimmed);
+}
+
+const AGY_API_KEY_RE = /GEMINI_API_KEY|api[ _-]?key/i;
+const AGY_API_KEY_NEGATED_RE = /\b(?:disabled|not set|unset|missing|not using|without|no api key)\b/i;
 
 function atLeast(parts: number[], min: number[]): boolean {
   for (let i = 0; i < min.length; i++) {
@@ -155,10 +252,7 @@ function agyWindows(data: unknown): { windows: UsageWindow[]; dropped: boolean }
         dropped = true;
         return;
       }
-      const known: Record<string, [string, number, string]> = {
-        "5h": ["5h", 300, "5h"], weekly: ["weekly", 10080, "wk"], daily: ["day", 1440, "day"], day: ["day", 1440, "day"],
-      };
-      const hit = typeof bucket.window === "string" ? known[bucket.window] : undefined;
+      const hit = typeof bucket.window === "string" ? AGY_KNOWN_WINDOWS.get(bucket.window) : undefined;
       let id = hit ? `agy:group:${g + 1}:${hit[0]}` : `agy:group:${g + 1}:${b + 1}`;
       if (seen.has(id)) id = `agy:group:${g + 1}:${b + 1}`;
       const mins = hit ? hit[1] : null;
@@ -172,10 +266,8 @@ function agyWindows(data: unknown): { windows: UsageWindow[]; dropped: boolean }
       else if (raw === null || raw === undefined) resetsAt = null;
       else {
         resetsAt = normalizeTimestamp(raw, "iso");
-        if (resetsAt === null) {
-          dropped = true;
-          return;
-        }
+        // Keep the usable row, but never report a malformed reset as complete.
+        if (resetsAt === null) dropped = true;
       }
       const window = makeWindowFromFraction({
         id, label, kind, durationMins: mins, scope, resetsAt,
@@ -193,13 +285,12 @@ function agyWindows(data: unknown): { windows: UsageWindow[]; dropped: boolean }
 }
 
 export const agyUsage: UsageSource = async (account: UsageAccount, ctx: SourceContext): Promise<UsageReading> => {
-  const readAt = iso(ctx);
-  const fail = (reason: string): UsageReading => unknownReading(reason, AGY_SOURCE, readAt);
+  const fail = (reason: string): UsageReading => unknownReading(reason, AGY_SOURCE, iso(ctx));
   if (account.customCommand) return fail("custom agy command isn't probed for safety.");
   if (!account.command) return fail("agy isn't installed.");
 
   const version = await runReadOnly(account.command, ["--version"], ctx);
-  const match = version.code === 0 && !version.aborted ? AGY_VERSION_RE.exec(version.stdout.trim()) : null;
+  const match = version.code === 0 && !version.aborted ? agyVersion(version.stdout) : null;
   if (!match) return fail("couldn't verify the agy version, so usage wasn't read.");
   if (!atLeast([Number(match[1]), Number(match[2]), Number(match[3])], [1, 1, 11])) {
     return fail("agy can't report usage without a turn (needs 1.1.11 or later).");
@@ -208,7 +299,8 @@ export const agyUsage: UsageSource = async (account: UsageAccount, ctx: SourceCo
   const run = await runReadOnly(account.command, ["-p", "/usage", "--output-format", "json"], ctx);
   if (run.aborted) return fail(COULDNT_READ);
   if (run.code === 2) {
-    return fail(/api[ _-]?key|GEMINI_API_KEY/i.test(`${run.stdout}\n${run.stderr}`)
+    const text = `${run.stdout}\n${run.stderr}`;
+    return fail(AGY_API_KEY_RE.test(text) && !AGY_API_KEY_NEGATED_RE.test(text)
       ? "agy uses an API key: no account quota."
       : COULDNT_READ);
   }
@@ -229,7 +321,7 @@ export const agyUsage: UsageSource = async (account: UsageAccount, ctx: SourceCo
     windows: result.windows,
     reason: result.dropped ? "some usage windows were unavailable." : null,
     source: AGY_SOURCE,
-    readAt,
+    readAt: iso(ctx),
     asOf: null,
     flags: [],
   };
@@ -262,8 +354,7 @@ function museWindow(raw: unknown, kind: "window" | "weekly"): UsageWindow | null
 }
 
 export const museUsage: UsageSource = async (account: UsageAccount, ctx: SourceContext): Promise<UsageReading> => {
-  const readAt = iso(ctx);
-  const fail = (reason: string): UsageReading => unknownReading(reason, MUSE_SOURCE, readAt);
+  const fail = (reason: string): UsageReading => unknownReading(reason, MUSE_SOURCE, iso(ctx));
   if (!account.command) return fail("Muse isn't installed.");
   const run = await runReadOnly(account.command, ["usage", "--json"], ctx);
   if (run.aborted) return fail(COULDNT_READ);
@@ -291,7 +382,7 @@ export const museUsage: UsageSource = async (account: UsageAccount, ctx: SourceC
     windows,
     reason: dropped ? "some usage windows were unavailable." : null,
     source: MUSE_SOURCE,
-    readAt,
+    readAt: iso(ctx),
     asOf: normalizeTimestamp(allowance.asOfMs, "epoch_ms"),
     flags: [],
   };
@@ -302,10 +393,9 @@ export const museUsage: UsageSource = async (account: UsageAccount, ctx: SourceC
 // ---------------------------------------------------------------------------------------------
 
 export const grokUsage: UsageSource = async (account: UsageAccount, ctx: SourceContext): Promise<UsageReading> => {
-  const readAt = iso(ctx);
-  const fail = (reason: string): UsageReading => unknownReading(reason, "grok usage", readAt);
+  const fail = (reason: string): UsageReading => unknownReading(reason, "grok usage", iso(ctx));
   if (!account.command) return fail("grok isn't installed.");
-  const run = await runReadOnly(account.command, ["usage", "--json"], ctx);
+  const run = await runReadOnly(account.command, ["usage", "--json"], ctx, { GROK_HOME: account.configDir });
   if (run.aborted) return fail(COULDNT_READ);
   const text = `${run.stdout}\n${run.stderr}`;
   if (/can't show your plan's usage here yet|\/usage inside grok/i.test(text)) {

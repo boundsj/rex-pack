@@ -392,3 +392,60 @@ test("unknownReading, formatTimeout, isUsageProvider", () => {
   assert.equal(isUsageProvider("agy"), true);
   assert.equal(isUsageProvider("gemini"), false);
 });
+
+test("20-char alphabetic tokens are rejected and redacted; real names pass", () => {
+  assert.equal(safeLabel("ABCDEFGHIJKLMNOPQRST"), null);
+  assert.equal(sanitizeConfigText("ABCDEFGHIJKLMNOPQRST"), "[redacted]");
+  for (const ok of [
+    "Claude Ultra", "ChatGPT Pro", "Muse Code High Usage", "claude-opus-5-5", "claude-sonnet-5-5",
+    "gpt-6.2-sol", "gemini-4-neon-high", "muse-wonder-1.0",
+  ]) {
+    assert.equal(safeLabel(ok), ok, ok);
+    assert.equal(sanitizeConfigText(ok), ok, ok);
+  }
+});
+
+test("normalizeTimestamp validates calendar dates and requires a zone", () => {
+  assert.equal(normalizeTimestamp("2026-02-31T12:00:00Z", "iso"), null);
+  assert.equal(normalizeTimestamp("2026-13-01T12:00:00Z", "iso"), null);
+  assert.equal(normalizeTimestamp("2026-11-29T24:00:00Z", "iso"), null);
+  assert.equal(normalizeTimestamp("2026-11-29T12:00:00", "iso"), null);
+  assert.equal(normalizeTimestamp("2026-11-29", "iso"), null);
+  assert.equal(normalizeTimestamp("2026-11-29T12:00:00-08:00", "iso"), "2026-11-29T20:00:00.000Z");
+  assert.equal(normalizeTimestamp("2026-11-29T12:00:00.5+0100", "iso"), "2026-11-29T11:00:00.500Z");
+});
+
+test("narrow widths keep blocked, stale, cached flags and read time visible", () => {
+  const report: UsageReport = {
+    version: 1,
+    generatedAt: "2026-11-29T21:55:00.000Z",
+    groups: [
+      group({
+        title: "codex",
+        provider: "codex",
+        plan: "ChatGPT Pro",
+        source: "codex app-server",
+        flags: ["blocked", "stale", "cached"],
+        asOf: "2026-11-29T21:40:00.000Z",
+        windows: [win("codex:primary", "weekly", 10, RESET)],
+      }),
+    ],
+  };
+  for (const width of [24, 32]) {
+    const out = renderUsageChart(report, opts({ width }));
+    for (const word of ["blocked", "stale", "cached", "1:55 PM"]) assert.ok(out.includes(word), `${word} w=${width}\n${out}`);
+    for (const line of out.split("\n")) assert.ok(displayWidth(line) <= width, `${line} w=${width}`);
+  }
+});
+
+test("far reset clock survives a 12-column width", () => {
+  const report: UsageReport = {
+    version: 1,
+    generatedAt: "2026-11-29T21:55:00.000Z",
+    groups: [group({ title: "claude", provider: "claude", windows: [win("w", "weekly", 10, "2026-12-10T20:00:00.000Z")] })],
+  };
+  const out = renderUsageChart(report, opts({ width: 12 }));
+  assert.ok(out.includes("12:00 PM"), out);
+  assert.ok(out.includes("Dec 10"), out);
+  for (const line of out.split("\n")) assert.ok(displayWidth(line) <= 12, line);
+});

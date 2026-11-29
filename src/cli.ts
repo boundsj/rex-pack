@@ -230,26 +230,38 @@ async function dispatch(
         return 2;
       }
       const env = deps.env ?? process.env;
-      let report;
+      const controller = new AbortController();
+      let interrupted = 0;
+      const onSigint = () => { interrupted ||= 130; controller.abort(); };
+      const onSigterm = () => { interrupted ||= 143; controller.abort(); };
+      process.on("SIGINT", onSigint);
+      process.on("SIGTERM", onSigterm);
       try {
-        report = await (deps.usage ?? usage)(config, {
+        const report = await (deps.usage ?? usage)(config, {
           ...(positionals.length ? { names: positionals } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           env,
+          signal: controller.signal,
         });
+        if (interrupted) return interrupted;
+        if (values.json) print(report);
+        else {
+          const opts = chartOptions(env, stdout, { noColor: values["no-color"], ascii: values.ascii });
+          stdout.write(renderUsageChart(report, { ...opts, now: Date.now() }) + "\n");
+        }
+        return 0;
       } catch (error) {
+        if (interrupted) return interrupted;
         if (error instanceof UsageSelectionError) {
           stderr.write("rex-pack: usage: unknown worker\n");
           return 2;
         }
-        throw error;
+        stderr.write("rex-pack: usage: couldn't read usage\n");
+        return 1;
+      } finally {
+        process.off("SIGINT", onSigint);
+        process.off("SIGTERM", onSigterm);
       }
-      if (values.json) print(report);
-      else {
-        const opts = chartOptions(env, stdout, { noColor: values["no-color"], ascii: values.ascii });
-        stdout.write(renderUsageChart(report, { ...opts, now: Date.now() }) + "\n");
-      }
-      return 0;
     }
 
     case "config": {

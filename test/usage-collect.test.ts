@@ -72,6 +72,44 @@ test("this Mac's config forms seven groups in order", () => {
   assert.equal(inkling.command, join(env.PATH, "inkling"));
 });
 
+test("a saved agy worker with an explicit command stays a separate custom group", () => {
+  const dir = binDir(ALL);
+  const env = { PATH: dir };
+  const accounts = usageAccounts({ workers: { mine: { use: "agy", command: join(dir, "agy") } } }, { env });
+  const agy = accounts.filter((a) => a.provider === "agy");
+  assert.equal(agy.length, 2);
+  assert.equal(agy.find((a) => a.workers.some((w) => w.name === "agy"))!.customCommand, false);
+  const mine = agy.find((a) => a.workers.some((w) => w.name === "mine"))!;
+  assert.equal(mine.customCommand, true);
+  assert.deepEqual(mine.workers.map((w) => w.name), ["mine"]);
+});
+
+test("readAt is stamped at completion time, not at start", async () => {
+  const env = { PATH: binDir(ALL) };
+  let t = NOW;
+  const { sources } = registry(() => new Promise<UsageReading>(() => {}));
+  const slow = { ...sources, codex: async () => { t += 5_000; return okReading(); } } as SourceRegistry;
+  const timed = await collectUsage({}, { sources: { ...slow, grok: () => new Promise<UsageReading>(() => { }) } as SourceRegistry, env, timeoutMs: 50, names: ["codex", "grok"], now: () => t });
+  const codex = timed.groups.find((g) => g.provider === "codex")!;
+  assert.equal(codex.readAt, new Date(NOW + 5_000).toISOString());
+  assert.notEqual(codex.readAt, new Date(NOW).toISOString());
+  const grok = timed.groups.find((g) => g.provider === "grok")!;
+  assert.equal(grok.reason, "no answer within 50ms.");
+  assert.equal(grok.readAt, new Date(NOW + 5_000).toISOString());
+  assert.equal(timed.generatedAt, new Date(NOW + 5_000).toISOString());
+});
+
+test("an aborted caller signal settles promptly", async () => {
+  const env = { PATH: binDir(ALL) };
+  const { sources } = registry(() => new Promise<UsageReading>(() => {}));
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 20);
+  const started = Date.now();
+  const report = await collectUsage({}, { sources, env, timeoutMs: 30_000, names: ["codex"], signal: controller.signal });
+  assert.ok(Date.now() - started < 2000);
+  assert.equal(report.groups[0]!.status, "unknown");
+});
+
 test("extra args separate the route and report unknown without probing", async () => {
   const env = { PATH: binDir(ALL) };
   const config: Config = { workers: { "codex-search": { use: "codex", args: ["--search"] } } };

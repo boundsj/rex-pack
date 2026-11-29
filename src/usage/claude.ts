@@ -1,14 +1,14 @@
 // Claude plan usage via the Agent SDK. SDK only: no ~/.claude.json fallback, so one account can
 // never inherit another account's cached windows. Runs zero turns.
 
-import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import type { Options, SDKMessage, SDKUserMessage, SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
-import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import { claudeEnvironment } from "../providers/claude-auth.ts";
+import { spawnSupervised, type SupervisedChild } from "./cli-sources.ts";
 import {
   makeWindow, normalizeTimestamp, safeLabel, unknownReading,
   type SourceContext, type UsageAccount, type UsageReading, type UsageSource, type UsageWindow,
@@ -42,8 +42,18 @@ async function defaultLoadQuery(): Promise<ClaudeQueryLoader | null> {
 // Allowlists: only these typed fields are read. Everything else is stripped by zod.
 const AccountInfoSchema = z.object({
   apiProvider: z.unknown().optional(),
+  apiKeySource: z.unknown().optional(),
   subscriptionType: z.unknown().optional(),
 });
+
+/** Explicit non-plan auth: a third-party provider, an API key source, or an API-key subscription. */
+function isNonPlanAuth(info: z.infer<typeof AccountInfoSchema> | null): boolean {
+  if (!info) return false;
+  const { apiProvider, apiKeySource, subscriptionType } = info;
+  if (apiProvider !== undefined && apiProvider !== null && apiProvider !== "firstParty") return true;
+  if (typeof apiKeySource === "string" && apiKeySource.trim() !== "" && apiKeySource !== "none") return true;
+  return typeof subscriptionType === "string" && /^api[_ -]?key$/i.test(subscriptionType.trim());
+}
 
 const UsageSchema = z.object({
   subscription_type: z.unknown().optional(),
@@ -74,6 +84,14 @@ function mapWindows(limits: z.infer<typeof LimitsSchema>): { windows: UsageWindo
   const windows: UsageWindow[] = [];
   let dropped = 0;
 
+  // A present reset that doesn't parse keeps the row but is reported as incomplete.
+  const reset = (raw: unknown): string | null => {
+    if (raw === null || raw === undefined) return null;
+    const value = normalizeTimestamp(raw, "iso");
+    if (value === null) dropped++;
+    return value;
+  };
+
   const add = (
     raw: unknown, id: string, label: string, kind: UsageWindow["kind"], durationMins: number, scope: string | null,
   ): void => {
@@ -82,7 +100,7 @@ function mapWindows(limits: z.infer<typeof LimitsSchema>): { windows: UsageWindo
     const built = parsed.success ? makeWindow({
       id, label, kind, durationMins, scope,
       usedPercent: parsed.data.utilization,
-      resetsAt: normalizeTimestamp(parsed.data.resets_at, "iso"),
+      resetsAt: reset(parsed.data.resets_at),
     }) : null;
     if (built) windows.push(built);
     else dropped++;
@@ -94,6 +112,8 @@ function mapWindows(limits: z.infer<typeof LimitsSchema>): { windows: UsageWindo
   add(limits.seven_day_sonnet, "seven_day_sonnet", "Sonnet wk", "weekly", 10080, "Sonnet");
 
   const scoped = limits.model_scoped;
+  // Absent coverage is incomplete; an empty array is a complete, empty answer.
+  if (scoped === undefined) dropped++;
   if (scoped !== null && scoped !== undefined) {
     if (!Array.isArray(scoped)) {
       dropped++;
@@ -112,7 +132,7 @@ function mapWindows(limits: z.infer<typeof LimitsSchema>): { windows: UsageWindo
         const built = makeWindow({
           id: `model:${index + 1}`, label: cap(`${scope} wk`), kind: "weekly", durationMins: 10080, scope,
           usedPercent: parsed.data.utilization,
-          resetsAt: normalizeTimestamp(parsed.data.resets_at, "iso"),
+          resetsAt: reset(parsed.data.resets_at),
         });
         if (built) windows.push(built);
         else dropped++;
@@ -125,8 +145,9 @@ function mapWindows(limits: z.infer<typeof LimitsSchema>): { windows: UsageWindo
 export function createClaudeUsage(deps: ClaudeUsageDeps = {}): UsageSource {
   const loadQuery = deps.loadQuery ?? defaultLoadQuery;
   return async (account: UsageAccount, ctx: SourceContext): Promise<UsageReading> => {
-    const readAt = new Date(ctx.now()).toISOString();
-    const unknown = (reason: string) => unknownReading(reason, SOURCE, readAt);
+    // Stamped when the read completes, not when it starts.
+    const readAt = (): string => new Date(ctx.now()).toISOString();
+    const unknown = (reason: string) => unknownReading(reason, SOURCE, readAt());
     if (account.command === null) return unknown("Claude isn't installed.");
     if (ctx.signal.aborted) return unknown("couldn't read usage.");
 
@@ -142,9 +163,7 @@ export function createClaudeUsage(deps: ClaudeUsageDeps = {}): UsageSource {
     const abort = new AbortController();
     let wake: () => void = () => {};
     const woken = new Promise<void>((resolve) => { wake = resolve; });
-    let exited = false;
-    let identity: GroupIdentity | null = null;
-    let pid: number | undefined;
+    let sup: SupervisedChild | undefined;
     let query: ClaudeUsageQuery | undefined;
     let onAbort: (() => void) | undefined;
     let cleaned: Promise<void> | undefined;
@@ -165,11 +184,10 @@ export function createClaudeUsage(deps: ClaudeUsageDeps = {}): UsageSource {
         wake();
         abort.abort();
         try { query?.close(); } catch { /* already closed */ }
-        let reaped = false;
-        if (identity) reaped = await reapGroup(identity, 500, true, () => exited);
-        if (!reaped && !exited && pid !== undefined) {
-          try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
-        }
+        // The supervisor outlives the CLI, so the whole group (helpers included) is always reaped.
+        await sup?.reap();
+        sup?.stdout.destroy();
+        sup?.stderr.destroy();
         rmSync(tempDir, { recursive: true, force: true });
       })();
       return cleaned;
@@ -184,21 +202,37 @@ export function createClaudeUsage(deps: ClaudeUsageDeps = {}): UsageSource {
       failed.catch(() => {});
 
       const spawnClaudeCodeProcess = (options: SpawnOptions): SpawnedProcess => {
-        const child = spawn(options.command, options.args, {
-          cwd: options.cwd ?? tempDir, env: options.env, signal: options.signal, detached: true,
-          stdio: ["pipe", "pipe", "pipe"],
+        const env: NodeJS.ProcessEnv = {};
+        for (const [key, value] of Object.entries(options.env)) if (value !== undefined) env[key] = value;
+        const proc = spawnSupervised(options.command, options.args, {
+          cwd: options.cwd ?? tempDir, env, pipeStdin: true,
         });
-        child.stderr.resume();
-        child.on("exit", () => { exited = true; });
-        child.on("error", () => { exited = true; });
-        pid = child.pid;
-        if (child.pid !== undefined) {
-          try {
-            const info = processInfo(child.pid);
-            if (info) identity = { pid: child.pid, ...info };
-          } catch { /* fall back to killing the group */ }
-        }
-        return child;
+        sup = proc;
+        proc.stderr.resume();
+        proc.stderr.on("error", () => {});
+        const events = new EventEmitter();
+        const state = { exitCode: null as number | null, killed: false };
+        void proc.ended.then((code) => {
+          state.exitCode = code;
+          events.emit("exit", code, null);
+        });
+        proc.child.on("error", (error) => events.emit("error", error));
+        const pid = proc.child.pid;
+        const spawned = {
+          stdin: proc.stdin as NonNullable<SupervisedChild["stdin"]>,
+          stdout: proc.stdout,
+          get killed() { return state.killed; },
+          get exitCode() { return state.exitCode; },
+          kill: (signal: NodeJS.Signals): boolean => {
+            state.killed = true;
+            if (pid === undefined) return false;
+            try { process.kill(-pid, signal); return true; } catch { return false; }
+          },
+          on: (event: string, listener: (...args: never[]) => void) => { events.on(event, listener as never); },
+          once: (event: string, listener: (...args: never[]) => void) => { events.once(event, listener as never); },
+          off: (event: string, listener: (...args: never[]) => void) => { events.off(event, listener as never); },
+        };
+        return spawned as unknown as SpawnedProcess;
       };
 
       query = sdkQuery({
@@ -229,10 +263,8 @@ export function createClaudeUsage(deps: ClaudeUsageDeps = {}): UsageSource {
         const parsed = AccountInfoSchema.safeParse(await Promise.race([q.accountInfo(), failed]));
         if (parsed.success) info = parsed.data;
       }
-      const provider = info?.apiProvider;
-      if (provider !== undefined && provider !== null && provider !== "firstParty") {
-        return unknown("Claude isn't on a claude.ai plan: no plan limits.");
-      }
+      // Explicit API-key auth wins over whatever limits the response carries.
+      if (isNonPlanAuth(info)) return unknown("Claude isn't on a claude.ai plan: no plan limits.");
 
       const raw = await Promise.race([usageMethod.call(q, { skipBehaviors: true }), failed]);
       const usage = UsageSchema.safeParse(raw);
@@ -247,13 +279,13 @@ export function createClaudeUsage(deps: ClaudeUsageDeps = {}): UsageSource {
       const limits = LimitsSchema.safeParse(usage.data.rate_limits);
       const { windows, dropped } = limits.success ? mapWindows(limits.data) : { windows: [], dropped: 0 };
       if (windows.length === 0) {
-        return { status: "partial", plan, windows: [], reason: "Claude reported no limit windows.", source: SOURCE, readAt, asOf: null, flags: [] };
+        return { status: "partial", plan, windows: [], reason: "Claude reported no limit windows.", source: SOURCE, readAt: readAt(), asOf: null, flags: [] };
       }
       const partial = dropped > 0;
       return {
         status: partial ? "partial" : "ok", plan, windows,
         reason: partial ? "some usage windows were unavailable." : null,
-        source: SOURCE, readAt, asOf: null, flags: [],
+        source: SOURCE, readAt: readAt(), asOf: null, flags: [],
       };
     } catch {
       return unknown("couldn't read usage.");

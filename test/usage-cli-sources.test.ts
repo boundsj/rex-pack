@@ -233,3 +233,99 @@ test("stderr secrets never reach the reading", async (t) => {
     assert.doesNotMatch(JSON.stringify(reading), /person@example|sk-secret/);
   }
 });
+
+test("agy: multiline version output never runs -p", async (t) => {
+  const dir = tmp(t);
+  const agy = script(dir, "agy", `printf 'agy\\n1.5.20\\n'\nexit 0`);
+  const reading = await agyUsage(account("agy", agy.path), ctx());
+  assert.equal(reading.status, "unknown");
+  assert.deepEqual(argv(agy.log), ["--version"]);
+  // Trailing newline and surrounding spaces alone are fine.
+  const ok = fakeAgy(tmp(t), "  agy 1.5.20  ", agyFixture);
+  assert.equal((await agyUsage(account("agy", ok.path), ctx())).status, "ok");
+});
+
+test("agy: --version timeout never runs -p", async (t) => {
+  const dir = tmp(t);
+  const agy = script(dir, "agy", "exec sleep 30");
+  const reading = await agyUsage(account("agy", agy.path), ctx(new AbortController().signal, 200));
+  assert.equal(reading.status, "unknown");
+  assert.deepEqual(argv(agy.log), ["--version"]);
+});
+
+test("agy: exit 2 with a negated API-key diagnostic is not an API-key account", async (t) => {
+  for (const text of ["API key mode is disabled", "GEMINI_API_KEY not set", "running without an API key"]) {
+    const reading = await agyUsage(account("agy", fakeAgy(tmp(t), "1.5.20", "", 2, text).path), ctx());
+    assert.equal(reading.reason, "couldn't read usage.", text);
+  }
+});
+
+test("agy: inherited-property window names and malformed resets keep valid siblings", async (t) => {
+  const body = JSON.parse(agyFixture);
+  const group = body.command.data.groups[0];
+  group.buckets.push({ window: "constructor", remaining_fraction: 0.5, reset_time: "1970-01-01T00:00:00Z" });
+  group.buckets.push({ window: "__proto__", remaining_fraction: 0.4, reset_time: "1970-01-01T00:00:00Z" });
+  const reading = await agyUsage(account("agy", fakeAgy(tmp(t), "1.5.20", JSON.stringify(body)).path), ctx());
+  assert.equal(reading.status, "ok");
+  assert.equal(reading.windows.length, 6);
+  assert.ok(reading.windows.some((w) => w.id === "agy:group:1:3"));
+
+  const bad = JSON.parse(agyFixture);
+  bad.command.data.groups[0].buckets[0].reset_time = "not a time";
+  const partial = await agyUsage(account("agy", fakeAgy(tmp(t), "1.5.20", JSON.stringify(bad)).path), ctx());
+  assert.equal(partial.status, "partial");
+  assert.equal(partial.windows.length, 4);
+  assert.equal(partial.windows[0]!.resetsAt, null);
+});
+
+test("grok: passes the normalized config dir as GROK_HOME, or unsets it", async (t) => {
+  const dir = tmp(t);
+  const out = join(dir, "home");
+  const grok = script(dir, "grok", `printf '%s' "\${GROK_HOME-UNSET}" > '${out}'\nexit 1`);
+  await grokUsage(account("grok", grok.path, { configDir: "/some/normalized/dir" }), ctx());
+  assert.equal(readFileSync(out, "utf8"), "/some/normalized/dir");
+  const inherited: SourceContext = { ...ctx(), env: { ...process.env, GROK_HOME: "/ambient" } };
+  await grokUsage(account("grok", grok.path, { configDir: null }), inherited);
+  assert.equal(readFileSync(out, "utf8"), "UNSET");
+});
+
+async function gone(pidFile: string): Promise<boolean> {
+  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  assert.ok(pid > 0);
+  for (let i = 0; i < 100; i++) {
+    try { process.kill(pid, 0); await new Promise((r) => setTimeout(r, 20)); } catch { return true; }
+  }
+  return false;
+}
+
+test("muse: valid JSON then leader exits leaving a redirected-pipe helper: ok and helper reaped", async (t) => {
+  const dir = tmp(t);
+  writeFileSync(join(dir, "m.json"), museFixture);
+  const muse = script(dir, "muse",
+    `sleep 5 </dev/null >/dev/null 2>&1 &\necho $! > '${join(dir, "helper.pid")}'\ncat '${join(dir, "m.json")}'`);
+  const reading = await museUsage(account("muse", muse.path), ctx());
+  assert.equal(reading.status, "ok");
+  assert.equal(await gone(join(dir, "helper.pid")), true);
+});
+
+test("muse: helper holding stdout open does not stall until timeout and is reaped", async (t) => {
+  const dir = tmp(t);
+  writeFileSync(join(dir, "m.json"), museFixture);
+  const muse = script(dir, "muse", `sleep 5 &\necho $! > '${join(dir, "helper.pid")}'\ncat '${join(dir, "m.json")}'`);
+  const started = Date.now();
+  const reading = await museUsage(account("muse", muse.path), ctx(new AbortController().signal, 8000));
+  assert.equal(reading.status, "ok");
+  assert.ok(Date.now() - started < 4000);
+  assert.equal(await gone(join(dir, "helper.pid")), true);
+});
+
+test("muse: readAt is stamped at completion", async (t) => {
+  const dir = tmp(t);
+  writeFileSync(join(dir, "m.json"), museFixture);
+  const muse = script(dir, "muse", `cat '${join(dir, "m.json")}'`);
+  const base = Date.parse("2026-11-29T20:00:00Z");
+  const t0 = Date.now();
+  const clock: SourceContext = { ...ctx(), now: () => base + (Date.now() - t0) * 1000 };
+  const reading = await museUsage(account("muse", muse.path), clock);
+  assert.ok(Date.parse(reading.readAt) - base >= 10_000);
+});

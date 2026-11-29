@@ -165,3 +165,72 @@ test("abort kills the server process group", async (t) => {
   }
   assert.equal(alive, false);
 });
+
+function scriptAccount(t: TestContext, body: string): { account: UsageAccount; dir: string } {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), "rex-usage-codex-sh-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "codex");
+  writeFileSync(path, `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+  const account: UsageAccount = {
+    key: "k", provider: "codex", title: "codex", command: path, configDir: dir, customCommand: false,
+    hasExtraArgs: false, workers: [{ name: "codex", model: null }], declared: null,
+  };
+  return { account, dir };
+}
+
+async function pidGone(pidFile: string): Promise<boolean> {
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  assert.ok(pid > 0);
+  for (let i = 0; i < 100; i++) {
+    try { process.kill(pid, 0); await sleep(20); } catch { return true; }
+  }
+  return false;
+}
+
+const baseCtx = (): SourceContext => ({
+  timeoutMs: 10_000, signal: new AbortController().signal, now: () => Date.UTC(2026, 10, 29, 12), env: { ...process.env },
+});
+
+test("leader exits first leaving a redirected-pipe helper: settles fast and the helper is reaped", async (t) => {
+  const f = scriptAccount(t, `sleep 5 </dev/null >/dev/null 2>&1 &\necho $! > '__DIR__/helper.pid'\nexit 0`);
+  writeFileSync(f.account.command!, readFileSync(f.account.command!, "utf8").replace("__DIR__", f.dir), { mode: 0o700 });
+  const started = Date.now();
+  const reading = await codexUsage(f.account, baseCtx());
+  assert.equal(reading.status, "unknown");
+  assert.ok(Date.now() - started < 4000);
+  assert.equal(await pidGone(join(f.dir, "helper.pid")), true);
+});
+
+test("leader exits first leaving a helper that holds stdout: no wait until timeout, helper reaped", async (t) => {
+  const f = scriptAccount(t, `sleep 5 &\necho $! > '__DIR__/helper.pid'\nexit 0`);
+  writeFileSync(f.account.command!, readFileSync(f.account.command!, "utf8").replace("__DIR__", f.dir), { mode: 0o700 });
+  const started = Date.now();
+  const reading = await codexUsage(f.account, { ...baseCtx(), timeoutMs: 8000 });
+  assert.equal(reading.status, "unknown");
+  assert.ok(Date.now() - started < 4000, "did not wait for the helper's pipe");
+  assert.equal(await pidGone(join(f.dir, "helper.pid")), true);
+});
+
+test("readAt and asOf are stamped at completion", async (t) => {
+  const f = run(t, { rateLimits: clone(data.full) });
+  const base = Date.UTC(2026, 10, 29, 12);
+  const t0 = Date.now();
+  // Fake time advances 1000x faster than the wall clock.
+  const ctx: SourceContext = { ...f.ctx, now: () => base + (Date.now() - t0) * 1000 };
+  const reading = await codexUsage(f.account, ctx);
+  assert.equal(reading.status, "ok");
+  assert.equal(reading.readAt, reading.asOf);
+  assert.ok(Date.parse(reading.readAt) - base >= 20_000, "readAt reflects the post-read clock");
+});
+
+test("a present but malformed resetsAt keeps the window and marks partial", async (t) => {
+  const limits = clone(data.full);
+  limits.rateLimitsByLimitId.codex.primary.resetsAt = "garbage";
+  const reading = await run(t, { rateLimits: limits }).read();
+  assert.equal(reading.status, "partial");
+  assert.equal(reading.reason, "some usage windows were unavailable.");
+  assert.equal(reading.windows.find((w) => w.id === "codex:primary")?.resetsAt, null);
+  const none = clone(data.full);
+  delete none.rateLimitsByLimitId.codex.primary.resetsAt;
+  assert.equal((await run(t, { rateLimits: none }).read()).status, "ok");
+});

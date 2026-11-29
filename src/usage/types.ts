@@ -189,6 +189,7 @@ export function windowNames(mins: number | null): [WindowKind, string, string] {
 // Timestamps
 // ---------------------------------------------------------------------------------------------
 
+const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i;
 const MIN_TS = Date.UTC(1971, 0, 1);
 const MAX_TS = Date.UTC(2100, 0, 1);
 
@@ -197,7 +198,13 @@ export function normalizeTimestamp(input: unknown, unit?: "iso" | "epoch_s" | "e
   let ms: number;
   const mode = unit ?? (typeof input === "string" ? "iso" : typeof input === "number" && Math.abs(input) < 1e11 ? "epoch_s" : "epoch_ms");
   if (mode === "iso") {
-    if (typeof input !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(input.trim())) return null;
+    if (typeof input !== "string") return null;
+    const m = ISO_RE.exec(input.trim());
+    if (m === null) return null;
+    const [Y, M, D, hh, mm, ss] = m.slice(1, 7).map(Number) as [number, number, number, number, number, number];
+    if (M < 1 || M > 12 || D < 1 || D > 31 || hh > 23 || mm > 59 || ss > 59) return null;
+    const cal = new Date(Date.UTC(Y, M - 1, D));
+    if (cal.getUTCFullYear() !== Y || cal.getUTCMonth() !== M - 1 || cal.getUTCDate() !== D) return null;
     ms = Date.parse(input.trim());
   } else {
     if (typeof input !== "number" || !Number.isFinite(input)) return null;
@@ -222,7 +229,6 @@ const EMAIL_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const TOKEN_PREFIX_RE = /(?:^|[^A-Za-z0-9])(?:sk-|sk_|pk-|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abprs]-|AKIA[0-9A-Z]{8}|eyJ)/;
 const HEX_TOKEN_RE = /[0-9a-f]{20,}/i;
-const ALNUM_TOKEN_RE = /[A-Za-z0-9]{20,}/g;
 
 function cleanText(text: string): string {
   return singleLine(text.replace(ANSI_SEQ_RE, "").replace(INVISIBLE_RE, ""));
@@ -237,10 +243,7 @@ function secretShaped(text: string): boolean {
   if (EMAIL_RE.test(text) || UUID_RE.test(text) || TOKEN_PREFIX_RE.test(text) || HEX_TOKEN_RE.test(text)) {
     return true;
   }
-  for (const run of text.match(ALNUM_TOKEN_RE) ?? []) {
-    if (/\d/.test(run) && /[A-Za-z]/.test(run)) return true;
-  }
-  return false;
+  return /[A-Za-z0-9]{20,}/.test(text);
 }
 
 function pathOrUrlShaped(text: string): boolean {

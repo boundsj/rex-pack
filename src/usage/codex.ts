@@ -1,11 +1,10 @@
 // Codex plan usage via `codex app-server`. Reads limits only: never starts a thread or a turn.
 
-import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { delimiter, dirname } from "node:path";
 import { z } from "zod";
-import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import { JsonRpc, RpcError } from "../providers/jsonrpc.ts";
+import { spawnSupervised, type SupervisedChild } from "./cli-sources.ts";
 import {
   makeWindow, normalizeTimestamp, safeLabel, unknownReading, windowNames,
   type SourceContext, type UsageAccount, type UsageReading, type UsageSource, type UsageWindow,
@@ -83,6 +82,13 @@ interface Mapped {
   planType: unknown;
 }
 
+/** Null/absent means no reset; a present value that doesn't parse is reported as incomplete. */
+function reset(raw: unknown): { value: string | null; bad: boolean } {
+  if (raw === null || raw === undefined) return { value: null, bad: false };
+  const value = normalizeTimestamp(raw, "epoch_s");
+  return { value, bad: value === null };
+}
+
 function mapSnapshots(read: z.infer<typeof RateLimitsSchema>): Mapped {
   const entries: { key: string; raw: unknown }[] = [];
   const byId = isRecord(read.rateLimitsByLimitId) ? read.rateLimitsByLimitId : null;
@@ -135,12 +141,14 @@ function mapSnapshots(read: z.infer<typeof RateLimitsSchema>): Mapped {
       }
       const mins = w.data.windowDurationMins ?? null;
       const [kind, accountLabel, suffix] = windowNames(mins);
+      const r = reset(w.data.resetsAt);
+      if (r.bad) dropped++;
       const built = makeWindow({
         id: `${prefix}:${slot}`,
         label: scoped ? cap(`${scope} ${suffix}`) : accountLabel,
         kind, durationMins: mins, scope,
         usedPercent: w.data.usedPercent,
-        resetsAt: normalizeTimestamp(w.data.resetsAt, "epoch_s"),
+        resetsAt: r.value,
       });
       if (built) windows.push(built);
       else dropped++;
@@ -149,10 +157,12 @@ function mapSnapshots(read: z.infer<typeof RateLimitsSchema>): Mapped {
     const limitValue = snap.individualLimit;
     if (limitValue !== null && limitValue !== undefined) {
       const s = SpendSchema.safeParse(limitValue);
+      const r = s.success ? reset(s.data.resetsAt) : { value: null, bad: false };
+      if (r.bad) dropped++;
       const built = s.success ? makeWindow({
         id: `${prefix}:spend_cap`, label: "spend cap", kind: "other", durationMins: null, scope,
         usedPercent: 100 - s.data.remainingPercent,
-        resetsAt: normalizeTimestamp(s.data.resetsAt, "epoch_s"),
+        resetsAt: r.value,
       }) : null;
       if (built) windows.push(built);
       else dropped++;
@@ -197,9 +207,10 @@ function buildReading(accountRead: unknown, limitsRead: unknown, readAt: string)
 
 export function createCodexUsage(): UsageSource {
   return async (account: UsageAccount, ctx: SourceContext): Promise<UsageReading> => {
-    const readAt = new Date(ctx.now()).toISOString();
-    if (account.command === null) return unknownReading("Codex isn't installed.", SOURCE, readAt);
-    if (ctx.signal.aborted) return unknownReading("couldn't read usage.", SOURCE, readAt);
+    // Stamped when the read completes, not when it starts.
+    const stamp = (): string => new Date(ctx.now()).toISOString();
+    if (account.command === null) return unknownReading("Codex isn't installed.", SOURCE, stamp());
+    if (ctx.signal.aborted) return unknownReading("couldn't read usage.", SOURCE, stamp());
 
     const env: NodeJS.ProcessEnv = { ...ctx.env };
     for (const key of Object.keys(env)) if (key.startsWith("REX_PACK_")) delete env[key];
@@ -207,52 +218,46 @@ export function createCodexUsage(): UsageSource {
     if (account.configDir === null) delete env.CODEX_HOME;
     else env.CODEX_HOME = account.configDir;
 
-    let exited = false;
-    let identity: GroupIdentity | null = null;
-    let pid: number | undefined;
     let onAbort: (() => void) | undefined;
     let rpc: JsonRpc | undefined;
-    let child: ReturnType<typeof spawn> | undefined;
+    let sup: SupervisedChild | undefined;
     let cleaned: Promise<void> | undefined;
 
     const cleanup = (): Promise<void> => {
       cleaned ??= (async () => {
         if (onAbort) ctx.signal.removeEventListener("abort", onAbort);
         rpc?.stop(new Error("Codex usage read finished"));
-        try { child?.stdin?.end(); } catch { /* already closed */ }
-        let reaped = false;
-        if (identity) reaped = await reapGroup(identity, 500, true, () => exited);
-        if (!reaped && !exited && pid !== undefined) {
-          try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
-        }
-        child?.stdout?.destroy();
-        child?.stderr?.destroy();
+        try { sup?.stdin?.end(); } catch { /* already closed */ }
+        await sup?.reap();
+        sup?.stdout.destroy();
+        sup?.stderr.destroy();
       })();
       return cleaned;
     };
 
     try {
-      child = spawn(account.command, ["app-server"], {
-        cwd: tmpdir(), env, detached: true, stdio: ["pipe", "pipe", "pipe"],
-      });
-      const proc = child;
-      proc.stderr?.on("data", () => {});
-      proc.on("exit", () => { exited = true; });
+      const proc = spawnSupervised(account.command, ["app-server"], { cwd: tmpdir(), env, pipeStdin: true });
+      sup = proc;
+      proc.stderr.on("data", () => {});
+      proc.stderr.on("error", () => {});
       const failed = new Promise<never>((_, reject) => {
-        proc.on("error", () => reject(new Error("spawn failed")));
+        // The server is gone (even if a helper still holds its pipes): stop waiting right away.
+        void proc.ended.then(async () => {
+          // Let already-written output drain; a helper holding the pipe open can't stall us.
+          await new Promise<void>((done) => {
+            const timer = setTimeout(done, 150);
+            proc.stdout.once("end", () => { clearTimeout(timer); done(); });
+          });
+          rpc?.stop(new Error("Codex exited"));
+          reject(new Error("codex exited"));
+        });
+        proc.child.on("error", () => reject(new Error("spawn failed")));
         onAbort = () => reject(new Error("aborted"));
         ctx.signal.addEventListener("abort", onAbort, { once: true });
         if (ctx.signal.aborted) onAbort();
       });
       failed.catch(() => {});
-      pid = proc.pid;
-      if (pid !== undefined) {
-        try {
-          const info = processInfo(pid);
-          if (info) identity = { pid, ...info };
-        } catch { /* fall back to killing the group */ }
-      }
-      if (!proc.stdout || !proc.stdin) throw new Error("missing pipes");
+      if (!proc.stdin) throw new Error("missing pipes");
 
       const server = new JsonRpc(proc.stdout, proc.stdin, {
         notification: () => {},
@@ -271,12 +276,12 @@ export function createCodexUsage(): UsageSource {
         const early = !parsedAccount.data.account && parsedAccount.data.requiresOpenaiAuth === true
           ? "Codex is not signed in."
           : parsedAccount.data.account?.type === "apiKey" ? "Codex uses an API key: no plan limits." : null;
-        if (early) return unknownReading(early, SOURCE, readAt);
+        if (early) return unknownReading(early, SOURCE, stamp());
       }
       const limitsRead = await call("account/rateLimits/read", { excludeResetCreditDetails: true });
-      return buildReading(accountRead, limitsRead, readAt);
+      return buildReading(accountRead, limitsRead, stamp());
     } catch {
-      return unknownReading("couldn't read usage.", SOURCE, readAt);
+      return unknownReading("couldn't read usage.", SOURCE, stamp());
     } finally {
       await cleanup();
     }

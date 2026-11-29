@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { test } from "node:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Options, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { createClaudeUsage, type ClaudeUsageQuery } from "../src/usage/claude.ts";
@@ -180,4 +182,139 @@ test("abort ends a hung read and cleans up", async () => {
   assert.equal(f.closed, 1);
   assert.equal(f.options.abortController?.signal.aborted, true);
   assert.equal(existsSync(f.options.cwd!), false);
+});
+
+test("explicit API-key auth wins over limits and rate_limits_available", async () => {
+  const keyed = { apiProvider: "firstParty", subscriptionType: "max", apiKeySource: "/login managed key" };
+  for (const usage of [{ ...full, rate_limits_available: false, rate_limits: null }, full]) {
+    const reading = await fake(usage, keyed).source(account, context());
+    assert.equal(reading.status, "unknown");
+    assert.equal(reading.reason, "Claude isn't on a claude.ai plan: no plan limits.");
+  }
+  for (const apiKeySource of ["user", "project", "org", "temporary"]) {
+    const reading = await fake(full, { apiProvider: "firstParty", apiKeySource }).source(account, context());
+    assert.equal(reading.reason, "Claude isn't on a claude.ai plan: no plan limits.", apiKeySource);
+  }
+  const sub = await fake(full, { apiProvider: "firstParty", subscriptionType: "API_key" }).source(account, context());
+  assert.equal(sub.reason, "Claude isn't on a claude.ai plan: no plan limits.");
+  // "none" is not an API key, so unavailable limits keep their own reason.
+  const none = await fake({ ...full, rate_limits_available: false, rate_limits: null }, { apiProvider: "firstParty", apiKeySource: "none" })
+    .source(account, context());
+  assert.equal(none.reason, "Claude plan usage isn't available for this sign-in.");
+  assert.equal((await fake(full, { apiProvider: "firstParty", apiKeySource: "none" }).source(account, context())).status, "ok");
+});
+
+test("absent model_scoped is partial; an empty array is complete", async () => {
+  const absent = structuredClone(full) as { rate_limits: Record<string, unknown> };
+  delete absent.rate_limits.model_scoped;
+  const partial = await fake(absent).source(account, context());
+  assert.equal(partial.status, "partial");
+  assert.equal(partial.reason, "some usage windows were unavailable.");
+  assert.ok(partial.windows.length > 0);
+  const empty = structuredClone(full);
+  empty.rate_limits.model_scoped = [];
+  assert.equal((await fake(empty).source(account, context())).status, "ok");
+});
+
+test("a malformed non-null reset keeps the window and marks partial", async () => {
+  const bad = structuredClone(full);
+  (bad.rate_limits.five_hour as { resets_at: unknown }).resets_at = "soon";
+  (bad.rate_limits.model_scoped[0] as { resets_at: unknown }).resets_at = 12;
+  const reading = await fake(bad).source(account, context());
+  assert.equal(reading.status, "partial");
+  assert.equal(reading.reason, "some usage windows were unavailable.");
+  assert.equal(reading.windows.find((w) => w.id === "five_hour")?.resetsAt, null);
+  assert.equal(reading.windows.find((w) => w.id === "seven_day")?.resetsAt, "2099-01-01T00:00:00.000Z");
+  const nulls = structuredClone(full);
+  (nulls.rate_limits.five_hour as { resets_at: unknown }).resets_at = null;
+  assert.equal((await fake(nulls).source(account, context())).status, "ok");
+});
+
+test("readAt is stamped at completion", async () => {
+  const base = Date.UTC(2026, 10, 29, 12);
+  const f = fake(full);
+  let calls = 0;
+  const ctx = { ...context(), now: () => base + calls++ * 1000 };
+  const reading = await f.source(account, ctx);
+  assert.equal(reading.readAt, new Date(base).toISOString());
+  assert.equal(calls, 1);
+  // The first call happens after the read: the clock was not read at the start.
+});
+
+// ---- Offline regression: the real pinned SDK against a fake executable (no network, no turns) ----
+
+const FAKE_CLAUDE = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const dir = process.env.FAKE_DIR;
+const mode = process.env.FAKE_MODE;
+writeFileSync(dir + "/pid", String(process.pid));
+appendFileSync(dir + "/cwd", process.cwd());
+if (mode === "exit") process.exit(3);
+for await (const line of createInterface({ input: process.stdin })) {
+  appendFileSync(dir + "/frames.jsonl", line + "\\n");
+  const f = JSON.parse(line);
+  if (f.type !== "control_request") continue;
+  const reply = (response) => process.stdout.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: f.request_id, response } }) + "\\n");
+  if (f.request.subtype === "initialize") reply({ commands: [], models: [], account: { apiProvider: "firstParty", subscriptionType: "max" } });
+  else if (f.request.subtype === "get_usage" && mode !== "hang") reply({ subscription_type: "max", rate_limits_available: true, rate_limits: { five_hour: { utilization: 10, resets_at: "2099-01-01T00:00:00Z" }, model_scoped: [] } });
+}
+`;
+
+function sdkFixture(t: TestContext, mode: string) {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), "rex-usage-sdk-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const command = join(dir, "claude");
+  writeFileSync(command, FAKE_CLAUDE);
+  chmodSync(command, 0o700);
+  const acct: UsageAccount = { ...account, command, configDir: dir };
+  const ctx = (signal?: AbortSignal): SourceContext => ({
+    ...context(signal), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", FAKE_DIR: dir, FAKE_MODE: mode },
+  });
+  const read = (file: string) => (existsSync(join(dir, file)) ? readFileSync(join(dir, file), "utf8") : "");
+  const frames = () => read("frames.jsonl").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const pid = () => Number(read("pid"));
+  return { dir, acct, ctx, frames, pid, cwd: () => read("cwd") };
+}
+
+async function pidDead(pid: number): Promise<boolean> {
+  assert.ok(pid > 0, "fake child started");
+  for (let i = 0; i < 150; i++) {
+    try { process.kill(pid, 0); await sleep(20); } catch { return true; }
+  }
+  return false;
+}
+
+test("real SDK: zero turns, skip_behaviors, clean exit and cleanup", async (t) => {
+  const f = sdkFixture(t, "ok");
+  const reading = await createClaudeUsage()(f.acct, f.ctx());
+  assert.equal(reading.status, "ok");
+  assert.equal(reading.plan, "max");
+  assert.deepEqual(reading.windows.map((w) => w.id), ["five_hour"]);
+  const frames = f.frames();
+  assert.equal(frames.filter((frame) => frame.type === "user").length, 0);
+  const usage = frames.find((frame) => frame.request?.subtype === "get_usage");
+  assert.equal(usage?.request.skip_behaviors, true);
+  assert.equal(await pidDead(f.pid()), true);
+  assert.equal(existsSync(f.cwd()), false);
+});
+
+test("real SDK: aborting a hung get_usage settles and cleans up", async (t) => {
+  const f = sdkFixture(t, "hang");
+  const controller = new AbortController();
+  const pending = createClaudeUsage()(f.acct, f.ctx(controller.signal));
+  for (let i = 0; i < 300 && !f.frames().some((frame) => frame.request?.subtype === "get_usage"); i++) await sleep(20);
+  assert.ok(f.frames().some((frame) => frame.request?.subtype === "get_usage"), "get_usage was sent");
+  controller.abort();
+  const reading = await pending;
+  assert.equal(reading.status, "unknown");
+  assert.equal(await pidDead(f.pid()), true);
+  assert.equal(existsSync(f.cwd()), false);
+});
+
+test("real SDK: a CLI that exits immediately settles as unknown", async (t) => {
+  const f = sdkFixture(t, "exit");
+  const reading = await createClaudeUsage()(f.acct, f.ctx());
+  assert.equal(reading.status, "unknown");
+  assert.equal(existsSync(f.cwd()), false);
 });

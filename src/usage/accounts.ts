@@ -62,7 +62,9 @@ export function usageAccounts(config: Config, opts: UsageAccountsOptions = {}): 
     const customCommand = worker.command !== worker.adapter.command;
     const hasExtraArgs = (saved?.args?.length ?? 0) > 0;
     const declared = saved?.usage ?? null;
-    const key = JSON.stringify([provider, command ?? worker.command, configDir, declared, hasExtraArgs ? name : ""]);
+    const key = JSON.stringify([
+      provider, command ?? worker.command, configDir, declared, customCommand, hasExtraArgs ? name : "",
+    ]);
     const entry = { name, model: worker.model };
     const existing = groups.get(key);
     if (existing) {
