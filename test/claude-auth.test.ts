@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   checkClaudeAccount, checkClaudeAuthStatus, checkClaudePaneSettings, claudeEnvironment,
 } from "../src/providers/claude-auth.ts";
+import { CLAUDE_WORKER, resolveWorker } from "../src/workers.ts";
 
 const plan = { apiProvider: "firstParty", subscriptionType: "max" };
 
@@ -81,4 +86,29 @@ test("Claude child environment applies the config home and removes credentials",
   for (const { name, selected, inherited, expected } of cases) {
     assert.deepEqual(claudeEnvironment(selected, inherited), expected, name);
   }
+});
+
+test("Claude wrapper strips credential selectors and forwards the arguments", (t) => {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), "rex-claude-wrapper-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "claude"), [
+    "#!/bin/sh",
+    "/usr/bin/env | /usr/bin/grep -vE '^CLAUDE_CODE_(ENTRYPOINT|SDK_READS_SESSION_STATE)='"
+      + " | /usr/bin/grep -qE '^(ANTHROPIC_|CLAUDE_CODE_|CLAUDECODE=|REX_PACK_)' && exit 2",
+    '[ "$CLAUDE_CONFIG_DIR" = /chosen ] || exit 3',
+    '[ "$CLAUDE_CODE_ENTRYPOINT" = sdk-ts ] && [ "$CLAUDE_CODE_SDK_READS_SESSION_STATE" = 1 ] || exit 4',
+    'printf "%s\\n" "$@"',
+  ].join("\n"), { mode: 0o700 });
+  assert.equal(resolveWorker("claude", {}).command, CLAUDE_WORKER);
+  const output = execFileSync(CLAUDE_WORKER, ["auth", "status", "--json"], {
+    encoding: "utf8",
+    env: {
+      PATH: dir, ANTHROPIC_API_KEY: "value", ANTHROPIC_AUTH_TOKEN: "value", ANTHROPIC_BASE_URL: "value",
+      CLAUDE_CODE_USE_BEDROCK: "value", CLAUDE_CODE_USE_VERTEX: "value", CLAUDE_CODE_USE_FOUNDRY: "value",
+      CLAUDECODE: "value", CLAUDE_CODE_OAUTH_TOKEN: "value", CLAUDE_CODE_PARENT: "value",
+      CLAUDE_CONFIG_DIR: "/chosen", REX_PACK_CASE: "value", CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
+      CLAUDE_CODE_SDK_READS_SESSION_STATE: "1",
+    },
+  });
+  assert.equal(output, "auth\nstatus\n--json\n");
 });

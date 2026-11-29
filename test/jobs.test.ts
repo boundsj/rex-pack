@@ -1,11 +1,10 @@
 import { after, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { briefPath, cancel, launch, result, resultPath, wait, type Ctx } from "../src/jobs.ts";
-import { CLAUDE_WORKER, PI_REX_STATUS, resolveWorker } from "../src/workers.ts";
+import { PI_REX_STATUS, resolveWorker } from "../src/workers.ts";
 import type { Config } from "../src/config.ts";
 import { Store } from "../src/store.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
@@ -74,17 +73,6 @@ test("layout: a closed worker pane isn't used as an anchor", async (t) => {
   rex.present = false; // the user closed it
   await launch(ctx, { worker: "codex", task: "b", workdir });
   assert.deepEqual([rex.opened[1]!.anchor, rex.opened[1]!.split], ["block:parent", "right"]);
-});
-
-test("Claude's default command strips the API key before running Claude", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "rex-pack-wrapper-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(join(dir, "claude"), '#!/bin/sh\n[ -z "${ANTHROPIC_API_KEY+x}" ] && printf "%s" "$*"\n', { mode: 0o700 });
-  const command = resolveWorker("claude", {}).command;
-  assert.equal(command, CLAUDE_WORKER);
-  assert.equal(execFileSync(command, ["auth", "status", "--json"], {
-    env: { PATH: dir, ANTHROPIC_API_KEY: "fixture-key" }, encoding: "utf8",
-  }), "auth status --json");
 });
 
 test("wait: done needs a report written during this turn", async (t) => {
