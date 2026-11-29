@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { closePane, realClock, send, start, waitTurn, type Clock } from "../driver.ts";
+import { resultPath, saveScreen } from "../jobfiles.ts";
 import { safeText } from "../host/render.ts";
 import { Failure, type Decision } from "../host/session.ts";
 import { checkClaudeAuthStatus, checkClaudePaneSettings, claudeConfigDirEnv, claudeEnvironment } from "../providers/claude-auth.ts";
@@ -11,8 +12,6 @@ import type { Rex, StatusRecord } from "../rex.ts";
 import type { Job } from "../store.ts";
 import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../transport.ts";
 import { adapters } from "../workers.ts";
-
-export const screenPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "screen.txt");
 
 function authFailure(code: string, message: string): Failure {
   return { class: "sign_in", code, message, retryable: false };
@@ -117,7 +116,7 @@ export class PaneTransport implements Transport {
     if (!job.block_id || !job.sent_at) return { ...position, status: job.status, detail: job.detail ?? "" };
 
     const since = Date.parse(job.sent_at);
-    const report = join(job.job_dir, "result.md");
+    const report = resultPath(job);
     const hasResult = () => (statSync(report, { throwIfNoEntry: false })?.mtimeMs ?? -Infinity) >= since - 1000;
     const outcome = await waitTurn(this.rex, job.block_id, {
       since,
@@ -126,7 +125,7 @@ export class PaneTransport implements Transport {
       finished: hasResult,
       onApproved: (path) => appendFileSync(join(job.job_dir, "approvals.log"), `${new Date().toISOString()} approved write ${path}\n`),
     }, this.clock);
-    await this.saveScreen(job, job.block_id);
+    await saveScreen(this.rex, job, job.block_id);
     if (outcome.status === "done" && !hasResult()) {
       return { ...position, status: "no_result", detail: `the turn ended without writing ${report}` };
     }
@@ -134,13 +133,22 @@ export class PaneTransport implements Transport {
     return { ...position, ...outcome };
   }
 
-  async respond(_job: Job, _requestId: string, _decision: Decision): Promise<never> {
+  async respond(_job: Job, _requestId: string, _decision: Decision, _seq: number): Promise<never> {
     throw new Error("answer it in the pane");
+  }
+
+  report(job: Job): string | null {
+    try {
+      return readFileSync(resultPath(job), "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return null;
+    }
   }
 
   async stop(job: Job): Promise<"closed" | "unconfirmed"> {
     if (!job.block_id || !(await this.rex.exists(job.block_id))) return "closed";
-    await this.saveScreen(job, job.block_id);
+    await saveScreen(this.rex, job, job.block_id);
     return closePane(this.rex, job.block_id, this.clock);
   }
 
@@ -148,22 +156,5 @@ export class PaneTransport implements Transport {
     if (!job.block_id || !(await this.rex.exists(job.block_id))) return null;
     const rec = await this.rex.status(job.block_id);
     return { ...(rec ?? {}), alive: await this.rex.alive(job.block_id) };
-  }
-
-  private async saveScreen(job: Job, block: string): Promise<void> {
-    try {
-      const screen = await this.rex.screen(block);
-      // Stage on the same filesystem, outside the worker's writable job directory.
-      const temporary = mkdtempSync(join(dirname(job.job_dir), ".screen-"));
-      try {
-        const file = join(temporary, "screen.txt");
-        writeFileSync(file, screen.split("\n").slice(-400).join("\n"), { flag: "wx", mode: 0o600 });
-        renameSync(file, screenPath(job));
-      } finally {
-        rmSync(temporary, { recursive: true, force: true });
-      }
-    } catch {
-      // The pane may be gone.
-    }
   }
 }

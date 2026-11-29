@@ -1,7 +1,7 @@
 // Core job operations: launch, wait, status, result, cancel. Plain functions so a later MCP
 // adapter can expose the same calls.
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Clock } from "./driver.ts";
@@ -10,6 +10,7 @@ import type { Config } from "./config.ts";
 import { paneLockDirectory } from "./host/host.ts";
 import type { LogEvent, PendingRequest } from "./host/protocol.ts";
 import { Failure, type Decision } from "./host/session.ts";
+import { briefPath, resultPath } from "./jobfiles.ts";
 import { CLI_DEFAULT, onPath, resolveWorker } from "./workers.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";
 import { HostTransport, RejectedOperation } from "./transports/host.ts";
@@ -27,7 +28,7 @@ export interface Ctx {
   now?: () => Date;
   /** Tests: don't require the worker command on PATH. */
   skipInstallCheck?: boolean;
-  /** Provider decision policy passed to structured launches. */
+  /** Tests override each provider's `cliDecisions` gate for structured launches. */
   hostOptions?: ConstructorParameters<typeof HostTransport>[2];
 }
 
@@ -39,9 +40,7 @@ export function defaultStateDir(): string {
 
 const iso = (ctx: Ctx) => (ctx.now?.() ?? new Date()).toISOString();
 
-export const resultPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "result.md");
-export const briefPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "brief.md");
-export { screenPath } from "./transports/pane.ts";
+export { briefPath, resultPath, screenPath } from "./jobfiles.ts";
 
 export function renderBrief(task: string, job: Pick<Job, "id" | "workdir" | "job_dir" | "transport" | "branch">): string {
   const modelInstruction = job.transport === "pane" ? ` Start the report with
@@ -160,6 +159,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     origin_dir: wt?.origin ?? null,
     branch: wt?.branch ?? null,
     base_commit: wt?.base ?? null,
+    pending_command_id: null,
   };
   writeFileSync(briefPath(job), renderBrief(opts.task, job));
   ctx.store.insert(job);
@@ -200,13 +200,9 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
         finished_at: started.status === "blocked" ? null : iso(ctx),
       });
     }
-    const ready = transport.name === "host" ? transport.events(job).find((event) => event.type === "session.ready") : undefined;
-    const warnings = ready?.effective.warnings;
-    const detail = [job.detail, started.detail, ...(Array.isArray(warnings) ? warnings.filter((w) => typeof w === "string") : [])]
-      .filter(Boolean).join("; ") || null;
     const opened = ctx.store.updateIf(id, guard, {
       block_id: started.block,
-      detail,
+      detail: [job.detail, started.detail].filter(Boolean).join("; ") || null,
     });
     if (opened.status !== "launching") return opened;
 
@@ -247,13 +243,15 @@ function outcomeFields(ctx: Ctx, outcome: TurnOutcome) {
 
 type AcceptedEvent = Extract<LogEvent, { type: "turn.accepted" }>;
 
+// For host jobs the event log, not the send reply, decides which turn the row follows, so a lost
+// reply or an exited CLI cannot lose an accepted turn.
 function recordAcceptance(ctx: Ctx, job: Job, accepted: AcceptedEvent): Job {
   if ((job.turn ?? 0) >= accepted.turn) return job;
   return ctx.store.updateIf(job.id, {
-    turn: job.turn, maxSeq: accepted.seq - 1, pendingCommandId: job.pending_command_id ?? null,
+    turn: job.turn, maxSeq: accepted.seq - 1, pendingCommandId: job.pending_command_id,
   }, {
     status: "running", turn: accepted.turn, command_id: accepted.commandId,
-    pending_command_id: job.pending_command_id === accepted.commandId ? null : job.pending_command_id ?? null,
+    pending_command_id: job.pending_command_id === accepted.commandId ? null : job.pending_command_id,
     event_seq: accepted.seq, sent_at: accepted.at,
     finished_at: null, failure: null, detail: job.turn === null ? job.detail : null,
   });
@@ -314,7 +312,7 @@ async function submit(ctx: Ctx, transport: ReturnType<typeof transportFor>, job:
   const commandId = randomUUID();
   if (transport.name === "host") {
     const pending = ctx.store.updateIf(job.id, {
-      turn: job.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: job.pending_command_id ?? null,
+      turn: job.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: job.pending_command_id,
     }, { pending_command_id: commandId });
     if (pending.pending_command_id !== commandId) return pending;
     try {
@@ -408,25 +406,7 @@ export function result(ctx: Ctx, target: string | Job): { job: Job; text: string
   let job = typeof target === "string" ? ctx.store.get(target) : target;
   const transport = transportFor(job, ctx);
   if (typeof target === "string" && transport.name === "host") job = reconcileAcceptance(ctx, job, transport);
-  if (transport.name === "host" && job.turn === null) return { job, text: null };
-  const p = transport.name === "host" && job.turn !== null ? transport.reportPath(job, job.turn) : resultPath(job);
-  try {
-    const text = readFileSync(p, "utf8");
-    if (transport.name === "pane") return { job, text };
-    const events = transport.events(job);
-    const ended = events.find((event) => event.type === "turn.ended" && event.turn === job.turn);
-    const started = events.find((event) => event.type === "turn.started" && event.turn === job.turn);
-    const turnModel = events.findLast((event) => event.type === "model" && started?.type === "turn.started"
-      && event.nativeTurnId === started.nativeTurnId);
-    const ready = events.find((event) => event.type === "session.ready");
-    const model = (ended?.type === "turn.ended" && ended.model)
-      || (turnModel?.type === "model" && turnModel.model) || ready?.model || "unknown";
-    const body = text.replace(/^\uFEFF?Model:[^\r\n]*(?:\r?\n(?:[ \t]*\r?\n)?|$)/, "");
-    return { job, text: `Model: ${model}\n\n${body}` };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return { job, text: null };
-  }
+  return { job, text: transport.report(job) };
 }
 
 /** Close the worker pane. The job's files stay on disk. A pane Rex still lists afterwards is reported, not assumed closed. */

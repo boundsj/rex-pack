@@ -11,6 +11,8 @@
 // --kind). Any wrapper script or variant of these runs through the config file (`use`).
 
 import { spawnSync } from "node:child_process";
+import { accessSync, constants, statSync } from "node:fs";
+import { delimiter, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { workerConfig, type Config, type WorkerConfig } from "./config.ts";
 
@@ -264,4 +266,17 @@ export function listWorkers(config: Config): Array<{
 
 export function onPath(cmd: string): boolean {
   return spawnSync("sh", ["-c", 'command -v "$1" >/dev/null', "sh", cmd]).status === 0;
+}
+
+export function resolveCommand(command: string): string | undefined {
+  const candidates = command.includes("/") ? [resolve(command)] : (process.env.PATH ?? "").split(delimiter)
+    .map((directory) => resolve(directory, command));
+  return candidates.find((candidate) => {
+    try {
+      accessSync(candidate, constants.X_OK);
+      return statSync(candidate).isFile();
+    } catch {
+      return false;
+    }
+  });
 }

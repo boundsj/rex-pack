@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -263,7 +263,7 @@ test("token and decision gate, blocked/running transitions, bounded stop", async
   assert.equal(blocked.status, "blocked");
   const [request] = blocked.requests!;
   assert(request);
-  await assert.rejects(f.transport.respond(row, request.id, { kind: "approve" }), /answer it in the worker pane/);
+  await assert.rejects(f.transport.respond(row, request.id, { kind: "approve" }, request.seq), /answer it in the worker pane/);
   await f.rex.type(f.pane, "y\n");
   await until(() => f.events().find((event) => event.type === "request.resolved" && event.by === "pane"));
   assert.equal((await f.wait({ ...row, status: "blocked" }, 0)).status, "running");
@@ -341,13 +341,13 @@ test("request sequence, duplicate decision, provider withdrawal, and nonblocking
   assert(a);
   await assert.rejects(f.transport.respond(first, a.id, { kind: "approve" }, a.seq + 1), /sequence mismatch/);
   assert.equal((await f.transport.respond(first, a.id, { kind: "approve" }, a.seq)).id, a.id);
-  await assert.rejects(f.transport.respond(first, a.id, { kind: "approve" }), /already resolved by cli/);
+  await assert.rejects(f.transport.respond(first, a.id, { kind: "approve" }, a.seq), /already resolved by cli/);
   assert.equal((await f.wait(first)).status, "done");
   const second = await f.send();
   const b = await until(() => f.events().find((event) => event.type === "request.opened" && event.request.turn === 2));
   assert(b.type === "request.opened");
   const result = await Promise.allSettled([
-    sleep(100).then(() => f.transport.respond(second, b.request.id, { kind: "deny" })),
+    sleep(100).then(() => f.transport.respond(second, b.request.id, { kind: "deny" }, b.request.seq)),
     f.wait(second),
   ]);
   const settled = f.events().filter((event) => event.type === "request.resolved" && event.id === b.request.id);
@@ -361,7 +361,7 @@ test("request sequence, duplicate decision, provider withdrawal, and nonblocking
   assert(c.type === "request.opened");
   assert.equal((await f.wait(third, 0)).status, "running");
   assert.equal((await f.transport.live(third)).requests[0]?.id, c.request.id);
-  await f.transport.respond(third, c.request.id, { kind: "answer", answers: { q: "private-fixture-answer" } });
+  await f.transport.respond(third, c.request.id, { kind: "answer", answers: { q: "private-fixture-answer" } }, c.request.seq);
   assert(!JSON.stringify(f.events()).includes("private-fixture-answer"));
   assert(!f.screen().includes("private-fixture-answer"));
   await f.rpc({ op: "interrupt" });
@@ -500,21 +500,6 @@ test("Codex checks the repository root for hooks before opening a nested pane", 
   assert.equal((await f.launch(true, true)).ok, true);
 });
 
-test("host screen capture publishes a new file without changing the previous inode", async (t) => {
-  const f = fixture(t, { turns: [{ report: "finished" }] });
-  assert.equal((await f.launch()).ok, true);
-  const path = join(f.jobDir, "screen.txt");
-  writeFileSync(path, "previous capture");
-  const previous = openSync(path, "r");
-  try {
-    assert.equal((await f.wait(await f.send())).status, "done");
-    assert.equal(readFileSync(previous, "utf8"), "previous capture");
-    assert.match(readFileSync(path, "utf8"), /Turn 1 completed/);
-  } finally {
-    closeSync(previous);
-  }
-});
-
 test("a pane question can be declined without interrupting the turn", async (t) => {
   const question = {
     ...commandRequest, kind: "question", title: "Choose",
@@ -557,14 +542,4 @@ test("stop removes a dead host's recorded fallback socket and preserves its repl
       await new Promise<void>((done) => replacement.close(() => done()));
     }
   }
-});
-
-test("a worker model header leaves host completion detail and the saved report intact", async (t) => {
-  const report = "Model: requested-model\n\nReport body";
-  const f = fixture(t, { model: "serving-model", turns: [{ report }] });
-  assert.equal((await f.launch()).ok, true);
-  const outcome = await f.wait(await f.send());
-  assert.equal(outcome.status, "done");
-  assert.equal(outcome.detail, "report saved");
-  assert.equal(f.report(1), report);
 });

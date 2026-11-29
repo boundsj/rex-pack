@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -14,8 +14,11 @@ import { renderEvents } from "../host/render.ts";
 import type { Decision } from "../host/session.ts";
 import { providers } from "../providers/index.ts";
 import type { Rex } from "../rex.ts";
+import { saveScreen } from "../jobfiles.ts";
 import type { Job } from "../store.ts";
 import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../transport.ts";
+import { hasProjectHooks, recordsFolderTrust } from "../trust.ts";
+import { resolveCommand } from "../workers.ts";
 
 type WithoutToken<T> = T extends SocketRequest ? Omit<T, "token"> : never;
 type Operation = WithoutToken<SocketRequest>;
@@ -38,77 +41,6 @@ function optionalFile(path: string): string | undefined {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-}
-
-function jsonFile(path: string): Record<string, unknown> | undefined {
-  const data = optionalFile(path);
-  return data === undefined ? undefined : z.record(z.string(), z.unknown()).parse(JSON.parse(data));
-}
-
-function recordsFolderTrust(provider: HostSpec["provider"], configHome: string, workdir: string): boolean {
-  try {
-    if (provider === "claude") {
-      const state = jsonFile(join(configHome, ".claude.json"))
-        ?? (configHome === join(homedir(), ".claude") ? jsonFile(join(homedir(), ".claude.json")) : undefined);
-      const projects = state?.projects as Record<string, { hasTrustDialogAccepted?: boolean }> | undefined;
-      return projects?.[workdir]?.hasTrustDialogAccepted === true;
-    }
-
-    // Recognize the trust entry written by Codex. Other TOML spellings require explicit trust.
-    const config = optionalFile(join(configHome, "config.toml"));
-    if (!config || /"{3}|'{3}/.test(config)) return false;
-    const lines = config.split(/\r?\n/);
-    let project = false;
-    for (const raw of lines) {
-      const line = raw.trim();
-      if (line.startsWith("[")) {
-        const key = /^\[\s*projects\s*\.\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*\]\s*(?:#.*)?$/.exec(line)?.[1];
-        project = !!key && (key.startsWith("'") ? key.slice(1, -1) : JSON.parse(key)) === workdir;
-      } else if (project && /^trust_level\s*=\s*(?:"trusted"|'trusted')\s*(?:#.*)?$/.test(line)) return true;
-    }
-  } catch {
-    // Missing or unreadable trust evidence requires explicit consent.
-  }
-  return false;
-}
-
-function hasProjectHooks(provider: HostSpec["provider"], workdir: string, configHome: string): boolean {
-  try {
-    if (provider === "claude") {
-      return ["settings.json", "settings.local.json"].some((name) => {
-        const hooks = jsonFile(join(workdir, ".claude", name))?.hooks;
-        return hooks !== undefined && (typeof hooks !== "object" || hooks === null || Object.keys(hooks).length > 0);
-      });
-    }
-    // Codex can discover a project root above the nearest .git through custom markers.
-    // Check every possible project layer before starting the provider.
-    for (let layer = workdir; ; layer = dirname(layer)) {
-      const directory = join(layer, ".codex");
-      if (directory !== configHome) {
-        if (lstatSync(join(directory, "hooks.json"), { throwIfNoEntry: false })) return true;
-        const config = optionalFile(join(directory, "config.toml")) ?? "";
-        if (/^\s*(?:\[\[?\s*(?:hooks|["']hooks["'])(?:\s*\.|\s*\])|(?:hooks|["']hooks["'])\s*[.=])/m
-          .test(config)) return true;
-      }
-      if (layer === dirname(layer)) return false;
-    }
-  } catch {
-    // Unreadable settings cannot establish that the directory has no hooks.
-    return true;
-  }
-}
-
-function resolveCommand(command: string): string | undefined {
-  const candidates = command.includes("/") ? [resolve(command)] : (process.env.PATH ?? "").split(delimiter)
-    .map((directory) => resolve(directory, command));
-  return candidates.find((candidate) => {
-    try {
-      accessSync(candidate, constants.X_OK);
-      return statSync(candidate).isFile();
-    } catch {
-      return false;
-    }
-  });
 }
 
 function requestsFrom(events: LogEvent[]): PendingRequest[] {
@@ -162,6 +94,27 @@ export class HostTransport implements Transport {
   reportPath(job: Pick<Job, "id">, turn: number): string {
     if (!Number.isSafeInteger(turn) || turn < 1) throw new Error("invalid turn number");
     return snapshotPath(this.directory(job), turn);
+  }
+
+  report(job: Job): string | null {
+    if (job.turn === null) return null;
+    let text: string;
+    try {
+      text = readFileSync(this.reportPath(job, job.turn), "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return null;
+    }
+    const events = this.events(job);
+    const ended = events.find((event) => event.type === "turn.ended" && event.turn === job.turn);
+    const started = events.find((event) => event.type === "turn.started" && event.turn === job.turn);
+    const turnModel = events.findLast((event) => event.type === "model" && started?.type === "turn.started"
+      && event.nativeTurnId === started.nativeTurnId);
+    const ready = events.find((event) => event.type === "session.ready");
+    const model = (ended?.type === "turn.ended" && ended.model)
+      || (turnModel?.type === "model" && turnModel.model) || ready?.model || "unknown";
+    const body = text.replace(/^\uFEFF?Model:[^\r\n]*(?:\r?\n(?:[ \t]*\r?\n)?|$)/, "");
+    return `Model: ${model}\n\n${body}`;
   }
 
   private async call(job: Job, op: Operation, events = this.events(job), timeoutMs = 2000): Promise<unknown> {
@@ -253,12 +206,15 @@ export class HostTransport implements Transport {
         const events = this.events(job);
         const failed = events.find((event) => event.type === "session.failed");
         if (failed) {
-          await this.saveScreen(job, block);
+          await saveScreen(this.rex, job, block);
           return { ok: false, block, status: "error", detail: failed.failure.message, failure: failed.failure };
         }
         const host = events.find((event) => event.type === "host.started");
         if (events.some((event) => event.type === "session.ready") && !events.some((event) => event.type === "session.exited")) {
-          return worker.launchDetail ? { ok: true, block, detail: worker.launchDetail } : { ok: true, block };
+          const warnings = events.find((event) => event.type === "session.ready")?.effective.warnings;
+          const detail = [worker.launchDetail, ...(Array.isArray(warnings) ? warnings.filter((w) => typeof w === "string") : [])]
+            .filter(Boolean).join("; ");
+          return detail ? { ok: true, block, detail } : { ok: true, block };
         }
         const now = Date.now();
         const gone = (await this.rex.alive(block)) === false || (host !== undefined && !hostAlive(host));
@@ -268,7 +224,7 @@ export class HostTransport implements Transport {
         await sleep(Math.min(100, deadline - now));
       }
     } catch (error) {
-      await this.saveScreen(job, block);
+      await saveScreen(this.rex, job, block);
       const detail = (error as Error).message;
       return { ok: false, block, status: "error", detail, failure: transportFailure(detail) };
     }
@@ -357,7 +313,7 @@ export class HostTransport implements Transport {
       let events = this.events(job);
       const terminal = this.terminal(job, events);
       if (terminal) {
-        await this.saveScreen(job, job.block_id);
+        await saveScreen(this.rex, job, job.block_id);
         return this.settleShutdown(job, terminal, events);
       }
       const alive = await this.isAlive(job, events);
@@ -365,7 +321,7 @@ export class HostTransport implements Transport {
       events = this.events(job);
       const afterProbe = this.terminal(job, events);
       if (afterProbe) {
-        await this.saveScreen(job, job.block_id);
+        await saveScreen(this.rex, job, job.block_id);
         return this.settleShutdown(job, afterProbe, events);
       }
       const requests = requestsFrom(events).filter((request) => request.turn === turn);
@@ -383,14 +339,14 @@ export class HostTransport implements Transport {
         }
         const expired = requests.length ? `; expired requests: ${requests.map((request) => request.id).join(", ")}` : "";
         const orphan = reaped ? "" : "; provider group termination unconfirmed";
-        await this.saveScreen(job, job.block_id);
+        await saveScreen(this.rex, job, job.block_id);
         return {
           ...base, requests: [], status: report ? "done" : "exited",
           detail: `host exited${report ? "; recovered report" : ""}${expired}${orphan}`,
         };
       }
       if (requests.some((request) => request.blocking)) {
-        await this.saveScreen(job, job.block_id);
+        await saveScreen(this.rex, job, job.block_id);
         return { ...base, status: "blocked", detail: "waiting for a response" };
       }
       if (Date.now() >= deadline) return { ...base, status: "running", detail: "wait timed out" };
@@ -398,12 +354,12 @@ export class HostTransport implements Transport {
     }
   }
 
-  async respond(job: Job, id: string, decision: Decision, seq?: number): Promise<PendingRequest> {
+  async respond(job: Job, id: string, decision: Decision, seq: number): Promise<PendingRequest> {
     if (decision.kind === "cancel") throw new Error("cancel is reserved for the host");
     const events = this.events(job);
     const opened = events.find((event) => event.type === "request.opened" && event.request.id === id);
     if (opened?.type !== "request.opened") throw new Error(`unknown request ${id}`);
-    return PendingRequest.parse(await this.call(job, { op: "respond", id, seq: seq ?? opened.request.seq, decision }, events));
+    return PendingRequest.parse(await this.call(job, { op: "respond", id, seq, decision }, events));
   }
 
   async stop(job: Job): Promise<"closed" | "unconfirmed"> {
@@ -422,7 +378,7 @@ export class HostTransport implements Transport {
             // A broken socket still needs pane/group cleanup.
           }
         }
-        await this.saveScreen(job, job.block_id);
+        await saveScreen(this.rex, job, job.block_id);
         const beforeClose = this.events(job);
         if (providerExitUnconfirmed(beforeClose)) {
           this.removeDeadSocket(job, beforeClose);
@@ -456,23 +412,6 @@ export class HostTransport implements Transport {
     const terminal = this.terminal(job, events);
     const outcome = terminal && await this.settleShutdown(job, terminal, events);
     return { alive, requests: alive ? requestsFrom(events) : [], ...(outcome ? { outcome } : {}) };
-  }
-
-  private async saveScreen(job: Job, block: string | null): Promise<void> {
-    if (!block) return;
-    try {
-      const screen = await within(() => this.rex.screen(block), 1500, "screen capture timed out");
-      const stagingDir = mkdtempSync(join(this.directory(job), "screen-"));
-      try {
-        const path = join(stagingDir, "capture");
-        writeFileSync(path, screen.split("\n").slice(-400).join("\n"), { flag: "wx", mode: 0o600 });
-        renameSync(path, join(job.job_dir, "screen.txt"));
-      } finally {
-        rmSync(stagingDir, { recursive: true, force: true });
-      }
-    } catch {
-      // The pane may already be gone.
-    }
   }
 }
 

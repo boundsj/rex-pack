@@ -20,7 +20,7 @@ export const Job = z.object({
   parent_block: z.string(),
   block_id: z.string().nullable(),
   provider: z.string(), // the worker kind rex-pack drove (claude, codex, agy, grok, muse)
-  model: z.string(), // the model passed to the CLI, or "cli-default"
+  model: z.string(), // the model passed to the CLI, or "cli-default"; for host jobs, wait replaces it with the model the provider reported serving
   label: z.string(),
   workdir: z.string(),
   job_dir: z.string(),
@@ -32,7 +32,7 @@ export const Job = z.object({
   transport: z.enum(["pane", "host"]).default("pane"),
   turn: z.int().positive().nullable().default(null),
   command_id: z.string().nullable().default(null),
-  pending_command_id: z.string().nullable().optional(),
+  pending_command_id: z.string().nullable().default(null),
   event_seq: z.int().nonnegative().default(0),
   failure: Failure.nullable().default(null),
   // Set when rex-pack made a worktree for the job (workdir is then that worktree).
@@ -63,11 +63,10 @@ interface UpdateGuard {
 }
 
 function encodeFields(fields: JobFields) {
-  const { failure, pending_command_id, ...rest } = fields;
+  const { failure, ...rest } = fields;
   return {
     ...rest,
     ...(failure !== undefined ? { failure: failure === null ? null : JSON.stringify(failure) } : {}),
-    ...(pending_command_id !== undefined ? { pending_command_id } : {}),
   };
 }
 
@@ -123,7 +122,7 @@ export class Store {
          VALUES (:id, :parent_block, :block_id, :provider, :model, :label, :workdir, :job_dir, :status, :detail, :created_at, :sent_at, :finished_at,
                  :origin_dir, :branch, :base_commit, :transport, :turn, :command_id, :pending_command_id, :event_seq, :failure)`,
       )
-      .run({ ...encodeFields(job), pending_command_id: job.pending_command_id ?? null, id: job.id });
+      .run({ ...encodeFields(job), id: job.id });
   }
 
   update(id: string, fields: JobFields): Job {

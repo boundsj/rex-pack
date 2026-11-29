@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -255,58 +255,6 @@ test("run captures the report and closes by default, with --keep available for f
   assert.equal((await kept.run(["wait", open.id, "--close"])).code, 0);
   assert.equal(kept.rex.present, false);
   assert.equal((await kept.run(["result", open.id])).out, "Model: fake-model\n\nnext");
-});
-
-test("result falls back to the session model when the turn event omits it", async (t) => {
-  const f = fixture(t, { model: "session-model", turns: [{ report: "report body" }] });
-  const run = await f.start("run");
-  assert.equal(run.code, 0, run.err);
-  const { id } = splitRun(run.out).job;
-  const events = HostTransport.prototype.events;
-  t.mock.method(HostTransport.prototype, "events", function (this: HostTransport, job) {
-    return events.call(this, job).map((event) => {
-      if (event.type !== "turn.ended") return event;
-      const { model: _model, ...ended } = event;
-      return ended;
-    });
-  });
-  assert.equal((await f.run(["result", id])).out, "Model: session-model\n\nreport body");
-});
-
-test("a recovered report displays the last model recorded for its native turn", async (t) => {
-  const f = fixture(t, { model: "session-model", turns: [{ model: "first-model", report: "recovered body", ending: "hold" }] });
-  const launched = await f.start("launch");
-  assert.equal(launched.code, 0, `${launched.out}\n${launched.err}\n${f.rex.screenText}`);
-  const job: ObservedJob = JSON.parse(launched.out);
-  const transport = transportFor(job, f.ctx);
-  assert.equal(transport.name, "host");
-  const deadline = Date.now() + 5000;
-  while (!existsSync(resultPath(job))) {
-    assert(Date.now() < deadline, "the worker should write its report");
-    await sleep(10);
-  }
-  await f.killHost();
-
-  const last = transport.events(job).at(-1);
-  assert.equal(last?.type, "model");
-  assert.equal(last.model, "first-model");
-  const log = join(hostDirectory(f.ctx.stateDir, job.id), "events.jsonl");
-  appendFileSync(log, JSON.stringify({ ...last, seq: last.seq + 1, model: "last-model" }) + "\n");
-  appendFileSync(log, JSON.stringify({ ...last, seq: last.seq + 2, nativeTurnId: "another-turn", model: "unrelated-model" }) + "\n");
-
-  const waited = await f.run(["wait", job.id]);
-  assert.equal(waited.code, 0, waited.err);
-  assert.match(JSON.parse(waited.out)[0].detail, /recovered report/);
-  assert.equal((await f.run(["result", job.id])).out, "Model: last-model\n\nrecovered body");
-});
-
-test("a report displays unknown when the provider gives no model", async (t) => {
-  const f = fixture(t, { model: null, turns: [{ report: "report body" }] });
-  const run = await f.start("run", "5s", "-m", "requested-model");
-  assert.equal(run.code, 0, run.err);
-  const { job, text } = splitRun(run.out);
-  assert.equal(text, "Model: unknown\n\nreport body");
-  assert.equal((await f.run(["result", job.id])).out, text);
 });
 
 test("run reads its exact report even when a CLI follow-up advances the row before wait returns", async (t) => {

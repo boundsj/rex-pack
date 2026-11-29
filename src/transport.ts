@@ -23,9 +23,11 @@ export interface Transport {
   launch(job: Job, spec: LaunchSpec): Promise<LaunchOutcome>;
   send(job: Job, text: string, commandId: string): Promise<{ turn: number | null; sentAt: number }>;
   wait(job: Job, o: { timeoutMs: number }): Promise<TurnOutcome>;
-  respond(job: Job, requestId: string, d: Decision): Promise<PendingRequest>;
+  respond(job: Job, requestId: string, d: Decision, seq: number): Promise<PendingRequest>;
   stop(job: Job): Promise<"closed" | "unconfirmed">;
   live(job: Job): Promise<unknown>;
+  /** The report text for the job's current turn, or null if there is none. */
+  report(job: Job): string | null;
 }
 
 export interface TurnOutcome {

@@ -162,7 +162,7 @@ exec "${fixtureCommand}" "$@"
   const blocked = await wait(f.ctx, job.id, "3s");
   assert.equal(blocked.status, "blocked");
   assert.ok(blocked.requests?.[0]);
-  await assert.rejects(transportFor(job, f.ctx).respond(job, blocked.requests[0].id, { kind: "approve" }), /answer it in the worker pane/);
+  await assert.rejects(transportFor(job, f.ctx).respond(job, blocked.requests[0].id, { kind: "approve" }, blocked.requests[0].seq), /answer it in the worker pane/);
   const events = readEvents(dir);
   const policy = events.find((event) => event.type === "request.resolved" && event.by === "policy");
   assert.equal(policy?.type, "request.resolved");

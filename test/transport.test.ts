@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadConfig, saveConfig, setField, type Config } from "../src/config.ts";
 import { HostSpec, LogEvent, SocketRequest } from "../src/host/protocol.ts";
+import { saveScreen, screenPath } from "../src/jobfiles.ts";
 import { cleanup, followUp, launch, transportFor, wait, type Ctx } from "../src/jobs.ts";
-import { Store } from "../src/store.ts";
+import { Store, type Job } from "../src/store.ts";
+import { HostTransport } from "../src/transports/host.ts";
 import { adapters, resolveWorker } from "../src/workers.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 
@@ -77,7 +79,7 @@ test("pane launch emits one resolved Claude or Codex effort argument and preserv
     "-s", "workspace-write", "-a", "on-request", "--add-dir", codex.job_dir,
     "-c", "other=true", "-c", "model_reasoning_effort=low",
   ]);
-  await assert.rejects(transportFor(codex, ctx).respond(codex, "r1", { kind: "approve" }), /answer it in the pane/);
+  await assert.rejects(transportFor(codex, ctx).respond(codex, "r1", { kind: "approve" }, 1), /answer it in the pane/);
 });
 
 test("the config round-trips effort and transport and dispatches to the structured trust check", async (t) => {
@@ -200,4 +202,85 @@ test("host specs round-trip the effective home and the provider override separat
     assert.equal(HostSpec.parse({ ...base, provider }).configDirEnv, base.configHome);
     assert.equal(HostSpec.safeParse({ ...base, provider, configDirEnv: "relative" }).success, false);
   }
+});
+
+test("HostTransport.report names the model from the log and keeps the worker's text", (t) => {
+  const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-report-")));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const transport = new HostTransport(new FakeRex(new FakeClock()), stateDir);
+  const ready = (model: string | null) => ({ type: "session.ready", model, account: null, effective: {} });
+  const started = (nativeTurnId: string) => ({ type: "turn.started", turn: 1, nativeTurnId, effective: {} });
+  const model = (nativeTurnId: string, name: string) => ({ type: "model", nativeTurnId, model: name });
+  const ended = (extra: object = {}) => ({ type: "turn.ended", turn: 1, status: "completed", report: null, ...extra });
+
+  const cases: { name: string; events: object[]; snapshot: string | null; turn?: null; expected: string | null }[] = [
+    { name: "turn.ended model wins", snapshot: "body\n", expected: "Model: from-ended\n\nbody\n",
+      events: [ready("session"), started("n1"), model("n1", "from-event"), ended({ model: "from-ended" })] },
+    { name: "the last model event for the turn's native ID wins", snapshot: "body", expected: "Model: last\n\nbody",
+      events: [ready("session"), started("n1"), model("n1", "first"), model("n1", "last"), model("n2", "other"), ended()] },
+    { name: "the session model is next", snapshot: "body", expected: "Model: session\n\nbody",
+      events: [ready("session"), started("n1"), model("n2", "other"), ended()] },
+    { name: "unknown when the provider names no model", snapshot: "body", expected: "Model: unknown\n\nbody",
+      events: [ready(null), started("n1"), ended()] },
+    { name: "a worker Model line with CRLF and a blank line is replaced, the rest kept byte for byte",
+      snapshot: "Model: requested\r\n\r\nline 1\r\n\r\n  Model: not a header\nlast", expected: "Model: session\n\nline 1\r\n\r\n  Model: not a header\nlast",
+      events: [ready("session"), started("n1"), ended()] },
+    { name: "no turn gives no report", snapshot: "body", turn: null, expected: null,
+      events: [ready("session"), started("n1"), ended()] },
+    { name: "a missing snapshot gives no report", snapshot: null, expected: null,
+      events: [ready("session"), started("n1"), ended()] },
+  ];
+  for (const [index, c] of cases.entries()) {
+    const id = `report-${index}`;
+    const hostDir = join(stateDir, "hosts", id);
+    mkdirSync(join(hostDir, "turns", "1"), { recursive: true });
+    writeFileSync(join(hostDir, "events.jsonl"), c.events
+      .map((event, i) => JSON.stringify(LogEvent.parse({ seq: i + 1, at: "2026-01-01T00:00:00.000Z", ...event })) + "\n").join(""));
+    if (c.snapshot !== null) writeFileSync(join(hostDir, "turns", "1", "result.md"), c.snapshot);
+    const job = { id, turn: c.turn === undefined ? 1 : c.turn } as Job;
+    assert.equal(transport.report(job), c.expected, c.name);
+  }
+});
+
+test("saveScreen replaces the file, keeps 400 lines, and gives up on a hung pane", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-screen-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const rex = new FakeRex(new FakeClock());
+  const newJob = (name: string) => {
+    const job = { job_dir: join(root, "jobs", name) };
+    mkdirSync(job.job_dir, { recursive: true });
+    return job;
+  };
+
+  const linked = newJob("linked");
+  const target = join(root, "keep.txt");
+  writeFileSync(target, "keep");
+  symlinkSync(target, screenPath(linked));
+  rex.screenText = Array.from({ length: 500 }, (_, i) => `line ${i + 1}`).join("\n");
+  await saveScreen(rex, linked, "pane");
+  assert.equal(readFileSync(target, "utf8"), "keep");
+  const lines = readFileSync(screenPath(linked), "utf8").split("\n");
+  assert.equal(lines.length, 400);
+  assert.deepEqual([lines[0], lines.at(-1)], ["line 101", "line 500"]);
+
+  const previous = openSync(screenPath(linked), "r");
+  try {
+    rex.screenText = "newer";
+    await saveScreen(rex, linked, "pane");
+    assert.equal(readFileSync(previous, "utf8"), lines.join("\n"));
+    assert.equal(readFileSync(screenPath(linked), "utf8"), "newer");
+  } finally {
+    closeSync(previous);
+  }
+
+  const hung = newJob("hung");
+  rex.screen = () => new Promise<string>(() => {});
+  const began = Date.now();
+  await saveScreen(rex, hung, "pane");
+  const elapsed = Date.now() - began;
+  assert.ok(elapsed >= 1400 && elapsed < 3000, `returned after ${elapsed} ms`);
+  assert.equal(existsSync(screenPath(hung)), false);
+  await saveScreen(rex, hung, null);
+  assert.equal(existsSync(screenPath(hung)), false);
+  assert.deepEqual(readdirSync(join(root, "jobs")).filter((name) => name.startsWith(".screen-")), []);
 });
