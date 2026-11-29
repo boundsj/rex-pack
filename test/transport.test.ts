@@ -479,6 +479,37 @@ test("legacy speed args migrate for codex and claude", () => {
   assert.equal(after.speed, null);
 });
 
+test("compact -cservice_tier and TOML \\U escapes migrate", () => {
+  for (const args of [["-cservice_tier=priority"], ["-c", 'service_tier="\\U00000070riority"'], ["-c", 'service_tier="\\u0070riority"']]) {
+    const w = resolveWorker("codex", { workers: { codex: { args } } });
+    assert.equal(w.speed, "priority", JSON.stringify(args));
+    assert.match(w.migration ?? "", /rex-pack config set codex\.speed priority && rex-pack config unset codex\.args/);
+  }
+  for (const bad of ['"\\UD800DC00"', '"\\U00110000"', '"\\U0000007"', '"\\x41"']) {
+    assert.throws(() => resolveWorker("codex", { workers: { codex: { args: ["-c", `service_tier=${bad}`] } } }), /cannot read/, bad);
+  }
+});
+
+test("a use variant never reads base settings it does not inherit", () => {
+  const conflictingSpeed = { speed: "flex", args: ["-c", "service_tier=priority"] };
+  const own = resolveWorker("v", { workers: { codex: conflictingSpeed, v: { use: "codex", speed: "fast" } } });
+  assert.equal(own.speed, "fast");
+  const flag = resolveWorker("v", { workers: { codex: conflictingSpeed, v: { use: "codex" } } }, undefined, undefined, undefined, "flex");
+  assert.equal(flag.speed, "flex");
+  const ownArgs = resolveWorker("v", { workers: { codex: conflictingSpeed, v: { use: "codex", args: ["-c", "service_tier=flex"] } } });
+  assert.equal(ownArgs.speed, "flex");
+  for (const base of [
+    { effort: "high", args: ["-c", "model_reasoning_effort=low"] },
+    { effort: "high", speed: "priority", args: ["-c", "model_reasoning_effort=low"] },
+  ]) {
+    const w = resolveWorker("v", { workers: { codex: base, v: { use: "codex" } } });
+    assert.equal(w.effort, null);
+    assert.equal(w.speed, base.speed ?? null);
+  }
+  // The base's own speed conflict still matters when the variant needs it.
+  assert.throws(() => resolveWorker("v", { workers: { codex: conflictingSpeed, v: { use: "codex" } } }), /sets speed flex but its args set speed priority/);
+});
+
 test("speed args conflicts are refused", () => {
   assert.throws(() => resolveWorker("codex", { workers: { codex: { speed: "flex", args: ["-c", "service_tier=priority"] } } }),
     /sets speed flex but its args set speed priority/);

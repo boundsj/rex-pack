@@ -207,17 +207,45 @@ function adapterFor(name: string): Adapter | undefined {
   return adapters[aliases[name] ?? name];
 }
 
+/** Decode a TOML double-quoted string, including \\uXXXX and \\UXXXXXXXX escapes. Undefined when malformed. */
+function tomlBasicString(text: string): string | undefined {
+  if (text.length < 2 || !text.startsWith('"') || !text.endsWith('"')) return undefined;
+  const simple: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\" };
+  const body = text.slice(1, -1);
+  let out = "";
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!;
+    if (ch === '"') return undefined;
+    if (ch.charCodeAt(0) < 0x20 && ch !== "\t") return undefined;
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    const esc = body[++i];
+    if (esc === undefined) return undefined;
+    if (esc in simple) {
+      out += simple[esc];
+    } else if (esc === "u" || esc === "U") {
+      const len = esc === "u" ? 4 : 8;
+      const hex = body.slice(i + 1, i + 1 + len);
+      if (hex.length !== len || !/^[0-9A-Fa-f]+$/.test(hex)) return undefined;
+      const cp = parseInt(hex, 16);
+      if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return undefined;
+      out += String.fromCodePoint(cp);
+      i += len;
+    } else {
+      return undefined;
+    }
+  }
+  return out;
+}
+
 /** Decode the value of a Codex `-c service_tier=VALUE` override, which is TOML. */
 function tomlString(raw: string, source: string): string {
   const text = raw.trim();
   let decoded: string | undefined;
   if (text.startsWith('"')) {
-    try {
-      const value: unknown = JSON.parse(text);
-      if (typeof value === "string") decoded = value;
-    } catch {
-      // Reported below.
-    }
+    decoded = tomlBasicString(text);
   } else if (text.length >= 2 && text.startsWith("'") && text.endsWith("'") && !text.slice(1, -1).includes("'")) {
     decoded = text.slice(1, -1);
   } else if (/^[A-Za-z0-9_.-]+$/.test(text)) {
@@ -248,12 +276,12 @@ interface Migrated {
 }
 
 /** The effort and speed a worker saves, as fields or as legacy args that rex-pack now reads. */
-function configuredSettings(name: string, provider: string, config?: WorkerConfig): Migrated {
+function configuredSettings(name: string, provider: string, config?: WorkerConfig, speedOnly = false): Migrated {
   const args = config?.args ?? [];
   const remaining: string[] = [];
   const effortPairs: string[][] = [];
   const speedPairs: string[][] = [];
-  let effort = config?.effort;
+  let effort = speedOnly ? undefined : config?.effort;
   let speed = config?.speed;
   let argsSpeed: string | undefined;
   for (let i = 0; i < args.length; i++) {
@@ -266,16 +294,21 @@ function configuredSettings(name: string, provider: string, config?: WorkerConfi
     let legacy: string | undefined;
     let legacySpeed: string | undefined;
     let used = 2;
-    if (provider === "claude" && flag === "--effort" && value && !value.startsWith("-")) legacy = value;
-    if (provider === "codex" && flag === "-c") legacy = value?.match(/^model_reasoning_effort=(.+)$/)?.[1];
-    if (provider === "grok" && (flag === "--reasoning-effort" || flag === "--effort") && value && !value.startsWith("-")) legacy = value;
+    if (speedOnly) {
+      // Effort is not read, so an unrelated effort conflict cannot fail the caller.
+    } else if (provider === "claude" && flag === "--effort" && value && !value.startsWith("-")) legacy = value;
+    if (speedOnly) {
+      // see above
+    } else if (provider === "codex" && flag === "-c") legacy = value?.match(/^model_reasoning_effort=(.+)$/)?.[1];
+    if (!speedOnly && provider === "grok" && (flag === "--reasoning-effort" || flag === "--effort") && value && !value.startsWith("-")) legacy = value;
     if (provider === "codex") {
       const joined = /^(?:-c|--config)=(.*)$/s.exec(flag);
-      const text = joined ? joined[1] : flag === "-c" || flag === "--config" ? value : undefined;
+      const compact = flag.startsWith("-c") && flag.length > 2 && flag.slice(2).startsWith("service_tier=");
+      const text = compact ? flag.slice(2) : joined ? joined[1] : flag === "-c" || flag === "--config" ? value : undefined;
       const match = text !== undefined ? /^service_tier\s*=(.*)$/s.exec(text) : null;
       if (match) {
         legacySpeed = tomlString(match[1]!, `worker "${name}" args`);
-        used = joined ? 1 : 2;
+        used = joined || compact ? 1 : 2;
       }
     }
     if (provider === "claude") {
@@ -352,7 +385,10 @@ export function resolveWorker(
   const baseOwner = key !== base.name ? workerConfig(config, base.name) : undefined;
   const saved = configuredSettings(key, base.name, own);
   const inheritedSettings = configuredSettings(base.name, base.name, inherited);
-  const baseSettings = inherited ? inheritedSettings : configuredSettings(base.name, base.name, baseOwner);
+  // A variant reads only the base worker's speed, and only when it has no speed of its own.
+  const baseSettings = inherited ? inheritedSettings
+    : speed === undefined && saved.speed === undefined ? configuredSettings(base.name, base.name, baseOwner, true)
+    : configuredSettings(base.name, base.name, undefined);
   const pickedEffort = effort ?? saved.effort ?? inheritedSettings.effort;
   const pickedSpeed = speed ?? saved.speed ?? baseSettings.speed;
   const pickedApprovals = approvals ?? own.approvals ?? inherited?.approvals ?? "auto";

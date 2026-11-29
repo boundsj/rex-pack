@@ -59,10 +59,16 @@ type ActiveTurn = {
   model?: string;
   // Why fast mode degraded during this turn, when a notification said so.
   speedFallback?: string;
+  // Every per-response usage.speed seen this turn.
+  usageSpeeds: Set<string>;
 };
 
 // The SDK has no typed fast-mode fallback frame. The CLI reports it as a generic text notification.
-const fastNotice = /\bfast[\s_-]*mode\b|\bfast_mode\b/i;
+// Only fallback, downgrade, cooldown, or credit notices count. "Fast mode is on" is informational.
+const fastNotice = new RegExp(
+  "(?=.*\\bfast[\\s_-]*mode\\b)(?=.*(?:fallback|fell back|falling back|downgrad|standard|cooldown|cool-down|disabled|unavailable|rate[\\s_-]*limit|credit|extra[\\s_-]*usage|exhaust|turned off|no longer))",
+  "is",
+);
 
 function speedFailure(failure: Failure): ClaudeFailure {
   return new ClaudeFailure(failure);
@@ -140,6 +146,8 @@ export class ClaudeSession implements ProviderSession {
   private exit = { code: null as number | null, signal: null as string | null };
   private effective: Record<string, unknown> = {};
   private fast = false;
+  // A known speed refusal. Later turns are refused without sending a prompt.
+  private speedRefused?: Failure;
 
   constructor(spec: HostSpec, hooks: SessionHooks, deps: ClaudeSessionOptions = {}) {
     this.spec = spec;
@@ -236,7 +244,8 @@ export class ClaudeSession implements ProviderSession {
       });
     }
     if (this.active) throw new Error("Claude turn is already active.");
-    this.active = { id: commandId, interrupted: false };
+    if (this.fast && this.speedRefused) throw new ClaudeFailure(this.speedRefused);
+    this.active = { id: commandId, interrupted: false, usageSpeeds: new Set() };
     this.prompts.push({ type: "user", uuid: commandId as UUID, parent_tool_use_id: null, message: { role: "user", content: text } });
     this.wakePrompt?.();
     return { nativeTurnId: commandId, effective: this.effective };
@@ -488,6 +497,10 @@ export class ClaudeSession implements ProviderSession {
       if (frame.parent_tool_use_id === null) {
         if (frame.error) turn.error = frame.error;
         this.emitModel(turn, frame.message.model);
+        if (this.fast) {
+          const speed = asRecord(frame.message.usage)?.speed;
+          if (typeof speed === "string" && speed !== "") turn.usageSpeeds.add(speed);
+        }
       }
       for (const block of frame.message.content) {
         if (block.type === "text") this.hooks.emit({ type: "message", nativeTurnId, text: block.text });
@@ -557,21 +570,34 @@ export class ClaudeSession implements ProviderSession {
     } else if (this.fast) {
       const state = frame.fast_mode_state;
       const reason = frame.fast_mode_disabled_reason;
-      const usageSpeed = asRecord(frame.usage)?.speed;
-      const usageDowngraded = typeof usageSpeed === "string" && usageSpeed !== "fast" ? `usage speed ${usageSpeed}` : undefined;
-      if (turn.speedFallback === undefined && state === "on" && usageDowngraded === undefined) {
+      const resultSpeed = asRecord(frame.usage)?.speed;
+      if (typeof resultSpeed === "string" && resultSpeed !== "") turn.usageSpeeds.add(resultSpeed);
+      const nonFastUsages = [...turn.usageSpeeds].filter((s) => s !== "fast");
+      const hasFastUsage = turn.usageSpeeds.has("fast");
+      if (turn.speedFallback === undefined && state === "on" && nonFastUsages.length === 0) {
         this.finishTurn("completed", undefined, { speed: "fast" });
       } else {
-        const missing = state === undefined && turn.speedFallback === undefined && usageDowngraded === undefined;
-        const stateDetail = reason ? `fast_mode_state ${state}: ${reason}` : `fast_mode_state ${state}`;
-        const detail = turn.speedFallback ?? usageDowngraded ?? (missing ? "fast_mode_state missing on result" : stateDetail);
-        const speedNote = missing ? detail
-          : `fast mode fell back to standard speed (${detail})`;
-        this.finishTurn("failed", {
+        const missing = state === undefined && reason === undefined && turn.speedFallback === undefined
+          && nonFastUsages.length === 0;
+        const reportedSpeed = turn.usageSpeeds.size === 1 && turn.usageSpeeds.has("standard") ? "standard" : null;
+        const extra = [reason ? `fast_mode_state ${state ?? "unknown"}: ${reason}` : undefined, turn.speedFallback]
+          .filter((x) => x !== undefined);
+        let detail: string;
+        if (hasFastUsage && nonFastUsages.length > 0) {
+          detail = [`mixed response speeds (${[...turn.usageSpeeds].join(", ")})`, ...extra].join("; ");
+        } else if (reason) detail = `fast_mode_state ${state ?? "unknown"}: ${reason}`;
+        else if (turn.speedFallback) detail = turn.speedFallback;
+        else if (nonFastUsages.length > 0) detail = `usage speed ${nonFastUsages.join(", ")}`;
+        else if (state !== undefined) detail = `fast_mode_state ${state}`;
+        else detail = "fast_mode_state missing on result";
+        const speedNote = missing ? detail : `fast mode fell back to standard speed (${detail})`;
+        const failure: Failure = {
           class: "model_unavailable", code: missing ? "speed_unavailable" : "speed_downgraded",
           retryable: state === "cooldown" || reason === "pending" || reason === "network_error",
           message: `Claude fast mode was not held for the whole turn: ${speedNote}.`,
-        }, { speed: null, speedNote });
+        };
+        this.speedRefused = failure;
+        this.finishTurn("failed", failure, { speed: reportedSpeed, speedNote });
       }
     } else {
       this.finishTurn("completed");

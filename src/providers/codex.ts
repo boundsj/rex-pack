@@ -112,7 +112,8 @@ export class CodexSession implements ProviderSession {
   private readonly filePaths = new Map<string, string[]>();
   private readonly requestedSpeed: string | null;
   private currentServiceTier: string | null = null;
-  private turnSpeedNote: string | undefined;
+  /** The thread's service tier when the active turn started. Codex reports no per-turn tier. */
+  private turnServiceTier: string | null = null;
   private startupSettings: { threadId: string; serviceTier: string | null | undefined }[] = [];
   private catalog: z.infer<typeof modelListSchema>["data"] | undefined;
 
@@ -174,14 +175,17 @@ export class CodexSession implements ProviderSession {
       }
       this.startupSettings = [];
       this.threadId = thread.thread.id;
-      if (this.requestedSpeed !== null && !satisfiesSpeed(this.requestedSpeed, this.currentServiceTier)) {
-        throw await this.speedUnavailable(rpc, thread.model);
-      }
+      // Validate first: settings can change while model/list is in flight. Snapshot the tier once after that,
+      // and use the same snapshot for the readiness decision and any error message.
       const warnings = await this.validateModel(rpc, thread);
+      const applied = this.currentServiceTier;
+      if (this.requestedSpeed !== null && !satisfiesSpeed(this.requestedSpeed, applied)) {
+        throw await this.speedUnavailable(rpc, thread.model, applied);
+      }
       this.threadModel = thread.model;
       return {
         model: thread.model,
-        ...(this.requestedSpeed !== null || this.currentServiceTier !== null ? { speed: this.currentServiceTier } : {}),
+        ...(this.requestedSpeed !== null || applied !== null ? { speed: applied } : {}),
         account: account?.planType ?? account?.type ?? null,
         effective: {
           userAgent: server.userAgent,
@@ -191,7 +195,7 @@ export class CodexSession implements ProviderSession {
           approvalsReviewer: thread.approvalsReviewer,
           sandbox: thread.sandbox,
           reasoningEffort: thread.reasoningEffort ?? null,
-          ...(this.currentServiceTier !== null ? { serviceTier: this.currentServiceTier } : {}),
+          ...(applied !== null ? { serviceTier: applied } : {}),
           ...(warnings.length > 0 ? { warnings } : {}),
         },
       };
@@ -219,6 +223,7 @@ export class CodexSession implements ProviderSession {
       throw speedFailure("speed_unavailable", `Codex service tier ${this.requestedSpeed} is no longer applied`
         + ` (now ${this.currentServiceTier ?? "none"}). No turn was sent.`);
     }
+    this.turnServiceTier = this.currentServiceTier;
     const effective = {
       ...(this.spec.effort === null ? {} : { effort: this.spec.effort }),
       sandboxPolicy: {
@@ -389,7 +394,7 @@ export class CodexSession implements ProviderSession {
   }
 
   // The catalog only adds context. A lookup failure must not hide the speed error.
-  private async speedUnavailable(rpc: JsonRpc, model: string): Promise<Failure> {
+  private async speedUnavailable(rpc: JsonRpc, model: string, applied: string | null): Promise<Failure> {
     let offers = "";
     try {
       const entry = (await this.loadCatalog(rpc)).find((m) => m.id === model || m.model === model);
@@ -400,7 +405,7 @@ export class CodexSession implements ProviderSession {
     }
     return speedFailure("speed_unavailable",
       `Codex did not apply service tier ${this.requestedSpeed} to model ${model}`
-      + ` (applied: ${this.currentServiceTier ?? "none"})${offers}`);
+      + ` (applied: ${applied ?? "none"})${offers}`);
   }
 
   private async validateModel(rpc: JsonRpc, thread: z.infer<typeof threadSchema>): Promise<string[]> {
@@ -492,11 +497,8 @@ export class CodexSession implements ProviderSession {
       return;
     }
     if (threadId !== this.threadId || tier === undefined) return;
+    // The thread setting applies to later turns; startTurn() refuses one if it no longer fits.
     this.currentServiceTier = tier;
-    if (this.requestedSpeed !== null && this.activeTurn && !satisfiesSpeed(this.requestedSpeed, tier)) {
-      this.turnSpeedNote ??= tier === null ? "Codex cleared service tier mid-turn"
-        : `Codex changed service tier to ${tier} mid-turn`;
-    }
   }
 
   private dispatchNotification(method: string, value: unknown): void {
@@ -520,25 +522,17 @@ export class CodexSession implements ProviderSession {
       const { turn } = completedSchema.parse(value);
       this.activeTurn = undefined;
       this.filePaths.clear();
-      // Snapshot speed evidence at the native boundary, before any async classification.
-      const note = this.turnSpeedNote;
-      this.turnSpeedNote = undefined;
-      const tier = this.currentServiceTier;
+      // Report the tier applied when this turn started, not a later thread setting.
+      const tier = this.turnServiceTier;
       const speedFields: { speed?: string | null; speedNote?: string | null } =
         this.requestedSpeed !== null
-          ? note !== undefined ? { speed: null, speedNote: note }
-            : tier !== null ? { speed: tier }
-              : { speed: null, speedNote: "Codex did not confirm the service tier" }
+          ? tier !== null ? { speed: tier }
+            : { speed: null, speedNote: "Codex did not confirm the service tier" }
           : tier !== null ? { speed: tier } : {};
       if (turn.status === "failed") {
         this.terminal = this.failure(turn.error).then((failure) => {
           this.terminal = undefined;
           this.hooks.emit({ type: "turn.ended", nativeTurnId, status: "failed", failure, ...speedFields });
-        });
-      } else if (turn.status === "completed" && note !== undefined) {
-        this.hooks.emit({
-          type: "turn.ended", nativeTurnId, status: "failed",
-          failure: speedFailure("speed_downgraded", note), ...speedFields,
         });
       } else {
         this.hooks.emit({ type: "turn.ended", nativeTurnId, status: turn.status, ...speedFields });

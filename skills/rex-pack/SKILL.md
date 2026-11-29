@@ -45,8 +45,9 @@ sign-in without sending a prompt.
 - In structured (host) mode, rex-pack checks that the provider applied the requested speed
   before sending the prompt, and fails rather than silently downgrading. The report and `status`
   show the provider-reported `Speed: …` line next to `Model:` and `Effort:`. Mention it if it
-  differs from what the user asked for. Codex reports the thread's `serviceTier`; `Effort` stays
-  the resolved request.
+  differs from what the user asked for. Codex reports the thread-level applied `serviceTier` (the
+  thread setting when the turn started), not a per-request serving tier; `Effort` stays the
+  resolved request.
 - In pane mode there is no provider-side check. rex-pack maps the CLI flag (`-c
   service_tier="..."` for Codex, `--settings '{"fastMode":true}'` for Claude) and records
   `requested_speed`.

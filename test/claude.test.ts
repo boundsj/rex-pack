@@ -1011,9 +1011,10 @@ test("fast flag settings pass the writable check but unsafe roots still fail", a
 });
 
 test("a fallback notification or non-on result state does not claim fast", async (t) => {
-  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
-  await f.session.open();
   const run = async (frames: unknown[], result: Record<string, unknown>) => {
+    // A known refusal blocks follow-up turns, so each case gets its own session.
+    const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+    await f.session.open();
     const id = randomUUID();
     await f.session.startTurn(1, "x", id);
     for (const frame of frames) f.push(frame);
@@ -1044,4 +1045,80 @@ test("a fallback notification or non-on result state does not claim fast", async
   const e = await run([unrelated], { fast_mode_state: "on" });
   assert.equal(e.status, "completed");
   assert.equal(e.speed, "fast");
+});
+
+test("mixed response speeds fail as downgraded with no confirmed speed", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "assistant", parent_tool_use_id: null, user_message_uuid: id, uuid: randomUUID(), session_id: "s",
+    message: { model: "claude-opus", content: [], usage: { speed: "standard" } } });
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "on", usage: { speed: "fast" } });
+  await setImmediate();
+  const end = f.endings().at(-1)!;
+  assert.equal(end.status, "failed");
+  assert.equal(end.failure?.code, "speed_downgraded");
+  assert.equal(end.speed, null);
+  assert.match(end.speedNote ?? "", /mixed response speeds \(standard, fast\)/);
+});
+
+test("confirmed standard usage with a disabled reason reports standard and names the reason", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "assistant", parent_tool_use_id: null, user_message_uuid: id, uuid: randomUUID(), session_id: "s",
+    message: { model: "claude-opus", content: [], usage: { speed: "standard" } } });
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "off",
+    fast_mode_disabled_reason: "extra_usage_disabled", usage: { speed: "standard" } });
+  await setImmediate();
+  const end = f.endings().at(-1)!;
+  assert.equal(end.failure?.code, "speed_downgraded");
+  assert.equal(end.speed, "standard");
+  assert.match(end.speedNote ?? "", /extra_usage_disabled/);
+  assert.match(end.failure?.message ?? "", /extra_usage_disabled/);
+});
+
+test("a benign fast mode notification does not fail a confirmed fast turn", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "system", subtype: "notification", key: "fast-mode", text: "Fast mode is on", priority: "low", uuid: randomUUID(), session_id: "s" });
+  f.push({ type: "system", subtype: "notification", key: "fast-mode-enabled", text: "Fast mode enabled", priority: "low", uuid: randomUUID(), session_id: "s" });
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "on" });
+  await setImmediate();
+  const end = f.endings().at(-1)!;
+  assert.equal(end.status, "completed");
+  assert.equal(end.speed, "fast");
+});
+
+test("missing usage speed with fast_mode_state on still completes as fast", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "assistant", parent_tool_use_id: null, user_message_uuid: id, uuid: randomUUID(), session_id: "s",
+    message: { model: "claude-opus", content: [] } });
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "on" });
+  await setImmediate();
+  const end = f.endings().at(-1)!;
+  assert.equal(end.status, "completed");
+  assert.equal(end.speed, "fast");
+});
+
+test("a follow-up turn after a speed refusal is refused before any prompt is sent", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "x", id);
+  f.push({ type: "result", subtype: "success", user_message_uuid: id, is_error: false, fast_mode_state: "off",
+    fast_mode_disabled_reason: "extra_usage_disabled" });
+  await setImmediate();
+  assert.equal(f.endings().at(-1)?.failure?.code, "speed_downgraded");
+  assert.equal(f.prompts.length, 1);
+  await assert.rejects(f.session.startTurn(2, "y", randomUUID()), (error) => rejectsAs(error, "speed_downgraded"));
+  await setImmediate();
+  assert.equal(f.prompts.length, 1);
 });

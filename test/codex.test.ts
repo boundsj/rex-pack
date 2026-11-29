@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -825,20 +825,68 @@ test("a tier cleared or downgraded between turns refuses the follow-up before th
   assert.equal(fake.methods().filter((method) => method === "turn/start").length, 1);
 });
 
-test("a mid-turn clear or downgrade fails the turn with an unverified speed", async (t) => {
-  for (const [tier, note] of [[null, "Codex cleared service tier mid-turn"], ["default", "Codex changed service tier to default mid-turn"]] as const) {
+test("a mid-turn clear or downgrade lets the active turn finish at its start tier and refuses the next turn", async (t) => {
+  for (const tier of [null, "default"]) {
     const fake = fixture(t, {
       host: { speed: "priority" },
       behavior: { thread: { serviceTier: "priority" }, scenario: "settings-mid-turn", settings: [settings(tier)] },
     });
     await fake.session.open();
     const { nativeTurnId } = await fake.session.startTurn(1, "p", "1");
-    const ending = await waitFor(fake.ended);
-    assert.deepEqual(ending, {
-      type: "turn.ended", nativeTurnId, status: "failed", speed: null, speedNote: note,
-      failure: { class: "model_unavailable", message: note, code: "speed_downgraded", retryable: false },
-    });
+    assert.deepEqual(await waitFor(fake.ended), { type: "turn.ended", nativeTurnId, status: "completed", speed: "priority" });
+    await assert.rejects(fake.session.startTurn(2, "p", "2"), { class: "model_unavailable", code: "speed_unavailable" });
+    assert.equal(fake.methods().filter((method) => method === "turn/start").length, 1);
   }
+});
+
+// A copy of the fake that sends behavior.modelListSettings just before it answers model/list.
+function delayedSettingsCommand(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), "rex-codex-fake-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const base = new URL("./", import.meta.url).href;
+  const source = readFileSync(command, "utf8")
+    .replaceAll('new URL("./fixtures/', `new URL("${base}fixtures/`)
+    .replace("    case \"model/list\":\n", "    case \"model/list\":\n      write(...(spec.modelListSettings ?? []).map((s: unknown) => notify(\"thread/settings/updated\", s)));\n");
+  assert.notEqual(source, readFileSync(command, "utf8"));
+  const file = join(dir, "fake-codex.ts");
+  writeFileSync(file, source);
+  chmodSync(file, 0o755);
+  return file;
+}
+
+test("a settings change to default during model/list fails open() before readiness", async (t) => {
+  const models = [{
+    id: "resolved-model", model: "resolved-model", supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+    serviceTiers: [{ id: "priority" }],
+  }];
+  const fake = fixture(t, {
+    host: { speed: "priority", effort: "high", command: delayedSettingsCommand(t) },
+    behavior: { thread: { serviceTier: "priority" }, models, modelListSettings: [settings("default")] },
+  });
+  await assert.rejects(fake.session.open(), (error: { code: string; message: string }) => {
+    assert.equal(error.code, "speed_unavailable");
+    assert.match(error.message, /priority.*applied: default/);
+    return true;
+  });
+  assert.equal(fake.methods().includes("turn/start"), false);
+});
+
+test("a settings change to priority during the diagnostic model/list does not contradict the error", async (t) => {
+  const models = [{
+    id: "resolved-model", model: "resolved-model", supportedReasoningEfforts: [],
+    serviceTiers: [{ id: "priority" }],
+  }];
+  const fake = fixture(t, {
+    host: { speed: "priority", command: delayedSettingsCommand(t) },
+    behavior: { thread: { serviceTier: "default" }, models, modelListSettings: [settings("priority")] },
+  });
+  await assert.rejects(fake.session.open(), (error: { code: string; message: string }) => {
+    assert.equal(error.code, "speed_unavailable");
+    assert.match(error.message, /applied: default/);
+    assert.doesNotMatch(error.message, /applied: priority/);
+    return true;
+  });
+  assert.equal(fake.methods().includes("turn/start"), false);
 });
 
 test("a config.toml tier is reported when no speed was requested", async (t) => {
