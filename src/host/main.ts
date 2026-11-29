@@ -4,8 +4,9 @@ import { isAbsolute } from "node:path";
 import { isClaudeCredentialVariable } from "../providers/claude-auth.ts";
 import { providers } from "../providers/index.ts";
 import { fakeProvider } from "./fake.ts";
+import { removeLiveFiles } from "./control.ts";
 import { runHost } from "./host.ts";
-import { validateState } from "./hoststate.ts";
+import { hostDirectory, socketFor, validateState } from "./hoststate.ts";
 import { HostSpec } from "./protocol.ts";
 import { safeText } from "./render.ts";
 import type { SessionHooks } from "./session.ts";
@@ -22,6 +23,18 @@ async function main(args: string[]): Promise<void> {
     throw new Error("usage: rex-pack host --spec <absolute path>");
   }
   const spec = HostSpec.parse(JSON.parse(readFileSync(file, "utf8")));
+  try {
+    await startHost(spec, fakeArg);
+  } finally {
+    // Startup failures skip the host's own shutdown cleanup. Only touch the job's own host folder,
+    // and leave a socket alone unless this host recorded it.
+    try {
+      if (spec.hostDir === hostDirectory(spec.stateDir, spec.jobId)) removeLiveFiles(spec.hostDir, socketFor(spec.hostDir, spec.jobId));
+    } catch {}
+  }
+}
+
+async function startHost(spec: HostSpec, fakeArg: string | undefined): Promise<void> {
   if (!spec.trust.folder || !spec.trust.hooks) throw new Error(spec.trust.reason || "worker trust has not been resolved");
   // Resolve the fake script before scrubbing the environment.
   const fakeFile = fakeArg ?? process.env.REX_PACK_FAKE_PROVIDER;

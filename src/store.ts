@@ -163,14 +163,28 @@ export class Store {
     return rows.map(decodeJob);
   }
 
-  delete(id: string): void {
-    this.db.prepare(`DELETE FROM jobs WHERE id = ?`).run(id);
+  find(id: string): Job | null {
+    const row = this.db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(id);
+    return row ? decodeJob(row) : null;
   }
 
-  /** Rebuild the file so deleted rows give back disk space, then fold the WAL into it. */
-  vacuum(): void {
+  /** Delete the row only if it still matches what the caller checked. Returns whether it did. */
+  deleteIf(job: Job): boolean {
+    const { changes } = this.db.prepare(
+      `DELETE FROM jobs WHERE id = ? AND status = ? AND turn IS ? AND event_seq = ? AND block_id IS ?
+         AND branch IS ? AND pending_command_id IS ? AND finished_at IS ?`,
+    ).run(job.id, job.status, job.turn, job.event_seq, job.block_id, job.branch, job.pending_command_id, job.finished_at);
+    return Number(changes) === 1;
+  }
+
+  /**
+   * Rebuild the file so deleted rows give back disk space, then fold the WAL into it. Returns false
+   * when a reader kept the checkpoint from finishing, so some space comes back only on a later run.
+   */
+  vacuum(): boolean {
     this.db.exec("VACUUM");
-    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    const result = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+    return Number(result?.busy ?? 1) === 0;
   }
 
   close(): void {

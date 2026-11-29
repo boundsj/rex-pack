@@ -358,6 +358,47 @@ test("a host removes its socket and token when it exits, and keeps its log and r
   }
 });
 
+test("a host that fails to start removes its token and leaves another listener's socket", async (t) => {
+  const root = realpathSync(mkdtempSync("/tmp/t3-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const failure of ["socket in use", "untrusted"] as const) {
+    const state = join(root, failure.replace(" ", "-"), "state");
+    const id = `test-${randomUUID().slice(0, 8)}`;
+    const hostDir = hostDirectory(state, id);
+    const jobDir = join(state, "jobs", id);
+    const workdir = join(root, failure.replace(" ", "-"), "work");
+    for (const dir of [hostDir, jobDir, workdir]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(hostDir, "token"), "a".repeat(64) + "\n", { mode: 0o600 });
+    const socket = socketFor(hostDir, id);
+    const other = createServer();
+    t.after(() => new Promise<void>((done) => other.close(() => done())));
+    if (failure === "socket in use") {
+      other.listen(socket);
+      await once(other, "listening");
+    }
+    const specPath = join(hostDir, "spec.json");
+    writeFileSync(specPath, JSON.stringify({
+      version: 1, jobId: id, stateDir: state, hostDir, jobDir, workdir, provider: "codex", command: process.execPath,
+      model: null, effort: null, trust: { folder: failure !== "untrusted", hooks: true, reason: "" },
+      configHome: root, configDirEnv: root, cliDecisions: false,
+    }));
+    // The fake provider keeps Codex's extra /tmp roots out of the state check.
+    const fake = join(root, "fake.json");
+    writeFileSync(fake, "{}");
+    const child = spawn(process.execPath, ["--experimental-strip-types", "src/host/main.ts", "--spec", specPath, "--fake", fake]);
+    child.stdin.end();
+    let error = "";
+    child.stderr.on("data", (data: Buffer) => { error += data.toString(); });
+    const [code] = await once(child, "close");
+    assert.equal(code, 1, error);
+    assert.match(error, failure === "socket in use" ? /EADDRINUSE/ : /trust has not been resolved/);
+    assert.equal(existsSync(join(hostDir, "token")), false, `${failure}: token left behind`);
+    if (failure === "socket in use") {
+      assert(statSync(socket).isSocket(), "another listener's socket was removed");
+    }
+  }
+});
+
 test("request sequence, duplicate decision, provider withdrawal, and nonblocking input", async (t) => {
   const question = {
     ...commandRequest, nativeId: "question", kind: "question", title: "Ask", blocking: false,

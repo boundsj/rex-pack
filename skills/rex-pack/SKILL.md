@@ -135,7 +135,8 @@ When the user asks to clean up rex-pack (old jobs, its state folder, disk space)
 job's worktree:
 
 1. Run `$RP prune --dry-run` (default `--older-than 30d`; pass another age if the user names one).
-   Show the user how many jobs would go, `size`, and anything in `kept` with its reason.
+   Show the user how many jobs would go, `size` (folder space; the database shrinks too), and
+   anything in `kept` with its reason.
 2. Run `$RP prune` with the same `--older-than` only after the user says OK.
 
 Prune never removes running or blocked jobs, open panes, or worktrees `cleanup` kept. If `launch`

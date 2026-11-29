@@ -36,6 +36,8 @@ export interface Rex {
   key(block: string, key: string): Promise<void>;
   close(block: string): Promise<void>;
   exists(block: string): Promise<boolean>;
+  /** Whether Rex lists the block, says it is gone, or could not answer. Prune needs the difference. */
+  lookup?(block: string): Promise<"open" | "gone" | "unknown">;
   /** Resolve on the next status or exit event for block, or after ms, whichever is first. */
   changed(block: string, ms: number): Promise<void>;
 }
@@ -100,6 +102,11 @@ export function cliRex(session: string): Rex {
     },
     async exists(block) {
       return (await run(["block", "inspect", block])).code === 0;
+    },
+    async lookup(block) {
+      // rex exits 3 for a target it can't find; other failures (no server, 4) prove nothing.
+      const { code } = await run(["block", "inspect", block]);
+      return code === 0 ? "open" : code === 3 ? "gone" : "unknown";
     },
     changed(block, ms) {
       return new Promise((resolve) => {

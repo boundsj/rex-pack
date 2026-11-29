@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { main } from "../src/cli.ts";
+import { socketIdentity } from "../src/host/control.ts";
 import { EventLog } from "../src/host/eventlog.ts";
 import { hostDirectory, processInfo } from "../src/host/hoststate.ts";
 import { durationMs, type Ctx } from "../src/jobs.ts";
@@ -32,13 +36,14 @@ function fixture(t: TestContext) {
   });
 
   /** Host folder whose `host.started` names this test process, live or with a stale start time. */
-  function hostFolder(id: string, alive: boolean) {
+  function hostFolder(id: string, alive: boolean, at = new Date(clock.t - 40 * DAY).toISOString()) {
     const dir = hostDirectory(stateDir, id);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     writeFileSync(join(dir, "token"), "0".repeat(64));
     const startedAt = alive ? processInfo(process.pid)!.startedAt : "Mon Jan  1 00:00:00 2001";
-    new EventLog(dir).append({ type: "host.started", pid: process.pid, startedAt });
-    return dir;
+    const log = new EventLog(dir);
+    log.append({ type: "host.started", pid: process.pid, startedAt }, at);
+    return { dir, log };
   }
 
   function add(id: string, options: {
@@ -59,7 +64,7 @@ function fixture(t: TestContext) {
     };
     store.insert(job);
     if (options.pane) panes.add(job.block_id!);
-    if (options.host) hostFolder(id, options.host === "alive");
+    if (options.host) hostFolder(id, options.host === "alive", at);
     return job;
   }
 
@@ -154,7 +159,7 @@ test("never removes a job folder outside the state's jobs folder", async (t) => 
   f.add("odd", { jobDir: outside });
   const report = await run(f.ctx);
   assert.deepEqual(report.jobs, []);
-  assert.match(report.kept[0]!.reason, /is outside/);
+  assert.match(report.kept[0]!.reason, /is not .*jobs\/odd$/);
   assert(existsSync(outside));
 });
 
@@ -163,7 +168,7 @@ test("dry run lists what would go and the space, and changes nothing", async (t)
   const old = f.add("old", { host: "dead" });
   f.add("new", { daysAgo: 1 });
   f.add("open", { pane: true });
-  const orphan = f.hostFolder("orphan", false);
+  const orphan = f.hostFolder("orphan", false).dir;
 
   const dry = await run(f.ctx, 30, true);
   assert.equal(dry.dry_run, true);
@@ -184,8 +189,8 @@ test("dry run lists what would go and the space, and changes nothing", async (t)
 
 test("removes host folders with no job whose process is gone, and keeps live ones", async (t) => {
   const f = fixture(t);
-  const dead = f.hostFolder("orphan-dead", false);
-  const live = f.hostFolder("orphan-live", true);
+  const dead = f.hostFolder("orphan-dead", false).dir;
+  const live = f.hostFolder("orphan-live", true).dir;
   const never = hostDirectory(f.stateDir, "never-started");
   mkdirSync(never, { recursive: true });
   writeFileSync(join(never, "token"), "x");
@@ -235,4 +240,235 @@ test("cli: prune --dry-run prints the report, help lists prune", async (t) => {
   out = "";
   assert.equal(await main(["help"], { stdout }), 0);
   assert.match(out, /rex-pack prune \[--older-than 30d\] \[--dry-run\]/);
+});
+
+// Regression tests for the review of the first prune commits.
+
+const ago = (clock: { t: number }, days: number) => new Date(clock.t - days * DAY).toISOString();
+const ended = (turn: number, report = true) => ({
+  type: "turn.ended" as const, turn, status: "completed" as const,
+  report: report ? { sha256: "a".repeat(64), mtime: 1 } : null,
+});
+
+/** Every file under dir with its size and mtime, to show a dry run touched nothing. */
+function inventory(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const name of readdirSync(d).sort()) {
+      const path = join(d, name);
+      const st = statSync(path, { throwIfNoEntry: false });
+      if (!st) continue;
+      out.push(`${path} ${st.isDirectory() ? "dir" : st.size} ${st.mtimeMs}`);
+      if (st.isDirectory()) walk(path);
+    }
+  };
+  walk(dir);
+  return out.filter((line) => !/jobs\.sqlite-(wal|shm)/.test(line));
+}
+
+test("review #1: an ID with path parts never deletes outside the jobs folder", async (t) => {
+  const f = fixture(t);
+  const escaped = join(f.stateDir, "jobs", "../escape");
+  f.add("../escape", { jobDir: escaped });
+  const report = await run(f.ctx);
+  assert.deepEqual(report.jobs, []);
+  assert.match(report.kept[0]!.reason, /not a plain folder name/);
+  assert(existsSync(join(f.stateDir, "escape")));
+});
+
+test("review #1: a symlinked hosts folder stops prune before it removes anything", async (t) => {
+  const f = fixture(t);
+  const elsewhere = join(f.root, "elsewhere");
+  mkdirSync(join(elsewhere, "victim"), { recursive: true });
+  writeFileSync(join(elsewhere, "victim", "keep.txt"), "not rex-pack's");
+  symlinkSync(elsewhere, join(f.stateDir, "hosts"));
+  f.add("old");
+  await assert.rejects(run(f.ctx), /hosts is not a plain folder; nothing was pruned/);
+  assert(existsSync(join(elsewhere, "victim", "keep.txt")));
+  assert.deepEqual(f.ids(), ["old"]);
+});
+
+test("review #2: a host folder a launch makes during prune is not swept as an orphan", async (t) => {
+  const f = fixture(t);
+  const old = f.add("old", { pane: true });
+  f.panes.delete(old.block_id!);
+  const fresh = hostDirectory(f.stateDir, "fresh");
+  const exists = f.rex.exists;
+  f.rex.exists = async (block?: string) => {
+    // A launch lands while prune waits on Rex: row first, then its host folder, as launch does.
+    if (block === old.block_id && !existsSync(fresh)) {
+      f.add("fresh", { status: "launching", daysAgo: 0 });
+      mkdirSync(fresh, { recursive: true });
+      writeFileSync(join(fresh, "token"), "x");
+    }
+    return exists(block);
+  };
+  const report = await run(f.ctx);
+  assert.deepEqual(report.jobs.map((j) => j.id), ["old"]);
+  assert.deepEqual(report.orphan_hosts, []);
+  assert(existsSync(join(fresh, "token")));
+});
+
+test("review #3: a worker pane Rex can't answer for keeps the job", async (t) => {
+  const f = fixture(t);
+  f.add("unsure", { pane: true });
+  f.rex.lookup = async (block: string) => (block === "parent" ? "open" : "unknown");
+  f.rex.exists = async (block?: string) => block === "parent";
+  const report = await run(f.ctx);
+  assert.deepEqual(report.jobs, []);
+  assert.equal(report.kept[0]!.reason, "Rex could not confirm pane block:unsure is closed");
+  assert.deepEqual(f.ids(), ["unsure"]);
+});
+
+test("review #4: a recent turn from the worker pane keeps an old row", async (t) => {
+  const f = fixture(t);
+  f.add("paned", { host: "dead", daysAgo: 300 });
+  const dir = hostDirectory(f.stateDir, "paned");
+  // Rewrite the log with a pane turn finished yesterday after the row's turn a year ago.
+  rmSync(join(dir, "events.jsonl"));
+  const events = new EventLog(dir);
+  const clock = f.ctx.clock as FakeClock;
+  events.append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001" }, ago(clock, 300));
+  events.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" }, ago(clock, 300));
+  events.append(ended(1), ago(clock, 300));
+  events.append({ type: "turn.accepted", turn: 2, commandId: "c2", by: "pane" }, ago(clock, 1));
+  events.append(ended(2), ago(clock, 1));
+  const report = await run(f.ctx, 30, true);
+  assert.deepEqual(report.jobs, []);
+  assert.match(report.kept[0]!.reason, /^active after the cutoff/);
+
+  // A pane turn that has not ended keeps it too, however old.
+  const unended = f.add("unended", { host: "dead", daysAgo: 300 });
+  const log2 = join(hostDirectory(f.stateDir, unended.id), "events.jsonl");
+  rmSync(log2);
+  const e2 = new EventLog(hostDirectory(f.stateDir, unended.id));
+  e2.append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001" }, ago(clock, 300));
+  e2.append({ type: "turn.accepted", turn: 2, commandId: "c2", by: "pane" }, ago(clock, 299));
+  const second = await run(f.ctx, 30, true);
+  assert.equal(second.kept.find((k) => k.id === "unended")?.reason, "turn 2 from the worker pane has not ended");
+});
+
+test("review #5: a dry run writes nothing, removes no socket, and reaps nothing", async (t) => {
+  const f = fixture(t);
+  const clock = f.ctx.clock as FakeClock;
+  const job = f.add("pending", { host: "dead" });
+  f.store.update(job.id, { pending_command_id: "c2" });
+  const dir = hostDirectory(f.stateDir, job.id);
+  rmSync(join(dir, "events.jsonl"));
+  const socket = join("/tmp", `rp-prune-${process.pid}-${Date.now()}.sock`);
+  const server = createServer((c) => c.destroy());
+  server.listen(socket);
+  await once(server, "listening");
+  t.after(() => new Promise<void>((done) => server.close(() => done())));
+  writeFileSync(join(dir, "socket-identity"), socketIdentity(socket)!);
+  const events = new EventLog(dir);
+  events.append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001", socketPath: socket }, ago(clock, 40));
+  events.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" }, ago(clock, 40));
+  events.append(ended(1), ago(clock, 40));
+  events.append({ type: "turn.accepted", turn: 2, commandId: "c2", by: "cli" }, ago(clock, 40));
+  events.append(ended(2), ago(clock, 40));
+  f.add("plain");
+
+  const rows = JSON.stringify(f.store.list());
+  const files = inventory(f.root);
+  const dry = await run(f.ctx, 30, true);
+  assert.deepEqual(dry.jobs.map((j) => j.id).sort(), ["pending", "plain"]);
+  assert.equal(JSON.stringify(f.store.list()), rows);
+  assert.deepEqual(inventory(f.root), files);
+  assert(existsSync(socket));
+
+  // The real run removes the dead host's recorded socket with its folder.
+  await run(f.ctx);
+  assert.equal(existsSync(socket), false);
+  assert.deepEqual(f.ids(), []);
+});
+
+test("review #6: the row goes first, so a failed delete leaves the job whole", async (t) => {
+  const f = fixture(t);
+  const job = f.add("stuck", { host: "dead" });
+  const store = f.store as Store & { delete?: unknown };
+  store.deleteIf = () => { throw new Error("database is locked"); };
+  store.delete = () => { throw new Error("database is locked"); };
+  const report = await run(f.ctx);
+  assert.deepEqual(report.jobs, []);
+  assert.match(report.kept[0]!.reason, /could not delete the row: database is locked/);
+  assert(existsSync(join(job.job_dir, "result.md")));
+  assert(existsSync(hostDirectory(f.stateDir, job.id)));
+});
+
+test("review #6: folders left without a row are swept later, but not a launch in progress", async (t) => {
+  const f = fixture(t);
+  const clock = f.ctx.clock as FakeClock;
+  const leftover = join(f.stateDir, "jobs", "leftover");
+  mkdirSync(leftover);
+  writeFileSync(join(leftover, "result.md"), "x");
+  const then = new Date(clock.t - 40 * DAY);
+  utimesSync(leftover, then, then);
+  f.hostFolder("leftover", false);
+  const launching = join(f.stateDir, "jobs", "launching-now");
+  mkdirSync(launching);
+  const nowish = new Date(clock.t);
+  utimesSync(launching, nowish, nowish);
+  const report = await run(f.ctx, 0);
+  assert.deepEqual(report.orphan_jobs.map((o) => o.id), ["leftover"]);
+  assert.deepEqual(report.orphan_hosts.map((o) => o.id), ["leftover"]);
+  assert.equal(existsSync(leftover), false);
+  assert(existsSync(launching));
+});
+
+test("review #7: a live or unconfirmed provider group keeps a dead host's job and folder", async (t) => {
+  const f = fixture(t);
+  const clock = f.ctx.clock as FakeClock;
+  const child = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+  t.after(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch {} });
+  const info = processInfo(child.pid!)!;
+  const live = f.add("group-live", { host: "dead" });
+  const append = (id: string, event: Parameters<EventLog["append"]>[0]) => {
+    const path = join(hostDirectory(f.stateDir, id), "events.jsonl");
+    const seq = readFileSync(path, "utf8").split("\n").filter(Boolean).length + 1;
+    writeFileSync(path, readFileSync(path, "utf8") + JSON.stringify({ ...event, seq, at: ago(clock, 40) }) + "\n");
+  };
+  append(live.id, { type: "provider.spawned", pid: child.pid!, startedAt: info.startedAt, pgid: info.pgid });
+  const unverified = f.add("unverified", { host: "dead" });
+  append(unverified.id, { type: "provider.spawn_unverified" });
+  const orphan = f.hostFolder("orphan-group", false).dir;
+  append("orphan-group", { type: "provider.spawned", pid: child.pid!, startedAt: info.startedAt, pgid: info.pgid });
+
+  const report = await run(f.ctx);
+  assert.deepEqual(report.jobs, []);
+  const kept = Object.fromEntries(report.kept.map((k) => [k.id, k.reason]));
+  assert.equal(kept["group-live"], `provider process group ${info.pgid} is still running`);
+  assert.equal(kept.unverified, "provider exit is unconfirmed");
+  assert.deepEqual(report.orphan_hosts, []);
+  assert(existsSync(orphan));
+});
+
+test("review #8: a host turn that ended long ago is pruned even if nobody waited for it", async (t) => {
+  const f = fixture(t);
+  const clock = f.ctx.clock as FakeClock;
+  const job = f.add("unwaited", { status: "running", host: "dead", daysAgo: 500 });
+  const path = join(hostDirectory(f.stateDir, job.id), "events.jsonl");
+  const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
+  lines.push(JSON.stringify({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli", seq: 2, at: ago(clock, 500) }));
+  lines.push(JSON.stringify({ ...ended(1), seq: 3, at: ago(clock, 499) }));
+  writeFileSync(path, lines.join("\n") + "\n");
+  const report = await run(f.ctx);
+  assert.deepEqual(report.jobs.map((j) => [j.id, j.status, j.finished_at]), [["unwaited", "done", ago(clock, 499)]]);
+});
+
+test("review #10: a checkpoint a reader blocks is reported, and a later prune retries it", async (t) => {
+  const f = fixture(t);
+  for (let i = 0; i < 50; i++) f.store.update(f.add(`job-${i}`).id, { detail: "x".repeat(4000) });
+  const reader = new DatabaseSync(join(f.stateDir, "jobs.sqlite"));
+  reader.exec("BEGIN");
+  reader.prepare("SELECT count(*) FROM jobs").get();
+  const blocked = await run(f.ctx);
+  assert.equal(blocked.jobs.length, 50);
+  assert.equal(blocked.database?.wal_checkpoint, "busy");
+  reader.exec("COMMIT");
+  reader.close();
+  const retry = await run(f.ctx);
+  assert.equal(retry.jobs.length, 0);
+  assert.equal(retry.database?.wal_checkpoint, "done");
+  assert(retry.database!.after < blocked.database!.after, JSON.stringify([blocked.database, retry.database]));
 });

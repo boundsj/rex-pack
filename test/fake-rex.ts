@@ -64,8 +64,11 @@ export class FakeRex implements Rex {
     this.calls.push(["close", block]);
     if (this.closeWorks) this.present = false;
   }
-  async exists() {
+  async exists(_block?: string) {
     return this.present;
+  }
+  async lookup(block: string): Promise<"open" | "gone" | "unknown"> {
+    return (await this.exists(block)) ? "open" : "gone";
   }
   async changed(_block: string, ms: number) {
     this.clock.t += Math.min(ms, 1000);

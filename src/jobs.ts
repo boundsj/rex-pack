@@ -551,7 +551,7 @@ function layoutLock(ctx: Ctx): Promise<() => void> {
 }
 
 /** Cross-process lock. Recover a lock left by an interrupted CLI after 30s. */
-async function takeLock(dir: string): Promise<() => void> {
+export async function takeLock(dir: string): Promise<() => void> {
   const deadline = Date.now() + 60_000;
   for (;;) {
     try {
