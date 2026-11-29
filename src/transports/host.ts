@@ -154,8 +154,9 @@ export class HostTransport implements Transport {
           return { ok: false, block, status: "error", detail: failed.failure.message, failure: failed.failure };
         }
         const host = events.find((event) => event.type === "host.started");
-        if (events.some((event) => event.type === "session.ready") && !events.some((event) => event.type === "session.exited")) {
-          const warnings = events.find((event) => event.type === "session.ready")?.effective.warnings;
+        const ready = events.find((event) => event.type === "session.ready");
+        if (ready && !events.some((event) => event.type === "session.exited")) {
+          const warnings = ready.effective.warnings;
           const detail = [worker.launchDetail, ...(Array.isArray(warnings) ? warnings.filter((w) => typeof w === "string") : [])]
             .filter(Boolean).join("; ");
           return detail ? { ok: true, block, detail } : { ok: true, block };

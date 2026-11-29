@@ -23,7 +23,5 @@ export async function saveScreen(rex: Rex, job: Pick<Job, "job_dir">, block: str
     } finally {
       rmSync(staging, { recursive: true, force: true });
     }
-  } catch {
-    // The pane may already be gone.
-  }
+  } catch {}
 }
