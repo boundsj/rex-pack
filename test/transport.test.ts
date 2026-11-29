@@ -73,10 +73,11 @@ test("approval precedence is the launch flag, worker config, and then automatic 
   assert.equal(resolveWorker("claude-code", config).approvals, "ask");
   assert.equal(resolveWorker("opus", config).approvals, "auto");
   assert.equal(resolveWorker("claude", config, undefined, undefined, "auto").approvals, "auto");
-  for (const name of ["grok", "muse", "pi"]) {
+  for (const name of ["grok", "pi"]) {
     assert.equal(resolveWorker(name, {}).approvals, "auto");
     assert.throws(() => resolveWorker(name, {}, undefined, undefined, "ask"), /approvals ask is unavailable/);
   }
+  assert.equal(resolveWorker("muse", {}, undefined, undefined, "ask").approvals, "ask");
 });
 
 test("pane approval flags match the posture and respect arguments supplied by the user", () => {

@@ -156,7 +156,10 @@ test("ACP selects Muse's ask mode and forwards a one-shot permission if the prov
   const { session, start, firstRequest } = setup(t, "muse-ask", { approvals: "ask" }, async () => ({ kind: "approve" }));
   assert.equal((await session.open()).effective.approvalMode, "promptUnmatched");
   const turn = await start(1, "date");
-  assert.equal((await firstRequest).command, "date");
+  const request = await firstRequest;
+  assert.equal(request.command, "date");
+  assert.equal(request.title, "Run date");
+  assert.equal(request.kind, "command");
   assert.equal((await turn.end).status, "completed");
 });
 

@@ -30,10 +30,11 @@ function chunk(text: string, session = sessionId): void {
   });
 }
 
-function permission(requestId: number, path?: string, command?: string): void {
+function permission(requestId: number, path?: string, command?: string, bare = false): void {
   send({ id: requestId, method: "session/request_permission", params: {
     sessionId,
-    toolCall: {
+    // Muse sends only the call ID and leaves the details to its earlier tool_call update.
+    toolCall: bare ? { toolCallId: "call-1" } : {
       toolCallId: "call-1", title: path ? "Write report" : "Run date",
       kind: path ? "edit" : "execute",
       rawInput: path ? { variant: "Write", file_path: path } : { variant: "Bash", command: command ?? "date" },
@@ -110,7 +111,11 @@ for await (const line of createInterface({ input: process.stdin })) {
         writeFileSync(report, "OK\n");
         finish();
       } else if (muse && text === "date") {
-        permission(101);
+        send({ method: "session/update", params: { sessionId, update: {
+          sessionUpdate: "tool_call", toolCallId: "call-1", title: "Run date", kind: "execute", status: "pending",
+          rawInput: { command: "date" },
+        } } });
+        permission(101, undefined, undefined, true);
       } else if (muse && text === "sign in") {
         send({ id, error: { code: -32000, message: "Authentication required", data: { methodId: "muse-login" } } });
       } else if (muse && text === "limit") {

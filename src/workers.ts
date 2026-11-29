@@ -160,11 +160,10 @@ export const adapters: Record<string, Adapter> = {
     command: "muse",
     structured: "muse",
     modelFlag: "--model",
-    // Muse 1.4.25 runs unmatched actions through its own reviewer in ACP ask mode.
-    neverAsks: true,
+    // ACP modes: auto is onRequest (sandbox plus Muse's reviewer), ask is promptUnmatched.
     args: [],
     approveWritesInJobDir: false,
-    tested: false,
+    tested: true,
   },
 };
 

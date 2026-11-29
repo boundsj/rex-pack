@@ -40,8 +40,7 @@ sign-in without sending a prompt.
   `--approvals ask` on `launch` or `run`, to ask a person first. A launch flag takes
   precedence over the saved value.
 - Grok and Pi never ask before acting, so they refuse `approvals: ask` and act with the
-  user's full permissions. Muse ACP also refuses `approvals: ask` because the provider's
-  reviewer can act without a person.
+  user's full permissions. Muse asks only about actions its sandbox and rules don't cover.
 
 ## Other agents and variants
 

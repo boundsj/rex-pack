@@ -68,7 +68,20 @@ interface ActiveTurn {
   cancel: AbortController;
   finished: Promise<void>;
   message: string;
-  tools: Map<string, string>;
+  /** What the turn's tool updates said about each call, so a permission request that sends only the ID can be shown. */
+  tools: Map<string, ToolCall>;
+}
+
+type ToolCall = z.infer<typeof toolSchema>;
+
+/** ACP updates send only changed fields, so fill a call's gaps from what earlier updates said. */
+function mergeTool(known: ToolCall | undefined, next: ToolCall): ToolCall {
+  if (!known) return next;
+  const merged: ToolCall = { ...known };
+  for (const [key, value] of Object.entries(next)) {
+    if (value !== undefined && value !== null) (merged as Record<string, unknown>)[key] = value;
+  }
+  return merged;
 }
 
 function checked<T>(schema: z.ZodType<T>, value: unknown, method: string): T {
@@ -380,17 +393,17 @@ export class AcpSession implements ProviderSession {
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const tool = toolSchema.safeParse(update);
       if (!tool.success) return;
-      const { toolCallId, title, status } = tool.data;
-      if (title) turn.tools.set(toolCallId, title);
+      const { toolCallId, status } = tool.data;
+      const known = mergeTool(turn.tools.get(toolCallId), tool.data);
+      turn.tools.set(toolCallId, known);
       const terminal = status === "completed" || status === "failed";
       if (update.sessionUpdate === "tool_call" || terminal) {
         this.flushMessage(turn);
         this.hooks.emit({
           type: "tool", nativeTurnId: turn.id, id: toolCallId,
-          status: terminal ? status : "started", title: turn.tools.get(toolCallId) ?? toolCallId,
+          status: terminal ? status : "started", title: known.title ?? toolCallId,
         });
       }
-      if (terminal) turn.tools.delete(toolCallId);
     }
   }
 
@@ -402,7 +415,8 @@ export class AcpSession implements ProviderSession {
     if (!parsed.success) throw new RpcError(-32602, "Invalid ACP permission request");
     const turn = this.active;
     if (!turn || turn.cancel.signal.aborted || parsed.data.sessionId !== this.sessionId) return cancelled;
-    const { toolCall, options: choices } = parsed.data;
+    const { options: choices } = parsed.data;
+    const toolCall = mergeTool(turn.tools.get(parsed.data.toolCall.toolCallId), parsed.data.toolCall);
     const nativeId = JSON.stringify(requestId);
     const nativeTurnId = turn.id;
     const allow = choices.find((option) => option.kind === "allow_once");
