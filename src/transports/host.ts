@@ -118,7 +118,7 @@ export class HostTransport implements Transport {
       const configDirEnv = configDir ? resolve(configDir) : configDir ?? null;
       const configHome = resolve(configDirEnv || join(homedir(), configDirectory));
       const folder = trust || recordsFolderTrust(provider, configHome, workdir);
-      if (!folder) return { ok: false, block, status: "blocked", detail: "folder is untrusted; launch with --trust" };
+      if (!folder) return { ok: false, block, status: "blocked", detail: `folder is untrusted: ${worker.adapter.label} has no saved trust for ${workdir} or its repository. If you made this folder for the task or it is the user's project, launch again with --trust` };
       const hooks = trustHooks || !hasProjectHooks(provider, workdir, configHome);
       if (!hooks) return { ok: false, block, status: "blocked", detail: "project hooks need approval; launch with --trust-hooks" };
       const command = resolveCommand(worker.command);

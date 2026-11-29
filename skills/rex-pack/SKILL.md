@@ -81,6 +81,9 @@ have no approval prompts and act with the user's full permissions.
    files it owns, constraints, and what "done" means. rex-pack wraps it in a brief that requires a
    full report file and tells the worker it may share the folder.
 3. **Launch.** Use `--trust` only for a directory you made for the task or the user's own project.
+   A git worktree of a repository the worker's CLI already trusts needs no `--trust` for Claude
+   and Codex. If a launch is refused as untrusted in a folder you made for the task, launch it
+   again there with `--trust` rather than moving the job to another checkout.
    Project hooks require a separate decision. Use `--trust-hooks` only when the user explicitly
    approves running those hooks.
    ```sh
