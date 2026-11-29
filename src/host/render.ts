@@ -131,10 +131,10 @@ export type CommitItem =
   | { kind: "header"; header: HeaderInfo }
   | { kind: "turn"; turn: number; at: string }
   | { kind: "narration"; text: string }
-  | { kind: "action"; action: FinishedAction }
-  | { kind: "resolved"; id: string; outcome: string; by: string }
+  | { kind: "action"; action: FinishedAction; leadingBlank?: true }
+  | { kind: "resolved"; id: string; outcome: string; by: string; leadingBlank?: true }
   | { kind: "finish"; outcome: FinishOutcome }
-  | { kind: "notice"; text: string };
+  | { kind: "notice"; text: string; leadingBlank?: true };
 
 export interface ViewState {
   header: HeaderInfo;
@@ -148,6 +148,7 @@ export interface ViewState {
   completedIds: Set<string>;
   lastActionLabel: string | null;
   responding: boolean;
+  afterNarration: boolean;
   pendingRequests: Map<string, PendingRequest>;
 }
 
@@ -330,6 +331,7 @@ export function createViewState(header: HeaderInfo): ViewState {
     completedIds: new Set(),
     lastActionLabel: null,
     responding: false,
+    afterNarration: false,
     pendingRequests: new Map(),
   };
 }
@@ -366,6 +368,7 @@ export function reduceEvent(
           ...state,
           header,
           headerPrinted: true,
+          afterNarration: state.headerPrinted ? state.afterNarration : false,
           phase: hasBlockingRequest(state.pendingRequests) ? "blocked" : "ready",
         },
         commit,
@@ -391,6 +394,7 @@ export function reduceEvent(
           phase: "failed",
           inProgress: new Map(),
           responding: false,
+          afterNarration: false,
         },
         commit,
       };
@@ -409,6 +413,7 @@ export function reduceEvent(
           completedIds: new Set(),
           lastActionLabel: null,
           responding: false,
+          afterNarration: false,
         },
         commit: [{ kind: "turn", turn: event.turn, at: event.at }],
       };
@@ -424,8 +429,11 @@ export function reduceEvent(
       };
 
     case "message": {
-      const nextState: ViewState = state.responding ? { ...state, responding: false } : state;
-      const commit: CommitItem[] = event.text.trim().length > 0
+      const hasText = event.text.trim().length > 0;
+      const nextState: ViewState = state.responding || (hasText && !state.afterNarration)
+        ? { ...state, responding: false, afterNarration: hasText ? true : state.afterNarration }
+        : state;
+      const commit: CommitItem[] = hasText
         ? [{ kind: "narration", text: event.text }]
         : [];
       return { state: nextState, commit };
@@ -471,8 +479,9 @@ export function reduceEvent(
 
       const durationMs = event.durationMs
         ?? (prev !== undefined && !Number.isNaN(atMs) ? Math.max(0, atMs - prev.startedAtMs) : undefined);
-      const failed = event.status === "failed" || (event.exitCode !== undefined && event.exitCode !== 0);
       const kind = event.kind ?? prev?.kind;
+      const searchNoMatches = kind === "search" && event.exitCode === 1;
+      const failed = !searchNoMatches && (event.status === "failed" || (event.exitCode !== undefined && event.exitCode !== 0));
       const summary = event.summary ?? prev?.summary;
       const paths = event.paths ?? prev?.paths;
 
@@ -489,6 +498,9 @@ export function reduceEvent(
         ? shortenSummaryPaths(kind, summary, paths, state.header.workdir)
         : undefined;
       const lastActionLabel = completedVerbPhrase(kind, shortSummary, undefined, " ");
+      const actionCommit: CommitItem = state.afterNarration
+        ? { kind: "action", action, leadingBlank: true }
+        : { kind: "action", action };
 
       return {
         state: {
@@ -498,8 +510,9 @@ export function reduceEvent(
           actionCount: state.actionCount + 1,
           lastActionLabel,
           responding: false,
+          afterNarration: false,
         },
-        commit: [{ kind: "action", action }],
+        commit: [actionCommit],
       };
     }
 
@@ -514,6 +527,7 @@ export function reduceEvent(
           ...state,
           pendingRequests,
           phase,
+          afterNarration: event.request.kind !== "elicitation" ? false : state.afterNarration,
         },
         commit: [],
       };
@@ -535,13 +549,17 @@ export function reduceEvent(
           phase = state.headerPrinted ? "ready" : "starting";
         }
       }
+      const resolvedCommit: CommitItem = state.afterNarration
+        ? { kind: "resolved", id: event.id, outcome: event.outcome, by: event.by, leadingBlank: true }
+        : { kind: "resolved", id: event.id, outcome: event.outcome, by: event.by };
       return {
         state: {
           ...state,
           pendingRequests,
           phase,
+          afterNarration: false,
         },
-        commit: [{ kind: "resolved", id: event.id, outcome: event.outcome, by: event.by }],
+        commit: [resolvedCommit],
       };
     }
 
@@ -562,6 +580,7 @@ export function reduceEvent(
           inProgress: new Map(),
           completedIds: new Set(),
           responding: false,
+          afterNarration: false,
           phase: event.status === "completed" ? "done" : "failed",
         },
         commit: [{ kind: "finish", outcome }],
@@ -673,9 +692,11 @@ function formatDiffMetric(lines: ToolLines, opts: RenderOptions): string {
 export function renderAction(action: FinishedAction, opts: RenderOptions): string {
   const contentWidth = contentWidthOf(opts);
   const indent = contentWidth >= 24 ? "   " : "";
+  const searchNoMatches = action.kind === "search" && action.exitCode === 1;
+  const failed = searchNoMatches ? false : action.failed;
   const statusBadge = opts.utf8
-    ? (action.failed ? "❌" : "✅")
-    : (action.failed ? red("[fail]", opts.color) : green("[ok]", opts.color));
+    ? (failed ? "❌" : "✅")
+    : (failed ? red("[fail]", opts.color) : green("[ok]", opts.color));
   const kindPrefix = opts.utf8
     ? `${action.kind !== undefined ? KIND_EMOJI[action.kind] : "🔧"} `
     : "";
@@ -684,13 +705,14 @@ export function renderAction(action: FinishedAction, opts: RenderOptions): strin
     ? shortenSummaryPaths(action.kind, action.summary, action.paths, opts.workdir, opts.home)
     : undefined;
   const phrase = completedVerbPhrase(action.kind, shortSummary, action.tests, sep);
-  const left = `${indent}${statusBadge} ${kindPrefix}${phrase}`;
+  const noMatchesSuffix = searchNoMatches ? dim(`${sep}no matches`, opts.color) : "";
+  const left = `${indent}${statusBadge} ${kindPrefix}${phrase}${noMatchesSuffix}`;
 
   const diffPart = action.lines !== undefined ? formatDiffMetric(action.lines, opts) : undefined;
-  const exitPart = action.exitCode !== undefined && action.exitCode !== 0
+  const exitPart = !searchNoMatches && action.exitCode !== undefined && action.exitCode !== 0
     ? red(`exit ${action.exitCode}`, opts.color)
     : undefined;
-  const durPart = action.durationMs !== undefined
+  const durPart = action.durationMs !== undefined && action.durationMs >= 100
     ? dim(formatDuration(action.durationMs), opts.color)
     : undefined;
 
@@ -752,14 +774,15 @@ export function renderRequestCard(
     }
   }
 
-  return renderBox(body, {
+  return "\n" + renderBox(body, {
     width: opts.width,
     utf8: opts.utf8,
     color: opts.color,
     title,
     borderColor: "yellow",
     wrap: true,
-  }) + "\n";
+    preserveSpaces: true,
+  }) + "\n\n";
 }
 
 export function renderFinishCard(outcome: FinishOutcome, opts: RenderOptions): string {
@@ -897,7 +920,7 @@ export function renderCommit(item: CommitItem, opts: RenderOptions): string {
     case "narration":
       return renderNarration(item.text, opts) + "\n";
     case "action":
-      return renderAction(item.action, opts) + "\n";
+      return (item.leadingBlank ? "\n" : "") + renderAction(item.action, opts) + "\n";
     case "resolved": {
       const contentWidth = contentWidthOf(opts);
       const indent = contentWidth >= 24 ? "   " : "";
@@ -905,13 +928,13 @@ export function renderCommit(item: CommitItem, opts: RenderOptions): string {
         ? (item.outcome === "approve" || item.outcome === "answer" ? "✓ " : "✕ ")
         : "";
       const line = `${indent}${icon}${singleLine(item.id)} ${singleLine(item.outcome)} (${singleLine(item.by)})`;
-      return dim(truncateWidth(line, contentWidth, opts.utf8), opts.color) + "\n";
+      return (item.leadingBlank ? "\n" : "") + dim(truncateWidth(line, contentWidth, opts.utf8), opts.color) + "\n";
     }
     case "finish":
       return "\n" + renderFinishCard(item.outcome, opts) + "\n";
     case "notice": {
       const wrapped = wrapWidth(item.text, contentWidthOf(opts));
-      return wrapped.map((line) => dim(line, opts.color)).join("\n") + "\n";
+      return (item.leadingBlank ? "\n" : "") + wrapped.map((line) => dim(line, opts.color)).join("\n") + "\n";
     }
   }
 }
@@ -932,14 +955,19 @@ export function renderTranscript(
 
   let state = createViewState(header);
   const chunks: string[] = [];
+  const pushChunk = (chunk: string): void => {
+    if (chunk.length === 0) return;
+    const prev = chunks.at(-1);
+    chunks.push(prev !== undefined && prev.endsWith("\n\n") && chunk.startsWith("\n") ? chunk.slice(1) : chunk);
+  };
   for (const event of events) {
     const res = reduceEvent(state, event);
     state = res.state;
     for (const item of res.commit) {
-      chunks.push(renderCommit(item, resolved));
+      pushChunk(renderCommit(item, resolved));
     }
     if (event.type === "request.opened" && event.request.kind !== "elicitation") {
-      chunks.push(renderRequestCard(event.request, resolved));
+      pushChunk(renderRequestCard(event.request, resolved));
     }
   }
   return chunks.join("");

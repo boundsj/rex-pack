@@ -845,3 +845,295 @@ test("header keeps the branch visible by shortening a long folder", () => {
   const ascii = renderHeader(header, { width: 42, color: false, utf8: false });
   assert.match(ascii, /\.\.\.\/[^\s]*work \| feat\/tui-reskin/);
 });
+
+test("renderRequestCard preserves significant whitespace in approval commands, titles, and paths across row boundaries", () => {
+  const baseReq: PendingRequest = {
+    id: "r1",
+    turn: 1,
+    seq: 1,
+    nativeTurnId: "nt-1",
+    nativeId: "n1",
+    method: "item/commandExecution/requestApproval",
+    kind: "command",
+    blocking: true,
+    title: "Run command",
+  };
+  const ascii20: RenderOptions = { width: 20, color: false, utf8: false };
+
+  const card1 = renderRequestCard({ ...baseReq, command: "ls 'longname tail.txt'" }, ascii20);
+  const card2 = renderRequestCard({ ...baseReq, command: "ls 'longname  tail.txt'" }, ascii20);
+  const card5 = renderRequestCard({ ...baseReq, command: "ls 'longname     tail.txt'" }, ascii20);
+
+  // Compare exact rendered strings without stripping whitespace
+  assert.notEqual(card1, card5);
+  assert.notEqual(card1, card2);
+  assert.notEqual(card2, card5);
+  for (const card of [card1, card2, card5]) {
+    assertMaxWidth(card, 20, "approval card 20 cols");
+    assert(!NON_ASCII_RE.test(card), card);
+  }
+
+  // Permission titles and paths with different space counts across wraps also stay distinct (boxed and unboxed)
+  for (const width of [20, 11]) {
+    const opts: RenderOptions = { width, color: false, utf8: false };
+    const titleA = renderRequestCard({ ...baseReq, kind: "permission", title: "Allow 'longname tail.txt'" }, opts);
+    const titleB = renderRequestCard({ ...baseReq, kind: "permission", title: "Allow 'longname     tail.txt'" }, opts);
+    assert.notEqual(titleA, titleB);
+    assertMaxWidth(titleA, width, `titleA(${width})`);
+    assertMaxWidth(titleB, width, `titleB(${width})`);
+
+    const pathA = renderRequestCard({ ...baseReq, kind: "permission", paths: ["/tmp/longname tail.txt"] }, opts);
+    const pathB = renderRequestCard({ ...baseReq, kind: "permission", paths: ["/tmp/longname     tail.txt"] }, opts);
+    assert.notEqual(pathA, pathB);
+    assertMaxWidth(pathA, width, `pathA(${width})`);
+    assertMaxWidth(pathB, width, `pathB(${width})`);
+  }
+});
+
+test("renderAction hides durations under 100 ms and shows durations >= 100 ms", () => {
+  const opts: RenderOptions = { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir };
+  const base = {
+    id: "a1",
+    kind: "read" as const,
+    summary: "/Users/jesse/Developer/rex-pack/src/a.ts",
+    paths: ["/Users/jesse/Developer/rex-pack/src/a.ts"],
+    failed: false,
+  };
+
+  for (const ms of [0, 50, 99]) {
+    const line = renderAction({ ...base, durationMs: ms }, opts);
+    assert.equal(line, "   ✅ 📖 Read src/a.ts", `expected no duration for ${ms}ms: ${JSON.stringify(line)}`);
+  }
+
+  const at100 = renderAction({ ...base, durationMs: 100 }, opts);
+  assert(at100.endsWith("0.1s"), at100);
+  assert.equal(displayWidth(at100), 80);
+
+  // Other right-hand metrics still show cleanly when sub-100ms duration is hidden
+  const editFast = renderAction({
+    id: "a2",
+    kind: "edit",
+    summary: "/Users/jesse/Developer/rex-pack/src/a.ts",
+    paths: ["/Users/jesse/Developer/rex-pack/src/a.ts"],
+    failed: false,
+    durationMs: 40,
+    lines: { added: 3, removed: 1 },
+  }, opts);
+  assert(editFast.endsWith("+3 −1"), editFast);
+  assert(!editFast.includes("0.0s"), editFast);
+
+  // Sub-100ms elapsed computed by reduceEvent is also hidden
+  let state = createViewState(SAMPLE_HEADER);
+  state = reduceEvent(state, {
+    seq: 1, at: "2026-11-28T14:00:00.000Z", type: "tool", nativeTurnId: "nt-1",
+    id: "fast-1", status: "started", title: "Read", kind: "read", summary: "src/a.ts",
+  }).state;
+  const done = reduceEvent(state, {
+    seq: 2, at: "2026-11-28T14:00:00.050Z", type: "tool", nativeTurnId: "nt-1",
+    id: "fast-1", status: "completed", title: "Read", kind: "read", summary: "src/a.ts",
+  });
+  assert.equal(done.commit[0]?.kind, "action");
+  if (done.commit[0]?.kind === "action") {
+    assert.equal(done.commit[0].action.durationMs, 50);
+    assert.equal(renderCommit(done.commit[0], opts), "   ✅ 📖 Read src/a.ts\n");
+  }
+});
+
+test("search action with exitCode 1 renders as neutral success with dim no matches instead of failed exit 1", () => {
+  const utf8Color: RenderOptions = { width: 80, color: true, utf8: true, workdir: SAMPLE_HEADER.workdir };
+  const utf8Plain: RenderOptions = { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir };
+  const asciiPlain: RenderOptions = { width: 80, color: false, utf8: false, workdir: SAMPLE_HEADER.workdir };
+  const asciiColor: RenderOptions = { width: 80, color: true, utf8: false, workdir: SAMPLE_HEADER.workdir };
+
+  // Via reduceEvent for both completed and failed provider statuses
+  for (const status of ["completed", "failed"] as const) {
+    let state = createViewState(SAMPLE_HEADER);
+    const res = reduceEvent(state, {
+      seq: 1,
+      at: "2026-11-28T14:00:01.000Z",
+      type: "tool",
+      nativeTurnId: "nt-1",
+      id: `s-${status}`,
+      status,
+      title: "rg needle src/host",
+      kind: "search",
+      summary: "in /Users/jesse/Developer/rex-pack/src/host",
+      paths: ["/Users/jesse/Developer/rex-pack/src/host"],
+      exitCode: 1,
+      durationMs: 250,
+    });
+    assert.equal(res.commit[0]?.kind, "action");
+    if (res.commit[0]?.kind === "action") {
+      assert.equal(res.commit[0].action.failed, false);
+
+      const lineColor = renderAction(res.commit[0].action, utf8Color);
+      assert(lineColor.includes("✅"), lineColor);
+      assert(!lineColor.includes("❌"), lineColor);
+      assert(lineColor.includes("\x1b[2m · no matches\x1b[0m"), lineColor);
+      assert(!lineColor.includes("exit 1"), lineColor);
+      assert.equal(displayWidth(lineColor), 80);
+
+      const lineAscii = renderAction(res.commit[0].action, asciiPlain);
+      assert(lineAscii.includes("[ok]"), lineAscii);
+      assert(!lineAscii.includes("[fail]"), lineAscii);
+      assert(lineAscii.includes(" | no matches"), lineAscii);
+      assert(!lineAscii.includes("exit 1"), lineAscii);
+      assert(!NON_ASCII_RE.test(lineAscii), lineAscii);
+
+      const lineAsciiColor = renderAction(res.commit[0].action, asciiColor);
+      assert(lineAsciiColor.includes("\x1b[32m[ok]\x1b[0m"), lineAsciiColor);
+      assert(lineAsciiColor.includes("\x1b[2m | no matches\x1b[0m"), lineAsciiColor);
+    }
+  }
+
+  // Direct renderAction call even when action.failed is true still treats search exitCode 1 as no matches
+  const direct = renderAction({
+    id: "s-direct",
+    kind: "search",
+    summary: "in src/host",
+    failed: true,
+    exitCode: 1,
+    durationMs: 40,
+  }, utf8Plain);
+  assert.equal(direct, "   ✅ 🔎 Searched in src/host · no matches");
+
+  // Search exitCode 2 and non-search exitCode 1 remain real failures
+  const searchErr = renderAction({
+    id: "s-err",
+    kind: "search",
+    summary: "in src/host",
+    failed: true,
+    exitCode: 2,
+    durationMs: 200,
+  }, utf8Plain);
+  assert(searchErr.includes("❌"), searchErr);
+  assert(searchErr.includes("exit 2"), searchErr);
+  assert(!searchErr.includes("no matches"), searchErr);
+
+  const runErr = renderAction({
+    id: "r-err",
+    kind: "run",
+    summary: "git diff",
+    failed: true,
+    exitCode: 1,
+    durationMs: 200,
+  }, utf8Plain);
+  assert(runErr.includes("❌"), runErr);
+  assert(runErr.includes("exit 1"), runErr);
+  assert(!runErr.includes("no matches"), runErr);
+
+  // Width invariant across narrow splits
+  for (const width of [80, 42, 24, 20, 12, 8]) {
+    const narrow = renderAction({
+      id: "s-narrow",
+      kind: "search",
+      summary: "in src/host",
+      failed: false,
+      exitCode: 1,
+      durationMs: 250,
+    }, { width, color: true, utf8: true });
+    assertMaxWidth(narrow, width, `search no-matches (${width})`);
+  }
+});
+
+test("pane spacing puts one blank line after narration before non-narration lines and one blank line before and after approval cards", () => {
+  const approval: PendingRequest = {
+    id: "r1",
+    turn: 1,
+    seq: 8,
+    nativeTurnId: "nt-1",
+    nativeId: "req-1",
+    method: "item/commandExecution/requestApproval",
+    kind: "command",
+    blocking: true,
+    title: "Run tests",
+    command: "npm test",
+  };
+  const events: LogEvent[] = [
+    { seq: 1, at: "2026-11-28T14:00:00.000Z", type: "session.ready", model: "gpt-5.4", account: null, effective: {} },
+    { seq: 2, at: "2026-11-28T14:00:01.000Z", type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" },
+    { seq: 3, at: "2026-11-28T14:00:02.000Z", type: "message", nativeTurnId: "nt-1", text: "Checking the files first." },
+    { seq: 4, at: "2026-11-28T14:00:02.100Z", type: "tool", nativeTurnId: "nt-1", id: "t1", status: "started", title: "Read", kind: "read", summary: "src/a.ts" },
+    { seq: 5, at: "2026-11-28T14:00:02.300Z", type: "tool", nativeTurnId: "nt-1", id: "t1", status: "completed", title: "Read", kind: "read", summary: "src/a.ts" },
+    { seq: 6, at: "2026-11-28T14:00:02.400Z", type: "tool", nativeTurnId: "nt-1", id: "t2", status: "completed", title: "Read", kind: "read", summary: "src/b.ts", durationMs: 200 },
+    { seq: 7, at: "2026-11-28T14:00:02.500Z", type: "message", nativeTurnId: "nt-1", text: "Need approval to run tests." },
+    { seq: 8, at: "2026-11-28T14:00:02.600Z", type: "request.opened", request: approval },
+    { seq: 9, at: "2026-11-28T14:00:03.000Z", type: "request.resolved", id: "r1", outcome: "approve", by: "pane" },
+    { seq: 10, at: "2026-11-28T14:00:04.000Z", type: "message", nativeTurnId: "nt-1", text: "All done." },
+    { seq: 11, at: "2026-11-28T14:00:05.000Z", type: "turn.ended", turn: 1, status: "completed", report: null },
+  ];
+
+  // Check UTF-8 80 cols, ASCII 80 cols, narrow boxed 20 cols, and unboxed 11 cols
+  const variants: Array<{ label: string; opts: RenderOptions }> = [
+    { label: "utf8-80", opts: { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" } },
+    { label: "ascii-80", opts: { width: 80, color: false, utf8: false, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" } },
+    { label: "narrow-20", opts: { width: 20, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" } },
+    { label: "unboxed-11", opts: { width: 11, color: false, utf8: false, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" } },
+  ];
+
+  for (const { label, opts } of variants) {
+    const transcript = renderTranscript(SAMPLE_HEADER, events, opts);
+    assertMaxWidth(transcript, opts.width!, label);
+    assert(!transcript.includes("\n\n\n"), `${label} must not contain double blank lines:\n${JSON.stringify(transcript)}`);
+    if (!opts.utf8) assert(!NON_ASCII_RE.test(transcript), `${label} must stay 7-bit ASCII`);
+
+    // Live reduceEvent + renderCommit + renderRequestCard matches renderTranscript byte-for-byte
+    let state = createViewState(SAMPLE_HEADER);
+    const liveParts: string[] = [];
+    for (const ev of events) {
+      const res = reduceEvent(state, ev);
+      state = res.state;
+      for (const item of res.commit) liveParts.push(renderCommit(item, opts));
+      if (ev.type === "request.opened" && ev.request.kind !== "elicitation") {
+        liveParts.push(renderRequestCard(ev.request, opts));
+      }
+    }
+    assert.equal(liveParts.join(""), transcript, `${label} live output must match renderTranscript`);
+  }
+
+  // Exact line-by-line spacing checks at 80 cols UTF-8
+  const utf8 = renderTranscript(SAMPLE_HEADER, events, { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" });
+  const lines = utf8.split("\n");
+  const idxNarration1 = lines.findIndex((l) => l.includes("Checking the files first."));
+  const idxAction1 = lines.findIndex((l) => l.includes("Read src/a.ts"));
+  const idxAction2 = lines.findIndex((l) => l.includes("Read src/b.ts"));
+  const idxNarration2 = lines.findIndex((l) => l.includes("Need approval to run tests."));
+  const idxCardTop = lines.findIndex((l) => l.includes("Approval needed"));
+  const idxCardBottom = lines.findIndex((l, i) => i > idxCardTop && l.startsWith("╰"));
+  const idxResolved = lines.findIndex((l) => l.includes("r1 approve (pane)"));
+  const idxNarration3 = lines.findIndex((l) => l.includes("All done."));
+  const idxFinishTop = lines.findIndex((l, i) => i > idxNarration3 && l.startsWith("╭"));
+
+  // One blank line between narration and next action
+  assert.equal(idxAction1 - idxNarration1, 2, utf8);
+  assert.equal(lines[idxNarration1 + 1], "", utf8);
+  // No blank line between consecutive actions
+  assert.equal(idxAction2 - idxAction1, 1, utf8);
+  // One blank line between narration and approval card (not two)
+  assert.equal(idxCardTop - idxNarration2, 2, utf8);
+  assert.equal(lines[idxNarration2 + 1], "", utf8);
+  // One blank line after approval card before resolved line
+  assert.equal(idxResolved - idxCardBottom, 2, utf8);
+  assert.equal(lines[idxCardBottom + 1], "", utf8);
+  // One blank line between final narration and finish card (not two)
+  assert.equal(idxFinishTop - idxNarration3, 2, utf8);
+  assert.equal(lines[idxNarration3 + 1], "", utf8);
+
+  // Action directly before approval card also has one blank line before and after the card
+  const actionBeforeCard = renderTranscript(SAMPLE_HEADER, [
+    events[0]!,
+    events[1]!,
+    events[5]!,
+    events[7]!,
+    events[8]!,
+  ], { width: 80, color: false, utf8: false, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" });
+  const aLines = actionBeforeCard.split("\n");
+  const aIdxAction = aLines.findIndex((l) => l.includes("Read src/b.ts"));
+  const aIdxCardTop = aLines.findIndex((l) => l.includes("Approval needed"));
+  const aIdxCardBot = aLines.findIndex((l, i) => i > aIdxCardTop && l.startsWith("+--"));
+  const aIdxResolved = aLines.findIndex((l) => l.includes("r1 approve (pane)"));
+  assert.equal(aIdxCardTop - aIdxAction, 2, actionBeforeCard);
+  assert.equal(aLines[aIdxAction + 1], "", actionBeforeCard);
+  assert.equal(aIdxResolved - aIdxCardBot, 2, actionBeforeCard);
+  assert.equal(aLines[aIdxCardBot + 1], "", actionBeforeCard);
+});

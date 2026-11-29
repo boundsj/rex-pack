@@ -1,5 +1,7 @@
 // Pure display-width, sanitization, wrapping, color, and box formatting helpers (zero I/O).
 
+import { isEastAsianWide } from "./eaw.ts";
+
 export interface RenderOptions {
   width?: number | undefined;
   color: boolean;
@@ -23,6 +25,7 @@ export interface BoxOptions {
   title?: string | undefined;
   borderColor?: BoxColor | undefined;
   wrap?: boolean | undefined;
+  preserveSpaces?: boolean | undefined;
 }
 
 export const MIN_LIVE_WIDTH = 20;
@@ -72,10 +75,6 @@ export function green(text: string, color: boolean): string {
   return paint(text, "\x1b[32m", color);
 }
 
-export function yellow(text: string, color: boolean): string {
-  return paint(text, "\x1b[33m", color);
-}
-
 export function cyan(text: string, color: boolean): string {
   return paint(text, "\x1b[36m", color);
 }
@@ -119,30 +118,6 @@ export function sanitizeMultiline(text: string): string {
   return stripUnsafeControls(normalized);
 }
 
-function isWideCodePoint(cp: number): boolean {
-  return (
-    (cp >= 0x1100 && cp <= 0x115f)
-    || (cp >= 0x2329 && cp <= 0x232a)
-    || (cp >= 0x2e80 && cp <= 0x303e)
-    || (cp >= 0x3040 && cp <= 0x3247)
-    || (cp >= 0x3250 && cp <= 0x4dbf)
-    || (cp >= 0x4e00 && cp <= 0xa4c6)
-    || (cp >= 0xa960 && cp <= 0xa97c)
-    || (cp >= 0xac00 && cp <= 0xd7a3)
-    || (cp >= 0xf900 && cp <= 0xfaff)
-    || (cp >= 0xfe10 && cp <= 0xfe19)
-    || (cp >= 0xfe30 && cp <= 0xfe6b)
-    || (cp >= 0xff01 && cp <= 0xff60)
-    || (cp >= 0xffe0 && cp <= 0xffe6)
-    || (cp >= 0x1b000 && cp <= 0x1b122)
-    || (cp >= 0x1b150 && cp <= 0x1b152)
-    || (cp >= 0x1b164 && cp <= 0x1b167)
-    || (cp >= 0x1f200 && cp <= 0x1f251)
-    || (cp >= 0x20000 && cp <= 0x2fffd)
-    || (cp >= 0x30000 && cp <= 0x3fffd)
-  );
-}
-
 function graphemeWidth(grapheme: string): number {
   if (grapheme.length === 0) return 0;
   if (grapheme.length === 1) {
@@ -154,7 +129,9 @@ function graphemeWidth(grapheme: string): number {
   if (KEYCAP_RE.test(grapheme) || REGIONAL_INDICATOR_PAIR_RE.test(grapheme)) return 2;
 
   const hasTextSelector = grapheme.includes("\uFE0E") && !grapheme.includes("\uFE0F") && !grapheme.includes("\u200D");
-  if (!hasTextSelector) {
+  if (hasTextSelector) {
+    if (EMOJI_PRESENTATION_RE.test(grapheme) || EXTENDED_PICTOGRAPHIC_RE.test(grapheme)) return 1;
+  } else {
     if (EMOJI_PRESENTATION_RE.test(grapheme)) return 2;
     if (EXTENDED_PICTOGRAPHIC_RE.test(grapheme) && (grapheme.includes("\uFE0F") || grapheme.includes("\u200D"))) {
       return 2;
@@ -162,7 +139,7 @@ function graphemeWidth(grapheme: string): number {
   }
 
   const cp = grapheme.codePointAt(0);
-  if (cp !== undefined && isWideCodePoint(cp)) return 2;
+  if (cp !== undefined && isEastAsianWide(cp)) return 2;
   return 1;
 }
 
@@ -216,7 +193,13 @@ export function truncateWidth(text: string, maxWidth: number, utf8 = true): stri
   return out + ellipsis;
 }
 
-function breakLongWord(word: string, firstLimit: number, restLimit: number, prefix = ""): string[] {
+function breakLongWord(
+  word: string,
+  firstLimit: number,
+  restLimit: number,
+  prefix = "",
+  preservePrefix = false,
+): string[] {
   const out: string[] = [];
   let current = "";
   let currentW = 0;
@@ -229,6 +212,7 @@ function breakLongWord(word: string, firstLimit: number, restLimit: number, pref
         current = usePrefix + segment;
         currentW = usePrefix.length + w;
       } else {
+        if (preservePrefix) out.push(usePrefix);
         current = segment;
         currentW = w;
       }
@@ -245,6 +229,7 @@ function breakLongWord(word: string, firstLimit: number, restLimit: number, pref
       currentW += w;
     }
   }
+  if (usePrefix.length > 0 && preservePrefix) out.push(usePrefix);
   if (current.length > 0) out.push(current);
   return out;
 }
@@ -319,12 +304,103 @@ function wrapSingleParagraph(rawLine: string, firstLimit: number, restLimit: num
   return lines.length > 0 ? lines : [""];
 }
 
+function wrapSingleParagraphLossless(rawLine: string, limit: number): string[] {
+  if (rawLine.length === 0) return [""];
+  const tokens = rawLine.split(/( +)/).filter((t) => t.length > 0);
+  if (tokens.length === 0) return [""];
+
+  const lines: string[] = [];
+  let current = "";
+  let currentW = 0;
+  let pendingSpace = "";
+
+  for (const token of tokens) {
+    if (/^ +$/.test(token)) {
+      pendingSpace += token;
+      continue;
+    }
+
+    const wordW = displayWidth(token);
+
+    if (current.length > 0) {
+      const spaceW = pendingSpace.length;
+      if (currentW + spaceW + wordW <= limit) {
+        current += pendingSpace + token;
+        currentW += spaceW + wordW;
+        pendingSpace = "";
+        continue;
+      }
+      lines.push(current);
+      current = "";
+      currentW = 0;
+    }
+
+    // Preserve significant spaces across row boundaries by carrying them onto the next row(s).
+    while (pendingSpace.length >= limit) {
+      lines.push(pendingSpace.slice(0, limit));
+      pendingSpace = pendingSpace.slice(limit);
+    }
+
+    const prefix = pendingSpace;
+    pendingSpace = "";
+    const prefixW = prefix.length;
+
+    if (prefixW + wordW <= limit) {
+      current = prefix + token;
+      currentW = prefixW + wordW;
+    } else {
+      const chunks = breakLongWord(token, limit, limit, prefix, true);
+      for (let i = 0; i < chunks.length - 1; i++) {
+        lines.push(chunks[i]!);
+      }
+      const last = chunks[chunks.length - 1] ?? "";
+      current = last;
+      currentW = displayWidth(last);
+    }
+  }
+
+  if (pendingSpace.length > 0) {
+    if (current.length > 0 && currentW + pendingSpace.length <= limit) {
+      current += pendingSpace;
+      pendingSpace = "";
+    } else {
+      if (current.length > 0) {
+        lines.push(current);
+        current = "";
+        currentW = 0;
+      }
+      while (pendingSpace.length > limit) {
+        lines.push(pendingSpace.slice(0, limit));
+        pendingSpace = pendingSpace.slice(limit);
+      }
+      if (pendingSpace.length > 0) {
+        current = pendingSpace;
+        currentW = pendingSpace.length;
+        pendingSpace = "";
+      }
+    }
+  }
+
+  if (current.length > 0) lines.push(current);
+  return lines.length > 0 ? lines : [""];
+}
+
 export function wrapWidth(text: string, maxWidth: number): string[] {
   const limit = Math.max(1, Math.floor(maxWidth));
   const clean = sanitizeMultiline(text);
   const out: string[] = [];
   for (const rawLine of clean.split("\n")) {
     out.push(...wrapSingleParagraph(rawLine, limit, limit));
+  }
+  return out;
+}
+
+export function wrapWidthLossless(text: string, maxWidth: number): string[] {
+  const limit = Math.max(1, Math.floor(maxWidth));
+  const clean = sanitizeMultiline(text);
+  const out: string[] = [];
+  for (const rawLine of clean.split("\n")) {
+    out.push(...wrapSingleParagraphLossless(rawLine, limit));
   }
   return out;
 }
@@ -408,20 +484,21 @@ function paintBoxBorder(text: string, borderColor: BoxColor | undefined, color: 
 export function renderBox(lines: ReadonlyArray<string>, opts: BoxOptions): string {
   const width = opts.width ?? 80;
   const wrap = opts.wrap === true;
+  const wrapLine = opts.preserveSpaces === true ? wrapWidthLossless : wrapWidth;
 
   if (width < MIN_BOX_WIDTH) {
     const contentWidth = Math.max(1, Math.floor(width));
     const out: string[] = [];
     if (opts.title) {
       if (wrap) {
-        out.push(...wrapWidth(opts.title, contentWidth));
+        out.push(...wrapLine(opts.title, contentWidth));
       } else {
         out.push(truncateWidth(singleLine(opts.title), contentWidth, opts.utf8));
       }
     }
     for (const line of lines) {
       if (wrap) {
-        out.push(...wrapWidth(line, contentWidth));
+        out.push(...wrapLine(line, contentWidth));
       } else {
         const flat = line.replace(/[\r\n\t]+/g, " ");
         out.push(truncateWidth(flat, contentWidth, opts.utf8));
@@ -463,7 +540,7 @@ export function renderBox(lines: ReadonlyArray<string>, opts: BoxOptions): strin
   const physicalLines: string[] = [];
   for (const line of lines) {
     if (wrap) {
-      physicalLines.push(...wrapWidth(line, innerWidth));
+      physicalLines.push(...wrapLine(line, innerWidth));
     } else {
       const flat = line.replace(/[\r\n\t]+/g, " ");
       physicalLines.push(truncateWidth(flat, innerWidth, opts.utf8));

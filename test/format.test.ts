@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import * as formatExports from "../src/host/format.ts";
 import {
   bold,
   cyan,
@@ -15,6 +16,7 @@ import {
   singleLine,
   truncateWidth,
   wrapWidth,
+  wrapWidthLossless,
 } from "../src/host/format.ts";
 
 const SGR_RE = /\x1b\[[0-9;]*m/;
@@ -250,4 +252,69 @@ test("formatDuration and formatClock format durations and clocks deterministical
   assert.equal(formatClock("2026-11-28T00:07:00.000Z"), "00:07");
   assert.equal(formatClock("2026-11-28T14:05:00.000Z", "America/Los_Angeles"), "06:05");
   assert.equal(formatClock("not-a-date"), "--:--");
+});
+
+test("displayWidth and renderBox measure Unicode 16 East Asian Wide characters accurately", () => {
+  // Independent Unicode 16.0.0 East Asian Width W characters omitted by naive CJK-only checks
+  const wideChars = [
+    "\u{16FE0}", // TANGUT ITERATION MARK (W)
+    "\u{1AFF0}", // KATAKANA LETTER MINNAN TONE-2 (W)
+    "\u{17000}", // TANGUT IDEOGRAPH-17000 (W)
+    "\u{18800}", // TANGUT COMPONENT-001 (W)
+    "\u{1B170}", // NUSHU CHARACTER-1B170 (W)
+    "\u{1D300}", // MONOGRAM FOR EARTH (W)
+    "\u{31E4}",  // CJK STROKE HXG (Unicode 16.0 W)
+    "\u{1FA89}", // HARP (Unicode 16.0 W)
+  ];
+  for (const ch of wideChars) {
+    assert.equal(displayWidth(ch), 2, `expected width 2 for U+${ch.codePointAt(0)!.toString(16).toUpperCase()}`);
+  }
+
+  // Adjacent non-wide boundary code points and VS15 text-presentation emoji stay width 1
+  for (const ch of ["\u{16FDF}", "\u{16FE5}", "\u{1AFEF}", "\u{1AFF4}", "⚡\uFE0E"]) {
+    assert.equal(displayWidth(ch), 1, `expected width 1 for ${JSON.stringify(ch)}`);
+  }
+
+  // Path containing U+16FE0 and U+1AFF0 keeps right borders aligned
+  const widePath = `src/\u{16FE0}/\u{1AFF0}.ts`;
+  assert.equal(displayWidth(widePath), 12);
+  for (const width of [40, 20, 12]) {
+    const box = renderBox([widePath], { width, utf8: true, color: false, wrap: true });
+    for (const row of box.split("\n")) {
+      assert.equal(displayWidth(row), width, `misaligned row at width ${width}: ${row}`);
+    }
+  }
+});
+
+test("wrapWidthLossless preserves significant spaces across row boundaries without dropping characters", () => {
+  const inputs = [
+    "$ ls 'longname tail.txt'",
+    "$ ls 'longname  tail.txt'",
+    "$ ls 'longname     tail.txt'",
+    "   leading and   trailing   ",
+    "a" + " ".repeat(25) + "b",
+    "     ",
+    "/Users/jesse/my  spaced   dir/file name.ts",
+  ];
+  for (const input of inputs) {
+    for (const limit of [16, 10, 4, 1]) {
+      const wrapped = wrapWidthLossless(input, limit);
+      assert.equal(wrapped.join(""), input, `lossless round-trip failed at limit=${limit} for ${JSON.stringify(input)}`);
+      for (const row of wrapped) {
+        assert(displayWidth(row) <= limit, `row exceeded limit ${limit}: ${JSON.stringify(row)}`);
+      }
+    }
+  }
+
+  // Boxed lossless wrapping keeps different space counts strictly distinct without stripping whitespace
+  const box1 = renderBox(["$ ls 'longname tail.txt'"], { width: 20, utf8: false, color: false, wrap: true, preserveSpaces: true });
+  const box2 = renderBox(["$ ls 'longname  tail.txt'"], { width: 20, utf8: false, color: false, wrap: true, preserveSpaces: true });
+  const box5 = renderBox(["$ ls 'longname     tail.txt'"], { width: 20, utf8: false, color: false, wrap: true, preserveSpaces: true });
+  assert.notEqual(box1, box2);
+  assert.notEqual(box1, box5);
+  assert.notEqual(box2, box5);
+});
+
+test("unused yellow() helper is not exported from format.ts", () => {
+  assert.equal("yellow" in formatExports, false);
 });
