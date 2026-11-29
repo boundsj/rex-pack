@@ -19,3 +19,17 @@ keep that ticket current:
 - Don't create, close, or reword other tickets unless asked.
 
 Skip this when the task didn't come from a ticket or you can't reach the tracker.
+
+## Pull requests
+
+Keep PR descriptions extremely to the point. A reviewer should get the picture in under a minute.
+
+- Use short bullets, not paragraphs. Use emoji as section markers to make it easy to scan.
+- Use a simple visualization when it says more than words: a small table, a before/after, an
+  ASCII diagram, or captured output.
+- Cover these, in this order, and skip any that don't apply:
+  - 🎯 **What and why:** what changed and the user impact, in plain words.
+  - 🧪 **Testing and proof:** what you ran and what it showed (test counts, live runs, output).
+    Say what you didn't test.
+  - ⚠️ **Caveats and tradeoffs:** risks, limits, follow-ups, and choices the reviewer should know.
+- Leave out file-by-file change lists and anything the diff already shows.
