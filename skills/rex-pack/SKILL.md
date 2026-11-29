@@ -34,7 +34,7 @@ sign-in without sending a prompt.
   and from the worker's report for pane jobs. Mention it if it differs from what the user asked for.
 - Use `-e EFFORT` on `launch` or `run` when the user specifies reasoning effort. To save a
   default at their request, use `$RP config set WORKER.effort EFFORT`. A launch flag takes
-  precedence over the saved value. Muse uses its own saved effort.
+  precedence over the saved value.
 - Workers use their agent's automatic approval mode by default where supported. Set
   `approvals: ask` for a worker with `$RP config set WORKER.approvals ask`, or pass
   `--approvals ask` on `launch` or `run`, to ask a person first. A launch flag takes

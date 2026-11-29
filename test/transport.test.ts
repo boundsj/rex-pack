@@ -62,8 +62,8 @@ test("effort saved by field or legacy pair follows alias and variant precedence"
     assert.equal(resolveWorker(worker, {}).transport, ["claude", "codex", "grok", "muse"].includes(worker) ? "structured" : "pane");
   }
   assert.equal(resolveWorker("muse", {}, "muse-wonder-1.0").model, "muse-wonder-1.0");
-  assert.throws(() => resolveWorker("muse", {}, undefined, "low"), /Muse ACP does not support -e/);
-  assert.throws(() => resolveWorker("muse", { workers: { muse: { effort: "low" } } }), /Muse ACP does not support -e/);
+  assert.equal(resolveWorker("muse", {}, undefined, "low").effort, "low");
+  assert.equal(resolveWorker("muse", { workers: { muse: { effort: "medium" } } }).effort, "medium");
 });
 
 test("approval precedence is the launch flag, worker config, and then automatic review", () => {

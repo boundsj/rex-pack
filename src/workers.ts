@@ -26,10 +26,6 @@ export const grokAcp = {
   reportWriteTarget: (input: Record<string, unknown>) =>
     input.variant === "Write" || input.variant === "SearchReplace" ? input.file_path : undefined,
 } as const;
-export const museAcp = {
-  modes: { auto: "onRequest", ask: "promptUnmatched" },
-  addJobDirectory: true,
-} as const;
 
 /** The driver's --kind values. */
 export type Kind = "claude" | "codex" | "grok" | "gemini" | "muse";
@@ -160,7 +156,7 @@ export const adapters: Record<string, Adapter> = {
     command: "muse",
     structured: "muse",
     modelFlag: "--model",
-    // ACP modes: auto is onRequest (sandbox plus Muse's reviewer), ask is promptUnmatched.
+    effortArgs: (effort) => ["--reasoning-effort", effort],
     args: [],
     approveWritesInJobDir: false,
     tested: true,
@@ -269,9 +265,6 @@ export function resolveWorker(name: string, config: Config, model?: string, effo
   }
   const effortArgs = base.effortArgs;
   if (pickedEffort === "") throw new Error("effort must not be empty");
-  if (pickedEffort && base.name === "muse") {
-    throw new Error("Muse ACP does not support -e or a rex-pack effort setting; use the effort saved in Muse");
-  }
   if (pickedEffort && !effortArgs) {
     throw new Error(`rex-pack doesn't know how ${base.label} selects effort; remove the effort setting or pass its native flag in args`);
   }

@@ -109,7 +109,7 @@ function classify(error: unknown, fallback: Failure["class"] = "provider"): Fail
       ...(time && Number.isFinite(time.getTime()) ? { resetAt: time.toISOString() } : {}) };
   }
   if (fallback === "sign_in" || code === "-32000" || data.kind === "authRequired"
-    || /auth.required|muse[- ]login|not (?:logged|signed) in|unauthenticated|unauthorized/i.test(message)) {
+    || /auth.required|not (?:logged|signed) in|unauthenticated|unauthorized/i.test(message)) {
     return { class: "sign_in", message: "ACP sign-in is required. Sign in with the worker CLI.", code, retryable: false };
   }
   return { class: fallback, message, code, retryable: false };
