@@ -20,8 +20,8 @@ import {
   statusOsc,
   type HeaderInfo,
 } from "./render.ts";
-import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type HostSpec, type LogEvent, type PendingRequest } from "./protocol.ts";
-import { Failure, transportFailure, type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks } from "./session.ts";
+import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type HostSpec, type LogEvent, type PendingRequest, type SocketRequest } from "./protocol.ts";
+import { Failure, STEER_DEADLINE_MS, SteerRefused, transportFailure, type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks } from "./session.ts";
 import { PaneWriter } from "./tty.ts";
 
 type Source = "cli" | "pane" | "policy" | "provider" | "turn_end" | "stop" | "death";
@@ -33,11 +33,24 @@ interface Acceptance {
   turn: number;
   sentAt: number;
 }
+interface Reply extends Acceptance {
+  steered?: true;
+}
+/** What a send command was answered with, kept so a retry of the same commandId gets the same answer. */
+type Outcome = { value: Reply } | { error: string };
+interface InFlightSteer {
+  promise: Promise<Reply>;
+  /** Settle as unknown because the host is stopping. */
+  stop: (reason: string) => void;
+}
 interface ActiveTurn extends Acceptance {
   nativeId?: string;
   model: string | null;
   early: NativeEvent[];
   interruptPending: boolean;
+  by: "cli" | "pane";
+  /** Set by ctrlC for the rest of the turn, so a steer cannot land in a turn being interrupted. */
+  interrupting: boolean;
 }
 interface RequestEntry {
   draft: RequestDraft;
@@ -67,7 +80,7 @@ function answerMatches(request: PendingRequest, decision: Decision): boolean {
   return request.kind === "question" && keys.length > 0 && keys.every((id) => ids.has(id));
 }
 
-export async function runHost(spec: HostSpec, factory: Factory, options: { openTimeoutMs?: number } = {}): Promise<void> {
+export async function runHost(spec: HostSpec, factory: Factory, options: { openTimeoutMs?: number; steerDeadlineMs?: number } = {}): Promise<void> {
   const token = readFileSync(join(spec.hostDir, "token"), "utf8").trim();
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("invalid host token");
   const startedAt = processInfo(process.pid)?.startedAt;
@@ -90,10 +103,11 @@ export async function runHost(spec: HostSpec, factory: Factory, options: { openT
 }
 
 async function runClaimed(
-  spec: HostSpec, factory: Factory, options: { openTimeoutMs?: number },
+  spec: HostSpec, factory: Factory, options: { openTimeoutMs?: number; steerDeadlineMs?: number },
   token: string, startedAt: string, log: EventLog, socketPath: string,
 ): Promise<void> {
-  const commands = new Map<string, Acceptance>();
+  const outcomes = new Map<string, Outcome>();
+  const inFlight = new Map<string, InFlightSteer>();
   const pending = new Set<RequestEntry>();
   const shownRequests = new Map<string, RequestEntry>();
   const resolved = new Map<string, Source>();
@@ -547,16 +561,14 @@ async function runClaimed(
 
   let session: ProviderSession | undefined;
   function accept(text: string, commandId: string, by: "cli" | "pane"): Acceptance {
-    const previous = commands.get(commandId);
-    if (previous) return previous;
     if (stopping || exited || !open || !session) throw new Error("host session is not ready");
     if (active) throw new Error(`turn ${active.turn} is already running`);
     const provider = session;
     const sentAt = Date.now();
     const accepted = { turn: ++nextTurn, sentAt };
     const acceptedEvent = log.append({ type: "turn.accepted", turn: accepted.turn, commandId, by }, new Date(sentAt).toISOString());
-    commands.set(commandId, accepted);
-    const turn: ActiveTurn = { ...accepted, early: [], model: sessionModel, interruptPending: false };
+    outcomes.set(commandId, { value: accepted });
+    const turn: ActiveTurn = { ...accepted, early: [], model: sessionModel, interruptPending: false, by, interrupting: false };
     active = turn;
     applyEvent(acceptedEvent);
     updatePane();
@@ -580,6 +592,85 @@ async function runClaimed(
       endTurn(turn, { status: "failed", failure: failureOf(error, "provider") }, stopping ? "stop" : "turn_end");
     });
     return accepted;
+  }
+
+  function refuse(commandId: string, message: string): never {
+    outcomes.set(commandId, { error: message });
+    throw new Error(message);
+  }
+
+  /** Answer a CLI send: a new turn when idle, else add the text to the running turn if the CLI asked to steer. */
+  function send(op: Extract<SocketRequest, { op: "send" }>): Reply | Promise<Reply> {
+    const known = outcomes.get(op.commandId);
+    if (known) {
+      if ("error" in known) throw new Error(known.error);
+      return known.value;
+    }
+    const flying = inFlight.get(op.commandId);
+    if (flying) return flying.promise;
+    if (stopping || exited || !open || !session) throw new Error("host session is not ready");
+    const turn = active;
+    if (!turn) return accept(op.text, op.commandId, "cli");
+    if (!op.steer) refuse(op.commandId, `turn ${turn.turn} is already running`);
+    if (turn.by === "pane") {
+      refuse(op.commandId, `turn ${turn.turn} was typed in the worker pane; wait for it to end, then send again`);
+    }
+    if (!session.steer) {
+      refuse(op.commandId, `${spec.worker ?? spec.provider} can't take input during a turn (turn ${turn.turn} is running). Wait for it to end, then send again.`);
+    }
+    if (turn.nativeId === undefined) refuse(op.commandId, `turn ${turn.turn} is still starting; send again in a moment`);
+    if (turn.interrupting || stopping) refuse(op.commandId, `turn ${turn.turn} is being interrupted`);
+    if (inFlight.size > 0) {
+      refuse(op.commandId, `an earlier send to turn ${turn.turn} is still being delivered; send again once it answers`);
+    }
+    return steer(turn, session, op.commandId, op.text);
+  }
+
+  // Settles once: confirmed, refused, or unknown. Anything the provider says after that is ignored.
+  function steer(turn: ActiveTurn, provider: ProviderSession, commandId: string, text: string): Promise<Reply> {
+    const deadlineMs = options.steerDeadlineMs ?? STEER_DEADLINE_MS;
+    const nativeTurnId = turn.nativeId!;
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    let stop!: (reason: string) => void;
+    const promise = new Promise<Reply>((resolve, reject) => {
+      const done = (outcome: Outcome) => {
+        if (settled) return false;
+        settled = true;
+        clearTimeout(timer);
+        inFlight.delete(commandId);
+        outcomes.set(commandId, outcome);
+        return true;
+      };
+      const unknown = (reason: string) => {
+        const error = `rex-pack can't tell whether turn ${turn.turn} got this input (${reason}). Don't send it again; wait for the turn and read its report.`;
+        if (done({ error })) reject(new Error(error));
+      };
+      stop = unknown;
+      timer = setTimeout(() => unknown(`no confirmation within ${deadlineMs / 1000} s`), deadlineMs);
+      let delivery: Promise<void>;
+      try {
+        delivery = provider.steer!(nativeTurnId, text, commandId);
+      } catch (error) {
+        delivery = Promise.reject(error);
+      }
+      delivery.then(() => {
+        const reply: Reply = { turn: turn.turn, sentAt: turn.sentAt, steered: true };
+        if (!done({ value: reply })) return;
+        applyEvent(log.append({ type: "turn.steered", turn: turn.turn, commandId, nativeTurnId }));
+        resolve(reply);
+      }, (error: unknown) => {
+        if (error instanceof SteerRefused) {
+          if (done({ error: error.message })) reject(new Error(error.message));
+        } else {
+          unknown(error instanceof Error ? error.message : String(error));
+        }
+      });
+    });
+    // The reply goes to the socket. A rejection no caller awaits must not crash the host.
+    promise.catch(() => {});
+    inFlight.set(commandId, { promise, stop });
+    return promise;
   }
 
   function acceptFromPane(text: string): void {
@@ -613,6 +704,8 @@ async function runClaimed(
     pane.clearLive();
     status("working");
     shutdownWork = (async () => {
+      // Settle steers first so their replies are written before the socket closes.
+      for (const flying of [...inFlight.values()]) flying.stop("the host is stopping");
       await interrupt().catch(() => {});
       for (const entry of pending) settle(entry, { kind: "cancel" }, "stop");
       if (active) endTurn(active, {
@@ -647,7 +740,7 @@ async function runClaimed(
   const control = await serveControl(socketPath, spec.hostDir, token, (op) => {
     switch (op.op) {
       case "hello": return { ready: open && !stopping && !exited };
-      case "send": return accept(op.text, op.commandId, "cli");
+      case "send": return send(op);
       case "respond":
         if (!spec.cliDecisions) throw new Error("answer it in the worker pane");
         if (stopping) throw new Error("host is stopping");
@@ -672,6 +765,7 @@ async function runClaimed(
     updatePane();
     syncLiveFooter();
     if (!active) return;
+    active.interrupting = true;
     if (active.nativeId === undefined) { active.interruptPending = true; return; }
     void interrupt().catch((error: unknown) => commitPane(safeText(String(error)) + "\n"));
   };

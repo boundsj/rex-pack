@@ -36,7 +36,7 @@ export interface ControlServer {
   close(): Promise<void>;
 }
 
-/** The handler returns the reply value, or undefined for a bare `{ ok: true }`. It rejects a request by throwing. */
+/** The handler returns the reply value, or undefined for a bare `{ ok: true }`. It rejects a request by throwing, or by returning a promise that rejects. */
 export async function serveControl(
   socketPath: string,
   hostDir: string,
@@ -57,12 +57,21 @@ export async function serveControl(
       const lf = frame.indexOf(10);
       if (lf < 0 && frame.length <= MAX_SOCKET_FRAME) return;
       handled = true;
-      const reply = (data: unknown) => client.end(JSON.stringify(data) + "\n");
+      const reply = (data: unknown) => { if (!client.destroyed) client.end(JSON.stringify(data) + "\n"); };
       try {
         if (lf < 0 || lf > MAX_SOCKET_FRAME || lf + 1 !== frame.length) throw new Error("expected one JSONL frame");
         const op = SocketRequest.parse(JSON.parse(frame.subarray(0, lf).toString("utf8")));
         if (!timingSafeEqual(Buffer.from(op.token, "hex"), Buffer.from(token, "hex"))) throw new Error("invalid host token");
-        reply({ ok: true, value: handle(op) });
+        const value = handle(op);
+        if (value instanceof Promise) {
+          // The request is read. A slow handler must not be cut off by the idle timer.
+          client.setTimeout(0);
+          value.then((resolved) => reply({ ok: true, value: resolved }), (error: unknown) => {
+            reply({ ok: false, error: (error as Error).message });
+          });
+          return;
+        }
+        reply({ ok: true, value });
       } catch (error) {
         reply({ ok: false, error: error instanceof z.ZodError ? "invalid host request" : (error as Error).message });
       }

@@ -286,8 +286,19 @@ function recordAcceptance(ctx: Ctx, job: Job, accepted: AcceptedEvent): Job {
   });
 }
 
+// A pending send that the log shows was added to a running turn has its answer already: nothing
+// else about the row changes. This covers a CLI that exited before it saw the host's reply.
+function settleSteered(ctx: Ctx, job: Job, transport: HostTransport): Job {
+  const pending = job.pending_command_id;
+  if (!pending) return job;
+  if (!transport.events(job).some((event) => event.type === "turn.steered" && event.commandId === pending)) return job;
+  return ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: pending },
+    { pending_command_id: null });
+}
+
 function reconcileAcceptance(ctx: Ctx, job: Job, transport: HostTransport, latest = false): Job {
   if (job.status === "cancelled") return job;
+  job = settleSteered(ctx, job, transport);
   for (;;) {
     if (!latest && !job.pending_command_id) return job;
     const accepted = transport.events(job).findLast((event): event is AcceptedEvent =>
@@ -337,7 +348,10 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Pr
   return { ...current, requests: current.status === outcome.status ? outcome.requests ?? [] : [] };
 }
 
-async function submit(ctx: Ctx, transport: ReturnType<typeof transportFor>, job: Job, text: string, detail: string | null): Promise<Job> {
+async function submit(
+  ctx: Ctx, transport: ReturnType<typeof transportFor>, job: Job, text: string, detail: string | null,
+  opts: { steer?: boolean } = {},
+): Promise<Job & { steered?: true }> {
   const commandId = randomUUID();
   if (transport.name === "host") {
     const pending = ctx.store.updateIf(job.id, {
@@ -345,7 +359,16 @@ async function submit(ctx: Ctx, transport: ReturnType<typeof transportFor>, job:
     }, { pending_command_id: commandId });
     if (pending.pending_command_id !== commandId) return pending;
     try {
-      const { turn } = await transport.send(pending, text, commandId);
+      const { turn, steered } = await transport.send(pending, text, commandId, opts);
+      if (steered) {
+        // Added to the running turn: the row keeps that turn's number, status, and sent_at.
+        const receipt = transport.receipt(pending, commandId);
+        if (!receipt?.steered || receipt.turn !== turn) throw new Error("host did not record the steered input");
+        const current = ctx.store.get(job.id);
+        const settled = ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: commandId },
+          { pending_command_id: null });
+        return { ...settled, steered: true };
+      }
       const accepted = transport.acceptedCommand(pending, commandId);
       if (!accepted || accepted.turn !== turn) throw new Error("host did not record the accepted command");
       return reconcileAcceptance(ctx, ctx.store.get(job.id), transport);
@@ -368,8 +391,8 @@ async function submit(ctx: Ctx, transport: ReturnType<typeof transportFor>, job:
   });
 }
 
-/** Send a follow-up prompt to a finished worker and mark it running again. */
-export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job> {
+/** Send a follow-up prompt to a finished worker and mark it running again, or add it to a running structured turn. */
+export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job & { steered?: true }> {
   const release = await takeLock(paneLockDirectory(ctx.stateDir, ctx.store.get(id).id));
   try {
     let job = ctx.store.get(id);
@@ -382,7 +405,7 @@ export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job>
     const block = job.block_id;
     if (!block || !(await ctx.rex.exists(block))) throw new Error(closed());
     try {
-      return await submit(ctx, transport, job, text, null);
+      return await submit(ctx, transport, job, text, null, { steer: true });
     } catch (error) {
       if (!(await ctx.rex.exists(block))) throw new Error(closed());
       if (transport.name === "host" && !(await transport.live(job)).alive) {

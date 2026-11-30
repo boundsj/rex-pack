@@ -20,7 +20,7 @@ import { hasProjectHooks, recordsFolderTrust } from "../trust.ts";
 import { resolveCommand } from "../workers.ts";
 
 type AcceptedEvent = Extract<LogEvent, { type: "turn.accepted" }>;
-const Acceptance = z.object({ turn: z.int().positive(), sentAt: z.number() });
+const Acceptance = z.object({ turn: z.int().positive(), sentAt: z.number(), steered: z.literal(true).exactOptional() });
 
 interface HostOptions {
   cliDecisions?: (provider: HostSpec["provider"]) => boolean;
@@ -63,6 +63,21 @@ export class HostTransport implements Transport {
   acceptedCommand(job: Pick<Job, "id">, commandId: string): AcceptedEvent | undefined {
     return this.events(job).find((event): event is AcceptedEvent =>
       event.type === "turn.accepted" && event.commandId === commandId);
+  }
+
+  /**
+   * What the log says about a send, read once: the turn it started, or the running turn it was added
+   * to (with that turn's original sentAt). Undefined if the log has no record of the command.
+   */
+  receipt(job: Pick<Job, "id">, commandId: string): z.infer<typeof Acceptance> | undefined {
+    const events = this.events(job);
+    const accepted = events.find((event): event is AcceptedEvent =>
+      event.type === "turn.accepted" && event.commandId === commandId);
+    if (accepted) return acceptance(accepted);
+    const steered = events.find((event) => event.type === "turn.steered" && event.commandId === commandId);
+    if (steered?.type !== "turn.steered") return;
+    const original = events.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === steered.turn);
+    return original ? { ...acceptance(original), steered: true } : undefined;
   }
 
   hostExited(job: Pick<Job, "id">): boolean {
@@ -184,16 +199,25 @@ export class HostTransport implements Transport {
     }
   }
 
-  async send(job: Job, text: string, commandId: string): Promise<{ turn: number; sentAt: number }> {
-    const find = () => this.acceptedCommand(job, commandId);
-    const existing = find();
-    if (existing) return acceptance(existing);
+  async send(job: Job, text: string, commandId: string, { steer = false }: { steer?: boolean } = {}): Promise<z.infer<typeof Acceptance>> {
+    const existing = this.receipt(job, commandId);
+    if (existing) return existing;
     for (let attempt = 0; ; attempt++) {
       try {
-        return Acceptance.parse(await this.call(job, { op: "send", text, commandId }));
+        const op: ControlOperation = steer
+          ? { op: "send", text, commandId, steer: true }
+          : { op: "send", text, commandId };
+        // A busy steer can take the host up to its own 15 s deadline to answer.
+        return Acceptance.parse(await this.call(job, op, this.events(job), 20_000));
       } catch (error) {
-        const accepted = find();
-        if (accepted) return acceptance(accepted);
+        const receipt = this.receipt(job, commandId);
+        if (receipt) return receipt;
+        // A host started by an older rex-pack rejects the steer flag. Send once more without it.
+        if (steer && error instanceof RejectedOperation && error.message === "invalid host request") {
+          steer = false;
+          attempt--;
+          continue;
+        }
         if (error instanceof RejectedOperation || attempt >= 1) throw error;
       }
     }

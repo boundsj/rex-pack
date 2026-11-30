@@ -200,10 +200,12 @@ async function judge(ctx: Ctx, job: Job): Promise<Verdict> {
     const endOf = (turn: number) => events.find((event) => event.type === "turn.ended" && event.turn === turn);
     let latest = Math.max(job.turn ?? 0, ...accepted.map((event) => event.turn));
     if (job.pending_command_id) {
-      // Only the CLI acceptance of this exact command, and its end, settle a pending send.
+      // Only the CLI acceptance of this exact command, or its steer into a turn, and that turn's end, settle a pending send.
       const mine = accepted.find((event) => event.by === "cli" && event.commandId === job.pending_command_id);
-      if (!mine || !endOf(mine.turn)) return keep("a send to this job is unfinished");
-      latest = Math.max(latest, mine.turn);
+      const steered = mine ? undefined : events.find((event) => event.type === "turn.steered" && event.commandId === job.pending_command_id);
+      const turn = mine?.turn ?? (steered?.type === "turn.steered" ? steered.turn : undefined);
+      if (turn === undefined || !endOf(turn)) return keep("a send to this job is unfinished");
+      latest = Math.max(latest, turn);
     }
     const ended = endOf(latest);
     if (latest > (job.turn ?? 0) || status === "running" || status === "blocked") {

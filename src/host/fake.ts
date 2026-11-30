@@ -1,13 +1,13 @@
 // Scripted provider used by source-level integration tests and opt-in Rex smoke checks.
 import { spawn, type ChildProcess } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { processInfo } from "./hoststate.ts";
 import type { HostSpec } from "./protocol.ts";
 import {
-  Failure, PolicyDecision, RequestDraft, ToolOptionalFields,
+  Failure, PolicyDecision, RequestDraft, SteerRefused, ToolOptionalFields,
   type Decision, type ProviderSession, type SessionHooks,
 } from "./session.ts";
 
@@ -25,6 +25,9 @@ const Script = z.strictObject({
   openDelayMs: z.int().nonnegative().default(0),
   openFailure: Failure.optional(),
   child: z.enum(["normal", "ignore-term"]).optional(),
+  // How steer() answers. "none" leaves the method out, as for a provider that cannot steer.
+  // Every call appends its text to `<script>.steers`, which tests count as a barrier.
+  steer: z.enum(["none", "accept", "refuse", "hold", "accept-after-end"]).default("none"),
   turns: z.array(z.strictObject({
     model: z.string().optional(),
     speed: z.string().nullable().optional(),
@@ -42,7 +45,10 @@ const Script = z.strictObject({
       withdrawMs: z.int().nonnegative().optional(),
     })).default([]),
     waitForRequests: z.boolean().default(true),
-    ending: z.enum(["completed", "hold", "exited"]).default("completed"),
+    // "steer" holds the turn until a steer arrives, then writes the report and completes.
+    ending: z.enum(["completed", "hold", "exited", "steer"]).default("completed"),
+    // startTurn waits until this file exists beside the script.
+    startGate: z.string().optional(),
   })).default([]),
 });
 
@@ -53,6 +59,8 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
   let active: string | null = null;
   let activeStep: z.infer<typeof Script>["turns"][number] | undefined;
   let closed = false;
+  const steers: string[] = [];
+  let steerArrived: (() => void) | undefined;
   const completion = (nativeTurnId: string, status: "completed" | "interrupted") => {
     if (active !== nativeTurnId) return;
     const step = activeStep;
@@ -64,7 +72,7 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       ...(step?.speedNote !== undefined ? { speedNote: step.speedNote } : {}),
     });
   };
-  return {
+  const provider: ProviderSession = {
     capabilities: { approvals: true, questions: true, interrupt: true, modelList: "none" },
     async open() {
       if (script.child) {
@@ -96,6 +104,10 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
     async startTurn(turn, text) {
       const step = script.turns[turn - 1];
       if (step?.startFailure) throw step.startFailure;
+      if (step?.startGate) {
+        const gate = join(dirname(path), step.startGate);
+        while (!existsSync(gate) && !closed) await sleep(10, undefined, { ref: false });
+      }
       const nativeTurnId = `fake-${turn}`;
       active = nativeTurnId;
       activeStep = step;
@@ -136,21 +148,32 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
           hooks.emit({ type: "text.delta", nativeTurnId, text });
           hooks.emit({ type: "message", nativeTurnId, text });
         }
+        let writeReport: (() => Promise<void>) | undefined;
         if (step?.report !== undefined) {
-          // Distinguish the acceptance timestamp from even an immediate fake report.
-          await sleep(2);
-          if (closed || active !== nativeTurnId) return;
+          const report = step.report;
           const summary = decisions.map((decision) => decision.kind).join(",");
           const answersSummary = decisions
             .map((decision) => decision.kind === "answer" ? JSON.stringify(decision.answers) : decision.kind)
             .join(",");
-          writeFileSync(
-            join(spec.jobDir, "result.md"),
-            step.report
-              .replaceAll("{text}", () => text)
-              .replaceAll("{decisions}", () => summary)
-              .replaceAll("{answers}", () => answersSummary),
-          );
+          writeReport = async () => {
+            // Distinguish the acceptance timestamp from even an immediate fake report.
+            await sleep(2);
+            writeFileSync(
+              join(spec.jobDir, "result.md"),
+              report
+                .replaceAll("{text}", () => text)
+                .replaceAll("{steers}", () => steers.join(","))
+                .replaceAll("{decisions}", () => summary)
+                .replaceAll("{answers}", () => answersSummary),
+            );
+          };
+        }
+        if (step?.ending === "steer" && steers.length === 0) {
+          await new Promise<void>((resolve) => { steerArrived = resolve; });
+        }
+        if (writeReport) {
+          await writeReport();
+          if (closed || active !== nativeTurnId) return;
         }
         if (step?.ending === "exited") {
           if (child) child.kill("SIGKILL");
@@ -175,4 +198,17 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       }
     },
   };
+  if (script.steer !== "none") {
+    provider.steer = async (nativeTurnId, text) => {
+      appendFileSync(`${path}.steers`, text + "\n");
+      if (active !== nativeTurnId) throw new Error(`fake steer: ${nativeTurnId} is not the active turn`);
+      if (script.steer === "refuse") throw new SteerRefused("fake refused");
+      if (script.steer === "hold") return new Promise<void>(() => {});
+      steers.push(text);
+      steerArrived?.();
+      // Ack and completion in one tick.
+      if (script.steer === "accept-after-end") completion(nativeTurnId, "completed");
+    };
+  }
+  return provider;
 }

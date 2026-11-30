@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { loadConfig, saveConfig, setField, type Config } from "../src/config.ts";
 import { callControl, MAX_SOCKET_FRAME, RejectedOperation, serveControl } from "../src/host/control.ts";
 import { EventLog, readEvents } from "../src/host/eventlog.ts";
+import { hostDirectory } from "../src/host/hoststate.ts";
 import { HostSpec, LogEvent, SocketRequest } from "../src/host/protocol.ts";
 import { saveScreen, screenPath } from "../src/jobfiles.ts";
 import { cleanup, followUp, launch, transportFor, wait, type Ctx } from "../src/jobs.ts";
@@ -403,6 +404,56 @@ test("control socket takes one authenticated frame and answers with one reply li
 
   assert.deepEqual(await callControl(hostDir, socketPath, { op: "hello" }, 2000), { ready: true });
   await assert.rejects(callControl(hostDir, socketPath, { op: "shutdown" }, 2000), RejectedOperation);
+});
+
+test("control socket: an async handler answers past the idle timer, and a rejected promise is an error reply", async (t) => {
+  const hostDir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-control-")));
+  t.after(() => rmSync(hostDir, { recursive: true, force: true }));
+  const token = "ab".repeat(32);
+  writeFileSync(join(hostDir, "token"), token + "\n", { mode: 0o600 });
+  const socketPath = join(hostDir, "host.sock");
+  const control = await serveControl(socketPath, hostDir, token, (op) => {
+    if (op.op === "hello") return new Promise((resolve) => setTimeout(() => resolve({ ready: true }), 2500));
+    if (op.op === "shutdown") return Promise.reject(new Error("refused later"));
+    return { sync: true };
+  });
+  t.after(() => control.close());
+  assert.deepEqual(await callControl(hostDir, socketPath, { op: "hello" }, 5000), { ready: true });
+  await assert.rejects(callControl(hostDir, socketPath, { op: "shutdown" }, 2000), (error: Error) =>
+    error instanceof RejectedOperation && error.message === "refused later");
+  assert.deepEqual(await callControl(hostDir, socketPath, { op: "interrupt" }, 2000), { sync: true });
+});
+
+test("an old host that rejects the steer flag gets the send again without it", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-oldhost-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const job = { id: "old-host-job" } as Job;
+  const hostDir = hostDirectory(stateDir, job.id);
+  mkdirSync(hostDir, { recursive: true });
+  writeFileSync(join(hostDir, "token"), "ab".repeat(32) + "\n", { mode: 0o600 });
+  const socketPath = join(root, "old.sock");
+  const frames: Record<string, unknown>[] = [];
+  const server = createServer((client) => {
+    let data = "";
+    client.on("data", (chunk) => {
+      data += chunk.toString();
+      if (!data.includes("\n")) return;
+      const frame = JSON.parse(data) as Record<string, unknown>;
+      frames.push(frame);
+      client.end(JSON.stringify("steer" in frame
+        ? { ok: false, error: "invalid host request" }
+        : { ok: true, value: { turn: 1, sentAt: 123 } }) + "\n");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  t.after(() => server.close());
+  new EventLog(hostDir).append({ type: "host.started", pid: process.pid, startedAt: "x", socketPath });
+  const transport = new HostTransport(new FakeRex(new FakeClock()), stateDir);
+  assert.deepEqual(await transport.send(job, "more", "cmd-1", { steer: true }), { turn: 1, sentAt: 123 });
+  assert.equal(frames.length, 2);
+  assert.equal(frames[0]?.steer, true);
+  assert.equal("steer" in frames[1]!, false);
 });
 
 const sp = (w: ReturnType<typeof resolveWorker>) => w.args("/j");
