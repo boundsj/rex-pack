@@ -770,3 +770,54 @@ test("help lists usage and the usage config field", async () => {
   assert.match(out, /usage \(local\)/);
   assert.match(out, /--speed SPEED/);
 });
+
+test("launch and run behave identically with no playbooks folder, an empty one, or saved playbooks", async (t) => {
+  const saved = process.env.REX_PACK_CONFIG;
+  t.after(() => { if (saved === undefined) delete process.env.REX_PACK_CONFIG; else process.env.REX_PACK_CONFIG = saved; });
+  const valid = "---\ndescription: Default\nroles:\n  plan: { worker: claude, effort: high }\n---\nBody\n";
+  const states: Array<(root: string) => void> = [
+    () => {},
+    (root) => mkdirSync(join(root, "playbooks")),
+    (root) => {
+      mkdirSync(join(root, "playbooks"));
+      writeFileSync(join(root, "playbooks", "default.md"), valid);
+      writeFileSync(join(root, "playbooks", "broken.md"), "not front matter\n");
+    },
+  ];
+  const observe = async (action: "launch" | "run", script: unknown, prepare: (root: string) => void) => {
+    const f = fixture(t, script);
+    prepare(f.root);
+    process.env.REX_PACK_CONFIG = join(f.root, "config.json");
+    const r = await f.start(action);
+    const rows = f.ctx.store.list();
+    assert.equal(rows.length, 1);
+    // Generated values differ per run: ids, timestamps, command ids, and the fixture root.
+    const ids = new Set(rows.flatMap((row) => [row.id, row.command_id, row.pending_command_id]).filter((v): v is string => !!v));
+    const normalize = (text: string) => {
+      let out = text.split(f.root).join("<ROOT>");
+      for (const id of ids) out = out.split(id).join("<ID>");
+      return out.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z/g, "<TIME>").replace(/"command_id": "[^"]+"/g, '"command_id": "<ID>"');
+    };
+    const stored = rows.map((row) => normalize(JSON.stringify({
+      ...row, id: "<ID>", created_at: "<TIME>", sent_at: row.sent_at && "<TIME>", finished_at: row.finished_at && "<TIME>",
+      command_id: row.command_id && "<ID>", pending_command_id: row.pending_command_id && "<ID>",
+    }, null, 2)));
+    return { status: rows[0]!.status, code: r.code, out: normalize(r.out), err: normalize(r.err), stored };
+  };
+  for (const [action, script, status, code] of [
+    ["launch", undefined, "running", 0],
+    ["run", { turns: [{ report: "done" }] }, "done", 0],
+  ] as const) {
+    const seen = [];
+    for (const prepare of states) seen.push(await observe(action, script, prepare));
+    // Expected outcomes first, so identical failures can't pass the comparison.
+    for (const s of seen) {
+      assert.equal(s.code, code, s.err);
+      assert.equal(s.status, status);
+      assert.equal(s.err, "");
+      assert(s.out.length > 0);
+    }
+    assert.deepEqual(seen[1], seen[0], `${action}: empty playbooks folder`);
+    assert.deepEqual(seen[2], seen[0], `${action}: saved playbooks`);
+  }
+});
