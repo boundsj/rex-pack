@@ -227,6 +227,18 @@ with a symbol.
    that work away. For a follow-up instead, `$RP send JOB "…"` then `wait`. `$RP cancel JOB`
    just closes a pane.
 
+   **Steer or wait.** A `send` while a claude, codex, or muse worker is mid-turn adds to the
+   current turn instead of starting a new one. The receipt has `"steered": true`; keep waiting on
+   the same job.
+   - Steer only to correct course: a wrong file, a changed constraint, "stop doing X". For new
+     work, wait for the report and send a follow-up.
+   - Answer requests with `approve`, `deny`, or `answer`, or in the pane. Never with `send`.
+   - A refused `send` (Grok, pane workers, a turn typed in the pane, a turn still starting, a
+     turn being interrupted) took nothing. Wait for the turn to end, then send again.
+   - "can't tell whether turn N got this input": don't resend. Wait, then read the report.
+   - Muse confirms at its next model step, so a steering `send` can take up to 15 s.
+   - A `send` that arrives after the turn ended starts a new turn.
+
 `run` launches one worker, reads its result, and closes its pane when it settles. Use
 `run --keep` to keep the pane for follow-up. Job files and worktrees stay on disk in either case.
 

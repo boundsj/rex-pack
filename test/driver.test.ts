@@ -66,8 +66,13 @@ test("send: refuses shell-escape and survey-digit prompts, and a busy worker", a
   const rex = new FakeRex(clock);
   await assert.rejects(send(rex, "b", "!rm -rf /", "claude", clock), /starts with '!'/);
   await assert.rejects(send(rex, "b", "3 things to do", "claude", clock), /digit/);
+  const busy = (state: string) =>
+    new RegExp(`the worker is ${state}; pane workers can't take input during a turn\\. Wait for it to end, then send again`);
   rex.report("working");
-  await assert.rejects(send(rex, "b", "next", "claude", clock), /is working/);
+  await assert.rejects(send(rex, "b", "next", "claude", clock), busy("working"));
+  rex.report("blocked");
+  await assert.rejects(send(rex, "b", "next", "claude", clock), busy("blocked"));
+  assert.ok(!rex.calls.some((c) => c[0] === "type" || c[0] === "key"));
 });
 
 test("send: presses Enter only once the input box shows the text", async () => {
