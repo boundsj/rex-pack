@@ -607,12 +607,20 @@ export async function takeLock(dir: string): Promise<() => void> {
   const deadline = Date.now() + 60_000;
   const token = randomUUID();
   for (;;) {
+    let made = false;
     try {
       mkdirSync(dir);
+      made = true;
+    } catch {
+      // Held by someone else, or not creatable yet. Fall through to the stale check.
+    }
+    if (made) {
       try {
         writeFileSync(join(dir, "owner"), `${process.pid} ${token}\n`);
-      } catch {
-        // A lock without an owner file is recovered after 30s, as before.
+      } catch (error) {
+        // Never proceed holding an ownerless lock that release cannot match.
+        rmSync(dir, { recursive: true, force: true });
+        throw error;
       }
       let released = false;
       return () => {
@@ -620,15 +628,14 @@ export async function takeLock(dir: string): Promise<() => void> {
         released = true;
         if (readOwner(dir)?.token === token) rmSync(dir, { recursive: true, force: true });
       };
-    } catch {
-      try {
-        if (Date.now() - statSync(dir).mtimeMs > 30_000) recoverStaleLock(dir);
-      } catch {
-        // gone already
-      }
-      if (Date.now() > deadline) throw new Error(`could not take the pane lock ${dir}`);
-      await new Promise((r) => setTimeout(r, 100));
     }
+    try {
+      if (Date.now() - statSync(dir).mtimeMs > 30_000) recoverStaleLock(dir);
+    } catch {
+      // gone already
+    }
+    if (Date.now() > deadline) throw new Error(`could not take the pane lock ${dir}`);
+    await new Promise((r) => setTimeout(r, 100));
   }
 }
 

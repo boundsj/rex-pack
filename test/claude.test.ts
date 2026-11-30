@@ -28,6 +28,8 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
   drainMs?: number;
   // Makes the SDK interrupt reject.
   interruptError?: Error;
+  // Awaited inside the SDK interrupt, with the 1-based call number.
+  interruptHold?: (call: number) => Promise<void>;
 } = {}) {
   const jobDir = mkdtempSync(join(realpathSync(tmpdir()), "rex-claude-"));
   const spec: HostSpec = {
@@ -71,6 +73,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
       supportedModels: async () => models,
       interrupt: async () => {
         interrupts++;
+        await extra.interruptHold?.(interrupts);
         if (extra.interruptError) throw extra.interruptError;
         return undefined;
       },
@@ -1588,6 +1591,37 @@ test("a repeated interrupt whose SDK call rejects does not clear the drain of a 
   assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status, event.failure?.code]),
     [[c1, "failed", "claude_steer_uncancelled"]]);
   g.release(false);
+});
+
+test("a plain interrupt whose SDK call is still pending can be retried with a fresh SDK interrupt", async (t) => {
+  let freeFirst!: () => void;
+  const firstHeld = new Promise<void>((resolve) => { freeFirst = resolve; });
+  const { f } = await started(t, { interruptHold: (call) => (call === 1 ? firstHeld : Promise.resolve()) });
+  const first = f.session.interrupt();
+  await setImmediate();
+  assert.equal(f.interrupts, 1);
+  // Without the fix this joins the held interrupt and never settles, so bound the wait.
+  await Promise.race([f.session.interrupt(), new Promise((resolve) => setTimeout(resolve, 200))]);
+  assert.equal(f.interrupts, 2, "the retry sent its own SDK interrupt instead of joining the pending one");
+  freeFirst();
+  await first;
+});
+
+test("once steer cancellation is settled, a repeated interrupt sends its own SDK interrupt", async (t) => {
+  let freeFirst!: () => void;
+  const firstHeld = new Promise<void>((resolve) => { freeFirst = resolve; });
+  const { f, c1, c2 } = await started(t, {
+    cancel: async () => true, interruptHold: (call) => (call === 1 ? firstHeld : Promise.resolve()),
+  });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  const first = f.session.interrupt();
+  await setImmediate();
+  assert.equal(f.interrupts, 1);
+  await Promise.race([f.session.interrupt(), new Promise((resolve) => setTimeout(resolve, 200))]);
+  assert.equal(f.interrupts, 2);
+  freeFirst();
+  await first;
 });
 
 test("an interrupt on a turn with no steers never fails it for a late result", async (t) => {

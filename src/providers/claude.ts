@@ -441,16 +441,19 @@ export class ClaudeSession implements ProviderSession {
     if (unsafe) throw new ClaudeFailure(unsafe);
   }
 
-  // One interrupt operation runs per active turn. A repeated interrupt joins it, so it cannot skip the
-  // cancellation in progress or clear the drain the first one started.
+  // While steer cancellation is outstanding, one interrupt operation is shared per active turn. A
+  // repeated interrupt joins it, so it cannot skip the cancellation in progress or clear the drain the
+  // first one started. A turn with no steers to settle, and the SDK interrupt itself, are never
+  // shared: each Ctrl+C sends a fresh SDK interrupt, so one that timed out can be retried.
   interrupt(): Promise<void> {
     const turn = this.active;
     if (!this.ready || !turn) return Promise.resolve();
     if (turn.interrupting) return turn.interrupting;
+    const shared = this.outstanding(turn, true).length > 0;
     const operation = this.runInterrupt(turn).finally(() => {
       if (turn.interrupting === operation) delete turn.interrupting;
     });
-    turn.interrupting = operation;
+    if (shared) turn.interrupting = operation;
     return operation;
   }
 
@@ -473,6 +476,8 @@ export class ClaudeSession implements ProviderSession {
         clearTimeout(turn.drain);
         delete turn.drain;
       }
+      // Steer cancellation is settled. Later interrupts start their own SDK interrupt.
+      delete turn.interrupting;
       await query?.interrupt();
     } catch (error) {
       turn.interrupted = false;

@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import fs from "node:fs";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { gitBranch, hostDirectory, paneLockDirectory, processInfo, socketFor } from "../src/host/hoststate.ts";
@@ -1623,6 +1625,28 @@ test("takeLock: a lock left by a dead owner is recovered, and the old owner's re
   releaseFirst();
   assert.equal(readFileSync(join(dir, "owner"), "utf8"), replacement, "a stale release must not delete the new lock");
   releaseSecond();
+  assert.equal(existsSync(dir), false);
+});
+
+test("takeLock: a failed owner write removes the new lock directory and throws the write error", async (t) => {
+  const dir = join(mkdtempSync(join(tmpdir(), "rex-pack-lock-")), "job.pane.lock");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const failure = Object.assign(new Error("disk full"), { code: "ENOSPC" });
+  const real = fs.writeFileSync;
+  const fail = t.mock.method(fs, "writeFileSync", (path: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (String(path) === join(dir, "owner")) throw failure;
+    return (real as (...args: unknown[]) => void)(path, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(takeLock(dir), (error) => error === failure);
+  } finally {
+    fail.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(existsSync(dir), false, "no ownerless lock is left behind");
+  const release = await takeLock(dir);
+  release();
   assert.equal(existsSync(dir), false);
 });
 
