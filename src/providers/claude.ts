@@ -70,19 +70,25 @@ type ActiveTurn = {
   tried: Set<string>;
   // A terminal status waiting for a result to cover input that could not be cancelled.
   held?: { status: "failed" | "interrupted"; failure?: Failure };
-  // Bounds how long an interrupt or terminal result may wait for input to settle. Started once, when
-  // the interrupt begins or the terminal result arrives. Expiry closes the session.
+  // Bounds how long an interrupt or terminal result may wait for steers to settle. Owned by the turn:
+  // started once, when a steer needs settlement, and cleared only when none does. Expiry closes the
+  // session.
   drain?: NodeJS.Timeout;
   // A success result that was not final because steers were outstanding. Revisited when a
   // cancellation reply settles the last of them.
   deferred?: Extract<SDKMessage, { type: "result" }>;
   // The first result that reported fast mode as not on. Carried to the result that ends the turn.
   downgrade?: { state: string | undefined; reason: string | undefined };
+  // Interrupt state belongs to the turn. Set when an interrupt starts. Once any SDK interrupt for the
+  // turn succeeds it stays set until the turn ends. A rejected attempt clears it only when none has
+  // succeeded and none is still pending.
   interrupted: boolean;
-  // The interrupt in progress, shared by repeated interrupts while a steer still needs a result.
+  interruptSucceeded: boolean;
+  interruptsPending: number;
+  // The latest interrupt operation. Joined while `settling` or a steer still needs a result.
   interrupting?: Promise<void>;
-  // Interrupt calls still running. A rejected one resets turn state only when it is the last.
-  interruptCalls: number;
+  // True from the start of an interrupt that found steers to settle until its cancellations finish.
+  settling: boolean;
   error?: string;
   rejectedResetAt?: number;
   model?: string;
@@ -290,7 +296,7 @@ export class ClaudeSession implements ProviderSession {
     if (this.fast && this.speedRefused) throw new ClaudeFailure(this.speedRefused);
     this.active = {
       id: commandId, ids: new Set([commandId]), covered: new Set(), cancelled: new Set(), tried: new Set(),
-      interrupted: false, interruptCalls: 0, usageSpeeds: new Set(),
+      interrupted: false, interruptSucceeded: false, interruptsPending: 0, settling: false, usageSpeeds: new Set(),
     };
     this.prompts.push({ type: "user", uuid: commandId as UUID, parent_tool_use_id: null, message: { role: "user", content: text } });
     this.wakePrompt?.();
@@ -346,9 +352,19 @@ export class ClaudeSession implements ProviderSession {
     }));
   }
 
-  // Revisits a turn when the last outstanding steer may have settled, because a cancel reply arrived.
+  // The drain deadline only bounds steers that need a result, so it ends when none does.
+  private releaseDrain(turn: ActiveTurn): void {
+    if (turn.drain && this.outstanding(turn, true).length === 0) {
+      clearTimeout(turn.drain);
+      delete turn.drain;
+    }
+  }
+
+  // Revisits a turn when its last outstanding steer may have settled: a cancel reply arrived or a
+  // queued steer was dropped.
   private settle(turn: ActiveTurn): void {
     if (this.active !== turn || this.outstanding(turn, true).length > 0) return;
+    this.releaseDrain(turn);
     if (turn.held) {
       this.releaseHeld(turn);
     } else if (turn.deferred && this.outstanding(turn).length === 0) {
@@ -443,56 +459,43 @@ export class ClaudeSession implements ProviderSession {
     if (unsafe) throw new ClaudeFailure(unsafe);
   }
 
-  // While any steer on the turn still needs a result, one interrupt operation, including its SDK
-  // call, is shared per active turn. A repeated interrupt joins it, so it cannot skip the
-  // cancellation in progress, clear the drain the first one started, or reset `interrupted`. A turn
-  // whose steers have all settled, and a turn with none, are never shared: each Ctrl+C sends a fresh
-  // SDK interrupt, so one that timed out can be retried.
+  // While an interrupt is still settling steers (queued ones dropped, cancel pending) or a steer still
+  // needs a result (cancel returned false or is missing), a repeated interrupt joins the in-flight
+  // operation. It cannot skip the cancellation in progress or race its own SDK call against it.
+  // Otherwise each Ctrl+C sends a fresh SDK interrupt, so one that timed out can be retried.
   interrupt(): Promise<void> {
     const turn = this.active;
     if (!this.ready || !turn) return Promise.resolve();
-    const shared = this.outstanding(turn, true).length > 0;
-    if (shared && turn.interrupting) return turn.interrupting;
+    if (turn.interrupting && (turn.settling || this.outstanding(turn, true).length > 0)) return turn.interrupting;
     const operation = this.runInterrupt(turn).finally(() => {
       if (turn.interrupting === operation) delete turn.interrupting;
     });
-    if (shared) turn.interrupting = operation;
+    turn.interrupting = operation;
     return operation;
   }
 
   private async runInterrupt(turn: ActiveTurn): Promise<void> {
     turn.interrupted = true;
-    turn.interruptCalls++;
+    turn.interruptsPending++;
+    turn.settling = this.outstanding(turn, true).length > 0;
     const query = this.query;
     try {
       // Queued steers survive a plain interrupt, so cancel them first.
       this.dropUnyielded(turn);
-      // Dropping the last queued steer may settle a success that was waiting on it.
       this.settle(turn);
       if (this.active !== turn) return;
-      // Only a turn with steer input to settle gets a drain deadline. Others interrupt as usual.
       if (this.outstanding(turn, true).length > 0) this.startDrain(turn);
       await this.cancelYielded(turn);
+      turn.settling = false;
       // The cancel reply can arrive after the turn ended and another began. Interrupt is session-wide.
       if (this.active !== turn || this.query !== query) return;
-      // Every steer was cancelled, so the deadline has nothing left to bound.
-      if (!turn.held && turn.drain && this.outstanding(turn, true).length === 0) {
-        clearTimeout(turn.drain);
-        delete turn.drain;
-      }
       await query?.interrupt();
-    } catch (error) {
-      // Another interrupt call still running owns the flag and the deadline.
-      if (turn.interruptCalls === 1) {
-        turn.interrupted = false;
-        if (!turn.held && turn.drain) {
-          clearTimeout(turn.drain);
-          delete turn.drain;
-        }
-      }
-      throw error;
+      turn.interruptSucceeded = true;
     } finally {
-      turn.interruptCalls--;
+      turn.settling = false;
+      turn.interruptsPending--;
+      // A failed attempt undoes only its own claim. The drain is never touched here.
+      if (!turn.interruptSucceeded && turn.interruptsPending === 0) turn.interrupted = false;
     }
   }
 
@@ -749,6 +752,7 @@ export class ClaudeSession implements ProviderSession {
     if (!turn || (hasEcho && !echoedIds.some((id) => turn.ids.has(id)))) return;
     // Only a result can cover an ID. A replay of the original ID covers that ID alone.
     for (const id of echoedIds) if (turn.ids.has(id)) turn.covered.add(id);
+    this.releaseDrain(turn);
     const rateReset = turn.rejectedResetAt;
     const code = turn.error ?? (frame.subtype !== "success" ? frame.startup_failure_reason : undefined);
     const status = "api_error_status" in frame && typeof frame.api_error_status === "number" ? frame.api_error_status : undefined;

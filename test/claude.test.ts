@@ -1653,6 +1653,59 @@ test("a rejected retry while a steer is uncancelled keeps the drain and closes t
   assert.equal(f.closes > 0, true);
 });
 
+test("two interrupts in one batch after an unyielded drop share one SDK call and the turn ends interrupted", async (t) => {
+  // The first SDK call succeeds. Any later call rejects, so a second call would erase the interrupt.
+  const f = fixture(t, plan, {}, undefined, {
+    cancel: async () => true, interruptHold: (call) => (call === 1 ? Promise.resolve() : Promise.reject(new Error("no"))),
+  });
+  await f.session.open();
+  f.allowPulls(1);
+  const c1 = randomUUID();
+  const c2 = randomUUID();
+  await f.session.startTurn(1, "first", c1);
+  await setImmediate();
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  assert.deepEqual(f.prompts.map((prompt) => prompt.uuid), [c1]);
+  try {
+    await Promise.allSettled([f.session.interrupt(), f.session.interrupt()]);
+    assert.equal(f.interrupts, 1);
+    // An echoed error result with no code or terminal reason only counts as interrupted while the flag holds.
+    f.push(reply([c1], { is_error: true }));
+    await setImmediate();
+    assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "interrupted"]]);
+  } finally {
+    f.allowPulls(Infinity);
+  }
+});
+
+test("a rejected interrupt never clears the interrupted state once another attempt succeeded", async (t) => {
+  let freeFirst!: () => void;
+  const firstHeld = new Promise<void>((resolve) => { freeFirst = resolve; });
+  // Call 1 is held and then succeeds. Call 2 rejects while call 1 is pending, call 3 rejects after it succeeded.
+  const { f, c1 } = await started(t, {
+    interruptHold: (call) => (call === 1 ? firstHeld : Promise.reject(new Error("no"))),
+  });
+  const first = f.session.interrupt();
+  await setImmediate();
+  await assert.rejects(f.session.interrupt(), /no/);
+  freeFirst();
+  await first;
+  await assert.rejects(f.session.interrupt(), /no/);
+  assert.equal(f.interrupts, 3);
+  f.push(reply([c1], { is_error: true }));
+  await setImmediate();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "interrupted"]]);
+});
+
+test("a failed interrupt on a plain turn leaves it uninterrupted", async (t) => {
+  const { f, c1 } = await started(t, { interruptError: new Error("no") });
+  await assert.rejects(f.session.interrupt(), /no/);
+  f.push(reply([c1], { is_error: true }));
+  await setImmediate();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "failed"]]);
+});
+
 test("an interrupt on a turn with no steers never fails it for a late result", async (t) => {
   const { f, c1 } = await started(t, { cancel: async () => true, drainMs: 20 });
   await setImmediate();
