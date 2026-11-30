@@ -95,6 +95,10 @@ const GIT_LOCATION_ENV = [
 
 type RepoLookup = { id: string | null } | { error: string };
 
+/** Git's whole stderr (LC_ALL=C) when discovery finds no repository, and nothing else. */
+const NOT_A_REPO =
+  /^fatal: not a git repository \(or any (?:of the parent directories\): \.git|parent up to mount point [^\n]*\)\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.)$/;
+
 /**
  * A repository's identity: the realpath of its common git dir, shared by the main checkout and
  * its linked worktrees. Separate-git-dir checkouts and submodules aren't supported. `dir` is
@@ -115,8 +119,9 @@ function repoLookup(dir: string, cache: Map<string, RepoLookup>): RepoLookup {
     } catch (e) {
       found = { error: (e as Error).message };
     }
-  } else if (r.status === 128 && r.stderr.includes("not a git repository")) {
-    found = { id: null }; // not a repository; any other exit 128 (bad config, ...) is a failed lookup
+  } else if (r.status === 128 && NOT_A_REPO.test(r.stderr.trim())) {
+    // Not a repository. Any other exit 128 (bad config, a dangling .git file, ...) is a failed lookup.
+    found = { id: null };
   } else {
     found = {
       error: r.error?.message ?? (r.signal ? `git stopped by ${r.signal}` : r.stderr.trim() || `git exited ${r.status}`),

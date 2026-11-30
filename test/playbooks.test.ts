@@ -401,6 +401,33 @@ test("a git failure that isn't 'not a repository' is a warning and blocks unqual
   assert.ok(existsSync(join(dir, "default.md")));
 });
 
+test("only git's exact 'not a repository' diagnostic counts as no repository", () => {
+  const { root, dir } = setup();
+  write(dir, "default.md", "description: global");
+  // A broken include whose file name contains the phrase: still a failed lookup.
+  const repo = makeRepo(root, "repo");
+  const bad = join(root, "not a git repository.conf");
+  writeFileSync(bad, "[core\n");
+  writeFileSync(join(repo, ".git", "config"), `[include]\n\tpath = ${bad}\n`, { flag: "a" });
+  // A .git file that points nowhere: git says "not a git repository: (null)".
+  const dangling = join(root, "dangling");
+  mkdirSync(dangling);
+  writeFileSync(join(dangling, ".git"), "gitdir: /nonexistent-rex-pack-test\n");
+  for (const cwd of [repo, dangling]) {
+    const l = list(dir, cwd);
+    assert.equal(l.warnings.length, 1, cwd);
+    assert.throws(
+      () => removePlaybook({ dir, cwd, config: {}, name: "default", global: false }),
+      /can't tell which playbook wins here/,
+    );
+  }
+  assert.ok(existsSync(join(dir, "default.md")));
+  // A plain folder outside any repository is still just "no repository".
+  const plain = join(root, "plain");
+  mkdirSync(plain);
+  assert.deepEqual(list(dir, plain).warnings, []);
+});
+
 test("a cwd or repo: path that can't be resolved is a warning, not a throw", (t) => {
   const { root, dir } = setup();
   const repo = makeRepo(root, "repo");
