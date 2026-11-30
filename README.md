@@ -73,6 +73,36 @@ the speed before sending the prompt, and the report and `status` show the provid
 Settings live in `~/.config/rex-pack/config.json`. Besides default models and effort, you can name
 your own workers there, like `opus` for Claude on Opus or `work` for a second Codex account.
 
+## 📓 Playbooks: save how you like to run the pack
+
+Tired of typing the same "Claude plans and builds, Codex reviews" setup? Save it as a playbook,
+a Markdown file in `~/.config/rex-pack/playbooks/`. Just ask: "save this as my default rex-pack
+playbook." A playbook named `default` applies whenever your agent delegates. To use another, name
+it ("rex pack orchestrate: add the parser"). Anything you say in the request still wins.
+
+```markdown
+---
+description: Claude plans and builds, Codex reviews
+roles:
+  plan:      { worker: claude, effort: xhigh }
+  implement: { worker: claude, effort: high }
+  review:    { worker: codex, effort: xhigh }
+---
+- Plan the change.
+- Implement bounded tasks from the plan.
+- Review the plan, then the implementation.
+- Stop when there's a mergeable PR and tell me.
+```
+
+Each role names a worker (built-in or one you saved) and can set its model, effort, or speed.
+Add `repo: ~/Developer/my-app` to tie a playbook to one project: it applies there and in that
+repo's worktrees, and beats a global one of the same name.
+
+```sh
+rex-pack playbooks                    # what's saved, which one wins here, and any errors
+rex-pack playbook remove orchestrate  # delete one (--global for the global one)
+```
+
 ## 🔍 How it works
 
 rex-pack is a small CLI your agent calls. It doesn't run models or hold credentials. Rex does the

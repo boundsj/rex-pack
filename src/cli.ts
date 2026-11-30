@@ -14,6 +14,7 @@ import type { Decision } from "./host/session.ts";
 import { AcpSession } from "./providers/acp.ts";
 import { checkClaudeAuthStatus, claudeConfigDirEnv, claudeEnvironment } from "./providers/claude-auth.ts";
 import { grokAcp, listWorkers, resolveWorker } from "./workers.ts";
+import { listPlaybooks, playbooksDir, removePlaybook } from "./playbooks.ts";
 import { Store, type Job } from "./store.ts";
 import { MAX_USAGE_TIMEOUT_MS, MIN_USAGE_TIMEOUT_MS, UsageSelectionError, chartOptions, renderUsageChart, usage } from "./usage/index.ts";
 
@@ -50,6 +51,9 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack config                            Show the config file and its path
   rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
   rex-pack config unset WORKER[.FIELD]       Remove a setting (or a whole worker entry)
+  rex-pack playbooks                         Saved playbooks visible from this folder: which one wins
+                                             here, and any errors (dir: ~/.config/rex-pack/playbooks)
+  rex-pack playbook remove NAME [--global]   Delete the playbook file that wins here (--global: the global one)
 
 Workers run on their CLI's own default model unless -m or a saved default picks one.
 Workers use automatic approval review where supported. Use --approvals ask to ask a person first.
@@ -125,6 +129,8 @@ interface CliDeps {
   env?: NodeJS.ProcessEnv;
   stderr?: Pick<NodeJS.WriteStream, "write">;
   loadConfig?: typeof loadConfig;
+  playbooksDir?: string;
+  cwd?: string;
 }
 
 function sdkInstalled(): boolean {
@@ -276,6 +282,25 @@ async function dispatch(
       const next = setField(readConfig(), key, sub === "set" ? value.join(" ") : undefined);
       saveConfig(next);
       print({ path: configPath(), config: next });
+      return 0;
+    }
+
+    case "playbooks": {
+      const { positionals } = parseArgs({ args: rest, allowPositionals: true, options: {} });
+      if (positionals.length) throw new Error("usage: rex-pack playbooks");
+      print(listPlaybooks({ dir: deps.playbooksDir ?? playbooksDir(), cwd: deps.cwd ?? process.cwd(), config: readConfig() }));
+      return 0;
+    }
+
+    case "playbook": {
+      const { values: v, positionals: [sub, name, ...extra] } = parseArgs({
+        args: rest, allowPositionals: true, options: { global: { type: "boolean" } },
+      });
+      if (sub !== "remove" || !name || extra.length) throw new Error("usage: rex-pack playbook remove NAME [--global]");
+      print(removePlaybook({
+        dir: deps.playbooksDir ?? playbooksDir(), cwd: deps.cwd ?? process.cwd(), config: readConfig(),
+        name, global: v.global === true,
+      }));
       return 0;
     }
 
