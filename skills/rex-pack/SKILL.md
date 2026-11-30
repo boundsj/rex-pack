@@ -1,6 +1,6 @@
 ---
 name: rex-pack
-description: Delegate a bounded task to another coding agent (Claude Code, Codex, Antigravity agy for Google Neon and other Gemini models, Pi with any model including local ones, and other agents Rex supports) running in its own Rex pane on that CLI's existing sign-in, and bring its complete report back into this conversation. Use when the user asks for a subagent or worker from another agent or model, or to run tasks in parallel across agents, from a known Rex parent pane.
+description: Delegate a bounded task to another coding agent (Claude Code, Codex, Antigravity agy for Google Neon and other Gemini models, Pi with any model including local ones, and other agents Rex supports) running in its own Rex pane on that CLI's existing sign-in, and bring its complete report back into this conversation. Use when the user asks for a subagent or worker from another agent or model, or to run tasks in parallel across agents, from a known Rex parent pane. Also use when the user starts a request with "rex pack" or asks to save, show, change, or remove a playbook (a saved way to run the pack).
 ---
 
 # Delegate to rex-pack workers
@@ -28,8 +28,9 @@ what could not be read, never guess.
 
 ## Models
 
-- **Default: don't pass a model.** The worker runs on whatever its CLI is set up to use, or on a
-  default the user saved. Never pick a model yourself.
+- **Default: don't pass a model** unless the user or a playbook that applies names one. The worker
+  runs on whatever its CLI is set up to use, or on a default the user saved. Never pick a model
+  yourself.
 - **The user names one in the request** ("use Opus for this", "Neon high"): pass `-m ID` for that
   launch. If you're unsure of the exact ID, list them (`agy models`, `codex debug models`, or the
   CLI's own docs) rather than guess.
@@ -90,6 +91,86 @@ Write that wrapper only with the user's OK, copying what their alias does. Claud
 use structured transports by default. The pane transport uses Rex status from supported CLIs and
 the bundled Pi extension. For any other agent, tell the user it isn't supported. Pi workers
 have no approval prompts and act with the user's full permissions.
+
+## Playbooks
+
+A playbook is the user's saved way to run the pack: a Markdown file whose body is instructions for
+you, with optional roles that each name a worker and its model, effort, or speed. A playbook that
+applies counts as if the user had typed its body at the top of the request. If your brief says you
+are a worker launched through rex-pack, ignore playbooks entirely.
+
+**Check first.** Before you delegate, run `$RP playbooks` from the folder you're working in. It
+prints `dir` (where playbooks live), `repo` (this repository's main checkout, or null), `warnings`,
+and `playbooks`. Each entry has `name`, `scope` (`global`, or `project`: tied to this repository and
+its worktrees), `description`, `path`, `roles`, `wins`, `shadowed_by`, and `errors`. A project
+playbook beats a global one of the same name. If `warnings` isn't empty, tell the user: a project
+playbook may be missing from the list.
+
+**Which one applies.** Match names ignoring case.
+1. **The user names one.** The request starts with `rex pack NAME:` or `rex-pack NAME:` (a colon
+   right after NAME), or says "the NAME playbook" or "playbook NAME". With the colon, NAME must
+   exist. Without it (`rex pack NAME ...`), NAME counts only if it is a listed name; otherwise it
+   is just part of the request and `default` applies. A word that merely appears in a sentence
+   ("orchestrate as follows", "review this") names nothing.
+2. **Otherwise `default` always applies**, unless the user says not to use a playbook.
+3. **No `default` either:** none applies; work as the rest of this skill says.
+
+For the name that applies:
+- **One entry has `wins: true`:** follow it, after checking its errors (below).
+- **Entries have the name but none wins** (two files claim it, a file can't be read, or its
+  `repo:` isn't the main checkout): don't guess. Tell the user each `path` and its errors, and ask.
+- **No entry has the name:** if the user named it, say so, list the names that win here, and ask.
+  Never replace it with `default`. If it was `default`, go on with none.
+
+**Errors.** Build each role's effective settings first: its `roles` entry (raw values, even when a
+field has an error), then what the request says on top: a worker, model, effort, or speed for that
+role or for all workers. If the request moves a role to another worker, drop the role's model,
+effort, and speed unless the request restates them. An error starting `roles.ROLE` is about that
+role's settings; read it to see which one. It doesn't block if the effective settings no longer
+contain what it's about (replaced, or dropped by the swap); launch checks the new values. Any
+other error blocks, and so does an error about a role missing from `roles` (its worker couldn't be
+read). On a block, tell the user the errors and the `path`, and ask whether to fix the file or go
+on without it.
+
+**Following it.** Read the file at `path` and follow its body. Launch each role with `-w WORKER`
+and add `-m`, `-e`, or `--speed` only for the effective settings; the rest come from the saved
+worker as usual. Always tell the user which playbook you used and its path, or that none applied.
+
+**Saving, showing, changing, removing.** There are no save or show commands: you read and edit
+the files. To show playbooks, summarize `$RP playbooks`, or read a file to show its contents. To
+change one, edit only the file the user means (the `path` of the entry they name; ask if unclear).
+To save a new one:
+1. Use `dir` from `$RP playbooks` and create it if missing (`mkdir -p`).
+2. Name it with lowercase letters, digits, `-`, and `_`.
+3. Global (the default): `NAME.md`. Project, when the user asks: `REPO--NAME.md` (REPO: the
+   repository folder's name) with `name: NAME` and `repo:` set to the listing's `repo`. If `repo`
+   is null, ask the user for the repository's main checkout path.
+4. `ls` the folder itself, since `$RP playbooks` hides other repositories' files. If the file name
+   is taken, add `-2`, `-3`, and so on before `.md`, and keep `name: NAME`.
+5. Tell the user the path, run `$RP playbooks`, and fix any `errors`.
+
+To delete one, run `$RP playbook remove NAME` (`--global` removes the global one when a project
+one shadows it) and say which file it removed. If it refuses as ambiguous, tell the user which
+files claim the name and let them pick one to delete.
+
+```markdown
+---
+description: Claude plans and builds, Codex reviews
+roles:
+  plan:      { worker: claude, effort: xhigh }
+  implement: { worker: claude, effort: high }
+  review:    { worker: codex, effort: xhigh }
+---
+- Plan the change.
+- Implement bounded tasks from the plan.
+- Review the plan, then the implementation.
+- Stop when there's a mergeable PR and tell me.
+```
+
+`description` is required, `name` defaults to the file name, and `worker` is a built-in or saved
+worker. Front matter is a small, strict part of YAML: `key: value` lines, space indents, and
+`{ key: value }` maps on one line. Every value is text. Quote a value that contains `: ` or starts
+with a symbol.
 
 ## Workflow
 
@@ -189,4 +270,4 @@ prints that the state is large, mention it to the user; don't prune on your own.
 
 Job files live in `~/.local/state/rex-pack/jobs/<id>/` (`brief.md`, `result.md`, `screen.txt`,
 `launch.log`); metadata is in `jobs.sqlite` beside them. Settings are in
-`~/.config/rex-pack/config.json` (`$RP config` shows it).
+`~/.config/rex-pack/config.json` (`$RP config` shows it). Playbooks are in `~/.config/rex-pack/playbooks/`.
