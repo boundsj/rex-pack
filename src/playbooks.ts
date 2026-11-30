@@ -45,6 +45,10 @@ export interface PlaybookEntry {
   name: string;
   /** null: front matter unreadable, or `repo:` not absolute or not text. */
   scope: PlaybookScope | null;
+  /** The repository a project playbook names (`repo:`, with ~ expanded); null for global or unscoped. */
+  repo: string | null;
+  /** Can apply in this folder: global, or a project playbook for this repository. */
+  here: boolean;
   description: string | null;
   /** join(dir, file): absolute, not realpath'd, so remove deletes what is listed. */
   path: string;
@@ -172,7 +176,7 @@ const usable = (value: FrontValue | undefined): string | undefined =>
 // Scan
 
 interface Scanned extends PlaybookEntry {
-  /** Visible here and has a valid name: takes part in precedence and removal. */
+  /** Applies here and has a valid name: takes part in precedence and removal. */
   participates: boolean;
 }
 
@@ -184,10 +188,10 @@ function scan(opts: PlaybookOptions): { listing: PlaybookListing; scanned: Scann
   try {
     const found = repoLookup(realpathSync.native(opts.cwd), cache);
     if ("error" in found) {
-      warnings.push(`couldn't tell which repository ${opts.cwd} is in (${found.error}), so project playbooks aren't shown`);
+      warnings.push(`couldn't tell which repository ${opts.cwd} is in (${found.error}), so no project playbook applies here`);
     } else here = found.id;
   } catch (e) {
-    warnings.push(`couldn't tell which repository ${opts.cwd} is in (${message(e)}), so project playbooks aren't shown`);
+    warnings.push(`couldn't tell which repository ${opts.cwd} is in (${message(e)}), so no project playbook applies here`);
   }
   const repo = here !== null && basename(here) === ".git" ? dirname(here) : null;
 
@@ -208,8 +212,7 @@ function scan(opts: PlaybookOptions): { listing: PlaybookListing; scanned: Scann
     } catch {
       continue;
     }
-    const entry = scanFile(path, file.slice(0, -3), opts.config, here, repo, cache, warnings);
-    if (entry) scanned.push(entry);
+    scanned.push(scanFile(path, file.slice(0, -3), opts.config, here, repo, cache, warnings));
   }
 
   // Precedence: duplicates per scope first, then scope.
@@ -244,14 +247,14 @@ function scan(opts: PlaybookOptions): { listing: PlaybookListing; scanned: Scann
   return { listing: { dir: opts.dir, repo, warnings, playbooks }, scanned };
 }
 
-/** Read one file into an entry, or null when its `repo:` points somewhere not visible from here. */
+/** Read one file into an entry. Every file is listed; `here` says whether it can apply in this folder. */
 function scanFile(
   path: string, stem: string, config: Config, here: string | null, repo: string | null,
   cache: Map<string, RepoLookup>, warnings: string[],
-): Scanned | null {
+): Scanned {
   const entry: Scanned = {
-    name: stem, scope: null, description: null, path, roles: {}, wins: false, shadowed_by: null, errors: [],
-    participates: false,
+    name: stem, scope: null, repo: null, here: false, description: null, path, roles: {}, wins: false,
+    shadowed_by: null, errors: [], participates: false,
   };
 
   let text: string;
@@ -305,6 +308,7 @@ function scanFile(
   const given = data.repo;
   if (given === undefined) {
     entry.scope = "global";
+    entry.here = true;
   } else if (typeof given !== "string") {
     return entry; // unscoped: zod already reported it
   } else {
@@ -313,21 +317,23 @@ function scanFile(
       entry.errors.push(`repo: must be an absolute path or start with ~/ (got "${given}")`);
       return entry;
     }
-    if (here === null) return null;
+    entry.scope = "project";
+    entry.repo = resolve(expanded);
+    if (here === null) return entry; // not in a repository here: lists, but can't apply
     let canonical: string;
     try {
       canonical = realpathSync.native(resolve(expanded));
     } catch (e) {
-      if (!absent(e)) warnings.push(`couldn't check repo: ${given} in ${path} (${message(e)})`);
-      return null;
+      if (!absent(e)) warnings.push(`couldn't check repo: ${given} in ${path} (${message(e)}), so it doesn't apply here`);
+      return entry;
     }
     const found = repoLookup(canonical, cache);
     if ("error" in found) {
-      warnings.push(`couldn't check repo: ${given} in ${path} (${found.error})`);
-      return null;
+      warnings.push(`couldn't check repo: ${given} in ${path} (${found.error}), so it doesn't apply here`);
+      return entry;
     }
-    if (found.id !== here) return null; // another repo, a second clone, or not a repo
-    entry.scope = "project";
+    if (found.id !== here) return entry; // another repo, a second clone, or not a repo
+    entry.here = true;
     if (repo !== null && canonical !== repo) {
       // A worktree, subfolder, or .git path of this repository: listed, but it doesn't claim the name.
       entry.errors.push(`repo: ${given} is inside this repository; set it to its main checkout, ${repo}`);
@@ -357,7 +363,7 @@ export function removePlaybook(opts: PlaybookOptions & { name: string; global: b
   if (pool.length === 0) {
     let text = opts.global ? `no global playbook named "${name}"` : `no playbook named "${name}" here (see rex-pack playbooks)`;
     for (const e of scanned) {
-      if (e.participates || e.name !== name) continue;
+      if (e.participates || e.name !== name || (e.scope === "project" && !e.here)) continue; // other repositories' files
       text += e.scope === null
         ? `; ${e.path} has front matter errors, so fix or delete that file`
         : `; ${e.path} has errors, so fix or delete that file`;

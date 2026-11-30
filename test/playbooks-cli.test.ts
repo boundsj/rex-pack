@@ -143,7 +143,7 @@ test("config and workers output don't change when a playbooks folder exists", as
 test("help and the unknown-command error list the playbook commands", async () => {
   let out = "";
   assert.equal(await main(["help"], { stdout: { write: (c) => { out += String(c); return true; } } }), 0);
-  assert.match(out, /^  rex-pack playbooks {25}Saved playbooks visible from this folder/m);
+  assert.match(out, /^  rex-pack playbooks {25}Every saved playbook, its repo/m);
   assert.match(out, /^  rex-pack playbook remove NAME \[--global\] {3}Delete the playbook file that wins here/m);
 
   let err = "";

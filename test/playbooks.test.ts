@@ -2,7 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -109,6 +109,8 @@ test("a valid global playbook", () => {
   assert.deepEqual(l.playbooks[0], {
     name: "orchestrate",
     scope: "global",
+    repo: null,
+    here: true,
     description: "Claude plans",
     path: join(dir, "orchestrate.md"),
     roles: { plan: { worker: "claude", effort: "high" } },
@@ -251,12 +253,20 @@ test("repo: matches the main checkout from its folders and linked worktrees only
     assert.equal(l.repo, repo, `repo from ${cwd}`);
     const e = byPath(l, file);
     assert.equal(e.scope, "project");
+    assert.equal(e.repo, repo);
+    assert.equal(e.here, true);
     assert.equal(e.wins, true);
     assert.deepEqual(e.errors, []);
   }
   for (const cwd of [clone, plain]) {
     const l = list(dir, cwd);
-    assert.deepEqual(l.playbooks, [], `not visible from ${cwd}`);
+    const e = byPath(l, file);
+    assert.equal(e.scope, "project", `listed from ${cwd}`);
+    assert.equal(e.repo, repo);
+    assert.equal(e.here, false);
+    assert.equal(e.wins, false);
+    assert.equal(e.shadowed_by, null);
+    assert.deepEqual(e.errors, []);
     assert.deepEqual(l.warnings, []);
   }
   assert.equal(list(dir, clone).repo, join(clone));
@@ -267,7 +277,10 @@ test("repo: matches the main checkout from its folders and linked worktrees only
   write(dir, "homebare.md", "name: homebare\ndescription: d\nrepo: ~");
   const home = list(dir, join(repo, "sub"));
   assert.equal(byPath(home, join(dir, "home.md")).scope, "project");
-  assert.equal(home.playbooks.some((p) => p.name === "homebare"), false, "HOME is not this repository");
+  const homebare = byPath(home, join(dir, "homebare.md"));
+  assert.equal(homebare.here, false, "HOME is not this repository");
+  assert.equal(homebare.repo, root);
+  assert.equal(homebare.wins, false);
 
   // Symlinks on either side.
   const repoLink = join(root, "repolink");
@@ -339,11 +352,12 @@ test("lookup failures and cost", (t) => {
   const plain = join(root, "plain");
   mkdirSync(plain);
 
-  // Missing repo path: not listed, no warning. Non-repo cwd: repo null, no warning.
+  // Missing repo path: listed but not here, no warning. Non-repo cwd: repo null, no warning.
   write(dir, "gone.md", `name: gone\ndescription: d\nrepo: ${join(root, "nope")}`);
   write(dir, "g.md", "description: d");
   let l = list(dir, repo);
-  assert.deepEqual(l.playbooks.map((p) => p.name), ["g"]);
+  assert.deepEqual(l.playbooks.map((p) => [p.name, p.here]), [["g", true], ["gone", false]]);
+  assert.equal(byPath(l, join(dir, "gone.md")).repo, join(root, "nope"));
   assert.deepEqual(l.warnings, []);
   l = list(dir, plain);
   assert.equal(l.repo, null);
@@ -359,8 +373,8 @@ test("lookup failures and cost", (t) => {
   l = list(dir, join(repo, "sub"));
   assert.equal(l.repo, null);
   assert.equal(l.warnings.length, 1);
-  assert.match(l.warnings[0]!, /couldn't tell which repository .* is in \(.*\), so project playbooks aren't shown/);
-  assert.deepEqual(l.playbooks.map((p) => p.name), ["g"]);
+  assert.match(l.warnings[0]!, /couldn't tell which repository .* is in \(.*\), so no project playbook applies here/);
+  assert.deepEqual(l.playbooks.map((p) => [p.name, p.here]), [["g", true], ["gone", false], ["proj", false]]);
   assert.throws(
     () => removePlaybook({ dir, cwd: join(repo, "sub"), config: {}, name: "g", global: false }),
     /can't tell which playbook wins here/,
@@ -378,7 +392,7 @@ test("lookup failures and cost", (t) => {
   write(dir, "other.md", `name: other\ndescription: d\nrepo: ${repoB}`);
   l = list(dir, join(repo, "sub"));
   assert.deepEqual(l.warnings, []);
-  assert.deepEqual(l.playbooks.map((p) => p.name), ["proj", "second"]);
+  assert.deepEqual(l.playbooks.map((p) => [p.name, p.here]), [["gone", false], ["other", false], ["proj", true], ["second", true]]);
   assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 3);
 });
 
@@ -446,8 +460,8 @@ test("a cwd or repo: path that can't be resolved is a warning, not a throw", (t)
   write(dir, "blocked.md", `name: blocked\ndescription: d\nrepo: ${join(locked, "inner")}`);
   const r = list(dir, repo);
   assert.equal(r.warnings.length, 1);
-  assert.match(r.warnings[0]!, /^couldn't check repo: .*inner in .*blocked\.md \(/);
-  assert.deepEqual(r.playbooks.map((p) => p.name), ["g"]);
+  assert.match(r.warnings[0]!, /^couldn't check repo: .*inner in .*blocked\.md \(.*\), so it doesn't apply here$/);
+  assert.deepEqual(r.playbooks.map((p) => [p.name, p.here, p.wins]), [["blocked", false, false], ["g", true, true]]);
   assert.throws(() => removePlaybook({ dir, cwd: repo, config: {}, name: "g", global: false }), /can't tell which playbook wins here/);
 });
 
@@ -470,7 +484,18 @@ test("precedence and duplicates", () => {
   assert.equal(global.wins, false);
   assert.equal(global.shadowed_by, project.path);
   l = list(dir, plain);
-  assert.deepEqual(l.playbooks.map((p) => [p.path, p.wins]), [[join(dir, "orchestrate.md"), true]]);
+  assert.deepEqual(l.playbooks.map((p) => [p.path, p.here, p.wins, p.shadowed_by]), [
+    [join(dir, "proj--orchestrate.md"), false, false, null],
+    [join(dir, "orchestrate.md"), true, true, null],
+  ]);
+  // Another repository's playbook is listed, but remove can't reach it from here.
+  write(dir, "proj--only.md", `name: only\ndescription: project\nrepo: ${repo}`);
+  assert.throws(
+    () => removePlaybook({ dir, cwd: plain, config: {}, name: "only", global: false }),
+    (e: Error) => e.message === 'no playbook named "only" here (see rex-pack playbooks)',
+  );
+  assert.ok(existsSync(join(dir, "proj--only.md")));
+  rmSync(join(dir, "proj--only.md"));
 
   // Two globals named x: both get the error, none wins.
   const dup = (name: string, ...paths: string[]) =>

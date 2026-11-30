@@ -108,12 +108,15 @@ applies: skip the selection below, whether one was named or `default` would appl
 
 **Check first.** Before you delegate, run `$RP playbooks` from the folder you're working in. It
 prints `dir` (where playbooks live), `repo` (this repository's main checkout, or null), `warnings`,
-and `playbooks`. Each entry has `name`, `scope` (`global`, or `project`: tied to this repository and
-its worktrees), `description`, `path`, `roles`, `wins`, `shadowed_by`, and `errors`. A project
-playbook beats a global one of the same name. If `warnings` isn't empty, tell the user: a project
-playbook may be missing from the list.
+and `playbooks`. It lists every playbook file, wherever you run it. Each entry has `name`, `scope`
+(`global`, or `project`: tied to one repository and its worktrees), `repo` (the repository a project
+playbook names, or null), `here` (true when it can apply in this folder: global, or a project
+playbook for this repository), `description`, `path`, `roles`, `wins`, `shadowed_by`, and `errors`.
+A project playbook beats a global one of the same name. If `warnings` isn't empty, tell the user: a
+project playbook that should apply here may show `here: false`.
 
-**Which one applies.** Match names ignoring case.
+**Which one applies.** Only entries with `here: true` count; the rest belong to other repositories.
+Match names ignoring case.
 1. **The user names one.** The request starts with `rex pack NAME:` or `rex-pack NAME:` (a colon
    right after NAME), or says "the NAME playbook" or "playbook NAME". With the colon, NAME must
    exist. Without it (`rex pack NAME ...`), NAME counts only if it is a listed name; otherwise it
@@ -126,7 +129,8 @@ For the name that applies:
 - **One entry has `wins: true`:** follow it, after checking its errors (below).
 - **Entries have the name but none wins** (two files claim it, a file can't be read, or its
   `repo:` isn't the main checkout): don't guess. Tell the user each `path` and its errors, and ask.
-- **No entry has the name:** if the user named it, say so, list the names that win here, and ask.
+- **No entry here has the name:** if the user named it, say so, list the names that win here, and
+  ask. If another repository's playbook has the name, mention its `repo`.
   Never replace it with `default`. If it was `default`, go on with none.
 
 **Errors.** Build each role's effective settings first: its `roles` entry (raw values, even when a
@@ -155,8 +159,7 @@ To save a new one:
 3. Global (the default): `NAME.md`. Project, when the user asks: `REPO--NAME.md` (REPO: the
    repository folder's name) with `name: NAME` and `repo:` set to the listing's `repo`. If `repo`
    is null, ask the user for the repository's main checkout path.
-4. `ls` the folder itself, since `$RP playbooks` hides other repositories' files. If the file name
-   is taken by a different name or scope, add `-2`, `-3`, and so on before `.md`, and keep
+4. Check the `path`s in `$RP playbooks`, which lists every file. If the file name is taken by a different name or scope, add `-2`, `-3`, and so on before `.md`, and keep
    `name: NAME`. Never do this for the same name in the same scope: two files would both lose.
 5. Tell the user the path, run `$RP playbooks`, and fix any `errors`.
 

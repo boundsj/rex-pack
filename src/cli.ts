@@ -52,7 +52,7 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack config                            Show the config file and its path
   rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
   rex-pack config unset WORKER[.FIELD]       Remove a setting (or a whole worker entry)
-  rex-pack playbooks                         Saved playbooks visible from this folder: which one wins
+  rex-pack playbooks                         Every saved playbook, its repo, whether it applies and wins
                                              here, and any errors (dir: ~/.config/rex-pack/playbooks)
   rex-pack playbook remove NAME [--global]   Delete the playbook file that wins here (--global: the global one)
 
