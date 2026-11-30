@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface, type Key } from "node:readline";
 import { Writable } from "node:stream";
-import { removeLiveFiles, serveControl } from "./control.ts";
+import { removeLiveFiles, serveControl, UnknownOutcome } from "./control.ts";
 import { EventLog } from "./eventlog.ts";
 import { detectRenderOptions, type RenderOptions } from "./format.ts";
 import { gitBranch, hostDirectory, paneLockDirectory, processInfo, reapGroup, snapshot, socketFor, within, type GroupIdentity } from "./hoststate.ts";
@@ -37,7 +37,7 @@ interface Reply extends Acceptance {
   steered?: true;
 }
 /** What a send command was answered with, kept so a retry of the same commandId gets the same answer. */
-type Outcome = { value: Reply } | { error: string };
+type Outcome = { value: Reply } | { error: string; unknown?: true };
 interface InFlightSteer {
   promise: Promise<Reply>;
   /** Settle as unknown because the host is stopping. */
@@ -603,12 +603,12 @@ async function runClaimed(
   function send(op: Extract<SocketRequest, { op: "send" }>): Reply | Promise<Reply> {
     const known = outcomes.get(op.commandId);
     if (known) {
-      if ("error" in known) throw new Error(known.error);
+      if ("error" in known) throw known.unknown ? new UnknownOutcome(known.error) : new Error(known.error);
       return known.value;
     }
     const flying = inFlight.get(op.commandId);
     if (flying) return flying.promise;
-    if (stopping || exited || !open || !session) throw new Error("host session is not ready");
+    if (stopping || exited || !open || !session) refuse(op.commandId, "host session is not ready");
     const turn = active;
     if (!turn) return accept(op.text, op.commandId, "cli");
     if (!op.steer) refuse(op.commandId, `turn ${turn.turn} is already running`);
@@ -644,7 +644,7 @@ async function runClaimed(
       };
       const unknown = (reason: string) => {
         const error = `rex-pack can't tell whether turn ${turn.turn} got this input (${reason}). Don't send it again; wait for the turn and read its report.`;
-        if (done({ error })) reject(new Error(error));
+        if (done({ error, unknown: true })) reject(new UnknownOutcome(error));
       };
       stop = unknown;
       timer = setTimeout(() => unknown(`no confirmation within ${deadlineMs / 1000} s`), deadlineMs);
@@ -655,9 +655,22 @@ async function runClaimed(
         delivery = Promise.reject(error);
       }
       delivery.then(() => {
+        if (settled) return;
+        // The receipt goes in the log before the host caches or sends success.
+        let logged: LogEvent;
+        try {
+          logged = log.append({ type: "turn.steered", turn: turn.turn, commandId, nativeTurnId });
+        } catch (error) {
+          unknown(`the host could not record it: ${error instanceof Error ? error.message : String(error)}`);
+          return;
+        }
         const reply: Reply = { turn: turn.turn, sentAt: turn.sentAt, steered: true };
-        if (!done({ value: reply })) return;
-        applyEvent(log.append({ type: "turn.steered", turn: turn.turn, commandId, nativeTurnId }));
+        done({ value: reply });
+        try {
+          applyEvent(logged);
+        } catch {
+          // The receipt is already in the log. A render failure must not turn a recorded steer into an error.
+        }
         resolve(reply);
       }, (error: unknown) => {
         if (error instanceof SteerRefused) {

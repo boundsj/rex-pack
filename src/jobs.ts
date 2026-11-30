@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import type { Clock } from "./driver.ts";
 import type { Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
-import { RejectedOperation } from "./host/control.ts";
+import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
 import { paneLockDirectory } from "./host/hoststate.ts";
 import type { LogEvent, PendingRequest } from "./host/protocol.ts";
 import { Failure, type Decision } from "./host/session.ts";
@@ -407,6 +407,8 @@ export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job 
     try {
       return await submit(ctx, transport, job, text, null, { steer: true });
     } catch (error) {
+      // Whether the input was taken is unknown. A closed pane or dead host does not change that.
+      if (isUnknownDelivery(error)) throw error;
       if (!(await ctx.rex.exists(block))) throw new Error(closed());
       if (transport.name === "host" && !(await transport.live(job)).alive) {
         throw new Error(`job ${id} cannot resume because its host has exited`);

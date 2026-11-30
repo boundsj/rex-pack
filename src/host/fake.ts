@@ -28,6 +28,10 @@ const Script = z.strictObject({
   // How steer() answers. "none" leaves the method out, as for a provider that cannot steer.
   // Every call appends its text to `<script>.steers`, which tests count as a barrier.
   steer: z.enum(["none", "accept", "refuse", "hold", "accept-after-end"]).default("none"),
+  // "accept-after-end" ends the turn at once but answers only once this file exists beside the script.
+  steerGate: z.string().optional(),
+  // open() waits until this file exists beside the script.
+  openGate: z.string().optional(),
   turns: z.array(z.strictObject({
     model: z.string().optional(),
     speed: z.string().nullable().optional(),
@@ -95,6 +99,10 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         hooks.emit({ type: "spawned", pid, ...identity });
       }
       if (script.openDelayMs) await sleep(script.openDelayMs, undefined, { ref: false });
+      if (script.openGate) {
+        const gate = join(dirname(path), script.openGate);
+        while (!existsSync(gate) && !closed) await sleep(10, undefined, { ref: false });
+      }
       if (script.openFailure) throw script.openFailure;
       return {
         model: script.model, account: null, effective: { fake: true },
@@ -207,7 +215,13 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       steers.push(text);
       steerArrived?.();
       // Ack and completion in one tick.
-      if (script.steer === "accept-after-end") completion(nativeTurnId, "completed");
+      if (script.steer === "accept-after-end") {
+        completion(nativeTurnId, "completed");
+        if (script.steerGate) {
+          const gate = join(dirname(path), script.steerGate);
+          while (!existsSync(gate) && !closed) await sleep(10, undefined, { ref: false });
+        }
+      }
     };
   }
   return provider;

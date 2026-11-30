@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { callControl, RejectedOperation, recordedSocketIdentity, socketIdentity, type ControlOperation } from "../host/control.ts";
+import { callControl, RejectedOperation, recordedSocketIdentity, socketIdentity, UnknownDelivery, type ControlOperation } from "../host/control.ts";
 import { readEvents } from "../host/eventlog.ts";
 import { hostAlive, hostDirectory, reapGroup, snapshot, snapshotPath, validateState, within } from "../host/hoststate.ts";
 import { HostSpec, PANE_SHUTDOWN_CODE, PendingRequest, SHUTDOWN_CODE, type LogEvent } from "../host/protocol.ts";
@@ -22,8 +22,16 @@ import { resolveCommand } from "../workers.ts";
 type AcceptedEvent = Extract<LogEvent, { type: "turn.accepted" }>;
 const Acceptance = z.object({ turn: z.int().positive(), sentAt: z.number(), steered: z.literal(true).exactOptional() });
 
+/**
+ * The longest one send may take across its attempts. The pane lock is held for the whole send and a
+ * lock older than 30 s counts as abandoned, so this stays well under that. The host answers a
+ * steer within its own 15 s deadline.
+ */
+export const SEND_BUDGET_MS = 20_000;
+
 interface HostOptions {
   cliDecisions?: (provider: HostSpec["provider"]) => boolean;
+  sendBudgetMs?: number;
 }
 
 function requestsFrom(events: LogEvent[]): PendingRequest[] {
@@ -202,13 +210,17 @@ export class HostTransport implements Transport {
   async send(job: Job, text: string, commandId: string, { steer = false }: { steer?: boolean } = {}): Promise<z.infer<typeof Acceptance>> {
     const existing = this.receipt(job, commandId);
     if (existing) return existing;
+    const budget = this.options.sendBudgetMs ?? SEND_BUDGET_MS;
+    const end = Date.now() + budget;
+    const asked = steer;
+    // Set once a request may have reached the host without an answer coming back.
+    let ambiguous = false;
     for (let attempt = 0; ; attempt++) {
       try {
         const op: ControlOperation = steer
           ? { op: "send", text, commandId, steer: true }
           : { op: "send", text, commandId };
-        // A busy steer can take the host up to its own 15 s deadline to answer.
-        return Acceptance.parse(await this.call(job, op, this.events(job), 20_000));
+        return Acceptance.parse(await this.call(job, op, this.events(job), Math.max(1, end - Date.now())));
       } catch (error) {
         const receipt = this.receipt(job, commandId);
         if (receipt) return receipt;
@@ -218,7 +230,16 @@ export class HostTransport implements Transport {
           attempt--;
           continue;
         }
-        if (error instanceof RejectedOperation || attempt >= 1) throw error;
+        if (error instanceof UnknownDelivery) ambiguous = true;
+        if (error instanceof RejectedOperation) throw error;
+        if (attempt >= 1 || Date.now() >= end) {
+          // A busy send whose answer was lost is unknown, whatever the last attempt said.
+          if (asked && ambiguous) {
+            throw new UnknownDelivery(`rex-pack can't tell whether the running turn got this input (${(error as Error).message}). Don't send it again; wait for the turn and read its report.`);
+          }
+          // Only a busy-send outcome is "unknown". An idle send keeps its plain error and liveness checks.
+          throw error instanceof UnknownDelivery ? new Error(error.message) : error;
+        }
       }
     }
   }

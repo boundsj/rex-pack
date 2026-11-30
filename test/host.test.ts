@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,6 +11,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gitBranch, hostDirectory, paneLockDirectory, processInfo, socketFor } from "../src/host/hoststate.ts";
 import { renderTranscript, type HeaderInfo } from "../src/host/render.ts";
 import { followUp, result, wait as waitJob, type Ctx } from "../src/jobs.ts";
+import { isUnknownDelivery } from "../src/host/control.ts";
 import { Store, type Job } from "../src/store.ts";
 import type { OpenPane, Rex } from "../src/rex.ts";
 import { HostTransport } from "../src/transports/host.ts";
@@ -1520,4 +1521,165 @@ test("steer: jobs level, followUp steers a running turn and a CLI that missed th
   assert.equal(settled.turn, done.turn);
   assert.equal(settled.sent_at, done.sent_at);
   assert.equal(settled.status, "done");
+});
+
+// Review fixes: unknown outcome through followUp, readiness refusal, receipt order, lock hold, late ack race.
+
+function jobsCtx(t: TestContext, f: ReturnType<typeof fixture>, row: Job): Ctx {
+  const store = new Store(join(f.root, "store.sqlite"));
+  t.after(() => store.close());
+  store.insert(row);
+  return { store, rex: f.rex, stateDir: join(f.root, "state"), parentBlock: "parent", config: {} };
+}
+
+test("steer: followUp keeps the unknown outcome when the pane closes after the host answered unknown", async (t) => {
+  const f = fixture(t, { steer: "hold", turns: [{ ending: "hold" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send("A");
+  const ctx = jobsCtx(t, f, row);
+  await started(f);
+  let calls = 0;
+  f.rex.exists = async () => ++calls === 1; // the pane is listed when followUp starts and gone after
+  const pending = followUp(ctx, row.id, "B").catch((error: Error) => error);
+  await until(() => f.steers().length === 1 ? true : undefined);
+  assert.deepEqual(await f.rpc({ op: "shutdown" }), { ok: true });
+  const error = await pending;
+  assert(error instanceof Error);
+  assert.match(error.message, /can't tell whether turn 1 got this input/);
+  assert.doesNotMatch(error.message, /pane is closed/);
+  assert(isUnknownDelivery(error));
+  assert.equal(ctx.store.get(row.id).status, "running");
+});
+
+test("steer: followUp keeps the unknown outcome when the host dies before it answers", async (t) => {
+  const f = fixture(t, { steer: "hold", turns: [{ ending: "hold" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send("A");
+  const ctx = jobsCtx(t, f, row);
+  await started(f);
+  const pending = followUp(ctx, row.id, "B").catch((error: Error) => error);
+  await until(() => f.steers().length === 1 ? true : undefined);
+  await f.killHost();
+  const error = await pending;
+  assert(error instanceof Error);
+  assert.match(error.message, /can't tell whether/);
+  assert.match(error.message, /Don't send it again/);
+  assert.doesNotMatch(error.message, /host has exited|pane is closed/);
+  assert(isUnknownDelivery(error));
+  // The ID stays pending, so a later wait, status, or result can still settle it from the log.
+  assert.notEqual(ctx.store.get(row.id).pending_command_id, null);
+});
+
+test("steer: one send never holds the pane lock longer than its budget", async (t) => {
+  const f = fixture(t, { steer: "hold", turns: [{ ending: "hold" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  await f.send("A");
+  await started(f);
+  const quick = new HostTransport(f.rex, join(f.root, "state"), { sendBudgetMs: 700 });
+  const begun = Date.now();
+  const error = await quick.send(f.job, "B", randomUUID(), { steer: true }).catch((e: Error) => e);
+  assert(error instanceof Error);
+  assert(isUnknownDelivery(error), error.message);
+  assert(Date.now() - begun < 2500, `send took ${Date.now() - begun} ms`);
+});
+
+test("steer: a send before the session is ready is refused, and the same id stays refused after open", async (t) => {
+  const f = fixture(t, { openGate: "open", turns: [{ report: "A" }] });
+  const launching = f.launch();
+  const id = randomUUID();
+  const first = await until(async () => {
+    if (!f.events().some((event) => event.type === "host.started")) return undefined;
+    try { return await f.rpc({ op: "send", commandId: id, text: "early" }) as { ok: boolean; error: string }; } catch { return undefined; }
+  });
+  assert.equal(first.ok, false);
+  assert.match(first.error, /not ready/);
+  writeFileSync(join(f.root, "open"), "");
+  assert.equal((await launching).ok, true, f.screen());
+  const replay = await f.rpc({ op: "send", commandId: id, text: "early" }) as { ok: boolean; error: string };
+  assert.deepEqual(replay, first);
+  assert.equal(kinds(f, "turn.accepted").length, 0);
+  assert.equal((await f.send("fresh")).turn, 1);
+});
+
+test("steer: the receipt is written before success is cached, and a failed write settles as unknown", async (t) => {
+  const f = fixture(t, { steer: "accept", turns: [{ ending: "hold" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  await f.send("A");
+  await started(f);
+  const log = join(f.hostDir, "events.jsonl");
+  const timeout = (ms: number) => new Promise<never>((_, fail) => setTimeout(() => fail(new Error("host never answered")), ms).unref());
+  const id = randomUUID();
+  chmodSync(log, 0o400);
+  try {
+    const first = await Promise.race([f.rpc({ op: "send", commandId: id, text: "B", steer: true }), timeout(3000)]) as { ok: boolean; error: string; unknown?: true };
+    assert.equal(first.ok, false);
+    assert.equal(first.unknown, true);
+    assert.match(first.error, /can't tell whether turn 1 got this input/);
+    // The same id replays the unknown outcome, not a success without a receipt.
+    assert.deepEqual(await Promise.race([f.rpc({ op: "send", commandId: id, text: "B", steer: true }), timeout(3000)]), first);
+  } finally {
+    chmodSync(log, 0o600);
+  }
+  assert.equal(kinds(f, "turn.steered").length, 0);
+  // The host stayed up and still works.
+  assert.deepEqual(await f.rpc({ op: "hello" }), { ok: true, value: (await f.rpc({ op: "hello" }) as { value: unknown }).value });
+  const ok = await f.steer("C");
+  assert.equal(ok.steered, true);
+  assert.equal(kinds(f, "turn.steered").length, 1);
+});
+
+test("steer: followUp racing a late ack leaves the terminal row intact", async (t) => {
+  const f = fixture(t, { steer: "accept-after-end", steerGate: "ack", turns: [{ report: "A", ending: "hold" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send("A");
+  const ctx = jobsCtx(t, f, row);
+  await started(f);
+  await until(() => existsSync(join(f.jobDir, "result.md")) ? true : undefined);
+  const sending = followUp(ctx, row.id, "B");
+  await until(() => f.steers().length === 1 ? true : undefined);
+  await until(() => kinds(f, "turn.ended").length === 1 ? true : undefined);
+  assert.equal(kinds(f, "turn.steered").length, 0, "the ack is still held");
+  const done = await waitJob(ctx, row.id);
+  assert.equal(done.status, "done");
+  const terminal = ctx.store.get(row.id);
+  assert.equal(terminal.status, "done");
+  writeFileSync(join(f.root, "ack"), "");
+  const steered = await sending;
+  assert.equal(steered.steered, true);
+  assert.equal(steered.turn, 1);
+  const after = ctx.store.get(row.id);
+  assert.equal(after.status, "done");
+  assert.equal(after.turn, terminal.turn);
+  assert.equal(after.sent_at, row.sent_at);
+  assert.equal(after.finished_at, terminal.finished_at);
+  assert.equal(after.event_seq, terminal.event_seq);
+  assert.equal(after.pending_command_id, null);
+  const types = f.events().map((event) => event.type);
+  assert(types.indexOf("turn.ended") < types.indexOf("turn.steered"));
+});
+
+test("steer: a lost reply that races a terminal row is settled from the log without touching the row", async (t) => {
+  const f = fixture(t, { steer: "accept-after-end", steerGate: "ack", turns: [{ report: "A", ending: "hold" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send("A");
+  const ctx = jobsCtx(t, f, row);
+  await started(f);
+  await until(() => existsSync(join(f.jobDir, "result.md")) ? true : undefined);
+  const cid = randomUUID();
+  ctx.store.update(row.id, { pending_command_id: cid });
+  await f.rpc({ op: "send", commandId: cid, text: "B", steer: true }, true); // the CLI never sees the reply
+  await until(() => f.steers().length === 1 ? true : undefined);
+  const done = await waitJob(ctx, row.id);
+  assert.equal(done.status, "done");
+  assert.equal(ctx.store.get(row.id).pending_command_id, cid, "no receipt yet, so the ID stays pending");
+  writeFileSync(join(f.root, "ack"), "");
+  await until(() => kinds(f, "turn.steered").length === 1 ? true : undefined);
+  const terminal = ctx.store.get(row.id);
+  const settled = result(ctx, row.id).job;
+  assert.equal(settled.pending_command_id, null);
+  assert.equal(settled.status, "done");
+  assert.equal(settled.turn, terminal.turn);
+  assert.equal(settled.sent_at, row.sent_at);
+  assert.equal(settled.finished_at, terminal.finished_at);
+  assert.equal(settled.event_seq, terminal.event_seq);
 });
