@@ -17,12 +17,26 @@ const scopeFields = z.object({
   network: object.nullish(),
   fileSystem: object.nullish(),
 });
+export const mcpElicitation = "mcpServer/elicitation/request";
+const computerUseApproval = z.object({
+  serverName: z.enum(["cua_repl", "node_repl", "computer-use"]),
+  mode: z.literal("form"),
+  message: id,
+  requestedSchema: z.strictObject({
+    type: z.literal("object"), properties: z.strictObject({}), required: z.tuple([]).nullish(), $schema: optionalText,
+  }),
+  _meta: z.object({
+    codex_approval_kind: z.literal("mcp_tool_call"), connector_id: z.literal("computer-use"),
+    tool_name: id, tool_params: z.object({ app: id }), subtitle: optionalText,
+  }),
+});
 
 export const approvalMethods = [
   "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval",
   "item/permissions/requestApproval",
   "item/tool/requestUserInput",
+  mcpElicitation,
   "execCommandApproval",
   "applyPatchApproval",
 ] as const;
@@ -61,6 +75,25 @@ export function planRequest(
   params: Record<string, unknown>,
   filePathsFor: (itemId: string) => string[] | undefined,
 ): RequestPlan {
+  if (method === mcpElicitation) {
+    const app = computerUseApproval.safeParse(params);
+    if (!app.success) return {
+      type: "policy", reply: { action: "decline", content: null, _meta: null },
+      notice: "Codex MCP elicitation declined by policy",
+    };
+    const meta = app.data._meta;
+    return {
+      type: "ask",
+      details: {
+        kind: "permission", blocking: true, scope: "call", title: app.data.message,
+        reason: [meta.tool_params.app, meta.tool_name, meta.subtitle].filter(Boolean).join(" · "),
+      },
+      reply: (decision) => ({
+        action: decision.kind === "approve" ? "accept" : decision.kind === "cancel" ? "cancel" : "decline",
+        content: decision.kind === "approve" ? {} : null, _meta: null,
+      }),
+    };
+  }
   const legacy = isLegacyRequest(method);
   const reason = optionalText.parse(params.reason);
   const why = reason == null ? {} : { reason };

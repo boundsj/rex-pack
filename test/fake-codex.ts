@@ -60,7 +60,7 @@ for await (const line of lines) {
       const started = { id, result: { turn: { id: turnId, status: "inProgress", error: null } } };
       switch (spec.scenario) {
         case "requests": {
-          const requests = readFileSync(new URL("./fixtures/codex/requests.jsonl", import.meta.url), "utf8")
+          const requests = spec.requests ?? readFileSync(new URL("./fixtures/codex/requests.jsonl", import.meta.url), "utf8")
             .trim().split("\n").map((line) => JSON.parse(line));
           write(notify("item/started", {
             ...context, item: { type: "fileChange", id: "patch", changes: [{ path: "/fixture/patch.txt" }] },

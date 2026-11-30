@@ -9,3 +9,4 @@
 {"id":29,"method":"attestation/generate","params":{}}
 {"id":30,"method":"item/tool/call","params":{}}
 {"id":31,"method":"unknown/request","params":{}}
+{"id":32,"method":"mcpServer/elicitation/request","params":{"threadId":"fixture-thread","turnId":"native-1","serverName":"cua_repl","mode":"form","message":"Allow Computer Use to use \"Calculator\"?","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","connector_id":"computer-use","tool_name":"get_app_state","tool_params":{"app":"com.apple.calculator"},"persist":["session","always"]}}}

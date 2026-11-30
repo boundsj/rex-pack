@@ -64,6 +64,9 @@ what could not be read, never guess.
   `approvals: ask` for a worker with `$RP config set WORKER.approvals ask`, or pass
   `--approvals ask` on `launch` or `run`, to ask a person first. A launch flag takes
   precedence over the saved value.
+- When the user asks for Codex Computer Use on a Mac app, name the app and action in the
+  brief and ask the worker to use native `cua_repl`. The worker pane shows any app-access
+  request. ChatGPT displays the menu indicator on the Mac running the worker.
 - Grok and Pi never ask before acting, so they refuse `approvals: ask` and act with the
   user's full permissions. Muse asks only about actions its sandbox and rules don't cover.
 

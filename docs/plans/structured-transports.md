@@ -235,7 +235,8 @@ never logged.
 | Codex `item/fileChange/requestApproval` | file_change, yes | `{decision:"accept"}` | `{decision:"decline"}` | n/a | `{decision:"cancel"}` | same |
 | Codex `item/permissions/requestApproval` | permission, yes. The pane and `status` show the requested profile and "for the rest of this turn" before consent | `{permissions: <the requested network/fileSystem, copied>, scope:"turn"}` | `{permissions:{}, scope:"turn"}` | n/a | `{permissions:{}, scope:"turn"}` | same |
 | Codex `item/tool/requestUserInput` | question, `isBlocking` | n/a | `{answers:{}}` | `{answers:{[qid]:{answers:[text]}}}` | `{answers:{}}` | same |
-| Codex `mcpServer/elicitation/request` | none: auto-declined, logged `by:"policy"`, transcript notice | n/a | n/a | n/a | `{action:"decline",content:null,_meta:null}` immediately | n/a |
+| Codex `mcpServer/elicitation/request` for a native Computer Use app | permission, yes, for the named app and call | `{action:"accept",content:{},_meta:null}` | `{action:"decline",content:null,_meta:null}` | n/a | `{action:"cancel",content:null,_meta:null}` | `serverRequest/resolved` |
+| Other Codex MCP elicitations | auto-declined with a policy event and transcript notice | n/a | n/a | n/a | `{action:"decline",content:null,_meta:null}` immediately | n/a |
 | Codex legacy `execCommandApproval` / `applyPatchApproval` | command or file_change, yes | `{decision:"approved"}` | `{decision:{denied:{rejection:msg}}}` | n/a | `{decision:"abort"}` | n/a |
 | Codex `account/chatgptAuthTokens/refresh`, `attestation/generate`, `item/tool/call`, unknown | none | JSON-RPC error `-32601`, logged | | | | |
 | Claude `canUseTool` (any tool) | command, file_change or permission, yes | `{behavior:"allow", updatedInput: <original input>}` | `{behavior:"deny", message}` | n/a | `{behavior:"deny", message:"cancelled", interrupt:true}` | `options.signal` aborted |
@@ -467,7 +468,7 @@ order.
   - a table test of every F6 code, with an unknown string giving `provider`;
   - a stale turn id is ignored;
   - a mid-turn exit gives `transport`;
-  - elicitation is auto-declined.
+  - native Computer Use app access shows a one-call permission prompt. Other elicitations are auto-declined.
 
 **T4. Claude SDK session, auth, write policy, package.**
 - `claude.ts` uses an injected `query`. The default loads the SDK with lazy `import()`; a failed

@@ -237,7 +237,7 @@ for (const mode of ["approve", "deny", "cancel"] as const) {
     await fake.session.startTurn(1, "fixture", "one");
     const replies = await waitFor(() => {
       const frames = fake.wire().filter((frame) => !frame.method && ("result" in frame || "error" in frame));
-      return frames.length === 11 ? new Map(frames.map((frame) => [frame.id, frame])) : undefined;
+      return frames.length === 12 ? new Map(frames.map((frame) => [frame.id, frame])) : undefined;
     });
 
     const approval = { decision: { approve: "accept", deny: "decline", cancel: "cancel" }[mode] };
@@ -256,7 +256,17 @@ for (const mode of ["approve", "deny", "cancel"] as const) {
     assert.deepEqual(replies.get(26).result, legacy);
     assert.deepEqual(replies.get(27).result, { action: "decline", content: null, _meta: null });
     for (const id of [28, 29, 30, 31]) assert.equal(replies.get(id).error.code, -32601);
-    assert.equal(fake.drafts.length, 6);
+    assert.deepEqual(replies.get(32).result, {
+      action: { approve: "accept", deny: "decline", cancel: "cancel" }[mode],
+      content: mode === "approve" ? {} : null, _meta: null,
+    });
+    const appRequest = fake.drafts.find((draft) => draft.nativeId === "32");
+    assert.equal(appRequest?.kind, "permission");
+    assert.equal(appRequest.scope, "call");
+    assert.match(appRequest.title, /Calculator/);
+    assert.match(appRequest.reason ?? "", /com\.apple\.calculator/);
+    assert.match(appRequest.reason ?? "", /get_app_state/);
+    assert.equal(fake.drafts.length, 7);
     assert.deepEqual(fake.drafts.find((draft) => draft.nativeId === '"22"')?.paths, ["/fixture/patch.txt"]);
     assert.deepEqual(fake.drafts.find((draft) => draft.nativeId === "26")?.paths, ["/fixture/legacy.txt"]);
     assert.match(fake.drafts.find((draft) => draft.kind === "permission")?.title ?? "", /rest of this turn.*\/fixture\/extra/);
@@ -290,6 +300,32 @@ test("provider withdrawal aborts the exact request and suppresses a late reply",
   await fake.session.interrupt();
   await waitFor(fake.ended);
   assert.ok(!fake.wire().some((frame) => frame.id === 41 && "result" in frame));
+});
+
+test("routes native app consent only for the current thread and an empty approval form", async (t) => {
+  const method = "mcpServer/elicitation/request";
+  const params = {
+    threadId: "fixture-thread", turnId: null, serverName: "node_repl", mode: "form",
+    message: "Allow Computer Use to use Calculator?",
+    requestedSchema: { type: "object", properties: {} },
+    _meta: { connector_id: "computer-use", codex_approval_kind: "mcp_tool_call",
+      tool_name: "click", tool_params: { app: "com.apple.calculator" } },
+  };
+  const variants = [
+    {}, { threadId: "other-thread" }, { turnId: "old-turn" }, { serverName: "another-server" },
+    { mode: "url" }, { requestedSchema: { type: "object", properties: { password: { type: "string" } } } },
+    { _meta: { ...params._meta, tool_params: {} } },
+  ];
+  const requests = variants.map((changes, i) => ({ id: 40 + i, method, params: { ...params, ...changes } }));
+  const fake = fixture(t, { behavior: { scenario: "requests", requests }, request: async () => ({ kind: "approve" }) });
+  await fake.session.open();
+  await fake.session.startTurn(1, "fixture", "one");
+  const replies = await waitFor(() => {
+    const frames = fake.wire().filter((frame) => !frame.method && frame.result?.action);
+    return frames.length === requests.length ? new Map(frames.map((frame) => [frame.id, frame.result.action])) : undefined;
+  });
+  assert.deepEqual(requests.map(({ id }) => replies.get(id)), ["accept", "cancel", "cancel", "decline", "decline", "decline", "decline"]);
+  assert.deepEqual(fake.drafts.map(({ nativeId, nativeTurnId }) => [nativeId, nativeTurnId]), [["40", "native-1"]]);
 });
 
 test("binds early reroute, transcript and terminal events to the returned ID only", async (t) => {

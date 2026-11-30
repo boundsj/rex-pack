@@ -171,6 +171,9 @@ exec "${fixtureCommand}" "$@"
   assert.equal(policy.outcome, "deny");
   assert.deepEqual(policy.native, { method: "mcpServer/elicitation/request", nativeId: "27", nativeTurnId: null });
   assert.ok(!events.some((event) => event.type === "request.opened" && event.request.nativeId === "27"));
+  const app = blocked.requests.find((request) => request.nativeId === "32");
+  assert.equal(app?.title, 'Allow Computer Use to use "Calculator"?');
+  assert.equal(app.scope, "call");
 });
 
 function runPaneAtStartup(rex: FakeRex, env: NodeJS.ProcessEnv) {

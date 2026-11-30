@@ -14,7 +14,7 @@ import {
   collectSafePaths, countDiffLines, isNoMatchSearchCommand, parseTestCounts, summarizeSafeCommand,
 } from "../host/tool-summary.ts";
 import { classifyCodexError } from "./codex-errors.ts";
-import { isApprovalMethod, isLegacyRequest, planRequest, type ApprovalMethod } from "./codex-requests.ts";
+import { isApprovalMethod, isLegacyRequest, mcpElicitation, planRequest, type ApprovalMethod } from "./codex-requests.ts";
 import { JsonRpc, RpcError, RpcTransportError, type RpcId } from "./jsonrpc.ts";
 
 const packageVersion = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
@@ -25,7 +25,6 @@ const text = z.string();
 const optionalText = text.nullish();
 const object = z.record(text, z.unknown());
 const id = text.min(1);
-const turnRef = z.object({ threadId: id, turnId: id });
 const accountSchema = z.object({
   account: z.object({ type: id, planType: optionalText }).nullable(),
   requiresOpenaiAuth: z.boolean(),
@@ -588,16 +587,6 @@ export class CodexSession implements ProviderSession {
   }
 
   private request(method: string, value: unknown, requestId: RpcId, signal: AbortSignal): unknown {
-    if (method === "mcpServer/elicitation/request") {
-      const params = object.safeParse(value);
-      const turn = params.success ? params.data.turnId : null;
-      this.hooks.policyDecision({
-        outcome: "deny", method,
-        nativeId: nativeRequestId(requestId), nativeTurnId: typeof turn === "string" ? turn : null,
-      });
-      this.hooks.emit({ type: "notice", text: "Codex MCP elicitation declined by policy" });
-      return { action: "decline", content: null, _meta: null };
-    }
     if (!isApprovalMethod(method)) {
       this.hooks.emit({ type: "notice", text: `Unsupported Codex app-server request (${method})` });
       throw new RpcError(-32601, "Method not supported by rex-pack");
@@ -610,17 +599,22 @@ export class CodexSession implements ProviderSession {
   private async decide(method: ApprovalMethod, value: unknown, requestId: RpcId, signal: AbortSignal): Promise<unknown> {
     if (signal.aborted) return;
     const nativeTurnId = this.activeTurn;
-    const params = object.parse(value);
+    const isElicitation = method === mcpElicitation;
+    const params = isElicitation ? (object.safeParse(value).data ?? {}) : object.parse(value);
+    // MCP can omit its turn ID. A matching thread has at most one active turn in this host.
+    const matchesTurn = params.turnId === nativeTurnId || (isElicitation && params.turnId == null);
     const matches = isLegacyRequest(method) ? params.conversationId === this.threadId
-      : turnRef.safeParse(value).success && params.threadId === this.threadId && params.turnId === nativeTurnId;
+      : params.threadId === this.threadId && matchesTurn;
     const draft = {
       nativeId: nativeRequestId(requestId), method, blocking: true,
       nativeTurnId: nativeTurnId ?? null,
     };
     const plan = planRequest(method, params, (itemId) => this.filePaths.get(itemId));
     if (plan.type === "policy") {
-      if (nativeTurnId && matches) {
-        this.hooks.policyDecision({ outcome: "deny", method, nativeId: draft.nativeId, nativeTurnId });
+      if (isElicitation || (nativeTurnId && matches)) {
+        const turnId = isElicitation ? params.turnId : nativeTurnId;
+        this.hooks.policyDecision({ outcome: "deny", method, nativeId: draft.nativeId,
+          nativeTurnId: typeof turnId === "string" ? turnId : null });
         this.hooks.emit({ type: "notice", text: plan.notice });
       }
       return plan.reply;
