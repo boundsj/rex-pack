@@ -1390,3 +1390,16 @@ test("the event transcript shows speed on ready and turn end, and legacy events 
   assert.match(lines[3]!, /Ready · m$/);
   assert.match(lines[4]!, /Turn 3 completed$/);
 });
+
+test("a steered event renders as one line, commits nothing, and rejects extra keys", () => {
+  const steered = {
+    seq: 3, at: "2026-11-28T14:00:02.000Z", type: "turn.steered", turn: 1, commandId: "c2", nativeTurnId: "native-1",
+  } as const;
+  assert.equal(LogEvent.parse(steered).type, "turn.steered");
+  assert.match(renderEvents([LogEvent.parse(steered)]), /^3 .*Turn 1 steered \(cli\)\n?$/);
+  const state = createViewState(SAMPLE_HEADER);
+  const reduced = reduceEvent(state, LogEvent.parse(steered));
+  assert.deepEqual(reduced.commit, []);
+  assert.equal(reduced.state, state);
+  assert(!LogEvent.safeParse({ ...steered, text: "secret" }).success);
+});

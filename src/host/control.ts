@@ -12,10 +12,26 @@ type WithoutToken<T> = T extends SocketRequest ? Omit<T, "token"> : never;
 export type ControlOperation = WithoutToken<SocketRequest>;
 const Reply = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), value: z.unknown().optional() }),
-  z.object({ ok: z.literal(false), error: z.string() }),
+  z.object({ ok: z.literal(false), error: z.string(), unknown: z.literal(true).exactOptional() }),
 ]);
 
-export class RejectedOperation extends Error {}
+/** The host answered the request with a refusal. `unknown` marks "delivery could not be confirmed" as its own outcome. */
+export class RejectedOperation extends Error {
+  readonly unknown: boolean;
+  constructor(message: string, unknown = false) {
+    super(message);
+    this.unknown = unknown;
+  }
+}
+
+/** Thrown by a host handler when it cannot tell whether the input was taken. The reply carries `unknown: true`. */
+export class UnknownOutcome extends Error {}
+
+/** The request may have reached the host but no answer came back. The input may or may not have been taken. */
+export class UnknownDelivery extends Error {}
+
+export const isUnknownDelivery = (error: unknown): boolean =>
+  error instanceof UnknownDelivery || (error instanceof RejectedOperation && error.unknown);
 
 export function socketIdentity(path: string): string | null {
   const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
@@ -36,7 +52,7 @@ export interface ControlServer {
   close(): Promise<void>;
 }
 
-/** The handler returns the reply value, or undefined for a bare `{ ok: true }`. It rejects a request by throwing. */
+/** The handler returns the reply value, or undefined for a bare `{ ok: true }`. It rejects a request by throwing, or by returning a promise that rejects. */
 export async function serveControl(
   socketPath: string,
   hostDir: string,
@@ -57,14 +73,26 @@ export async function serveControl(
       const lf = frame.indexOf(10);
       if (lf < 0 && frame.length <= MAX_SOCKET_FRAME) return;
       handled = true;
-      const reply = (data: unknown) => client.end(JSON.stringify(data) + "\n");
+      const reply = (data: unknown) => { if (!client.destroyed) client.end(JSON.stringify(data) + "\n"); };
       try {
         if (lf < 0 || lf > MAX_SOCKET_FRAME || lf + 1 !== frame.length) throw new Error("expected one JSONL frame");
         const op = SocketRequest.parse(JSON.parse(frame.subarray(0, lf).toString("utf8")));
         if (!timingSafeEqual(Buffer.from(op.token, "hex"), Buffer.from(token, "hex"))) throw new Error("invalid host token");
-        reply({ ok: true, value: handle(op) });
+        const value = handle(op);
+        if (value instanceof Promise) {
+          // The request is read. A slow handler must not be cut off by the idle timer.
+          client.setTimeout(0);
+          value.then((resolved) => reply({ ok: true, value: resolved }), (error: unknown) => {
+            reply({ ok: false, error: (error as Error).message, ...(error instanceof UnknownOutcome ? { unknown: true } : {}) });
+          });
+          return;
+        }
+        reply({ ok: true, value });
       } catch (error) {
-        reply({ ok: false, error: error instanceof z.ZodError ? "invalid host request" : (error as Error).message });
+        reply({
+          ok: false, error: error instanceof z.ZodError ? "invalid host request" : (error as Error).message,
+          ...(error instanceof UnknownOutcome ? { unknown: true } : {}),
+        });
       }
     });
   });
@@ -108,14 +136,20 @@ export async function callControl(hostDir: string, socketPath: string, op: Contr
     const connection = createConnection(socketPath);
     const timer = setTimeout(() => finish(new Error("host socket timed out")), timeoutMs);
     let reply = "";
+    let written = false;
     function finish(error: Error | null, value?: unknown): void {
       clearTimeout(timer);
       connection.destroy();
-      if (error) reject(error);
+      // Once the frame is on the wire, a lost answer leaves the outcome unknown.
+      if (error && written && !(error instanceof RejectedOperation)) reject(new UnknownDelivery(error.message));
+      else if (error) reject(error);
       else resolve(value);
     }
     connection.setEncoding("utf8");
-    connection.once("connect", () => connection.write(JSON.stringify({ ...op, token }) + "\n"));
+    connection.once("connect", () => {
+      written = true;
+      connection.write(JSON.stringify({ ...op, token }) + "\n");
+    });
     connection.on("data", (chunk: string) => {
       reply += chunk;
       if (reply.length > MAX_SOCKET_FRAME) {
@@ -127,7 +161,7 @@ export async function callControl(hostDir: string, socketPath: string, op: Contr
       try {
         const data = Reply.parse(JSON.parse(reply.slice(0, lf)));
         if (data.ok) finish(null, data.value);
-        else finish(new RejectedOperation(data.error));
+        else finish(new RejectedOperation(data.error, data.unknown === true));
       } catch (error) {
         finish(error as Error);
       }

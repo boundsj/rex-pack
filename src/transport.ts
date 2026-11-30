@@ -23,7 +23,8 @@ export type LaunchOutcome =
 export interface Transport {
   readonly name: "pane" | "host";
   launch(job: Job, spec: LaunchSpec): Promise<LaunchOutcome>;
-  send(job: Job, text: string, commandId: string): Promise<{ turn: number | null; sentAt: number }>;
+  /** `steer` asks a busy structured worker to add the text to its running turn. The pane transport ignores it. */
+  send(job: Job, text: string, commandId: string, opts?: { steer?: boolean }): Promise<{ turn: number | null; sentAt: number; steered?: true }>;
   wait(job: Job, o: { timeoutMs: number }): Promise<TurnOutcome>;
   respond(job: Job, requestId: string, d: Decision, seq: number): Promise<PendingRequest>;
   stop(job: Job): Promise<"closed" | "unconfirmed">;

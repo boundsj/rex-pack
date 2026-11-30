@@ -11,6 +11,7 @@ const sessionId = fixture.sessionStart.session.sessionId;
 const uuid7 = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 let turnId: string;
 let approvalReceipt = false;
+let steerCount = 0;
 let request = fixture.approvalRequest;
 
 assert.deepEqual(args, ["serve", "--disable-request-user-input", "--trust-workspace"]);
@@ -100,6 +101,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       turnNotice("turn/started", { ...fixture.turnStarted, commandId: params.commandId });
       notice("turn/completed", { ...fixture.turnCompleted, sessionId, turnId: fixture.turnCompleted.turnId });
       notice("turn/completed", { ...fixture.turnCompleted, sessionId: "unrelated-session", turnId });
+      // Foreground work is done before the ack, so the session knows it by the time startTurn returns.
+      if (text === "steer-local") turnNotice("turn/foregroundCompleted", {});
       reply({ ...fixture.turnStart, ...accepted, turnId });
       if (text === "exit") process.exit(19);
       if (text === "limit") finish({ terminal: "failed", error: {
@@ -159,9 +162,54 @@ for await (const line of createInterface({ input: process.stdin })) {
       turnNotice("session/tokenUsage", { ...fixture.tokenUsage, modelId: "muse-wonder-1.0" });
       finish();
       break;
+    case "turn/steer": {
+      // Mirrors MSP 1.4.25: the ack's turnId is the steer's own commandId.
+      assert.notEqual(scenario, "steer-local");
+      assert.deepEqual(params, {
+        commandId: params.commandId, sessionId, expectedTurnId: turnId, input: [{ type: "text", text: "more" }],
+      });
+      const steered = (commandId: string) => turnNotice("item/completed", { item: {
+        kind: "userMessage", itemId: "steer-item", turnId, status: "completed", text: "more", steered: true, commandId,
+      } });
+      const ackSteer = () => reply({ ...accepted, turnId: params.commandId });
+      if (scenario === "steer") {
+        ackSteer();
+        steered(params.commandId);
+        finish();
+      } else if (scenario === "steer-item-first") {
+        steered(params.commandId);
+        ackSteer();
+        finish();
+      } else if (scenario === "steer-anon-twice") {
+        // Anonymous items. Steer A's item opens, then B is acked, then A's item closes. B's own
+        // item never arrives.
+        if (++steerCount === 1) {
+          turnNotice("item/started", { item: { kind: "userMessage", itemId: "anon-a", turnId, status: "inProgress", text: "more", steered: true } });
+          ackSteer();
+        } else {
+          ackSteer();
+          turnNotice("item/completed", { item: { kind: "userMessage", itemId: "anon-a", turnId, status: "completed", text: "more", steered: true } });
+          turnNotice("turn/foregroundCompleted", {});
+        }
+      } else if (scenario === "steer-wrong-item") {
+        steered("01a225fa-35f1-7b41-8158-000000000000");
+        ackSteer();
+        turnNotice("turn/foregroundCompleted", {});
+      } else if (scenario === "steer-no-item") {
+        turnNotice("turn/foregroundCompleted", {});
+        ackSteer();
+      } else if (scenario === "steer-ack-then-complete") {
+        ackSteer();
+        finish();
+      } else if (scenario === "steer-late") {
+        send({ id, error: { code: -32030, message: `turn/steer command ${params.commandId} rejected: already_terminal`,
+          data: { kind: "commandRejected", retryable: false, commandId: params.commandId, reason: "already_terminal" } } });
+      } else assert.fail(`Unexpected steer scenario: ${scenario}`);
+      break;
+    }
     case "turn/interrupt":
-      assert.equal(scenario, "cancel");
-      assert(approvalReceipt);
+      assert(scenario === "cancel" || scenario.startsWith("steer"));
+      if (scenario === "cancel") assert(approvalReceipt);
       assert.deepEqual(params, { commandId: params.commandId, sessionId, turnId });
       reply({ ...fixture.interrupt, ...accepted, turnId });
       finish({ terminal: "cancelled" });

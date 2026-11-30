@@ -6,7 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { processInfo, reapGroup, within, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
 import {
-  Failure, sanitizeToolOptionalFields, transportFailure,
+  Failure, STEER_DEADLINE_MS, SteerRefused, sanitizeToolOptionalFields, transportFailure,
   type ProviderSession, type RequestDraft, type SessionHooks, type ToolKind, type ToolOptionalData,
 } from "../host/session.ts";
 import { z } from "zod";
@@ -46,7 +46,7 @@ const sessionStart = z.object({
 const itemEvent = sessionEvent.extend({
   item: z.object({
     kind: id, itemId: id, turnId: id.nullish(), status: id, text: z.string().optional(),
-    tool: id.optional(), fallbackText: id.optional(),
+    tool: id.optional(), fallbackText: id.optional(), steered: z.boolean().optional(), commandId: id.optional(),
   }),
 });
 const deltaEvent = sessionEvent.extend({ itemId: id, delta: z.string(), field: id.optional() });
@@ -67,6 +67,15 @@ const approval = turnEvent.extend({
 });
 type Approval = z.infer<typeof approval>;
 
+// A steer is confirmed only when MSP both acked it and showed it as a steered userMessage item.
+interface Steer {
+  commandId: string;
+  acked: boolean;
+  delivered: boolean;
+  // Resolves the steer, or rejects it with error. Only the first call counts.
+  settle(error?: Error): void;
+}
+
 interface Turn {
   id?: string;
   model?: string;
@@ -74,6 +83,11 @@ interface Turn {
   messages: Set<string>;
   finished: PromiseWithResolvers<void>;
   interrupt?: Promise<void>;
+  foregroundDone: boolean;
+  steer?: Steer;
+  // Items that already confirmed a steer. An item has two edges, so an anonymous second edge must
+  // not confirm a later steer.
+  steerItems: Set<string>;
 }
 
 function checked<T>(schema: z.ZodType<T>, value: unknown, method: string): T {
@@ -111,6 +125,18 @@ function museFailure(message: string, code: string | null, data?: z.infer<typeof
   }
   if (data?.kind === "overloaded") return { class: "overloaded", message, code, retryable: data.retryable ?? true };
   return { class: fallback, message, code, retryable: data?.retryable ?? false };
+}
+
+const STEER_FINISHED = "Muse turn already finished; send again to start a new turn";
+
+// A steer that MSP rejected was not taken. Anything else (timeout, transport error, a bad ack)
+// leaves delivery unknown.
+function steerFailure(error: unknown): Error {
+  if (error instanceof RpcError) {
+    const reason = record.safeParse(error.data).data?.reason;
+    return new SteerRefused(reason === "already_terminal" || reason === "missing_run" ? STEER_FINISHED : error.message);
+  }
+  return new Error(`Muse did not confirm the input (${error instanceof Error ? error.message : "unknown error"})`);
 }
 
 function unavailable(message: string): Failure {
@@ -247,7 +273,7 @@ export class MuseSession implements ProviderSession {
   }> {
     if (!this.rpc || !this.sessionId || this.closing || this.exited) throw transportFailure("Muse session is closed");
     if (this.active) throw new Error("A Muse turn is already active");
-    const turn: Turn = { early: [], messages: new Set(), finished: Promise.withResolvers() };
+    const turn: Turn = { early: [], messages: new Set(), finished: Promise.withResolvers(), foregroundDone: false, steerItems: new Set() };
     const commandId = randomUUIDv7();
     const effective = { reasoningEffort: this.effectiveEffort ?? null };
     this.active = turn;
@@ -271,6 +297,41 @@ export class MuseSession implements ProviderSession {
     } finally {
       this.starting = undefined;
     }
+  }
+
+  async steer(nativeTurnId: string, text: string, _hostCommandId: string): Promise<void> {
+    const turn = this.active;
+    const { rpc, sessionId } = this;
+    if (!rpc || !sessionId || this.closing || this.exited || !turn || turn.id !== nativeTurnId
+      || turn.interrupt || turn.foregroundDone || turn.steer) {
+      throw new SteerRefused("Muse turn can't take more input now; wait for it to end, then send again");
+    }
+    const commandId = randomUUIDv7();
+    const done = Promise.withResolvers<void>();
+    let timer: NodeJS.Timeout | undefined;
+    const steer: Steer = {
+      commandId, acked: false, delivered: false,
+      settle(error) {
+        if (turn.steer !== steer) return;
+        delete turn.steer;
+        clearTimeout(timer);
+        if (error) done.reject(error);
+        else done.resolve();
+      },
+    };
+    // Register before the wire call: the item can arrive before the ack.
+    turn.steer = steer;
+    timer = setTimeout(() => steer.settle(new Error("Muse did not confirm the steered input in time")), STEER_DEADLINE_MS);
+    void rpc.call("turn/steer", {
+      commandId, sessionId, expectedTurnId: nativeTurnId, input: [{ type: "text", text }],
+    }, STEER_DEADLINE_MS).then((response) => {
+      // MSP 1.4.25 answers with the steer's own commandId as turnId, so only commandId is compared.
+      const accepted = checked(ack.extend({ turnId: id }), response, "turn/steer");
+      if (accepted.commandId !== commandId) throw new RpcTransportError("MSP acknowledged a different steer command");
+      steer.acked = true;
+      if (steer.delivered) steer.settle();
+    }).catch((error: unknown) => steer.settle(steerFailure(error)));
+    await done.promise;
   }
 
   async interrupt(): Promise<void> {
@@ -414,6 +475,15 @@ export class MuseSession implements ProviderSession {
         });
         break;
       }
+      case "turn/foregroundCompleted": {
+        const event = checked(turnEvent, value, method);
+        this.forTurn(sessionId, (turn) => {
+          if (turn.id !== event.turnId) return;
+          turn.foregroundDone = true;
+          this.expireSteer(turn);
+        });
+        break;
+      }
       case "turn/completed": {
         const event = checked(turnComplete, value, method);
         this.forTurn(sessionId, (turn) => {
@@ -450,6 +520,16 @@ export class MuseSession implements ProviderSession {
               turn.messages.delete(item.itemId);
               if (item.text) this.hooks.emit({ type: "message", nativeTurnId: turn.id, text: item.text });
             }
+          } else if (item.kind === "userMessage") {
+            const steer = turn.steer;
+            // A matching commandId is positive evidence. Without one, accept an item only if it
+            // has not already confirmed an earlier steer. A different commandId never confirms.
+            const ours = item.commandId === undefined ? !turn.steerItems.has(item.itemId) : item.commandId === steer?.commandId;
+            if (steer && item.steered === true && ours) {
+              turn.steerItems.add(item.itemId);
+              steer.delivered = true;
+              if (steer.acked) steer.settle();
+            }
           } else if (item.kind === "toolCall") {
             this.hooks.emit({ type: "tool", nativeTurnId: turn.id, id: item.itemId,
               status: started ? "started" : item.status === "completed" ? "completed" : "failed",
@@ -478,10 +558,19 @@ export class MuseSession implements ProviderSession {
     this.hooks.emit({ type: "model", nativeTurnId: turn.id, model });
   }
 
+  // An unconfirmed steer is unknown once its turn can no longer take input. Wait one tick so an
+  // ack that arrived in the same read as the item and the end can still confirm it.
+  private expireSteer(turn: Turn): void {
+    const steer = turn.steer;
+    if (!steer) return;
+    setImmediate(() => steer.settle(new Error("Muse turn ended before it confirmed the input")));
+  }
+
   private finish(status: "completed" | "interrupted" | "failed", failure?: Failure): void {
     const turn = this.active;
     if (!turn?.id) return;
     this.active = undefined;
+    this.expireSteer(turn);
     this.withdrawAll();
     this.settled.clear();
     turn.finished.resolve();

@@ -6,7 +6,7 @@ import { z } from "zod";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
 import {
-  Failure, sanitizeToolOptionalFields, ToolLines,
+  Failure, sanitizeToolOptionalFields, STEER_DEADLINE_MS, SteerRefused, ToolLines,
   type Capabilities, type ProviderSession, type SessionHooks,
   type ToolKind, type ToolTests,
 } from "../host/session.ts";
@@ -51,6 +51,7 @@ const modelListSchema = z.object({
   nextCursor: id.nullish(),
 });
 const turnStartSchema = z.object({ turn: z.object({ id }) });
+const turnSteerSchema = z.object({ turnId: id });
 const completedSchema = z.object({
   threadId: id,
   turn: z.object({ id, status: z.enum(["completed", "interrupted", "failed"]), error: object.nullish() }),
@@ -258,6 +259,32 @@ export class CodexSession implements ProviderSession {
       throw failure;
     } finally {
       this.starting = undefined;
+    }
+  }
+
+  // Resolves only when Codex confirms the input joined this exact turn. Codex checks expectedTurnId
+  // itself, so a refusal here means the input was not taken. A timeout or transport error is unknown.
+  async steer(nativeTurnId: string, input: string, _commandId: string): Promise<void> {
+    const rpc = this.rpc;
+    if (!rpc || !this.threadId || this.exited || this.closing || this.starting || this.terminal
+      || this.activeTurn !== nativeTurnId) {
+      throw new SteerRefused("Codex turn is not running; send again to start a new turn");
+    }
+    let response: unknown;
+    try {
+      // clientUserMessageId is left out: the schemas don't promise it is idempotent.
+      response = await rpc.call("turn/steer", {
+        threadId: this.threadId,
+        expectedTurnId: nativeTurnId,
+        input: [{ type: "text", text: input, text_elements: [] }],
+      }, STEER_DEADLINE_MS);
+    } catch (error) {
+      if (error instanceof RpcError) throw new SteerRefused(classifyCodexError(error).message);
+      throw error;
+    }
+    const { turnId } = checked(turnSteerSchema, response, "turn/steer");
+    if (turnId !== nativeTurnId) {
+      throw new Error(`Codex took the input for turn ${turnId}, not ${nativeTurnId}`);
     }
   }
 

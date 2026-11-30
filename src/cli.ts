@@ -35,7 +35,8 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack answer JOB REQ [--seq N] (TEXT | --json '{"qid":"text"}')
   rex-pack result JOB [--keep]               The worker's complete report (Markdown). Closes a finished
                                              worker's pane; --keep leaves it open for a follow-up send.
-  rex-pack send JOB TEXT                     Follow-up prompt to a finished worker, then wait again
+  rex-pack send JOB TEXT                     Follow-up prompt to an idle worker, or add TEXT to a running
+                                             claude/codex/muse turn
   rex-pack cancel JOB                        Close the worker pane (files and any worktree are kept)
   rex-pack cleanup [JOB...] [--force]        Close panes and remove the worktrees rex-pack made, once their
                                              changes are in your checkout (default: this pane's jobs)

@@ -34,6 +34,12 @@ async function main(args: string[]): Promise<void> {
   if (fakeTimeout !== undefined && (!Number.isSafeInteger(fakeTimeout) || fakeTimeout <= 0)) {
     throw new Error("invalid fake open timeout");
   }
+  const fakeSteerDeadline = fake && process.env.REX_PACK_FAKE_STEER_DEADLINE_MS
+    ? Number(process.env.REX_PACK_FAKE_STEER_DEADLINE_MS)
+    : undefined;
+  if (fakeSteerDeadline !== undefined && (!Number.isSafeInteger(fakeSteerDeadline) || fakeSteerDeadline <= 0)) {
+    throw new Error("invalid fake steer deadline");
+  }
   for (const key of Object.keys(process.env)) {
     if (key.startsWith("REX_PACK_") || (spec.provider === "claude" && isClaudeCredentialVariable(key))) {
       delete process.env[key];
@@ -48,7 +54,10 @@ async function main(args: string[]): Promise<void> {
   if (!fake) spec.cliDecisions &&= provider.cliDecisions;
   const factory = fake ? (launchSpec: HostSpec, hooks: SessionHooks) =>
     fakeProvider(fake, launchSpec, hooks) : provider.create;
-  await runHost(spec, factory, fakeTimeout === undefined ? {} : { openTimeoutMs: fakeTimeout });
+  await runHost(spec, factory, {
+    ...(fakeTimeout === undefined ? {} : { openTimeoutMs: fakeTimeout }),
+    ...(fakeSteerDeadline === undefined ? {} : { steerDeadlineMs: fakeSteerDeadline }),
+  });
 }
 
 void main(process.argv.slice(2)).catch((error: unknown) => {

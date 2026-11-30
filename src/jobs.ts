@@ -1,13 +1,13 @@
 // Core job operations: launch, wait, status, result, cancel. Plain functions so a later MCP
 // adapter can expose the same calls.
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Clock } from "./driver.ts";
 import type { Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
-import { RejectedOperation } from "./host/control.ts";
+import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
 import { paneLockDirectory } from "./host/hoststate.ts";
 import type { LogEvent, PendingRequest } from "./host/protocol.ts";
 import { Failure, type Decision } from "./host/session.ts";
@@ -286,8 +286,19 @@ function recordAcceptance(ctx: Ctx, job: Job, accepted: AcceptedEvent): Job {
   });
 }
 
+// A pending send that the log shows was added to a running turn has its answer already: nothing
+// else about the row changes. This covers a CLI that exited before it saw the host's reply.
+function settleSteered(ctx: Ctx, job: Job, transport: HostTransport): Job {
+  const pending = job.pending_command_id;
+  if (!pending) return job;
+  if (!transport.events(job).some((event) => event.type === "turn.steered" && event.commandId === pending)) return job;
+  return ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: pending },
+    { pending_command_id: null });
+}
+
 function reconcileAcceptance(ctx: Ctx, job: Job, transport: HostTransport, latest = false): Job {
   if (job.status === "cancelled") return job;
+  job = settleSteered(ctx, job, transport);
   for (;;) {
     if (!latest && !job.pending_command_id) return job;
     const accepted = transport.events(job).findLast((event): event is AcceptedEvent =>
@@ -337,7 +348,10 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Pr
   return { ...current, requests: current.status === outcome.status ? outcome.requests ?? [] : [] };
 }
 
-async function submit(ctx: Ctx, transport: ReturnType<typeof transportFor>, job: Job, text: string, detail: string | null): Promise<Job> {
+async function submit(
+  ctx: Ctx, transport: ReturnType<typeof transportFor>, job: Job, text: string, detail: string | null,
+  opts: { steer?: boolean } = {},
+): Promise<Job & { steered?: true }> {
   const commandId = randomUUID();
   if (transport.name === "host") {
     const pending = ctx.store.updateIf(job.id, {
@@ -345,7 +359,16 @@ async function submit(ctx: Ctx, transport: ReturnType<typeof transportFor>, job:
     }, { pending_command_id: commandId });
     if (pending.pending_command_id !== commandId) return pending;
     try {
-      const { turn } = await transport.send(pending, text, commandId);
+      const { turn, steered } = await transport.send(pending, text, commandId, opts);
+      if (steered) {
+        // Added to the running turn: the row keeps that turn's number, status, and sent_at.
+        const receipt = transport.receipt(pending, commandId);
+        if (!receipt?.steered || receipt.turn !== turn) throw new Error("host did not record the steered input");
+        const current = ctx.store.get(job.id);
+        const settled = ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: commandId },
+          { pending_command_id: null });
+        return { ...settled, steered: true };
+      }
       const accepted = transport.acceptedCommand(pending, commandId);
       if (!accepted || accepted.turn !== turn) throw new Error("host did not record the accepted command");
       return reconcileAcceptance(ctx, ctx.store.get(job.id), transport);
@@ -368,8 +391,8 @@ async function submit(ctx: Ctx, transport: ReturnType<typeof transportFor>, job:
   });
 }
 
-/** Send a follow-up prompt to a finished worker and mark it running again. */
-export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job> {
+/** Send a follow-up prompt to a finished worker and mark it running again, or add it to a running structured turn. */
+export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job & { steered?: true }> {
   const release = await takeLock(paneLockDirectory(ctx.stateDir, ctx.store.get(id).id));
   try {
     let job = ctx.store.get(id);
@@ -382,8 +405,10 @@ export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job>
     const block = job.block_id;
     if (!block || !(await ctx.rex.exists(block))) throw new Error(closed());
     try {
-      return await submit(ctx, transport, job, text, null);
+      return await submit(ctx, transport, job, text, null, { steer: true });
     } catch (error) {
+      // Whether the input was taken is unknown. A closed pane or dead host does not change that.
+      if (isUnknownDelivery(error)) throw error;
       if (!(await ctx.rex.exists(block))) throw new Error(closed());
       if (transport.name === "host" && !(await transport.live(job)).alive) {
         throw new Error(`job ${id} cannot resume because its host has exited`);
@@ -572,25 +597,80 @@ function layoutLock(ctx: Ctx): Promise<() => void> {
   return takeLock(join(ctx.stateDir, "layout.lock"));
 }
 
-/** Cross-process lock. Recover a lock left by an interrupted CLI after 30s. */
+/**
+ * Cross-process lock. The lock directory holds an `owner` file with the owner's pid and a token.
+ * A lock older than 30s is recovered only when its owner process is gone (or never wrote an owner,
+ * as when a CLI died between mkdir and the write, or the host's own pane lock). A live owner keeps
+ * the lock however long it takes. Release removes the directory only while the token is still ours.
+ */
 export async function takeLock(dir: string): Promise<() => void> {
   const deadline = Date.now() + 60_000;
+  const token = randomUUID();
   for (;;) {
+    let made = false;
     try {
       mkdirSync(dir);
+      made = true;
+    } catch {
+      // Held by someone else, or not creatable yet. Fall through to the stale check.
+    }
+    if (made) {
+      try {
+        writeFileSync(join(dir, "owner"), `${process.pid} ${token}\n`);
+      } catch (error) {
+        // Never proceed holding an ownerless lock that release cannot match.
+        rmSync(dir, { recursive: true, force: true });
+        throw error;
+      }
       let released = false;
       return () => {
-        if (!released) rmSync(dir, { recursive: true, force: true });
+        if (released) return;
         released = true;
+        if (readOwner(dir)?.token === token) rmSync(dir, { recursive: true, force: true });
       };
+    }
+    try {
+      if (Date.now() - statSync(dir).mtimeMs > 30_000) recoverStaleLock(dir);
     } catch {
-      try {
-        if (Date.now() - statSync(dir).mtimeMs > 30_000) rmSync(dir, { recursive: true, force: true });
-      } catch {
-        // gone already
-      }
-      if (Date.now() > deadline) throw new Error(`could not take the pane lock ${dir}`);
-      await new Promise((r) => setTimeout(r, 100));
+      // gone already
+    }
+    if (Date.now() > deadline) throw new Error(`could not take the pane lock ${dir}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+function readOwner(dir: string): { pid: number; token: string } | null {
+  try {
+    const [pid, token] = readFileSync(join(dir, "owner"), "utf8").trim().split(" ");
+    return pid && token && Number.isInteger(Number(pid)) ? { pid: Number(pid), token } : null;
+  } catch {
+    return null;
+  }
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Remove an old lock whose owner is gone. Move it aside first so a new owner's lock is never removed by mistake. */
+function recoverStaleLock(dir: string): void {
+  const seen = readOwner(dir);
+  if (seen && processAlive(seen.pid)) return;
+  const aside = `${dir}.stale-${randomUUID()}`;
+  renameSync(dir, aside);
+  if (readOwner(aside)?.token !== seen?.token) {
+    // The lock changed hands between the check and the move. Put it back.
+    try {
+      renameSync(aside, dir);
+      return;
+    } catch {
+      // A newer lock exists. Drop the moved one below.
     }
   }
+  rmSync(aside, { recursive: true, force: true });
 }

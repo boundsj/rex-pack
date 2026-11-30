@@ -10,7 +10,7 @@ import type { AccountInfo, ModelInfo, Options, SDKUserMessage } from "@anthropic
 import { EventLog, readEvents } from "../src/host/eventlog.ts";
 import { LogEvent, type HostSpec } from "../src/host/protocol.ts";
 import { renderEvents, renderRequest } from "../src/host/render.ts";
-import { Failure, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
+import { Failure, SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
 import { ClaudeSession, type ClaudeQuery } from "../src/providers/claude.ts";
 import { classifyClaudeFailure } from "../src/providers/claude-errors.ts";
 
@@ -23,6 +23,13 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
 }], extra: {
   init?: () => Promise<{ fast_mode_state?: string; fast_mode_disabled_reason?: string }>;
   getSettings?: () => Promise<unknown>;
+  // Adds cancelAsyncMessage. Leave unset to model an SDK without it.
+  cancel?: (id: string) => Promise<boolean>;
+  drainMs?: number;
+  // Makes the SDK interrupt reject.
+  interruptError?: Error;
+  // Awaited inside the SDK interrupt, with the 1-based call number.
+  interruptHold?: (call: number) => Promise<void>;
 } = {}) {
   const jobDir = mkdtempSync(join(realpathSync(tmpdir()), "rex-claude-"));
   const spec: HostSpec = {
@@ -42,17 +49,36 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
   let onEmit: ((event: SessionEvent) => void) | undefined;
   let interrupts = 0;
   let initCalls = 0;
+  let closes = 0;
+  const cancels: string[] = [];
+  // The fixture pulls from the prompt iterable only while pulls < limit, so a test can hold it.
+  let pulls = 0;
+  let limit = Infinity;
+  let wakePull: (() => void) | undefined;
   const query: ClaudeQuery = (params) => {
     options = params.options;
     inputDone = (async () => {
-      for await (const message of params.prompt) prompts.push(message);
+      const iterator = params.prompt[Symbol.asyncIterator]();
+      for (;;) {
+        while (pulls >= limit) await new Promise<void>((resolve) => { wakePull = resolve; });
+        pulls++;
+        const next = await iterator.next();
+        if (next.done) break;
+        prompts.push(next.value);
+      }
     })();
     return {
       [Symbol.asyncIterator]: () => output[Symbol.asyncIterator](),
       accountInfo: async () => account,
       supportedModels: async () => models,
-      interrupt: async () => { interrupts++; return undefined; },
-      close: () => { output.push(null); },
+      interrupt: async () => {
+        interrupts++;
+        await extra.interruptHold?.(interrupts);
+        if (extra.interruptError) throw extra.interruptError;
+        return undefined;
+      },
+      close: () => { closes++; output.push(null); },
+      ...(extra.cancel ? { cancelAsyncMessage: async (id: string) => { cancels.push(id); return extra.cancel!(id); } } : {}),
       ...(extra.init ? { initializationResult: async () => { initCalls++; return extra.init!(); } } : {}),
       ...(extra.getSettings ? { getSettings: extra.getSettings } : {}),
     };
@@ -67,7 +93,7 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
       requests.push(draft);
       return onRequest(draft, signal);
     },
-  }, { query });
+  }, { query, ...(extra.drainMs !== undefined ? { drainMs: extra.drainMs } : {}) });
   t.after(async () => {
     await session.close();
     await inputDone;
@@ -78,6 +104,10 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
     get options() { return options; },
     get interrupts() { return interrupts; },
     get initCalls() { return initCalls; },
+    get closes() { return closes; },
+    cancels,
+    // Lets the fixture pull n prompts in total. The iterable then waits, so later prompts stay queued.
+    allowPulls: (n: number) => { limit = n; wakePull?.(); },
     inputDone: () => inputDone,
     onEmit: (fn: (event: SessionEvent) => void) => { onEmit = fn; },
     request: (fn: typeof onRequest) => { onRequest = fn; },
@@ -1283,4 +1313,408 @@ test("cooldown pause mentioning rate limit resets is still a downgrade, and disa
   await setImmediate();
   assert.equal(k.endings().at(-1)!.status, "completed");
   assert.equal(k.endings().at(-1)!.speed, "fast");
+});
+
+const reply = (ids: string[], extra: Record<string, unknown> = {}) =>
+  ({ type: "result", subtype: "success", user_message_uuid: ids[0], user_message_uuids: ids, is_error: false, ...extra });
+const aborted = { terminal_reason: "aborted_tools", is_error: true };
+const rejectsSteer = (f: ReturnType<typeof fixture>, nativeTurnId: string, id: string) =>
+  assert.rejects(f.session.steer(nativeTurnId, "more", id), (error) => error instanceof SteerRefused);
+
+async function started(t: TestContext, extra: Parameters<typeof fixture>[4] = {}) {
+  const f = fixture(t, plan, {}, undefined, extra);
+  await f.session.open();
+  const c1 = randomUUID();
+  await f.session.startTurn(1, "first", c1);
+  const c2 = randomUUID();
+  return { f, c1, c2 };
+}
+
+test("steer pushes a priority next user message, and a folded result ends the turn once", async (t) => {
+  const { f, c1, c2 } = await started(t);
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  assert.deepEqual(f.prompts[1], {
+    type: "user", uuid: c2, parent_tool_use_id: null, message: { role: "user", content: "more" }, priority: "next",
+  });
+  f.push(reply([c1, c2]));
+  await setImmediate();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "completed"]]);
+});
+
+test("a steer that misses the fold runs inside the same host turn and its result ends it", async (t) => {
+  const { f, c1, c2 } = await started(t);
+  await f.session.steer(c1, "more", c2);
+  f.push(reply([c1]));
+  await setImmediate();
+  assert.deepEqual(f.endings(), []);
+  f.push({
+    type: "assistant", user_message_uuids: [c2], parent_tool_use_id: null,
+    message: { model: "claude-actual", content: [{ type: "text", text: "second" }] },
+  });
+  await setImmediate();
+  assert.ok(f.events.some((event) => event.type === "message" && event.nativeTurnId === c1 && event.text === "second"));
+  f.push(reply([c2]));
+  await setImmediate();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "completed"]]);
+});
+
+test("replayed, older, and non-result frames do not cover a steer", async (t) => {
+  const { f, c1, c2 } = await started(t);
+  await f.session.steer(c1, "more", c2);
+  f.push(reply([c1]));
+  f.push(reply([randomUUID()]));
+  f.push({
+    type: "assistant", user_message_uuids: [c2], parent_tool_use_id: null,
+    message: { model: "claude-actual", content: [] },
+  });
+  f.push(reply([c1]));
+  await setImmediate();
+  assert.deepEqual(f.endings(), []);
+  f.push(reply([c2]));
+  await setImmediate();
+  assert.equal(f.endings().length, 1);
+});
+
+test("a steer for another turn, after the turn ended, or with a bad command ID is refused and pushes nothing", async (t) => {
+  const { f, c1, c2 } = await started(t);
+  await setImmediate();
+  await rejectsSteer(f, randomUUID(), c2);
+  await rejectsSteer(f, c1, "not-a-uuid");
+  await rejectsSteer(f, c1, c1);
+  f.push(reply([c1]));
+  await setImmediate();
+  assert.equal(f.endings().length, 1);
+  await rejectsSteer(f, c1, c2);
+  await setImmediate();
+  assert.equal(f.prompts.length, 1);
+});
+
+test("an interrupt drops a steer the SDK has not pulled and never asks to cancel it", async (t) => {
+  const cancel = async () => true;
+  const f = fixture(t, plan, {}, undefined, { cancel });
+  await f.session.open();
+  f.allowPulls(1);
+  const c1 = randomUUID();
+  const c2 = randomUUID();
+  await f.session.startTurn(1, "first", c1);
+  await setImmediate();
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  assert.deepEqual(f.prompts.map((prompt) => prompt.uuid), [c1]);
+  await f.session.interrupt();
+  await rejectsSteer(f, c1, randomUUID());
+  f.allowPulls(Infinity);
+  await setImmediate();
+  assert.deepEqual(f.cancels, []);
+  assert.deepEqual(f.prompts.map((prompt) => prompt.uuid), [c1]);
+  f.push(reply([c1], aborted));
+  await setImmediate();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "interrupted"]]);
+});
+
+test("a cancelled steer lets an interrupted or failed result end the turn", async (t) => {
+  const interrupted = await started(t, { cancel: async () => true });
+  await interrupted.f.session.steer(interrupted.c1, "more", interrupted.c2);
+  await setImmediate();
+  await interrupted.f.session.interrupt();
+  assert.deepEqual(interrupted.f.cancels, [interrupted.c2]);
+  interrupted.f.push(reply([interrupted.c1], aborted));
+  await setImmediate();
+  assert.deepEqual(interrupted.f.endings().map((event) => event.status), ["interrupted"]);
+
+  const failed = await started(t, { cancel: async () => true });
+  await failed.f.session.steer(failed.c1, "more", failed.c2);
+  await setImmediate();
+  failed.f.push(reply([failed.c1], { is_error: true }));
+  await setImmediate();
+  assert.deepEqual(failed.f.cancels, [failed.c2]);
+  assert.deepEqual(failed.f.endings().map((event) => [event.nativeTurnId, event.status]), [[failed.c1, "failed"]]);
+});
+
+test("a steer that cannot be cancelled keeps the turn open until a result covers it", async (t) => {
+  for (const cancel of [async () => false, undefined, async (): Promise<boolean> => { throw new Error("gone"); }]) {
+    const { f, c1, c2 } = await started(t, cancel ? { cancel } : {});
+    await f.session.steer(c1, "more", c2);
+    await setImmediate();
+    await f.session.interrupt();
+    f.push(reply([c1], aborted));
+    await setImmediate();
+    assert.deepEqual(f.endings(), []);
+    await assert.rejects(f.session.startTurn(2, "second", randomUUID()), /already active/);
+    f.request(async () => ({ kind: "approve" }));
+    await f.tool("Bash", { command: "true" });
+    assert.equal(f.requests.at(-1)?.nativeTurnId, c1);
+    f.push(reply([c2]));
+    await setImmediate();
+    assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "interrupted"]]);
+  }
+});
+
+test("input that is never covered fails the turn and closes the query after the drain deadline", async (t) => {
+  // Long enough that the "not ended yet" check below can't race the deadline on a busy machine.
+  const { f, c1, c2 } = await started(t, { cancel: async () => false, drainMs: 300 });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  await f.session.interrupt();
+  f.push(reply([c1], aborted));
+  await setImmediate();
+  assert.deepEqual(f.endings(), []);
+  for (let waited = 0; f.endings().length === 0 && waited < 2000; waited += 10) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status, event.failure?.code]),
+    [[c1, "failed", "claude_steer_uncancelled"]]);
+  assert.equal(f.closes > 0, true);
+});
+
+// A cancelAsyncMessage that waits until the test releases it.
+function gatedCancel() {
+  let release!: (ok: boolean) => void;
+  const gate = new Promise<boolean>((resolve) => { release = resolve; });
+  return { cancel: () => gate, release };
+}
+
+test("a cancel reply that arrives after a folded result does not interrupt the next turn", async (t) => {
+  const g = gatedCancel();
+  const { f, c1, c2 } = await started(t, { cancel: g.cancel });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  const interrupting = f.session.interrupt();
+  await setImmediate();
+  f.push(reply([c1, c2]));
+  await setImmediate();
+  assert.equal(f.endings().length, 1);
+  await f.session.startTurn(2, "second", randomUUID());
+  g.release(false);
+  await interrupting;
+  assert.equal(f.interrupts, 0);
+});
+
+test("the drain deadline starts when the interrupt begins and closes the query if cancellation stalls", async (t) => {
+  const g = gatedCancel();
+  const { f, c1, c2 } = await started(t, { cancel: g.cancel, drainMs: 20 });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  void f.session.interrupt().catch(() => {});
+  for (let waited = 0; f.endings().length === 0 && waited < 2000; waited += 10) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status, event.failure?.code]),
+    [[c1, "failed", "claude_steer_uncancelled"]]);
+  assert.equal(f.closes > 0, true);
+  g.release(false);
+});
+
+test("a final success held while cancellation is pending ends the turn when the cancel succeeds", async (t) => {
+  const g = gatedCancel();
+  const { f, c1, c2 } = await started(t, { cancel: g.cancel });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  const interrupting = f.session.interrupt();
+  await setImmediate();
+  f.push(reply([c1]));
+  await setImmediate();
+  assert.deepEqual(f.endings(), []);
+  g.release(true);
+  await interrupting;
+  await setImmediate();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "completed"]]);
+});
+
+test("a cooldown result before the final steer result still fails the host turn as downgraded", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const c1 = randomUUID();
+  const c2 = randomUUID();
+  await f.session.startTurn(1, "x", c1);
+  await f.session.steer(c1, "more", c2);
+  f.push(reply([c1], { fast_mode_state: "cooldown" }));
+  await setImmediate();
+  assert.deepEqual(f.endings(), []);
+  f.push(reply([c2], { fast_mode_state: "on", usage: { speed: "fast" } }));
+  await setImmediate();
+  const end = f.endings().at(-1)!;
+  assert.equal(end.status, "failed");
+  assert.equal(end.failure?.code, "speed_downgraded");
+  assert.match(end.speedNote ?? "", /cooldown/);
+});
+
+test("an interrupt with an unyielded steer settles a held success instead of failing the turn", async (t) => {
+  const f = fixture(t, plan, {}, undefined, { cancel: async () => true, drainMs: 20 });
+  await f.session.open();
+  f.allowPulls(1);
+  const c1 = randomUUID();
+  const c2 = randomUUID();
+  await f.session.startTurn(1, "first", c1);
+  await setImmediate();
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  assert.deepEqual(f.prompts.map((prompt) => prompt.uuid), [c1]);
+  f.push(reply([c1]));
+  await setImmediate();
+  assert.deepEqual(f.endings(), []);
+  await f.session.interrupt();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "completed"]]);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(f.endings().length, 1);
+  assert.equal(f.closes, 0);
+  assert.equal(f.interrupts, 0);
+  f.allowPulls(Infinity);
+});
+
+test("a repeated interrupt joins the one in progress instead of skipping its cancellation", async (t) => {
+  const g = gatedCancel();
+  const { f, c1, c2 } = await started(t, { cancel: g.cancel });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  const first = f.session.interrupt();
+  await setImmediate();
+  const second = f.session.interrupt();
+  await setImmediate();
+  assert.equal(f.interrupts, 0);
+  g.release(true);
+  await Promise.all([first, second]);
+  assert.equal(f.interrupts, 1);
+});
+
+test("a repeated interrupt whose SDK call rejects does not clear the drain of a stalled cancellation", async (t) => {
+  const g = gatedCancel();
+  const { f, c1, c2 } = await started(t, { cancel: g.cancel, drainMs: 20, interruptError: new Error("no") });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  void f.session.interrupt().catch(() => {});
+  await setImmediate();
+  void f.session.interrupt().catch(() => {});
+  for (let waited = 0; f.endings().length === 0 && waited < 2000; waited += 10) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status, event.failure?.code]),
+    [[c1, "failed", "claude_steer_uncancelled"]]);
+  g.release(false);
+});
+
+test("a plain interrupt whose SDK call is still pending can be retried with a fresh SDK interrupt", async (t) => {
+  let freeFirst!: () => void;
+  const firstHeld = new Promise<void>((resolve) => { freeFirst = resolve; });
+  const { f } = await started(t, { interruptHold: (call) => (call === 1 ? firstHeld : Promise.resolve()) });
+  const first = f.session.interrupt();
+  await setImmediate();
+  assert.equal(f.interrupts, 1);
+  // Without the fix this joins the held interrupt and never settles, so bound the wait.
+  await Promise.race([f.session.interrupt(), new Promise((resolve) => setTimeout(resolve, 200))]);
+  assert.equal(f.interrupts, 2, "the retry sent its own SDK interrupt instead of joining the pending one");
+  freeFirst();
+  await first;
+});
+
+test("once steer cancellation is settled, a repeated interrupt sends its own SDK interrupt", async (t) => {
+  let freeFirst!: () => void;
+  const firstHeld = new Promise<void>((resolve) => { freeFirst = resolve; });
+  const { f, c1, c2 } = await started(t, {
+    cancel: async () => true, interruptHold: (call) => (call === 1 ? firstHeld : Promise.resolve()),
+  });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  const first = f.session.interrupt();
+  await setImmediate();
+  assert.equal(f.interrupts, 1);
+  await Promise.race([f.session.interrupt(), new Promise((resolve) => setTimeout(resolve, 200))]);
+  assert.equal(f.interrupts, 2);
+  freeFirst();
+  await first;
+});
+
+test("a rejected retry while a steer is uncancelled keeps the drain and closes the query", async (t) => {
+  let freeFirst!: () => void;
+  const firstHeld = new Promise<void>((resolve) => { freeFirst = resolve; });
+  // The first SDK call is held, then succeeds. Any later call rejects, so a retry that ran its own would fail.
+  const { f, c1, c2 } = await started(t, {
+    cancel: async () => false, drainMs: 120,
+    interruptHold: (call) => (call === 1 ? firstHeld : Promise.reject(new Error("no"))),
+  });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  const first = f.session.interrupt();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(f.interrupts, 1);
+  const retry = f.session.interrupt().catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  freeFirst();
+  await first;
+  await retry;
+  assert.equal(f.interrupts, 1, "the retry joined the first SDK call");
+  // The first call succeeded but no result covers the steer, so the drain deadline must still end it.
+  for (let waited = 0; f.endings().length === 0 && waited < 2000; waited += 10) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status, event.failure?.code]),
+    [[c1, "failed", "claude_steer_uncancelled"]]);
+  assert.equal(f.closes > 0, true);
+});
+
+test("two interrupts in one batch after an unyielded drop share one SDK call and the turn ends interrupted", async (t) => {
+  // The first SDK call succeeds. Any later call rejects, so a second call would erase the interrupt.
+  const f = fixture(t, plan, {}, undefined, {
+    cancel: async () => true, interruptHold: (call) => (call === 1 ? Promise.resolve() : Promise.reject(new Error("no"))),
+  });
+  await f.session.open();
+  f.allowPulls(1);
+  const c1 = randomUUID();
+  const c2 = randomUUID();
+  await f.session.startTurn(1, "first", c1);
+  await setImmediate();
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  assert.deepEqual(f.prompts.map((prompt) => prompt.uuid), [c1]);
+  try {
+    await Promise.allSettled([f.session.interrupt(), f.session.interrupt()]);
+    assert.equal(f.interrupts, 1);
+    // An echoed error result with no code or terminal reason only counts as interrupted while the flag holds.
+    f.push(reply([c1], { is_error: true }));
+    await setImmediate();
+    assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "interrupted"]]);
+  } finally {
+    f.allowPulls(Infinity);
+  }
+});
+
+test("a rejected interrupt never clears the interrupted state once another attempt succeeded", async (t) => {
+  let freeFirst!: () => void;
+  const firstHeld = new Promise<void>((resolve) => { freeFirst = resolve; });
+  // Call 1 is held and then succeeds. Call 2 rejects while call 1 is pending, call 3 rejects after it succeeded.
+  const { f, c1 } = await started(t, {
+    interruptHold: (call) => (call === 1 ? firstHeld : Promise.reject(new Error("no"))),
+  });
+  const first = f.session.interrupt();
+  await setImmediate();
+  await assert.rejects(f.session.interrupt(), /no/);
+  freeFirst();
+  await first;
+  await assert.rejects(f.session.interrupt(), /no/);
+  assert.equal(f.interrupts, 3);
+  f.push(reply([c1], { is_error: true }));
+  await setImmediate();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "interrupted"]]);
+});
+
+test("a failed interrupt on a plain turn leaves it uninterrupted", async (t) => {
+  const { f, c1 } = await started(t, { interruptError: new Error("no") });
+  await assert.rejects(f.session.interrupt(), /no/);
+  f.push(reply([c1], { is_error: true }));
+  await setImmediate();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "failed"]]);
+});
+
+test("an interrupt on a turn with no steers never fails it for a late result", async (t) => {
+  const { f, c1 } = await started(t, { cancel: async () => true, drainMs: 20 });
+  await setImmediate();
+  await f.session.interrupt();
+  assert.equal(f.interrupts, 1);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.deepEqual(f.endings(), []);
+  assert.equal(f.closes, 0);
+  f.push(reply([c1], aborted));
+  await setImmediate();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "interrupted"]]);
 });

@@ -652,6 +652,31 @@ test("round 2 G: a pending send needs its own CLI acceptance, and status comes f
   assert.deepEqual(report.jobs.map((j) => [j.id, j.status]), [["failed-pane-turn", "error"]]);
 });
 
+test("steer: a pending send is settled by a turn.steered whose turn ended", async (t) => {
+  const f = fixture(t);
+  const clock = f.ctx.clock as FakeClock;
+  const write = (id: string, events: object[]) => {
+    const path = join(hostDirectory(f.stateDir, id), "events.jsonl");
+    const head = readFileSync(path, "utf8").split("\n").filter(Boolean);
+    writeFileSync(path, [...head, ...events.map((e, i) => JSON.stringify({ ...e, seq: head.length + i + 1, at: ago(clock, 40) }))].join("\n") + "\n");
+  };
+  const steered = { type: "turn.steered", turn: 1, commandId: "c2", nativeTurnId: "n1" };
+  const ended1 = { type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" };
+  const done = f.add("steered-ended", { host: "dead" });
+  f.store.update(done.id, { pending_command_id: "c2" });
+  write(done.id, [ended1, steered, ended(1)]);
+  const open = f.add("steered-running", { host: "dead" });
+  f.store.update(open.id, { pending_command_id: "c2" });
+  write(open.id, [ended1, steered]);
+  const none = f.add("no-receipt", { host: "dead" });
+  f.store.update(none.id, { pending_command_id: "c2" });
+  write(none.id, [ended1, ended(1)]);
+  const report = await run(f.ctx, 30, true);
+  assert.deepEqual(report.jobs.map((j) => j.id), ["steered-ended"]);
+  assert.equal(report.kept.find((k) => k.id === "steered-running")?.reason, "a send to this job is unfinished");
+  assert.equal(report.kept.find((k) => k.id === "no-receipt")?.reason, "a send to this job is unfinished");
+});
+
 test("round 3 I: a live group is kept even when its recorded start time doesn't match", async (t) => {
   const f = fixture(t);
   const clock = f.ctx.clock as FakeClock;

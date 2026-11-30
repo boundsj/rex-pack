@@ -139,7 +139,7 @@ export async function send(rex: Rex, block: string, text: string, kind: Kind | u
   const busy =
     rec?.state === "blocked" ||
     (rec?.state === "working" && (kind !== "codex" || /esc to interrupt/i.test(await rex.screen(block))));
-  if (busy) throw new Error(`the worker is ${rec?.state}; wait for its turn to end first`);
+  if (busy) throw new Error(`the worker is ${rec?.state}; pane workers can't take input during a turn. Wait for it to end, then send again`);
 
   await rex.type(block, flat);
   const probe = squeeze(flat).slice(-20);
