@@ -12,7 +12,7 @@ import { safeText } from "../host/render.ts";
 import {
   sanitizeToolOptionalFields,
   type Capabilities, type Failure, type ProviderSession, type RequestDraft,
-  type SessionHooks, type ToolKind, type ToolLines, type ToolTests,
+  SteerRefused, type SessionHooks, type ToolKind, type ToolLines, type ToolTests,
 } from "../host/session.ts";
 import {
   countPatchLines, parseTestCounts, redactedUrlOrigin, safePath, summarizeSafeCommand,
@@ -28,12 +28,19 @@ export type ClaudeQuery = (params: { prompt: AsyncIterable<SDKUserMessage>; opti
     initializationResult?(): Promise<{ fast_mode_state?: string; fast_mode_disabled_reason?: string }>;
     // Claude Agent SDK 0.3.332 implements this method but omits it from Query's type.
     getSettings?(): Promise<unknown>;
+    // The SDK implements this method but omits it from Query's type. It resolves true when the
+    // queued message was dropped and false when it was already dequeued for execution.
+    cancelAsyncMessage?(uuid: string): Promise<boolean>;
   };
 
 export interface ClaudeSessionOptions {
   query?: ClaudeQuery;
   loadQuery?: () => Promise<ClaudeQuery>;
+  // How long a turn waits for a result to cover input that could not be cancelled. Default 30 s.
+  drainMs?: number;
 }
+
+const DRAIN_MS = 30_000;
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const effortValues = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -53,6 +60,16 @@ function unverifiedSettings(): ClaudeFailure {
 
 type ActiveTurn = {
   id: string;
+  // The original command ID plus every steer ID pushed into this turn.
+  ids: Set<string>;
+  // IDs a result frame has listed in user_message_uuids.
+  covered: Set<string>;
+  // Steers known not to run: dropped before the SDK took them, or cancelled by the SDK.
+  cancelled: Set<string>;
+  // Steers cancelAsyncMessage was already tried on.
+  tried: Set<string>;
+  // A terminal status waiting for a result to cover input that could not be cancelled.
+  held?: { status: "failed" | "interrupted"; failure?: Failure; timer: NodeJS.Timeout };
   interrupted: boolean;
   error?: string;
   rejectedResetAt?: number;
@@ -145,6 +162,8 @@ export class ClaudeSession implements ProviderSession {
   private echoed?: string;
   private readonly tools = new Map<string, ClaudeToolMeta>();
   private readonly prompts: SDKUserMessage[] = [];
+  // UUIDs promptStream has already handed to the SDK.
+  private readonly yielded = new Set<string>();
   private readonly abort = new AbortController();
   private readonly streamFailure = Promise.withResolvers<Failure>();
   private wakePrompt?: () => void;
@@ -257,10 +276,86 @@ export class ClaudeSession implements ProviderSession {
     }
     if (this.active) throw new Error("Claude turn is already active.");
     if (this.fast && this.speedRefused) throw new ClaudeFailure(this.speedRefused);
-    this.active = { id: commandId, interrupted: false, usageSpeeds: new Set() };
+    this.active = {
+      id: commandId, ids: new Set([commandId]), covered: new Set(), cancelled: new Set(), tried: new Set(),
+      interrupted: false, usageSpeeds: new Set(),
+    };
     this.prompts.push({ type: "user", uuid: commandId as UUID, parent_tool_use_id: null, message: { role: "user", content: text } });
     this.wakePrompt?.();
     return { nativeTurnId: commandId, effective: this.effective };
+  }
+
+  // Adds text to the running turn. Resolves once the message is queued for the SDK. The turn then
+  // cannot end until a result covers the ID or the steer is cancelled, so input never leaks into a
+  // later turn.
+  async steer(nativeTurnId: string, text: string, commandId: string): Promise<void> {
+    const turn = this.active;
+    if (!this.ready || !turn || turn.id !== nativeTurnId) throw new SteerRefused("Claude turn is not running.");
+    if (turn.interrupted || turn.held) throw new SteerRefused("Claude turn is being interrupted.");
+    if (!commandUuid.safeParse(commandId).success || turn.ids.has(commandId)) {
+      throw new SteerRefused("Claude requires a new UUID command ID.");
+    }
+    turn.ids.add(commandId);
+    this.prompts.push({
+      type: "user", uuid: commandId as UUID, parent_tool_use_id: null,
+      message: { role: "user", content: text }, priority: "next",
+    });
+    this.wakePrompt?.();
+  }
+
+  // IDs of the turn that no result has covered and no cancellation has removed. A turn that is
+  // ending with an interrupted or failed status only waits on its steers, not on the original prompt.
+  private outstanding(turn: ActiveTurn, steersOnly = false): string[] {
+    return [...turn.ids].filter((id) => !(steersOnly && id === turn.id) && !turn.covered.has(id) && !turn.cancelled.has(id));
+  }
+
+  // Removes steers the SDK has not pulled yet from the local queue. They never run.
+  private dropUnyielded(turn: ActiveTurn): void {
+    for (const id of turn.ids) {
+      if (id === turn.id || turn.covered.has(id) || turn.cancelled.has(id) || this.yielded.has(id)) continue;
+      const at = this.prompts.findIndex((prompt) => prompt.uuid === id);
+      if (at >= 0) this.prompts.splice(at, 1);
+      turn.cancelled.add(id);
+    }
+  }
+
+  // Asks the SDK to drop steers it already took. A missing method, false, or an error leaves the
+  // steer outstanding.
+  private async cancelYielded(turn: ActiveTurn): Promise<void> {
+    const ids = this.outstanding(turn, true).filter((id) => !turn.tried.has(id));
+    for (const id of ids) turn.tried.add(id);
+    await Promise.all(ids.map(async (id) => {
+      try {
+        if (await this.query?.cancelAsyncMessage?.(id) === true) turn.cancelled.add(id);
+      } catch {
+        // Not cancelled.
+      }
+    }));
+  }
+
+  // Ends the turn with an interrupted or failed status once none of its input can still run.
+  private endTurn(turn: ActiveTurn, status: "failed" | "interrupted", failure?: Failure): void {
+    this.dropUnyielded(turn);
+    if (this.outstanding(turn, true).length === 0) {
+      this.finishTurn(status, failure);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (this.active !== turn) return;
+      this.failStream({
+        class: "provider", code: "claude_steer_uncancelled", retryable: false,
+        message: "Claude could not cancel input added by rex-pack send; closed the session",
+      });
+      void this.close();
+    }, this.deps.drainMs ?? DRAIN_MS);
+    turn.held = { status, ...(failure ? { failure } : {}), timer };
+    void this.cancelYielded(turn).then(() => this.releaseHeld(turn));
+  }
+
+  private releaseHeld(turn: ActiveTurn): void {
+    const held = turn.held;
+    if (this.active !== turn || !held || this.outstanding(turn, true).length > 0) return;
+    this.finishTurn(held.status, held.failure);
   }
 
   private async verifyFastMode(
@@ -324,6 +419,9 @@ export class ClaudeSession implements ProviderSession {
     if (!this.ready || !turn) return;
     turn.interrupted = true;
     try {
+      // Queued steers survive a plain interrupt, so cancel them first.
+      this.dropUnyielded(turn);
+      await this.cancelYielded(turn);
       await this.query?.interrupt();
     } catch (error) {
       turn.interrupted = false;
@@ -337,6 +435,7 @@ export class ClaudeSession implements ProviderSession {
 
   private async shutdown(): Promise<void> {
     this.closed = true;
+    if (this.active?.held) clearTimeout(this.active.held.timer);
     this.streamFailure.resolve(classifyClaudeFailure({ transport: true }));
     this.ready = false;
     this.prompts.length = 0;
@@ -353,7 +452,10 @@ export class ClaudeSession implements ProviderSession {
     // Only startTurn can enqueue, and only a successful open enables startTurn.
     while (!this.closed && !this.failure) {
       const next = this.prompts.shift();
-      if (next) yield next;
+      if (next) {
+        this.yielded.add(next.uuid!);
+        yield next;
+      }
       else {
         await new Promise<void>((resolve) => { this.wakePrompt = resolve; });
         delete this.wakePrompt;
@@ -497,9 +599,9 @@ export class ClaudeSession implements ProviderSession {
     }
     const ids = ("user_message_uuids" in frame || "user_message_uuid" in frame) ? sentIds(frame) : [];
     const turn = this.active;
-    if (ids.length) this.echoed = turn && ids.includes(turn.id) ? turn.id : ids.at(-1)!;
+    if (ids.length) this.echoed = (turn && ids.find((id) => turn.ids.has(id))) ?? ids.at(-1)!;
     // A frame with no IDs belongs to the active turn unless an earlier frame echoed another turn's ID.
-    if (!turn || (ids.length ? !ids.includes(turn.id) : this.echoed !== undefined && this.echoed !== turn.id)) return;
+    if (!turn || (ids.length ? !ids.some((id) => turn.ids.has(id)) : this.echoed !== undefined && !turn.ids.has(this.echoed))) return;
     const nativeTurnId = turn.id;
     if (frame.type === "stream_event" && frame.event.type === "content_block_delta"
       && frame.event.delta.type === "text_delta") {
@@ -575,8 +677,11 @@ export class ClaudeSession implements ProviderSession {
   private receiveResult(frame: Extract<SDKMessage, { type: "result" }>): void {
     const turn = this.active;
     const hasEcho = frame.user_message_uuids !== undefined || frame.user_message_uuid !== undefined;
+    const echoedIds = sentIds(frame);
     // An echoed result for another turn is unrelated or a replay.
-    if (!turn || (hasEcho && !sentIds(frame).includes(turn.id))) return;
+    if (!turn || (hasEcho && !echoedIds.some((id) => turn.ids.has(id)))) return;
+    // Only a result can cover an ID. A replay of the original ID covers that ID alone.
+    for (const id of echoedIds) if (turn.ids.has(id)) turn.covered.add(id);
     const rateReset = turn.rejectedResetAt;
     const code = turn.error ?? (frame.subtype !== "success" ? frame.startup_failure_reason : undefined);
     const status = "api_error_status" in frame && typeof frame.api_error_status === "number" ? frame.api_error_status : undefined;
@@ -592,20 +697,25 @@ export class ClaudeSession implements ProviderSession {
         message: `Claude fast mode is not available: fast_mode_state ${st ?? "unknown"}${rs ? `: ${rs}` : ""}.`,
       };
     }
-    if (hasEcho && interrupted) {
-      this.finishTurn("interrupted");
+    if (turn.held) {
+      // A terminal status is already waiting. This result may cover the input it was waiting for.
+      this.releaseHeld(turn);
+    } else if (hasEcho && interrupted) {
+      this.endTurn(turn, "interrupted");
     } else if (!hasEcho || frame.is_error || frame.subtype !== "success") {
       const failure = classifyClaudeFailure({
         ...(code !== undefined ? { code } : {}),
         ...(status !== undefined ? { status } : {}),
         ...(rateReset !== undefined ? { rejectedResetAt: rateReset } : {}),
       });
-      this.finishTurn("failed", failure);
-    } else if (this.fast) {
+      this.endTurn(turn, "failed", failure);
+    } else if (this.fast || this.outstanding(turn).length > 0) {
       const state = frame.fast_mode_state;
       const reason = frame.fast_mode_disabled_reason;
       const resultSpeed = asRecord(frame.usage)?.speed;
-      if (typeof resultSpeed === "string" && resultSpeed !== "") turn.usageSpeeds.add(resultSpeed);
+      if (this.fast && typeof resultSpeed === "string" && resultSpeed !== "") turn.usageSpeeds.add(resultSpeed);
+      // Input added by a steer has not been answered yet. The turn stays open.
+      if (this.outstanding(turn).length > 0) return;
       const nonFastUsages = [...turn.usageSpeeds].filter((s) => s !== "fast");
       const hasFastUsage = turn.usageSpeeds.has("fast");
       if (turn.speedFallback === undefined && state === "on" && reason === undefined && nonFastUsages.length === 0) {
@@ -650,6 +760,8 @@ export class ClaudeSession implements ProviderSession {
     if (!turn) return;
     delete this.active;
     delete this.echoed;
+    if (turn.held) clearTimeout(turn.held.timer);
+    for (const id of turn.ids) this.yielded.delete(id);
     this.tools.clear();
     this.hooks.emit({ type: "turn.ended", nativeTurnId: turn.id, status, ...(failure ? { failure } : {}), ...(speed ?? {}) });
   }
