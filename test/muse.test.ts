@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { LogEvent, type HostSpec } from "../src/host/protocol.ts";
 import { renderEvents, renderTranscript } from "../src/host/render.ts";
-import type { Decision, PolicyDecision, RequestDraft, SessionEvent } from "../src/host/session.ts";
+import { SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
 import { providers } from "../src/providers/index.ts";
 
 type TurnEnd = Extract<SessionEvent, { type: "turn.ended" }>;
@@ -220,4 +220,59 @@ test("MSP enriches Muse toolCall items with fixed-vocabulary kinds and safe summ
   assert.match(pane, /Delegated/);
   assert.match(pane, /Ran github\/list_prs/);
   assert.match(pane, /Ran tool/);
+});
+
+// Unknown, not refused: the input may still land, so the host must not tell the user to resend it.
+const unknown = (error: unknown) => {
+  assert(error instanceof Error);
+  assert(!(error instanceof SteerRefused), "expected a plain Error, got SteerRefused");
+  return true;
+};
+
+test("MSP steer resolves once the ack and the steered item both arrive", { timeout: 8000 }, async (t) => {
+  for (const scenario of ["steer", "steer-item-first"]) {
+    const { session, start, end } = setup(t, scenario);
+    await session.open();
+    const turn = await start();
+    await session.steer(turn.nativeTurnId, "more", "host-command-id");
+    assert.deepEqual(await end, { type: "turn.ended", nativeTurnId: turn.nativeTurnId, status: "completed" });
+  }
+});
+
+test("MSP steer is unknown when the ack comes with no matching item", { timeout: 8000 }, async (t) => {
+  for (const scenario of ["steer-no-item", "steer-ack-then-complete", "steer-wrong-item"]) {
+    const { session, start, end } = setup(t, scenario);
+    await session.open();
+    const turn = await start();
+    await assert.rejects(session.steer(turn.nativeTurnId, "more", "host-command-id"), unknown);
+    if (scenario === "steer-ack-then-complete") assert.equal((await end).status, "completed");
+    else {
+      await session.interrupt();
+      assert.equal((await end).status, "interrupted");
+    }
+  }
+});
+
+test("MSP steer is refused when MSP says the turn already ended", { timeout: 8000 }, async (t) => {
+  const { session, start, end } = setup(t, "steer-late");
+  await session.open();
+  const turn = await start();
+  await assert.rejects(session.steer(turn.nativeTurnId, "more", "host-command-id"),
+    (error) => error instanceof SteerRefused && /already finished; send again to start a new turn/.test(error.message));
+  await session.interrupt();
+  assert.equal((await end).status, "interrupted");
+});
+
+test("MSP steer is refused locally, with no wire call, for no turn, another turn, or finished foreground work", { timeout: 8000 }, async (t) => {
+  const { session, start, end, events } = setup(t, "steer-local");
+  await session.open();
+  await assert.rejects(session.steer("any-turn", "more", "host-command-id"), SteerRefused);
+  const turn = await start();
+  await assert.rejects(session.steer("not-the-turn", "more", "host-command-id"), SteerRefused);
+  // The fake sent turn/foregroundCompleted before the ack.
+  await assert.rejects(session.steer(turn.nativeTurnId, "more", "host-command-id"), SteerRefused);
+  // The fake asserts on any turn/steer, which would have failed the turn.
+  assert.deepEqual(events.filter((e) => e.type === "turn.ended"), []);
+  await session.interrupt();
+  assert.equal((await end).status, "interrupted");
 });
