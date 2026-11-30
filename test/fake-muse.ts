@@ -11,6 +11,7 @@ const sessionId = fixture.sessionStart.session.sessionId;
 const uuid7 = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 let turnId: string;
 let approvalReceipt = false;
+let steerCount = 0;
 let request = fixture.approvalRequest;
 
 assert.deepEqual(args, ["serve", "--disable-request-user-input", "--trust-workspace"]);
@@ -179,6 +180,17 @@ for await (const line of createInterface({ input: process.stdin })) {
         steered(params.commandId);
         ackSteer();
         finish();
+      } else if (scenario === "steer-anon-twice") {
+        // Anonymous items. Steer A's item opens, then B is acked, then A's item closes. B's own
+        // item never arrives.
+        if (++steerCount === 1) {
+          turnNotice("item/started", { item: { kind: "userMessage", itemId: "anon-a", turnId, status: "inProgress", text: "more", steered: true } });
+          ackSteer();
+        } else {
+          ackSteer();
+          turnNotice("item/completed", { item: { kind: "userMessage", itemId: "anon-a", turnId, status: "completed", text: "more", steered: true } });
+          turnNotice("turn/foregroundCompleted", {});
+        }
       } else if (scenario === "steer-wrong-item") {
         steered("01a225fa-35f1-7b41-8158-000000000000");
         ackSteer();

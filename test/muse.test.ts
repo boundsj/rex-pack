@@ -253,6 +253,18 @@ test("MSP steer is unknown when the ack comes with no matching item", { timeout:
   }
 });
 
+test("MSP steer does not confirm a later steer with an earlier steer's anonymous item", { timeout: 8000 }, async (t) => {
+  const { session, start, end } = setup(t, "steer-anon-twice");
+  await session.open();
+  const turn = await start();
+  // An anonymous item confirms the first steer, since its id has not confirmed anything before.
+  await session.steer(turn.nativeTurnId, "more", "host-command-id");
+  // The first item's second edge arrives after the second ack and must not confirm the second steer.
+  await assert.rejects(session.steer(turn.nativeTurnId, "more", "host-command-id"), unknown);
+  await session.interrupt();
+  assert.equal((await end).status, "interrupted");
+});
+
 test("MSP steer is refused when MSP says the turn already ended", { timeout: 8000 }, async (t) => {
   const { session, start, end } = setup(t, "steer-late");
   await session.open();

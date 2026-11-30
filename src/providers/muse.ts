@@ -85,6 +85,9 @@ interface Turn {
   interrupt?: Promise<void>;
   foregroundDone: boolean;
   steer?: Steer;
+  // Items that already confirmed a steer. An item has two edges, so an anonymous second edge must
+  // not confirm a later steer.
+  steerItems: Set<string>;
 }
 
 function checked<T>(schema: z.ZodType<T>, value: unknown, method: string): T {
@@ -270,7 +273,7 @@ export class MuseSession implements ProviderSession {
   }> {
     if (!this.rpc || !this.sessionId || this.closing || this.exited) throw transportFailure("Muse session is closed");
     if (this.active) throw new Error("A Muse turn is already active");
-    const turn: Turn = { early: [], messages: new Set(), finished: Promise.withResolvers(), foregroundDone: false };
+    const turn: Turn = { early: [], messages: new Set(), finished: Promise.withResolvers(), foregroundDone: false, steerItems: new Set() };
     const commandId = randomUUIDv7();
     const effective = { reasoningEffort: this.effectiveEffort ?? null };
     this.active = turn;
@@ -519,7 +522,11 @@ export class MuseSession implements ProviderSession {
             }
           } else if (item.kind === "userMessage") {
             const steer = turn.steer;
-            if (steer && item.steered === true && (item.commandId === undefined || item.commandId === steer.commandId)) {
+            // A matching commandId is positive evidence. Without one, accept an item only if it
+            // has not already confirmed an earlier steer. A different commandId never confirms.
+            const ours = item.commandId === undefined ? !turn.steerItems.has(item.itemId) : item.commandId === steer?.commandId;
+            if (steer && item.steered === true && ours) {
+              turn.steerItems.add(item.itemId);
               steer.delivered = true;
               if (steer.acked) steer.settle();
             }
