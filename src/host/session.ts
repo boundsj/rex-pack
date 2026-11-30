@@ -6,9 +6,17 @@ export interface ProviderSession {
   open(): Promise<{ model: string | null; account: string | null; effective: Record<string, unknown>; speed?: string | null }>;
   // The host calls this only when no turn is active.
   startTurn(turn: number, text: string, commandId: string): Promise<{ nativeTurnId: string; effective: Record<string, unknown> }>;
+  // Optional. Called only while nativeTurnId is the host's active turn. Resolve only once the
+  // provider confirms the input is part of that turn. Throw SteerRefused when it was not taken.
+  // Any other rejection means delivery is unknown. Never queue input for a later turn.
+  steer?(nativeTurnId: string, text: string, commandId: string): Promise<void>;
   interrupt(): Promise<void>;
   close(): Promise<void>;
 }
+
+// Thrown by steer() when the provider knows the input was not taken.
+export class SteerRefused extends Error {}
+export const STEER_DEADLINE_MS = 15_000;
 
 export interface SessionHooks {
   emit(e: SessionEvent): void;

@@ -71,6 +71,7 @@ export function renderEvent(event: LogEvent): string {
     case "session.failed": return event.failure.message;
     case "session.exited": return `Provider exited${event.code === null ? "" : ` (${event.code})`}`;
     case "turn.accepted": return `Turn ${event.turn} accepted (${event.by})`;
+    case "turn.steered": return `Turn ${event.turn} steered (cli)`;
     case "turn.started": return `Turn ${event.turn} started`;
     case "turn.ended": return `Turn ${event.turn} ${event.status}${event.model ? ` · ${event.model}` : ""}${event.speed ? ` · speed ${event.speed}` : ""}${event.speed_note ? ` · ${event.speed_note}` : ""}${event.failure ? ` · ${event.failure.message}` : ""}`;
     case "message": return event.text;
@@ -363,6 +364,7 @@ export function reduceEvent(
 
     case "provider.spawned":
     case "provider.spawn_unverified":
+    case "turn.steered":
     case "turn.started":
       return { state, commit: [] };
 

@@ -49,7 +49,7 @@ export type PendingRequest = z.infer<typeof PendingRequest>;
 const socketOp = z.strictObject({ token: hash });
 export const SocketRequest = z.discriminatedUnion("op", [
   socketOp.extend({ op: z.literal("hello") }),
-  socketOp.extend({ op: z.literal("send"), commandId: z.string(), text: z.string() }),
+  socketOp.extend({ op: z.literal("send"), commandId: z.string(), text: z.string(), steer: z.literal(true).exactOptional() }),
   socketOp.extend({ op: z.literal("respond"), id: requestId, seq: sequence, decision: CallerDecision }),
   socketOp.extend({ op: z.literal("interrupt") }),
   socketOp.extend({ op: z.literal("shutdown") }),
@@ -65,6 +65,7 @@ export const LogEvent = z.discriminatedUnion("type", [
   event.extend({ type: z.literal("session.ready"), model: z.string().nullable(), account: z.string().nullable(), effective, speed: z.string().nullable().exactOptional() }),
   event.extend({ type: z.literal("session.failed"), failure: Failure }),
   event.extend({ type: z.literal("turn.accepted"), turn: turnNumber, commandId: z.string(), by: z.enum(["cli", "pane"]) }),
+  event.extend({ type: z.literal("turn.steered"), turn: turnNumber, commandId: z.string(), nativeTurnId: z.string() }),
   event.extend({ type: z.literal("turn.started"), turn: turnNumber, nativeTurnId: z.string(), effective }),
   event.extend({ type: z.literal("message"), nativeTurnId: z.string(), text: z.string() }),
   event.extend({
