@@ -1452,7 +1452,8 @@ test("a steer that cannot be cancelled keeps the turn open until a result covers
 });
 
 test("input that is never covered fails the turn and closes the query after the drain deadline", async (t) => {
-  const { f, c1, c2 } = await started(t, { cancel: async () => false, drainMs: 20 });
+  // Long enough that the "not ended yet" check below can't race the deadline on a busy machine.
+  const { f, c1, c2 } = await started(t, { cancel: async () => false, drainMs: 300 });
   await f.session.steer(c1, "more", c2);
   await setImmediate();
   await f.session.interrupt();
@@ -1622,6 +1623,34 @@ test("once steer cancellation is settled, a repeated interrupt sends its own SDK
   assert.equal(f.interrupts, 2);
   freeFirst();
   await first;
+});
+
+test("a rejected retry while a steer is uncancelled keeps the drain and closes the query", async (t) => {
+  let freeFirst!: () => void;
+  const firstHeld = new Promise<void>((resolve) => { freeFirst = resolve; });
+  // The first SDK call is held, then succeeds. Any later call rejects, so a retry that ran its own would fail.
+  const { f, c1, c2 } = await started(t, {
+    cancel: async () => false, drainMs: 120,
+    interruptHold: (call) => (call === 1 ? firstHeld : Promise.reject(new Error("no"))),
+  });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  const first = f.session.interrupt();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(f.interrupts, 1);
+  const retry = f.session.interrupt().catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  freeFirst();
+  await first;
+  await retry;
+  assert.equal(f.interrupts, 1, "the retry joined the first SDK call");
+  // The first call succeeded but no result covers the steer, so the drain deadline must still end it.
+  for (let waited = 0; f.endings().length === 0 && waited < 2000; waited += 10) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status, event.failure?.code]),
+    [[c1, "failed", "claude_steer_uncancelled"]]);
+  assert.equal(f.closes > 0, true);
 });
 
 test("an interrupt on a turn with no steers never fails it for a late result", async (t) => {

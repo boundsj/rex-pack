@@ -79,8 +79,10 @@ type ActiveTurn = {
   // The first result that reported fast mode as not on. Carried to the result that ends the turn.
   downgrade?: { state: string | undefined; reason: string | undefined };
   interrupted: boolean;
-  // The interrupt in progress, shared by repeated interrupts.
+  // The interrupt in progress, shared by repeated interrupts while a steer still needs a result.
   interrupting?: Promise<void>;
+  // Interrupt calls still running. A rejected one resets turn state only when it is the last.
+  interruptCalls: number;
   error?: string;
   rejectedResetAt?: number;
   model?: string;
@@ -288,7 +290,7 @@ export class ClaudeSession implements ProviderSession {
     if (this.fast && this.speedRefused) throw new ClaudeFailure(this.speedRefused);
     this.active = {
       id: commandId, ids: new Set([commandId]), covered: new Set(), cancelled: new Set(), tried: new Set(),
-      interrupted: false, usageSpeeds: new Set(),
+      interrupted: false, interruptCalls: 0, usageSpeeds: new Set(),
     };
     this.prompts.push({ type: "user", uuid: commandId as UUID, parent_tool_use_id: null, message: { role: "user", content: text } });
     this.wakePrompt?.();
@@ -441,15 +443,16 @@ export class ClaudeSession implements ProviderSession {
     if (unsafe) throw new ClaudeFailure(unsafe);
   }
 
-  // While steer cancellation is outstanding, one interrupt operation is shared per active turn. A
-  // repeated interrupt joins it, so it cannot skip the cancellation in progress or clear the drain the
-  // first one started. A turn with no steers to settle, and the SDK interrupt itself, are never
-  // shared: each Ctrl+C sends a fresh SDK interrupt, so one that timed out can be retried.
+  // While any steer on the turn still needs a result, one interrupt operation, including its SDK
+  // call, is shared per active turn. A repeated interrupt joins it, so it cannot skip the
+  // cancellation in progress, clear the drain the first one started, or reset `interrupted`. A turn
+  // whose steers have all settled, and a turn with none, are never shared: each Ctrl+C sends a fresh
+  // SDK interrupt, so one that timed out can be retried.
   interrupt(): Promise<void> {
     const turn = this.active;
     if (!this.ready || !turn) return Promise.resolve();
-    if (turn.interrupting) return turn.interrupting;
     const shared = this.outstanding(turn, true).length > 0;
+    if (shared && turn.interrupting) return turn.interrupting;
     const operation = this.runInterrupt(turn).finally(() => {
       if (turn.interrupting === operation) delete turn.interrupting;
     });
@@ -459,6 +462,7 @@ export class ClaudeSession implements ProviderSession {
 
   private async runInterrupt(turn: ActiveTurn): Promise<void> {
     turn.interrupted = true;
+    turn.interruptCalls++;
     const query = this.query;
     try {
       // Queued steers survive a plain interrupt, so cancel them first.
@@ -476,16 +480,19 @@ export class ClaudeSession implements ProviderSession {
         clearTimeout(turn.drain);
         delete turn.drain;
       }
-      // Steer cancellation is settled. Later interrupts start their own SDK interrupt.
-      delete turn.interrupting;
       await query?.interrupt();
     } catch (error) {
-      turn.interrupted = false;
-      if (!turn.held && turn.drain) {
-        clearTimeout(turn.drain);
-        delete turn.drain;
+      // Another interrupt call still running owns the flag and the deadline.
+      if (turn.interruptCalls === 1) {
+        turn.interrupted = false;
+        if (!turn.held && turn.drain) {
+          clearTimeout(turn.drain);
+          delete turn.drain;
+        }
       }
       throw error;
+    } finally {
+      turn.interruptCalls--;
     }
   }
 
