@@ -26,6 +26,8 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
   // Adds cancelAsyncMessage. Leave unset to model an SDK without it.
   cancel?: (id: string) => Promise<boolean>;
   drainMs?: number;
+  // Makes the SDK interrupt reject.
+  interruptError?: Error;
 } = {}) {
   const jobDir = mkdtempSync(join(realpathSync(tmpdir()), "rex-claude-"));
   const spec: HostSpec = {
@@ -67,7 +69,11 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
       [Symbol.asyncIterator]: () => output[Symbol.asyncIterator](),
       accountInfo: async () => account,
       supportedModels: async () => models,
-      interrupt: async () => { interrupts++; return undefined; },
+      interrupt: async () => {
+        interrupts++;
+        if (extra.interruptError) throw extra.interruptError;
+        return undefined;
+      },
       close: () => { closes++; output.push(null); },
       ...(extra.cancel ? { cancelAsyncMessage: async (id: string) => { cancels.push(id); return extra.cancel!(id); } } : {}),
       ...(extra.init ? { initializationResult: async () => { initCalls++; return extra.init!(); } } : {}),
@@ -1528,4 +1534,71 @@ test("a cooldown result before the final steer result still fails the host turn 
   assert.equal(end.status, "failed");
   assert.equal(end.failure?.code, "speed_downgraded");
   assert.match(end.speedNote ?? "", /cooldown/);
+});
+
+test("an interrupt with an unyielded steer settles a held success instead of failing the turn", async (t) => {
+  const f = fixture(t, plan, {}, undefined, { cancel: async () => true, drainMs: 20 });
+  await f.session.open();
+  f.allowPulls(1);
+  const c1 = randomUUID();
+  const c2 = randomUUID();
+  await f.session.startTurn(1, "first", c1);
+  await setImmediate();
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  assert.deepEqual(f.prompts.map((prompt) => prompt.uuid), [c1]);
+  f.push(reply([c1]));
+  await setImmediate();
+  assert.deepEqual(f.endings(), []);
+  await f.session.interrupt();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "completed"]]);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(f.endings().length, 1);
+  assert.equal(f.closes, 0);
+  assert.equal(f.interrupts, 0);
+  f.allowPulls(Infinity);
+});
+
+test("a repeated interrupt joins the one in progress instead of skipping its cancellation", async (t) => {
+  const g = gatedCancel();
+  const { f, c1, c2 } = await started(t, { cancel: g.cancel });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  const first = f.session.interrupt();
+  await setImmediate();
+  const second = f.session.interrupt();
+  await setImmediate();
+  assert.equal(f.interrupts, 0);
+  g.release(true);
+  await Promise.all([first, second]);
+  assert.equal(f.interrupts, 1);
+});
+
+test("a repeated interrupt whose SDK call rejects does not clear the drain of a stalled cancellation", async (t) => {
+  const g = gatedCancel();
+  const { f, c1, c2 } = await started(t, { cancel: g.cancel, drainMs: 20, interruptError: new Error("no") });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  void f.session.interrupt().catch(() => {});
+  await setImmediate();
+  void f.session.interrupt().catch(() => {});
+  for (let waited = 0; f.endings().length === 0 && waited < 2000; waited += 10) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status, event.failure?.code]),
+    [[c1, "failed", "claude_steer_uncancelled"]]);
+  g.release(false);
+});
+
+test("an interrupt on a turn with no steers never fails it for a late result", async (t) => {
+  const { f, c1 } = await started(t, { cancel: async () => true, drainMs: 20 });
+  await setImmediate();
+  await f.session.interrupt();
+  assert.equal(f.interrupts, 1);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.deepEqual(f.endings(), []);
+  assert.equal(f.closes, 0);
+  f.push(reply([c1], aborted));
+  await setImmediate();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "interrupted"]]);
 });

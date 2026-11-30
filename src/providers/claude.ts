@@ -79,6 +79,8 @@ type ActiveTurn = {
   // The first result that reported fast mode as not on. Carried to the result that ends the turn.
   downgrade?: { state: string | undefined; reason: string | undefined };
   interrupted: boolean;
+  // The interrupt in progress, shared by repeated interrupts.
+  interrupting?: Promise<void>;
   error?: string;
   rejectedResetAt?: number;
   model?: string;
@@ -439,18 +441,38 @@ export class ClaudeSession implements ProviderSession {
     if (unsafe) throw new ClaudeFailure(unsafe);
   }
 
-  async interrupt(): Promise<void> {
+  // One interrupt operation runs per active turn. A repeated interrupt joins it, so it cannot skip the
+  // cancellation in progress or clear the drain the first one started.
+  interrupt(): Promise<void> {
     const turn = this.active;
-    if (!this.ready || !turn) return;
+    if (!this.ready || !turn) return Promise.resolve();
+    if (turn.interrupting) return turn.interrupting;
+    const operation = this.runInterrupt(turn).finally(() => {
+      if (turn.interrupting === operation) delete turn.interrupting;
+    });
+    turn.interrupting = operation;
+    return operation;
+  }
+
+  private async runInterrupt(turn: ActiveTurn): Promise<void> {
     turn.interrupted = true;
     const query = this.query;
-    this.startDrain(turn);
     try {
       // Queued steers survive a plain interrupt, so cancel them first.
       this.dropUnyielded(turn);
+      // Dropping the last queued steer may settle a success that was waiting on it.
+      this.settle(turn);
+      if (this.active !== turn) return;
+      // Only a turn with steer input to settle gets a drain deadline. Others interrupt as usual.
+      if (this.outstanding(turn, true).length > 0) this.startDrain(turn);
       await this.cancelYielded(turn);
       // The cancel reply can arrive after the turn ended and another began. Interrupt is session-wide.
       if (this.active !== turn || this.query !== query) return;
+      // Every steer was cancelled, so the deadline has nothing left to bound.
+      if (!turn.held && turn.drain && this.outstanding(turn, true).length === 0) {
+        clearTimeout(turn.drain);
+        delete turn.drain;
+      }
       await query?.interrupt();
     } catch (error) {
       turn.interrupted = false;
