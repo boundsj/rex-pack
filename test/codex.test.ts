@@ -9,7 +9,9 @@ import { fileURLToPath } from "node:url";
 import { EventLog, readEvents } from "../src/host/eventlog.ts";
 import { LogEvent, type HostSpec } from "../src/host/protocol.ts";
 import { renderEvents, renderTranscript } from "../src/host/render.ts";
-import type { Decision, PolicyDecision, RequestDraft, SessionEvent, SessionHooks } from "../src/host/session.ts";
+import {
+  SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent, type SessionHooks,
+} from "../src/host/session.ts";
 import { createCodexSession } from "../src/providers/codex.ts";
 import { classifyCodexError } from "../src/providers/codex-errors.ts";
 import { JsonRpc, RpcError, RpcTransportError } from "../src/providers/jsonrpc.ts";
@@ -897,4 +899,65 @@ test("a config.toml tier is reported when no speed was requested", async (t) => 
   assert.equal(Object.hasOwn(startParams(fake), "serviceTier"), false);
   const { nativeTurnId } = await fake.session.startTurn(1, "p", "1");
   assert.deepEqual(await waitFor(fake.ended), { type: "turn.ended", nativeTurnId, status: "completed", speed: "flex" });
+});
+
+const steerParams = (text: string, turn = "native-1") => ({
+  threadId: "fixture-thread", expectedTurnId: turn, input: [{ type: "text", text, text_elements: [] }],
+});
+const steerCalls = (wire: { method?: string }[]) => wire.filter((frame) => frame.method === "turn/steer");
+
+test("steer sends the exact params and resolves once Codex confirms the same turn", async (t) => {
+  const fake = fixture(t, { behavior: { scenario: "steer", steerText: "more" } });
+  await fake.session.open();
+  const { nativeTurnId } = await fake.session.startTurn(1, "fixture", "one");
+  assert.equal(nativeTurnId, "native-1");
+  await fake.session.steer?.(nativeTurnId, "more", "steer-1");
+  const calls = steerCalls(fake.wire());
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].params, steerParams("more"));
+  // The reply and the completion arrive in one stdout write; both are honored.
+  assert.deepEqual(await waitFor(fake.ended), { type: "turn.ended", nativeTurnId, status: "completed" });
+});
+
+test("steer for a different turn ID is a plain error, not a refusal", async (t) => {
+  const fake = fixture(t, { behavior: { scenario: "steer-mismatch", steerText: "more" } });
+  await fake.session.open();
+  const { nativeTurnId } = await fake.session.startTurn(1, "fixture", "one");
+  const error = await fake.session.steer?.(nativeTurnId, "more", "steer-1").then(() => undefined, (e: unknown) => e);
+  assert.ok(error instanceof Error);
+  assert.ok(!(error instanceof SteerRefused));
+  assert.match(error.message, /Codex took the input for turn other, not native-1/);
+  assert.equal(steerCalls(fake.wire()).length, 1);
+});
+
+test("a Codex RPC error on steer is a refusal carrying the server message", async (t) => {
+  const fake = fixture(t, { behavior: { scenario: "steer-refused", steerText: "more" } });
+  await fake.session.open();
+  const { nativeTurnId } = await fake.session.startTurn(1, "fixture", "one");
+  await assert.rejects(fake.session.steer?.(nativeTurnId, "more", "steer-1") ?? Promise.resolve(), (error: unknown) =>
+    error instanceof SteerRefused && /expected active turn id/.test(error.message));
+});
+
+test("steer refuses locally, with no wire call, for a stale ID, no turn, or an ended turn", async (t) => {
+  const fake = fixture(t, { behavior: { scenario: "steer", steerText: "more" } });
+  await fake.session.open();
+  await assert.rejects(fake.session.steer?.("native-1", "more", "s0") ?? Promise.resolve(), SteerRefused);
+  const { nativeTurnId } = await fake.session.startTurn(1, "fixture", "one");
+  await assert.rejects(fake.session.steer?.("not-the-turn", "more", "s1") ?? Promise.resolve(), SteerRefused);
+  assert.equal(steerCalls(fake.wire()).length, 0);
+  await fake.session.steer?.(nativeTurnId, "more", "s2");
+  await waitFor(fake.ended);
+  await assert.rejects(fake.session.steer?.(nativeTurnId, "more", "s3") ?? Promise.resolve(), SteerRefused);
+  assert.equal(steerCalls(fake.wire()).length, 1);
+});
+
+test("steer refuses while turn/start is pending and after close", async (t) => {
+  const fake = fixture(t, { behavior: { scenario: "steer", steerText: "more" } });
+  await fake.session.open();
+  const start = fake.session.startTurn(1, "fixture", "one");
+  await assert.rejects(fake.session.steer?.("native-1", "more", "s0") ?? Promise.resolve(), SteerRefused);
+  const { nativeTurnId } = await start;
+  await fake.session.close();
+  await assert.rejects(fake.session.steer?.(nativeTurnId, "more", "s1") ?? Promise.resolve(), SteerRefused);
+  assert.equal(steerCalls(fake.wire()).length, 0);
 });

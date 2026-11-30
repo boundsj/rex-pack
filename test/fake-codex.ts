@@ -445,6 +445,22 @@ for await (const line of lines) {
       }
       break;
     }
+    case "turn/steer": {
+      // Scenarios: steer (confirm and finish in one write), steer-mismatch, steer-refused.
+      const turnId = `native-${turns}`;
+      assert.deepEqual(params, {
+        threadId: "fixture-thread", expectedTurnId: turnId,
+        input: [{ type: "text", text: spec.steerText, text_elements: [] }],
+      });
+      if (spec.scenario === "steer-refused") {
+        write({ id, error: { code: -32600, message: "expected active turn id `x` but found `y`" } });
+      } else if (spec.scenario === "steer-mismatch") {
+        reply({ turnId: "other" });
+      } else {
+        write({ id, result: { turnId } }, completion(turnId));
+      }
+      break;
+    }
     case "turn/interrupt":
       write({ id, result: {} }, completion(params.turnId, "interrupted"));
       break;
