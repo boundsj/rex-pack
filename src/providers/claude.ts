@@ -69,7 +69,15 @@ type ActiveTurn = {
   // Steers cancelAsyncMessage was already tried on.
   tried: Set<string>;
   // A terminal status waiting for a result to cover input that could not be cancelled.
-  held?: { status: "failed" | "interrupted"; failure?: Failure; timer: NodeJS.Timeout };
+  held?: { status: "failed" | "interrupted"; failure?: Failure };
+  // Bounds how long an interrupt or terminal result may wait for input to settle. Started once, when
+  // the interrupt begins or the terminal result arrives. Expiry closes the session.
+  drain?: NodeJS.Timeout;
+  // A success result that was not final because steers were outstanding. Revisited when a
+  // cancellation reply settles the last of them.
+  deferred?: Extract<SDKMessage, { type: "result" }>;
+  // The first result that reported fast mode as not on. Carried to the result that ends the turn.
+  downgrade?: { state: string | undefined; reason: string | undefined };
   interrupted: boolean;
   error?: string;
   rejectedResetAt?: number;
@@ -330,7 +338,31 @@ export class ClaudeSession implements ProviderSession {
       } catch {
         // Not cancelled.
       }
+      this.settle(turn);
     }));
+  }
+
+  // Revisits a turn when the last outstanding steer may have settled, because a cancel reply arrived.
+  private settle(turn: ActiveTurn): void {
+    if (this.active !== turn || this.outstanding(turn, true).length > 0) return;
+    if (turn.held) {
+      this.releaseHeld(turn);
+    } else if (turn.deferred && this.outstanding(turn).length === 0) {
+      const frame = turn.deferred;
+      delete turn.deferred;
+      this.receiveResult(frame);
+    }
+  }
+
+  private startDrain(turn: ActiveTurn): void {
+    turn.drain ??= setTimeout(() => {
+      if (this.active !== turn) return;
+      this.failStream({
+        class: "provider", code: "claude_steer_uncancelled", retryable: false,
+        message: "Claude could not cancel input added by rex-pack send; closed the session",
+      });
+      void this.close();
+    }, this.deps.drainMs ?? DRAIN_MS);
   }
 
   // Ends the turn with an interrupted or failed status once none of its input can still run.
@@ -340,15 +372,8 @@ export class ClaudeSession implements ProviderSession {
       this.finishTurn(status, failure);
       return;
     }
-    const timer = setTimeout(() => {
-      if (this.active !== turn) return;
-      this.failStream({
-        class: "provider", code: "claude_steer_uncancelled", retryable: false,
-        message: "Claude could not cancel input added by rex-pack send; closed the session",
-      });
-      void this.close();
-    }, this.deps.drainMs ?? DRAIN_MS);
-    turn.held = { status, ...(failure ? { failure } : {}), timer };
+    this.startDrain(turn);
+    turn.held = { status, ...(failure ? { failure } : {}) };
     void this.cancelYielded(turn).then(() => this.releaseHeld(turn));
   }
 
@@ -418,13 +443,21 @@ export class ClaudeSession implements ProviderSession {
     const turn = this.active;
     if (!this.ready || !turn) return;
     turn.interrupted = true;
+    const query = this.query;
+    this.startDrain(turn);
     try {
       // Queued steers survive a plain interrupt, so cancel them first.
       this.dropUnyielded(turn);
       await this.cancelYielded(turn);
-      await this.query?.interrupt();
+      // The cancel reply can arrive after the turn ended and another began. Interrupt is session-wide.
+      if (this.active !== turn || this.query !== query) return;
+      await query?.interrupt();
     } catch (error) {
       turn.interrupted = false;
+      if (!turn.held && turn.drain) {
+        clearTimeout(turn.drain);
+        delete turn.drain;
+      }
       throw error;
     }
   }
@@ -435,7 +468,7 @@ export class ClaudeSession implements ProviderSession {
 
   private async shutdown(): Promise<void> {
     this.closed = true;
-    if (this.active?.held) clearTimeout(this.active.held.timer);
+    if (this.active?.drain) clearTimeout(this.active.drain);
     this.streamFailure.resolve(classifyClaudeFailure({ transport: true }));
     this.ready = false;
     this.prompts.length = 0;
@@ -691,6 +724,7 @@ export class ClaudeSession implements ProviderSession {
       || frame.fast_mode_disabled_reason)) {
       const st = frame.fast_mode_state;
       const rs = frame.fast_mode_disabled_reason;
+      turn.downgrade ??= { state: st, reason: rs };
       this.speedRefused = {
         class: "model_unavailable", code: "speed_downgraded",
         retryable: st === "cooldown" || rs === "pending" || rs === "network_error",
@@ -710,12 +744,17 @@ export class ClaudeSession implements ProviderSession {
       });
       this.endTurn(turn, "failed", failure);
     } else if (this.fast || this.outstanding(turn).length > 0) {
-      const state = frame.fast_mode_state;
-      const reason = frame.fast_mode_disabled_reason;
       const resultSpeed = asRecord(frame.usage)?.speed;
       if (this.fast && typeof resultSpeed === "string" && resultSpeed !== "") turn.usageSpeeds.add(resultSpeed);
       // Input added by a steer has not been answered yet. The turn stays open.
-      if (this.outstanding(turn).length > 0) return;
+      if (this.outstanding(turn).length > 0) {
+        turn.deferred = frame;
+        return;
+      }
+      // Downgrade evidence from an earlier result of this host turn counts when the last one is clean.
+      const own = (frame.fast_mode_state !== undefined && frame.fast_mode_state !== "on") || frame.fast_mode_disabled_reason;
+      const { state, reason } = own || !turn.downgrade
+        ? { state: frame.fast_mode_state, reason: frame.fast_mode_disabled_reason } : turn.downgrade;
       const nonFastUsages = [...turn.usageSpeeds].filter((s) => s !== "fast");
       const hasFastUsage = turn.usageSpeeds.has("fast");
       if (turn.speedFallback === undefined && state === "on" && reason === undefined && nonFastUsages.length === 0) {
@@ -760,7 +799,7 @@ export class ClaudeSession implements ProviderSession {
     if (!turn) return;
     delete this.active;
     delete this.echoed;
-    if (turn.held) clearTimeout(turn.held.timer);
+    if (turn.drain) clearTimeout(turn.drain);
     for (const id of turn.ids) this.yielded.delete(id);
     this.tools.clear();
     this.hooks.emit({ type: "turn.ended", nativeTurnId: turn.id, status, ...(failure ? { failure } : {}), ...(speed ?? {}) });

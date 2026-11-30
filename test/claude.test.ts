@@ -1457,3 +1457,75 @@ test("input that is never covered fails the turn and closes the query after the 
     [[c1, "failed", "claude_steer_uncancelled"]]);
   assert.equal(f.closes > 0, true);
 });
+
+// A cancelAsyncMessage that waits until the test releases it.
+function gatedCancel() {
+  let release!: (ok: boolean) => void;
+  const gate = new Promise<boolean>((resolve) => { release = resolve; });
+  return { cancel: () => gate, release };
+}
+
+test("a cancel reply that arrives after a folded result does not interrupt the next turn", async (t) => {
+  const g = gatedCancel();
+  const { f, c1, c2 } = await started(t, { cancel: g.cancel });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  const interrupting = f.session.interrupt();
+  await setImmediate();
+  f.push(reply([c1, c2]));
+  await setImmediate();
+  assert.equal(f.endings().length, 1);
+  await f.session.startTurn(2, "second", randomUUID());
+  g.release(false);
+  await interrupting;
+  assert.equal(f.interrupts, 0);
+});
+
+test("the drain deadline starts when the interrupt begins and closes the query if cancellation stalls", async (t) => {
+  const g = gatedCancel();
+  const { f, c1, c2 } = await started(t, { cancel: g.cancel, drainMs: 20 });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  void f.session.interrupt().catch(() => {});
+  for (let waited = 0; f.endings().length === 0 && waited < 2000; waited += 10) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status, event.failure?.code]),
+    [[c1, "failed", "claude_steer_uncancelled"]]);
+  assert.equal(f.closes > 0, true);
+  g.release(false);
+});
+
+test("a final success held while cancellation is pending ends the turn when the cancel succeeds", async (t) => {
+  const g = gatedCancel();
+  const { f, c1, c2 } = await started(t, { cancel: g.cancel });
+  await f.session.steer(c1, "more", c2);
+  await setImmediate();
+  const interrupting = f.session.interrupt();
+  await setImmediate();
+  f.push(reply([c1]));
+  await setImmediate();
+  assert.deepEqual(f.endings(), []);
+  g.release(true);
+  await interrupting;
+  await setImmediate();
+  assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "completed"]]);
+});
+
+test("a cooldown result before the final steer result still fails the host turn as downgraded", async (t) => {
+  const f = fixture(t, plan, { speed: "fast" }, undefined, { init: fastOn });
+  await f.session.open();
+  const c1 = randomUUID();
+  const c2 = randomUUID();
+  await f.session.startTurn(1, "x", c1);
+  await f.session.steer(c1, "more", c2);
+  f.push(reply([c1], { fast_mode_state: "cooldown" }));
+  await setImmediate();
+  assert.deepEqual(f.endings(), []);
+  f.push(reply([c2], { fast_mode_state: "on", usage: { speed: "fast" } }));
+  await setImmediate();
+  const end = f.endings().at(-1)!;
+  assert.equal(end.status, "failed");
+  assert.equal(end.failure?.code, "speed_downgraded");
+  assert.match(end.speedNote ?? "", /cooldown/);
+});
