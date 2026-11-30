@@ -1,7 +1,7 @@
 // Core job operations: launch, wait, status, result, cancel. Plain functions so a later MCP
 // adapter can expose the same calls.
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Clock } from "./driver.ts";
@@ -597,20 +597,32 @@ function layoutLock(ctx: Ctx): Promise<() => void> {
   return takeLock(join(ctx.stateDir, "layout.lock"));
 }
 
-/** Cross-process lock. Recover a lock left by an interrupted CLI after 30s. */
+/**
+ * Cross-process lock. The lock directory holds an `owner` file with the owner's pid and a token.
+ * A lock older than 30s is recovered only when its owner process is gone (or never wrote an owner,
+ * as when a CLI died between mkdir and the write, or the host's own pane lock). A live owner keeps
+ * the lock however long it takes. Release removes the directory only while the token is still ours.
+ */
 export async function takeLock(dir: string): Promise<() => void> {
   const deadline = Date.now() + 60_000;
+  const token = randomUUID();
   for (;;) {
     try {
       mkdirSync(dir);
+      try {
+        writeFileSync(join(dir, "owner"), `${process.pid} ${token}\n`);
+      } catch {
+        // A lock without an owner file is recovered after 30s, as before.
+      }
       let released = false;
       return () => {
-        if (!released) rmSync(dir, { recursive: true, force: true });
+        if (released) return;
         released = true;
+        if (readOwner(dir)?.token === token) rmSync(dir, { recursive: true, force: true });
       };
     } catch {
       try {
-        if (Date.now() - statSync(dir).mtimeMs > 30_000) rmSync(dir, { recursive: true, force: true });
+        if (Date.now() - statSync(dir).mtimeMs > 30_000) recoverStaleLock(dir);
       } catch {
         // gone already
       }
@@ -618,4 +630,40 @@ export async function takeLock(dir: string): Promise<() => void> {
       await new Promise((r) => setTimeout(r, 100));
     }
   }
+}
+
+function readOwner(dir: string): { pid: number; token: string } | null {
+  try {
+    const [pid, token] = readFileSync(join(dir, "owner"), "utf8").trim().split(" ");
+    return pid && token && Number.isInteger(Number(pid)) ? { pid: Number(pid), token } : null;
+  } catch {
+    return null;
+  }
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Remove an old lock whose owner is gone. Move it aside first so a new owner's lock is never removed by mistake. */
+function recoverStaleLock(dir: string): void {
+  const seen = readOwner(dir);
+  if (seen && processAlive(seen.pid)) return;
+  const aside = `${dir}.stale-${randomUUID()}`;
+  renameSync(dir, aside);
+  if (readOwner(aside)?.token !== seen?.token) {
+    // The lock changed hands between the check and the move. Put it back.
+    try {
+      renameSync(aside, dir);
+      return;
+    } catch {
+      // A newer lock exists. Drop the moved one below.
+    }
+  }
+  rmSync(aside, { recursive: true, force: true });
 }

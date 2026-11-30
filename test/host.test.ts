@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,7 +10,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { gitBranch, hostDirectory, paneLockDirectory, processInfo, socketFor } from "../src/host/hoststate.ts";
 import { renderTranscript, type HeaderInfo } from "../src/host/render.ts";
-import { followUp, result, wait as waitJob, type Ctx } from "../src/jobs.ts";
+import { followUp, result, takeLock, wait as waitJob, type Ctx } from "../src/jobs.ts";
 import { isUnknownDelivery } from "../src/host/control.ts";
 import { Store, type Job } from "../src/store.ts";
 import type { OpenPane, Rex } from "../src/rex.ts";
@@ -1581,6 +1581,49 @@ test("steer: one send never holds the pane lock longer than its budget", async (
   assert(error instanceof Error);
   assert(isUnknownDelivery(error), error.message);
   assert(Date.now() - begun < 2500, `send took ${Date.now() - begun} ms`);
+});
+
+test("steer: a slow followUp keeps the pane lock past 30s and a second caller does not reclaim it or lose it on release", async (t) => {
+  const f = fixture(t, { steer: "hold", turns: [{ ending: "hold" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send("A");
+  const ctx = jobsCtx(t, f, row);
+  await started(f);
+  const lock = paneLockDirectory(ctx.stateDir, row.id);
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => { open = resolve; });
+  let probes = 0;
+  f.rex.exists = async () => { probes += 1; if (probes === 1) await gate; return true; };
+  const first = followUp(ctx, row.id, "B").catch((error: Error) => error);
+  await until(() => probes === 1 ? true : undefined);
+  const owner = readFileSync(join(lock, "owner"), "utf8");
+  const old = new Date(Date.now() - 31_000);
+  utimesSync(lock, old, old);
+  const second = followUp(ctx, row.id, "C").catch((error: Error) => error);
+  await sleep(600);
+  assert.equal(probes, 1, "the second caller must wait for the live owner");
+  assert.equal(readFileSync(join(lock, "owner"), "utf8"), owner);
+  open();
+  await first;
+  await second;
+  assert.equal(existsSync(lock), false, "both callers released");
+  assert(probes >= 2, "the second caller ran after the first released");
+});
+
+test("takeLock: a lock left by a dead owner is recovered, and the old owner's release leaves the replacement", async (t) => {
+  const dir = join(mkdtempSync(join(tmpdir(), "rex-pack-lock-")), "job.pane.lock");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const releaseFirst = await takeLock(dir);
+  const dead = spawnSync(process.execPath, ["-e", ""]);
+  writeFileSync(join(dir, "owner"), `${dead.pid} dead-token\n`);
+  const old = new Date(Date.now() - 31_000);
+  utimesSync(dir, old, old);
+  const releaseSecond = await takeLock(dir);
+  const replacement = readFileSync(join(dir, "owner"), "utf8");
+  releaseFirst();
+  assert.equal(readFileSync(join(dir, "owner"), "utf8"), replacement, "a stale release must not delete the new lock");
+  releaseSecond();
+  assert.equal(existsSync(dir), false);
 });
 
 test("steer: a send before the session is ready is refused, and the same id stays refused after open", async (t) => {
