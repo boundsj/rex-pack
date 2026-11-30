@@ -169,6 +169,8 @@ const errors: Array<[name: string, text: string, message: string]> = [
   ["inline unquoted colon", "---\nk: { a: b: c }\n---\n", "line 2: quote the value of a in the inline map"],
   ["inline unquoted #", "---\nk: { a: b #c, d: e }\n---\n", "line 2: quote the value of a in the inline map"],
   ["inline a:b", "---\nk: { a:b }\n---\n", 'line 2: expected "key: value"'],
+  ["tab after the separator before a quote", '---\nk: \t"Hello"\n---\n', "line 2: use spaces, not a tab, after the colon"],
+  ["tab after the separator before a brace", "---\nk: \t{ a: b }\n---\n", "line 2: use spaces, not a tab, after the colon"],
   ["__proto__ at the top", "---\n__proto__: x\n---\n", 'line 2: "__proto__" can\'t be used as a key'],
   ["constructor as a role", "---\nroles:\n  constructor:\n---\n", 'line 3: "constructor" can\'t be used as a key'],
   ["prototype in an inline map", "---\nk: { prototype: x }\n---\n", 'line 2: "prototype" can\'t be used as a key'],

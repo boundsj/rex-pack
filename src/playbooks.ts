@@ -103,7 +103,7 @@ type RepoLookup = { id: string | null } | { error: string };
 function repoLookup(dir: string, cache: Map<string, RepoLookup>): RepoLookup {
   const hit = cache.get(dir);
   if (hit) return hit;
-  const env = { ...process.env };
+  const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" }; // fixed locale: the "not a git repository" check reads stderr
   for (const name of GIT_LOCATION_ENV) delete env[name];
   const r = spawnSync("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
     encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"], timeout: 5_000,
@@ -115,8 +115,8 @@ function repoLookup(dir: string, cache: Map<string, RepoLookup>): RepoLookup {
     } catch (e) {
       found = { error: (e as Error).message };
     }
-  } else if (r.status === 128) {
-    found = { id: null }; // not a repository
+  } else if (r.status === 128 && r.stderr.includes("not a git repository")) {
+    found = { id: null }; // not a repository; any other exit 128 (bad config, ...) is a failed lookup
   } else {
     found = {
       error: r.error?.message ?? (r.signal ? `git stopped by ${r.signal}` : r.stderr.trim() || `git exited ${r.status}`),
@@ -145,8 +145,10 @@ function readRole(raw: unknown): { role: PlaybookRole | null; issues: Issue[] } 
   const parsed = PlaybookRole.safeParse(raw);
   if (parsed.success) return { role: pickRole(parsed.data as Record<string, unknown>), issues: [] };
   const issues = parsed.error.issues as Issue[];
-  // Unreadable: not a map, unknown keys, or no usable worker. Anything else is about one field.
-  const unreadable = issues.some((i) => i.path.length === 0 || i.path[0] === "worker");
+  // Unreadable: not a map, unknown keys, or no worker text at all. A present but bad worker (an empty
+  // string) or any other field error is about one field, so the role stays listed for a request to fix.
+  const worker = (raw as Record<string, unknown> | null)?.worker;
+  const unreadable = issues.some((i) => i.path.length === 0 || (i.path[0] === "worker" && typeof worker !== "string"));
   return { role: unreadable ? null : pickRole(raw as Record<string, unknown>), issues };
 }
 
@@ -285,6 +287,7 @@ function scanFile(
       if (!read) continue;
       entry.roles[role] = read;
       // Same local checks as launch; fields with their own error are left out so this reports the worker.
+      if (read.worker === "") continue; // already reported as a field error; nothing to resolve yet
       try {
         resolveWorker(read.worker, config, usable(read.model), usable(read.effort), undefined, usable(read.speed));
       } catch (e) {

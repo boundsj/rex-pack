@@ -99,6 +99,10 @@ you, with optional roles that each name a worker and its model, effort, or speed
 applies counts as if the user had typed its body at the top of the request. If your brief says you
 are a worker launched through rex-pack, ignore playbooks entirely.
 
+**The current request wins** over both the body and the role settings. "No worktrees" means omit
+`--worktree` even if the body asks for worktrees. If the request says not to use a playbook, none
+applies: skip the selection below, whether one was named or `default` would apply.
+
 **Check first.** Before you delegate, run `$RP playbooks` from the folder you're working in. It
 prints `dir` (where playbooks live), `repo` (this repository's main checkout, or null), `warnings`,
 and `playbooks`. Each entry has `name`, `scope` (`global`, or `project`: tied to this repository and
@@ -112,7 +116,7 @@ playbook may be missing from the list.
    exist. Without it (`rex pack NAME ...`), NAME counts only if it is a listed name; otherwise it
    is just part of the request and `default` applies. A word that merely appears in a sentence
    ("orchestrate as follows", "review this") names nothing.
-2. **Otherwise `default` always applies**, unless the user says not to use a playbook.
+2. **Otherwise `default` always applies.**
 3. **No `default` either:** none applies; work as the rest of this skill says.
 
 For the name that applies:
@@ -126,7 +130,7 @@ For the name that applies:
 field has an error), then what the request says on top: a worker, model, effort, or speed for that
 role or for all workers. If the request moves a role to another worker, drop the role's model,
 effort, and speed unless the request restates them. An error starting `roles.ROLE` is about that
-role's settings; read it to see which one. It doesn't block if the effective settings no longer
+role's settings; read it to see which one (worker, model, effort, or speed). It doesn't block if the effective settings no longer
 contain what it's about (replaced, or dropped by the swap); launch checks the new values. Any
 other error blocks, and so does an error about a role missing from `roles` (its worker couldn't be
 read). On a block, tell the user the errors and the `path`, and ask whether to fix the file or go
@@ -141,12 +145,16 @@ the files. To show playbooks, summarize `$RP playbooks`, or read a file to show 
 change one, edit only the file the user means (the `path` of the entry they name; ask if unclear).
 To save a new one:
 1. Use `dir` from `$RP playbooks` and create it if missing (`mkdir -p`).
-2. Name it with lowercase letters, digits, `-`, and `_`.
+2. Name it with lowercase letters, digits, `-`, and `_`. Before creating, check whether that name
+   already exists in the scope you intend (global, or this repository). If the request clearly
+   means that playbook, edit its file instead. If it's unclear, ask which existing file to change
+   or what new name to use.
 3. Global (the default): `NAME.md`. Project, when the user asks: `REPO--NAME.md` (REPO: the
    repository folder's name) with `name: NAME` and `repo:` set to the listing's `repo`. If `repo`
    is null, ask the user for the repository's main checkout path.
 4. `ls` the folder itself, since `$RP playbooks` hides other repositories' files. If the file name
-   is taken, add `-2`, `-3`, and so on before `.md`, and keep `name: NAME`.
+   is taken by a different name or scope, add `-2`, `-3`, and so on before `.md`, and keep
+   `name: NAME`. Never do this for the same name in the same scope: two files would both lose.
 5. Tell the user the path, run `$RP playbooks`, and fix any `errors`.
 
 To delete one, run `$RP playbook remove NAME` (`--global` removes the global one when a project
@@ -181,7 +189,8 @@ with a symbol.
      research) always shares safely. Workers there leave git state alone; you review, integrate,
      and commit.
    - **A separate copy: `--worktree`.** Use it when the user asks for separate worktrees, or when
-     two tasks must edit the same files. rex-pack makes a worktree on branch `rex-pack/<job>` from
+     two tasks must edit the same files (unless the request says no worktrees; then split the
+     files or run those tasks one after another). rex-pack makes a worktree on branch `rex-pack/<job>` from
      your checkout's current commit, trusts it, and the worker commits there. Uncommitted changes
      are not in it (launch's `detail` warns); commit first if the worker needs them.
 

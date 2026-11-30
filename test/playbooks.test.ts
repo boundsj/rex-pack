@@ -188,11 +188,16 @@ test("field-level role errors keep the role with its raw values; unreadable role
     "  noworker: { model: m }",
     "  extra: { worker: claude, nope: x }",
     "  swapped: { worker: nope, speed: \"\" }",
+    "  emptyworker: { worker: \"\", model: old }",
   ].join("\n"));
   const e = byPath(list(dir, root), join(dir, "roles.md"));
   assert.deepEqual(e.roles.plan, { worker: "claude", speed: "" });
   assert.deepEqual(e.roles.build, { worker: "claude", effort: null });
-  assert.deepEqual(Object.keys(e.roles).sort(), ["build", "plan", "swapped"]);
+  assert.deepEqual(Object.keys(e.roles).sort(), ["build", "emptyworker", "plan", "swapped"]);
+  // A present but empty worker stays listed with its error, so a request can replace it.
+  assert.deepEqual(e.roles.emptyworker, { worker: "", model: "old" });
+  assert.equal(e.errors.filter((x) => x.startsWith("roles.emptyworker")).length, 1);
+  assert.match(e.errors.find((x) => x.startsWith("roles.emptyworker.worker: ")) ?? "", /^roles\.emptyworker\.worker: /);
   const has = (prefix: string) => e.errors.filter((x) => x.startsWith(prefix));
   assert.equal(has("roles.plan.speed: ").length, 1);
   assert.equal(has("roles.plan:").length, 0, "the invalid field is not also reported by the worker check");
@@ -375,6 +380,25 @@ test("lookup failures and cost", (t) => {
   assert.deepEqual(l.warnings, []);
   assert.deepEqual(l.playbooks.map((p) => p.name), ["proj", "second"]);
   assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 3);
+});
+
+test("a git failure that isn't 'not a repository' is a warning and blocks unqualified removal", () => {
+  const { root, dir } = setup();
+  const repo = makeRepo(root, "repo");
+  write(dir, "default.md", "description: global");
+  write(dir, "proj.md", `name: default\ndescription: project\nrepo: ${repo}`);
+  assert.equal(list(dir, repo).playbooks.find((p) => p.scope === "project")?.wins, true);
+  // Real git exits 128 with "bad config line" here, not "not a git repository".
+  writeFileSync(join(repo, ".git", "config"), "[core\n");
+  const l = list(dir, repo);
+  assert.equal(l.repo, null);
+  assert.equal(l.warnings.length, 1);
+  assert.match(l.warnings[0]!, /couldn't tell which repository .* is in \(.*bad config/);
+  assert.throws(
+    () => removePlaybook({ dir, cwd: repo, config: {}, name: "default", global: false }),
+    /can't tell which playbook wins here/,
+  );
+  assert.ok(existsSync(join(dir, "default.md")));
 });
 
 test("a cwd or repo: path that can't be resolved is a warning, not a throw", (t) => {

@@ -80,6 +80,7 @@ export function parseFrontMatter(text: string): { data: FrontMap; body: string }
     if (key in top.map) fail(n, `"${key}" is set twice`);
 
     const value = after.replace(/^ +/, "");
+    if (value.startsWith("\t")) fail(n, "use spaces, not a tab, after the colon");
     if (value === "" || value.startsWith("#")) {
       top.map[key] = null;
       open = { key, map: top.map, indent };
