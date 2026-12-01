@@ -72,10 +72,15 @@ export interface StartOptions {
   timeoutMs?: number;
   /** Called as soon as the pane exists (before startup finishes). */
   opened?: (block: string) => void;
+  /** Whether a stop was recorded: a stopped job's trust prompt is never answered. */
+  isStopped?: () => boolean;
+  /** The critical section shared with stop recording, around the final stop check and each trust key. */
+  dispatch?: Dispatch;
 }
 
 /** Open the pane and wait until the agent's input box is up. Trust prompts are answered only with trust, and only when they name dir. */
 export async function start(rex: Rex, o: StartOptions, clock: Clock = realClock): Promise<StartResult> {
+  const dispatch = o.dispatch ?? direct;
   let block: string;
   try {
     block = await rex.open({ dir: o.dir, label: o.label, command: o.command, args: o.args, anchor: o.anchor, ...(o.split ? { split: o.split } : {}) });
@@ -119,12 +124,18 @@ export async function start(rex: Rex, o: StartOptions, clock: Clock = realClock)
       trustSeenAt ||= clock.now();
       if (!namesDir(tail, o.dir)) {
         if (clock.now() - trustSeenAt > 5000) return { ok: false, block, status: "blocked", detail: `a trust prompt that doesn't name ${o.dir}; answer it in the pane` };
-      } else if (TRUST_SELECTED.test(squeeze(tail))) {
-        await rex.key(block, "enter");
-        trustAnsweredAt = clock.now();
-      } else if (TRUST_OPTION.test(tail) && clock.now() - movedAt > 2000) {
-        await rex.key(block, "up"); // the trusting option is the first one
-        movedAt = clock.now();
+      } else if (TRUST_SELECTED.test(squeeze(tail)) || (TRUST_OPTION.test(tail) && clock.now() - movedAt > 2000)) {
+        const selected = TRUST_SELECTED.test(squeeze(tail));
+        // Checked right before each trust key, inside the section a stop is recorded in: a cancel
+        // recorded while the prompt is up wins, and the folder is never trusted.
+        const pressed = await dispatch(async () => {
+          if (o.isStopped?.()) return false;
+          await rex.key(block, selected ? "enter" : "up"); // the trusting option is the first one
+          return true;
+        });
+        if (!pressed) return { ok: false, block, status: "launching", detail: STOPPED_NOT_SENT };
+        if (selected) trustAnsweredAt = clock.now();
+        else movedAt = clock.now();
       }
       await clock.sleep(500);
       continue;
@@ -236,6 +247,17 @@ export interface WaitOptions {
   isStopped?: () => boolean;
   /** The critical section shared with stop recording, around the final stop check and the approving key. */
   dispatch?: Dispatch;
+  /**
+   * Write prompts already answered for this job, kept across waits (and processes): each prompt is
+   * answered at most once, even when two waits see it or Rex shows it again after a reconnect.
+   */
+  handled?: HandledApprovals;
+}
+
+/** A durable record of answered write prompts, keyed by the prompt's status time and text. */
+export interface HandledApprovals {
+  has(key: string): boolean;
+  add(key: string): void;
 }
 
 /** Wait for the turn started at `since` to end, follow Rex events, and wake on each change. */
@@ -281,11 +303,16 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
         case "error":
           return { status: "error", detail: msg || "the worker reported an error" };
         case "blocked": {
-          const path = o.approveIn && rec.updated_at !== approved && !o.isStopped?.()
-            ? await approveWrite(rex, block, rec, o.approveIn, o.isStopped, o.dispatch).catch(() => null) : null;
-          if (path) {
+          // A prompt this job already answered (here or in another wait) is not a question for the user.
+          if (o.approveIn && rec.updated_at && (rec.updated_at === approved || isHandled(o.handled, rec))) {
+            approved = rec.updated_at;
+            break;
+          }
+          const answer = o.approveIn && !o.isStopped?.()
+            ? await approveWrite(rex, block, rec, o.approveIn, o.isStopped, o.dispatch, o.handled).catch(() => null) : null;
+          if (answer) {
             approved = rec.updated_at ?? "";
-            o.onApproved?.(path);
+            if (answer !== HANDLED) o.onApproved?.(answer);
             break;
           }
           return { status: "blocked", detail: `${rec.kind ?? "blocked"}: ${msg}`.trim() };
@@ -314,10 +341,38 @@ export function writePath(app: string, msg: string): string | null {
   return m?.[1] && !m[1].endsWith("…") ? m[1] : null;
 }
 
-/** Answer Yes once to a prompt to write a plain file inside dir. Returns the path approved; anything else is left to the user. */
+/** Identifies one write prompt: Rex gives each new prompt a new status time. */
+export const approvalKey = (rec: StatusRecord): string => `${rec.updated_at ?? ""} ${rec.msg ?? ""}`;
+
+/** An unreadable record answers nothing here; approveWrite checks it again and leaves the prompt alone. */
+const isHandled = (handled: HandledApprovals | undefined, rec: StatusRecord) => {
+  try {
+    return !!handled?.has(approvalKey(rec));
+  } catch {
+    return false;
+  }
+};
+
+/** Another wait already answered this prompt, or it is no longer the current one: look again. */
+const HANDLED = Symbol("handled");
+
+const sameRecord = (a: StatusRecord | null, b: StatusRecord) =>
+  !!a && a.state === "blocked" && a.kind === b.kind && a.updated_at === b.updated_at && a.msg === b.msg;
+
+/** The prompt for path is on screen with its Yes selected. */
+const showsYes = (screen: string, path: string) => {
+  const tail = screen.split("\n").slice(-30).join("\n");
+  return tail.includes(path.split("/").pop()!) && /(❯|>|›) ?1\. ?Yes/.test(tail);
+};
+
+/**
+ * Answer Yes once to a prompt to write a plain file inside dir. Returns the path approved, HANDLED
+ * when another wait already answered this prompt or it was replaced, and null for anything left to the user.
+ */
 async function approveWrite(
   rex: Rex, block: string, rec: StatusRecord, dir: string, isStopped?: () => boolean, dispatch: Dispatch = direct,
-): Promise<string | null> {
+  handled?: HandledApprovals,
+): Promise<string | typeof HANDLED | null> {
   if (rec.kind !== "permission") return null;
   const path = writePath(rec.effective_app ?? rec.app ?? "", rec.msg ?? "");
   if (!path || !isAbsolute(path)) return null;
@@ -325,11 +380,18 @@ async function approveWrite(
   if (!rel || rel.startsWith("..") || isAbsolute(rel) || rel.split("/").some((p) => p.startsWith("."))) return null;
   // The prompt can draw a moment after its record: look for its selected Yes for up to 2s.
   for (let i = 0; i < 8; i++) {
-    const tail = (await rex.screen(block)).split("\n").slice(-30).join("\n");
-    if (tail.includes(path.split("/").pop()!) && /(❯|>|›) ?1\. ?Yes/.test(tail)) {
-      // Checked right before Yes, inside the section a stop is recorded in: a cancel recorded meanwhile wins.
+    if (showsYes(await rex.screen(block), path)) {
+      // Everything is checked again right before Yes, inside the section a stop is recorded in and
+      // other waits answer in: a cancel recorded meanwhile wins, a prompt another wait answered is
+      // left alone, and so is whatever question replaced it.
       return await dispatch(async () => {
         if (isStopped?.()) return null;
+        const key = approvalKey(rec);
+        if (handled?.has(key)) return HANDLED;
+        // Replaced (by another wait's answer, or the agent): the new status is read on the next pass.
+        if (!sameRecord(await rex.status(block), rec)) return HANDLED;
+        if (!showsYes(await rex.screen(block), path)) return null;
+        handled?.add(key);
         await rex.key(block, "enter");
         return path;
       });

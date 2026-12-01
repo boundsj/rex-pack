@@ -620,3 +620,22 @@ test("cancel fails before closing the pane when the stops folder can't be opened
   assert.ok(!rex.calls.some((c) => c[0] === "close"), "the pane stays open");
   assert.equal(ctx.store.get(job.id).status, "running");
 });
+
+// PR 1 third review: R5 follow-up (inspect unknown, process exit confirmed).
+
+test("wait: a retained pane launch settles on a confirmed dead process even when inspect can't answer (R5)", async (t) => {
+  const { ctx, rex } = setup(t);
+  const job = unsentRow(ctx, "pane-dead-unknown", "pane");
+  rex.lookup = async () => "unknown";
+  let asked = 0;
+  rex.alive = async () => {
+    asked++;
+    return null; // no proof either way: keep it
+  };
+  assert.equal((await wait(ctx, job.id, "1s")).status, "launching");
+  assert.ok(asked > 0, "the process was asked although inspect failed");
+  rex.alive = async () => false;
+  const settled = await wait(ctx, job.id, "1s");
+  assert.equal(settled.status, "exited");
+  assert.match(settled.detail ?? "", /closed before its brief was sent/);
+});

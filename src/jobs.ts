@@ -409,9 +409,10 @@ async function settleUnsentLaunch(ctx: Ctx, job: Job, transport: ReturnType<type
       const started = transport.events(current).find((event) => event.type === "host.started");
       gone = !!started && hostLiveness(started) === "dead";
     } else {
-      // Rex saying the pane is gone, or that its process exited while the pane is still listed.
+      // Rex saying the pane is gone, or that its process exited. The process query is asked even
+      // when inspect could not answer, as the turn wait does: a confirmed exit is still an exit.
       const pane = await paneState(ctx.rex, current.block_id!);
-      gone = pane === "gone" || (pane === "open" && (await ctx.rex.alive(current.block_id!).catch(() => null)) === false);
+      gone = pane === "gone" || (await ctx.rex.alive(current.block_id!).catch(() => null)) === false;
     }
     if (!gone) return current;
     const stopped = stopRequested(ctx, current);

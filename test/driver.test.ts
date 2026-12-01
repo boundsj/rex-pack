@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { closePane, PromptNotSent, PromptStopped, send, start, waitTurn, writePath } from "../src/driver.ts";
+import { handledApprovals } from "../src/transports/pane.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 
 const base = { label: "w", command: "claude", args: [], anchor: "block:p", kind: "claude" as const };
@@ -346,4 +350,113 @@ test("send: codex's busy-screen capture failing before the first write is provab
   rex.screen = async () => { throw new Error("rex capture failed: timeout"); };
   await assert.rejects(send(rex, "b", "go", "codex", clock), PromptNotSent);
   assert.ok(!rex.calls.some((c) => c[0] === "type" || c[0] === "key"), "nothing reached the pane");
+});
+
+// PR 1 third review: R10 (one answer per write prompt across waits), R11 (no trust after cancel).
+
+/** A lock like the job's dispatch lock: one section at a time, in arrival order. */
+function mutex() {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    const run = tail.then(work, work);
+    tail = run.catch(() => {});
+    return run;
+  };
+}
+
+const writePrompt = (rex: FakeRex, path = "/jobs/x/result.md") => {
+  rex.report("blocked", { kind: "permission", app: "antigravity", msg: `Approve WriteFile: Write: ${path}` });
+  rex.screenText = `Do you want to write ${path.split("/").pop()}?\n❯ 1. Yes\n  2. No`;
+};
+
+test("waitTurn: two concurrent waits on one write prompt press Yes once, never answering the next question (R10)", async () => {
+  for (const shared of [true, false]) {
+    const clock = new FakeClock();
+    const rex = new FakeRex(clock);
+    const since = clock.t;
+    writePrompt(rex);
+    // The first Enter approves the write; agy then asks the user something else, still about result.md, with Yes selected.
+    rex.onKey = () => {
+      rex.report("blocked", { kind: "question", app: "antigravity", msg: "Keep result.md as is?" });
+      rex.screenText = "Keep result.md as is?\n❯ 1. Yes\n  2. No";
+    };
+    const keys = new Set<string>();
+    const handled = shared ? { has: (k: string) => keys.has(k), add: (k: string) => void keys.add(k) } : undefined;
+    const approvals: string[] = [];
+    const lock = mutex();
+    let sections = 0;
+    const dispatch = <T>(work: () => Promise<T>) => {
+      sections++;
+      return lock(work);
+    };
+    const opts = {
+      since, timeoutMs: 2000, approveIn: "/jobs/x", dispatch, onApproved: (p: string) => approvals.push(p),
+      ...(handled ? { handled } : {}),
+    };
+    const [a, b] = await Promise.all([waitTurn(rex, "b", opts, clock), waitTurn(rex, "b", opts, clock)]);
+    assert.equal(sections, 2, "both waits saw the prompt and queued to answer it");
+    assert.equal(rex.calls.filter((c) => c[0] === "key").length, 1, `one Enter (shared record: ${shared})`);
+    assert.deepEqual(approvals, ["/jobs/x/result.md"]);
+    for (const r of [a, b]) assert.equal(r.status, "blocked");
+    for (const r of [a, b]) assert.match(r.detail, /Keep result\.md/);
+  }
+});
+
+test("waitTurn: sequential waits that see the same timestamped write prompt answer it once (R10)", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const since = clock.t;
+  writePrompt(rex);
+  // Across a disconnect Rex still shows the same request, with the same time, after Enter.
+  const jobDir = mkdtempSync(join(tmpdir(), "rex-pack-approvals-"));
+  try {
+    const approvals: string[] = [];
+    const opts = () => ({
+      since, timeoutMs: 2000, approveIn: "/jobs/x", dispatch: mutex(), onApproved: (p: string) => approvals.push(p),
+      // A fresh reader each time, as a separate wait process would have.
+      handled: handledApprovals(jobDir),
+    });
+    const first = await waitTurn(rex, "b", opts(), clock);
+    const second = await waitTurn(rex, "b", opts(), clock);
+    assert.equal(rex.calls.filter((c) => c[0] === "key").length, 1, "Enter was pressed once");
+    assert.deepEqual(approvals, ["/jobs/x/result.md"]);
+    // An answered prompt is not the user's question: both waits keep waiting rather than report it.
+    for (const r of [first, second]) assert.equal(r.status, "running");
+    // A new prompt (new time) is a new question, and is answered.
+    writePrompt(rex);
+    rex.onKey = () => rex.report("done");
+    assert.equal((await waitTurn(rex, "b", opts(), clock)).status, "done");
+    assert.equal(rex.calls.filter((c) => c[0] === "key").length, 2);
+  } finally {
+    rmSync(jobDir, { recursive: true, force: true });
+  }
+});
+
+test("start: a stop recorded while the --trust prompt is up wins, so the folder is never trusted (R11)", async () => {
+  for (const selected of [true, false]) {
+    const clock = new FakeClock();
+    const rex = new FakeRex(clock);
+    rex.rec = null;
+    rex.screenText = trustScreen(selected);
+    let stopped = false;
+    const order: string[] = [];
+    // The cancel records its stop while the prompt is visible, holding the section startup must take.
+    const screen = rex.screen.bind(rex);
+    rex.screen = async (block) => {
+      const s = await screen(block);
+      stopped = true;
+      return s;
+    };
+    const dispatch = async <T>(work: () => Promise<T>): Promise<T> => {
+      order.push("section");
+      return work();
+    };
+    const r = await start(rex, { ...base, dir: DIR, trust: true, isStopped: () => stopped, dispatch }, clock);
+    assert.deepEqual(order, ["section"], "the trust key was guarded by the section");
+    assert.ok(!rex.calls.some((c) => c[0] === "key"), `no trust key was pressed (selected: ${selected})`);
+    assert.equal(r.ok, false);
+    assert.equal(!r.ok && r.status, "launching");
+    assert.equal(!r.ok && r.block, "block:w1");
+    assert.match(!r.ok ? r.detail : "", /stopped/);
+  }
 });

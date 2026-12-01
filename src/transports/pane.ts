@@ -1,6 +1,6 @@
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, fsyncSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { closePane, realClock, send, start, waitTurn, type Clock, type Dispatch } from "../driver.ts";
+import { closePane, realClock, send, start, waitTurn, type Clock, type Dispatch, type HandledApprovals } from "../driver.ts";
 import { resultPath, saveScreen, screenPath } from "../jobfiles.ts";
 import { Failure, type Decision } from "../host/session.ts";
 import { claudePaneCommand } from "../providers/claude-pane.ts";
@@ -45,6 +45,8 @@ export class PaneTransport implements Transport {
         ...(worker.adapter.kind ? { kind: worker.adapter.kind } : {}),
         anchor, split, opened, trust,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        isStopped: () => this.isStopped(job.id),
+        dispatch: this.dispatch(job.id),
       }, this.clock);
       // An open, unsent pane comes back as "launching" with its block kept, so it stays findable.
       started = result;
@@ -87,6 +89,7 @@ export class PaneTransport implements Transport {
       onApproved: (path) => appendFileSync(join(job.job_dir, "approvals.log"), `${new Date().toISOString()} approved write ${path}\n`),
       isStopped: () => this.isStopped(job.id),
       dispatch: this.dispatch(job.id),
+      handled: handledApprovals(job.job_dir),
     }, this.clock);
     if (outcome.status === "running" && outcome.unreachable) {
       // No fresh turn status: keep a blocked worker blocked rather than guessing it moved on, and
@@ -139,4 +142,33 @@ export class PaneTransport implements Transport {
     if (rec === null && alive === null) return { alive: null, unreachable: true };
     return { ...(rec ?? {}), alive };
   }
+}
+
+/**
+ * Write prompts already answered for a job, one key per line in its folder. Read and appended inside
+ * the job's dispatch section, so every wait, in any process, sees each answer before it presses a key.
+ */
+export function handledApprovals(jobDir: string): HandledApprovals {
+  const file = join(jobDir, "approved-prompts.log");
+  const line = (key: string) => key.replace(/[\r\n]+/g, " ");
+  return {
+    has(key) {
+      try {
+        return readFileSync(file, "utf8").split("\n").includes(line(key));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        return false;
+      }
+    },
+    add(key) {
+      // Synced before the key is pressed, so a crash right after Enter can't let a later wait answer again.
+      const fd = openSync(file, "a");
+      try {
+        writeSync(fd, `${line(key)}\n`);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    },
+  };
 }
