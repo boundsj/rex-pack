@@ -27,6 +27,32 @@ const CLOCK = String.raw`(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.
 const ZONE_SUFFIX = String.raw`(?:\s*\(?\s*(UTC|GMT|Z|[A-Za-z]+(?:\/[A-Za-z0-9_+-]+)+|[A-Z]{2,5}|[+-]\d{2}:?\d{2})(?:\s*([+-]\d{1,2})(?::?(\d{2}))?)?\s*\)?)?`;
 const WALL_CLOCK = new RegExp(String.raw`(?<![\d:.])${DATE_PREFIX}${CLOCK}(?![\d:])${ZONE_SUFFIX}`, "gi");
 
+// Day words a time without a month and day may name. Full weekday names in any case; the short
+// forms only capitalized, so prose such as "sat" or "sun" is never read as a day.
+const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+const WEEKDAY_WORD = /\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b|\b(Sun|Mon|Tues?|Wed|Thu(?:rs?)?|Fri|Sat)\b\.?/gi;
+const RELATIVE_DAY = /\b(today|tonight|tomorrow)\b/gi;
+// Date wording the parser cannot resolve. Text with any of it is not guessed at.
+const UNSUPPORTED_DATE = /\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|\b\d{1,2}(?:st|nd|rd|th)\b|\bnext\s+(?:week|month|year)\b|\b(?:day\s+after\s+tomorrow|yesterday)\b/i;
+
+type DayHint = { kind: "none" } | { kind: "weekday"; day: number } | { kind: "offset"; days: number } | { kind: "unsupported" };
+
+/** The day a time without a month and day names: a weekday, today, tomorrow, or none. */
+function dayHint(text: string): DayHint {
+  const days = new Set<number>();
+  for (const match of text.matchAll(WEEKDAY_WORD)) {
+    if (match[2] !== undefined && match[2][0] !== match[2][0]!.toUpperCase()) continue;
+    const word = (match[1] ?? match[2]!).toLowerCase();
+    days.add(WEEKDAYS.findIndex((name) => name.startsWith(word.slice(0, 3))));
+  }
+  const offsets = new Set<number>();
+  for (const match of text.matchAll(RELATIVE_DAY)) offsets.add(match[1]!.toLowerCase() === "tomorrow" ? 1 : 0);
+  if (days.size + offsets.size > 1) return { kind: "unsupported" };
+  if (days.size === 1) return { kind: "weekday", day: [...days][0]! };
+  if (offsets.size === 1) return { kind: "offset", days: [...offsets][0]! };
+  return { kind: "none" };
+}
+
 // US generic zones follow daylight saving time, so they map to IANA names.
 const GENERIC_ZONES: Record<string, string> = {
   ET: "America/New_York", CT: "America/Chicago", MT: "America/Denver", PT: "America/Los_Angeles",
@@ -129,8 +155,21 @@ function parseWallClock(text: string, nowMs: number, timeZone?: string): string 
       return best === null ? null : new Date(best).toISOString();
     }
 
-    // A time without a date means its next occurrence.
+    // A time without a month and day: a named day is resolved in the reset's zone, never dropped,
+    // and date wording this parser can't read makes the whole text unreadable.
+    if (UNSUPPORTED_DATE.test(text)) return null;
+    const hint = dayHint(text);
+    if (hint.kind === "unsupported") return null;
     const today = zonedDate(nowMs, zone);
+    if (hint.kind === "offset") return new Date(zonedToEpoch(addDays(today, hint.days), clock, zone) + margin).toISOString();
+    if (hint.kind === "weekday") {
+      // The next such weekday whose time is still ahead: today only if the time has not passed.
+      const ahead = (hint.day - weekday(today) + 7) % 7;
+      let ms = zonedToEpoch(addDays(today, ahead), clock, zone) + margin;
+      if (ms < nowMs) ms = zonedToEpoch(addDays(today, ahead + 7), clock, zone) + margin;
+      return new Date(ms).toISOString();
+    }
+    // A time without a date means its next occurrence.
     let ms = zonedToEpoch(today, clock, zone) + margin;
     if (ms < nowMs) ms = zonedToEpoch(addDays(today, 1), clock, zone) + margin;
     return new Date(ms).toISOString();
@@ -201,6 +240,10 @@ type Clock = { hour: number; minute: number; second: number };
 function addDays(date: CalendarDate, days: number): CalendarDate {
   const d = new Date(Date.UTC(date.year, date.month - 1, date.day + days));
   return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
+}
+
+function weekday(date: CalendarDate): number {
+  return new Date(Date.UTC(date.year, date.month - 1, date.day)).getUTCDay();
 }
 
 function candidateYears(nowMs: number, zone: Zone): number[] {

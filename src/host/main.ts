@@ -50,6 +50,12 @@ async function main(args: string[]): Promise<void> {
     throw new Error("invalid fake backoff schedule");
   }
   const backoffScheduleMs = fakeBackoff?.length === 1 ? BACKOFF_SCHEDULE_MS.map(() => fakeBackoff[0]!) : fakeBackoff;
+  const fakeBackoffBudget = fake && process.env.REX_PACK_FAKE_BACKOFF_BUDGET_MS
+    ? Number(process.env.REX_PACK_FAKE_BACKOFF_BUDGET_MS)
+    : undefined;
+  if (fakeBackoffBudget !== undefined && (!Number.isSafeInteger(fakeBackoffBudget) || fakeBackoffBudget <= 0)) {
+    throw new Error("invalid fake backoff budget");
+  }
   const fakeQuietProbe = fake && process.env.REX_PACK_FAKE_QUIET_PROBE_MS
     ? Number(process.env.REX_PACK_FAKE_QUIET_PROBE_MS)
     : undefined;
@@ -75,6 +81,7 @@ async function main(args: string[]): Promise<void> {
     ...(fakeSteerDeadline === undefined ? {} : { steerDeadlineMs: fakeSteerDeadline }),
     ...(crashBeforeDispatch ? { crashBeforeDispatch } : {}),
     ...(backoffScheduleMs === undefined ? {} : { backoffScheduleMs }),
+    ...(fakeBackoffBudget === undefined ? {} : { backoffBudgetMs: fakeBackoffBudget }),
     ...(fakeQuietProbe === undefined ? {} : { quietProbeMs: fakeQuietProbe }),
   });
 }

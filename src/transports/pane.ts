@@ -74,7 +74,7 @@ export class PaneTransport implements Transport {
     return { turn: null, sentAt };
   }
 
-  async wait(job: Job, { timeoutMs }: { timeoutMs: number }): Promise<TurnOutcome> {
+  async wait(job: Job, { timeoutMs, signal }: { timeoutMs: number; signal?: AbortSignal }): Promise<TurnOutcome> {
     const position = { turn: job.turn, seq: job.event_seq };
     if (!job.block_id || !job.sent_at) return { ...position, status: job.status, detail: job.detail ?? "" };
 
@@ -90,7 +90,12 @@ export class PaneTransport implements Transport {
       isStopped: () => this.isStopped(job.id),
       dispatch: this.dispatch(job.id),
       handled: handledApprovals(job.job_dir),
+      ...(signal ? { signal } : {}),
     }, this.clock);
+    // The caller stopped waiting (a sibling job needs attention): nothing fresh was learned.
+    if (outcome.status === "running" && outcome.stopped) {
+      return { ...position, status: job.status, detail: outcome.detail, stale: true };
+    }
     if (outcome.status === "running" && outcome.unreachable) {
       // No fresh turn status: keep a blocked worker blocked rather than guessing it moved on, and
       // tell the caller so it keeps whatever the row holds by now.

@@ -461,6 +461,10 @@ for await (const line of lines) {
       }
       break;
     }
+    case "thread/read":
+      // Scripted thread history for probes: `threadReadTurns` lists the turns and their status.
+      reply({ thread: { model: spec.thread?.model ?? "fixture-model", turns: spec.threadReadTurns ?? [] } });
+      break;
     case "turn/interrupt":
       write({ id, result: {} }, completion(params.turnId, "interrupted"));
       break;

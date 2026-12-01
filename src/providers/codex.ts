@@ -367,15 +367,30 @@ export class CodexSession implements ProviderSession {
         return { state: "active", detail: "Codex reports the turn is still in progress" };
       case "failed": {
         const failure = turn.error ? await this.failure(turn.error) : undefined;
+        this.forgetTurn(nativeTurnId);
         return { state: "failed", detail: "Codex reports the turn failed", ...(failure ? { failure } : {}) };
       }
       case "interrupted":
+        this.forgetTurn(nativeTurnId);
         return { state: "failed", detail: "Codex reports the turn was interrupted" };
       case "completed":
+        // The completion notification was lost. Deliver it now, after the host logs this probe, so the
+        // turn settles normally and the next turn is not refused as already active.
+        if (this.forgetTurn(nativeTurnId)) {
+          setImmediate(() => this.hooks.emit({ type: "turn.ended", nativeTurnId, status: "completed" }));
+        }
         return { state: "unknown", detail: "Codex reports the turn completed, but its completion never arrived" };
       default:
         return { state: "unknown", detail: `Codex reports turn status ${turn.status}` };
     }
+  }
+
+  /** Thread history says this turn is over: it is no longer the active turn. Says whether it was. */
+  private forgetTurn(nativeTurnId: string): boolean {
+    if (this.activeTurn !== nativeTurnId) return false;
+    this.activeTurn = undefined;
+    this.filePaths.clear();
+    return true;
   }
 
   // Re-reads the signed-in account and the thread's model. Throws a Failure when Codex cannot answer.

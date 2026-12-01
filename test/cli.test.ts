@@ -1063,7 +1063,10 @@ test("a pane worker persists its worker name and retry flags with no host epoch 
 
 const limit = { class: "usage_limit", code: "fake-limit", message: "You've hit your limit", retryable: true };
 const NUDGE = "Continue where you left off. Check what is already in the workspace before repeating any work, then finish and write your report.";
+// A usage-limit continuation needs a known account and model that the provider confirms again at wakeup.
+const limitedIdentity = { accountFingerprint: "a".repeat(64), effectiveModel: "fake-model-1" };
 const limitedScript = (resetInMs = 1500) => ({
+  ...limitedIdentity, verifyIdentityResult: limitedIdentity,
   confirmTurn: "immediate", turns: [{ failAfterConfirm: limit, resetInMs }, { report: "continued: {text}" }],
 });
 
@@ -1204,6 +1207,9 @@ test("usage limit: cancel during a wait records the stop, ends the turn, and the
   const cancelled = await f.run(["cancel", id]);
   assert.equal(cancelled.code, 0, cancelled.err);
   assert.equal(JSON.parse(cancelled.out).status, "cancelled");
+  // P3-10: a cancelled job no longer waits, so it keeps no reset time or promise to resume.
+  const stored = f.ctx.store.get(id);
+  assert.deepEqual([stored.status, stored.reset_at, stored.wait_reason, stored.detail], ["cancelled", null, null, null]);
   assert(existsSync(stopRecordPath(f.ctx.stateDir, id)));
   assert.notEqual(f.ctx.store.get(id).cancel_requested_at, null);
   await sleep(1800);

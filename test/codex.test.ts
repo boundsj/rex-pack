@@ -1122,3 +1122,28 @@ test("Codex falls back to the reset named in the error text, and never guesses o
   // Only a usage limit reads a reset at all.
   assert.equal((await failure({ codexErrorInfo: "serverOverloaded", message: "try again in 30s" })).resetAt, undefined);
 });
+
+test("P3-06: a probe that finds the turn failed or interrupted clears it, so a continuation can start", async (t) => {
+  for (const [status, error] of [["failed", { message: "server overloaded" }], ["interrupted", null]] as const) {
+    const fake = fixture(t, { behavior: { threadReadTurns: [{ id: "native-1", status, error }] } });
+    await fake.session.open();
+    const { nativeTurnId } = await fake.session.startTurn(1, "fixture", "one");
+    const probe = await fake.session.probeTurn!(nativeTurnId);
+    assert.equal(probe.state, "failed", status);
+    // No completion notification ever arrived, yet the next turn is not refused as already active.
+    const next = await fake.session.startTurn(2, "continue", "two");
+    assert.equal(next.nativeTurnId, "native-2", status);
+  }
+});
+
+test("P3-06: a probe that finds the turn completed delivers the lost completion once", async (t) => {
+  const fake = fixture(t, { behavior: { threadReadTurns: [{ id: "native-1", status: "completed", error: null }] } });
+  await fake.session.open();
+  const { nativeTurnId } = await fake.session.startTurn(1, "fixture", "one");
+  assert.equal((await fake.session.probeTurn!(nativeTurnId)).state, "unknown");
+  assert.deepEqual(await waitFor(fake.ended), { type: "turn.ended", nativeTurnId, status: "completed" });
+  await fake.session.probeTurn!(nativeTurnId);
+  await sleep(20);
+  assert.equal(fake.events.filter((event) => event.type === "turn.ended").length, 1);
+  assert.equal((await fake.session.startTurn(2, "next", "two")).nativeTurnId, "native-2");
+});

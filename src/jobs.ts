@@ -433,6 +433,7 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s", sig
     const moved = followPinned(ctx, job, transport);
     if (moved.turn === outcome.continuationTurn) job = moved;
   }
+  const pinned = typeof target !== "string";
   // A host outcome is fenced on the epoch it was observed under: an older waiter never overwrites a
   // row a newer epoch already wrote.
   const epoch = outcomeEpoch(outcome);
@@ -456,6 +457,8 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s", sig
       // No fresh turn status: the row as stored now stands, including a blocked state another waiter
       // recorded meanwhile. Only a row still running for the same turn takes the explanation.
       const current = ctx.store.get(job.id);
+      // A pinned caller asked about its own turn: a row another turn moved on is not its answer.
+      if (pinned && current.turn !== outcome.turn) return { done: { ...job, detail: outcome.detail, requests: [] } };
       if (current.status !== "running" || current.turn !== outcome.turn) return { done: current };
       return { done: ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: ["running"], ...fence }, { detail: outcome.detail }) };
     }
@@ -470,7 +473,8 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s", sig
   let current = written.current;
   if (transport.name === "pane") return current;
   if (current.turn !== outcome.turn) {
-    return { ...job, ...fields, requests: outcome.requests ?? [] };
+    // The stored row moved to another turn (a follow-up): answer with the observed turn's own outcome.
+    return { ...job, ...fields, turn: outcome.turn, requests: outcome.requests ?? [] };
   }
   if (current.event_seq > outcome.seq && activeTurn.some((status) => status === current.status)) {
     const live = await transport.live(current);
@@ -479,10 +483,26 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s", sig
   return { ...current, requests: current.status === outcome.status ? outcome.requests ?? [] : [] };
 }
 
-/** followContinuation for a row the caller pinned: the stored row moves, and the pinned copy with it. */
+/**
+ * followContinuation for a row the caller pinned: the stored row moves, and the pinned copy with it.
+ * The pinned copy is built from the continuation's own acceptance, never from the stored row: an
+ * unrelated follow-up may already have moved the stored row to a later turn.
+ */
 function followPinned(ctx: Ctx, job: Job, transport: HostTransport): Job {
-  const moved = followContinuation(ctx, job, transport);
-  return moved.turn === job.turn ? job : moved;
+  if (job.turn === null || job.status === "cancelled") return job;
+  const events = transport.events(job);
+  const { turn } = chainState(events, job.turn);
+  if (turn <= job.turn) return job;
+  const accepted = events.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === turn);
+  if (!accepted) return job;
+  const row = ctx.store.get(job.id);
+  const stored = row.status === "cancelled" ? row : recordAcceptance(ctx, row, accepted);
+  if (stored.turn === accepted.turn) return stored;
+  return {
+    ...job, status: "running", turn: accepted.turn, command_id: accepted.commandId, event_seq: accepted.seq,
+    sent_at: accepted.at, finished_at: null, failure: null, detail: null,
+    speed: null, speed_note: null, reset_at: null, wait_reason: null,
+  };
 }
 
 /**
@@ -718,6 +738,10 @@ async function stopJob(
       status: "cancelled",
       pending_command_id: null,
       finished_at: iso(ctx),
+      // A cancelled job no longer waits: drop the reset time and the promise to resume by itself.
+      reset_at: null,
+      wait_reason: null,
+      ...(current.status === "waiting" ? { detail: null } : {}),
     });
   }
   return { job: current, stop, note: null };

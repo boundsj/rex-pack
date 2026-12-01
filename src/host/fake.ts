@@ -89,6 +89,8 @@ const Script = z.strictObject({
     failAfterConfirm: Failure.optional(),
     // Sets failAfterConfirm's resetAt this many milliseconds after the failure, for a short usage-limit wait.
     resetInMs: z.int().optional(),
+    // How long after the turn starts failAfterConfirm fires.
+    failAfterMs: z.int().nonnegative().default(0),
     // What probeTurn() answers while this turn runs.
     probe: ProbeResult.optional(),
   })).default([]),
@@ -182,10 +184,12 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
           const failure: z.infer<typeof Failure> = resetInMs === undefined ? scripted
             : { ...scripted, resetAt: new Date(Date.now() + resetInMs).toISOString() };
           if (closed || active !== nativeTurnId) return;
+          // The turn's model, reported before it fails.
+          if (step.model) hooks.emit({ type: "model", nativeTurnId, model: step.model });
           active = null;
           activeStep = undefined;
           hooks.emit({ type: "turn.ended", nativeTurnId, status: "failed", failure });
-        }, 0);
+        }, step.failAfterMs);
         return { nativeTurnId, effective: { fake: true }, confirmed: confirm === "immediate" };
       }
       const requests = (step?.requests ?? []).map(({ withdrawMs, ...draft }) => {

@@ -23,7 +23,22 @@ export type TurnResult =
   | { status: "blocked"; detail: string }
   | { status: "error"; detail: string }
   | { status: "exited"; detail: string }
-  | { status: "running"; detail: string; unreachable?: true };
+  | { status: "running"; detail: string; unreachable?: true; stopped?: true };
+
+/** Why a wait returned early because its caller aborted it. */
+export const STOPPED_WAITING = "stopped waiting: another job needs attention";
+
+/** Resolve with `promise`, or as soon as `signal` aborts, whichever comes first. */
+function abortable(promise: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve();
+  let onAbort!: () => void;
+  const aborted = new Promise<void>((resolve) => {
+    onAbort = resolve;
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
 
 const UNREACHABLE = "Rex is unreachable; worker status could not be confirmed";
 const NO_FRESH_STATUS = "the worker reported no status for this turn, so its state could not be confirmed";
@@ -252,6 +267,8 @@ export interface WaitOptions {
    * answered at most once, even when two waits see it or Rex shows it again after a reconnect.
    */
   handled?: HandledApprovals;
+  /** Return at once, without a fresh verdict, when this aborts (a sibling job needs attention). */
+  signal?: AbortSignal;
 }
 
 /**
@@ -270,7 +287,12 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
   const deadline = clock.now() + o.timeoutMs;
   let sawWorking = false;
   let approved = "";
+  const stopped = (): TurnResult | null =>
+    o.signal?.aborted ? { status: "running", detail: STOPPED_WAITING, stopped: true } : null;
+  const pauseFor = (ms: number) => abortable(clock.sleep(ms), o.signal);
   while (true) {
+    const early = stopped();
+    if (early) return early;
     const state = await paneState(rex, block);
     let alive: boolean | null = null;
     let rec: StatusRecord | null = null;
@@ -290,7 +312,7 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
       // Rex could not answer: retry with a bounded backoff, and never report an exit we didn't see.
       const left = deadline - clock.now();
       if (left <= 0) return { status: "running", detail: UNREACHABLE, unreachable: true };
-      await clock.sleep(Math.min(left, 1000));
+      await pauseFor(Math.min(left, 1000));
       continue;
     }
     if (after(rec, o.since)) {
@@ -333,7 +355,7 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
           // The record changed or could not be read while answering: read it again, nothing was answered.
           if (answer === RECHECK) {
             if (clock.now() >= deadline) return { status: "running", detail: NO_FRESH_STATUS, unreachable: true };
-            await clock.sleep(250);
+            await pauseFor(250);
             continue;
           }
           if (answer) {
@@ -352,7 +374,7 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
       if (!after(rec, o.since)) return { status: "running", detail: NO_FRESH_STATUS, unreachable: true };
       return { status: "running", detail: `still ${rec?.state ?? "working"}` };
     }
-    await rex.changed(block, Math.min(left, 3000));
+    await abortable(rex.changed(block, Math.min(left, 3000)), o.signal);
   }
 }
 

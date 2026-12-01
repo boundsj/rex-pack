@@ -83,6 +83,8 @@ printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstPa
     assert.equal(startup.failure.code, "claude_sdk_import");
     const sdk = `@anthropic-ai/claude-agent-sdk@${CLAUDE_SDK_VERSION}`;
     assert.ok(startup.failure.message.includes(`npm install --prefix ${install} --omit=optional --no-save ${sdk}`));
+    // The host may already have shut down after session.failed; a closed pipe is not a failure.
+    host.stdin.on("error", () => {});
     host.stdin.write("\n");
     npm(root, ["install", "--prefix", install, "--omit=optional", "--no-save", sdk]);
     assert.deepEqual(check(), { status: "signed_in", sdkInstalled: true });

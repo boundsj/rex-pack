@@ -3320,7 +3320,7 @@ test("usage limit: an account or model change at wakeup ends the turn without se
 
 test("usage limit: stopping the host during a wait ends the turn and the wakeup never fires", async (t) => {
   const f = fixture(t, {
-    confirmTurn: "immediate", turns: [{ failAfterConfirm: usageLimit, resetInMs: 800 }, { report: "must not run" }],
+    ...identity, verifyIdentityResult: identity, confirmTurn: "immediate", turns: [{ failAfterConfirm: usageLimit, resetInMs: 800 }, { report: "must not run" }],
   });
   assert.equal((await f.launch()).ok, true, f.screen());
   const row = await f.send();
@@ -3435,4 +3435,205 @@ test("silent-turn probe: a confirmed retryable failure is retried with backoff",
   assert.deepEqual([waiting?.turn, waiting?.reason, waiting?.failure.class], [1, "backoff", "transport"]);
   assert(probe && waiting && probe.seq < waiting.seq);
   assert.deepEqual(ofType(f.events(), "turn.ended").map((event) => [event.turn, event.status]), [[2, "completed"]]);
+});
+
+// --- PR 3 review fixes (P3-01 to P3-09) ---
+
+test("P3-01: a pinned wait returns its own continuation's outcome, never a later follow-up's", async (t) => {
+  const h = handJob(t);
+  const log1 = openEpoch(h.hostDir, 1, await deadIdentity());
+  log1.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" });
+  const waitId = deterministicContinuationId(h.row().id, 1, "backoff", "1");
+  log1.append({ type: "turn.waiting", turn: 1, rootTurn: 1, reason: "backoff", resetAt: new Date().toISOString(),
+    attempt: 1, continuationId: waitId, failure: { class: "overloaded", code: "529", message: "Overloaded", retryable: true } });
+  const accepted2 = log1.append({ type: "turn.accepted", turn: 2, commandId: waitId, by: "retry", rootTurn: 1, sourceTurn: 1, continuationId: waitId });
+  log1.append({ type: "turn.ended", turn: 2, status: "completed", report: { sha256: "0".repeat(64), mtime: Date.now() } });
+  mkdirSync(join(h.hostDir, "turns", "2"), { recursive: true });
+  writeFileSync(join(h.hostDir, "turns", "2", "result.md"), "turn 2 report");
+  // An unrelated follow-up already moved the stored row to turn 3, which ended with its own report.
+  const accepted3 = log1.append({ type: "turn.accepted", turn: 3, commandId: "c3", by: "cli" });
+  const ended3 = log1.append({ type: "turn.ended", turn: 3, status: "completed", report: { sha256: "1".repeat(64), mtime: Date.now() } });
+  mkdirSync(join(h.hostDir, "turns", "3"), { recursive: true });
+  writeFileSync(join(h.hostDir, "turns", "3", "result.md"), "turn 3 report");
+  h.store.insert(h.row({ status: "done", turn: 3, command_id: "c3", event_seq: ended3.seq, sent_at: accepted3.at, finished_at: new Date().toISOString() }));
+
+  // The caller pinned turn 1 (as `run` does with its launch row).
+  const pinned = h.row({ status: "running", turn: 1, command_id: "c1", event_seq: 1 });
+  const observed = await waitJob(h.ctx, pinned, "2s");
+  assert.deepEqual([observed.turn, observed.status, observed.command_id, observed.sent_at], [2, "done", waitId, accepted2.at]);
+  assert.match(result(h.ctx, observed).text ?? "", /turn 2 report$/);
+  // The stored row still belongs to the follow-up.
+  assert.deepEqual([h.store.get(h.row().id).turn, h.store.get(h.row().id).status], [3, "done"]);
+});
+
+test("P3-02: a usage-limit wait needs a known account and model, and the wakeup a confirmed match", async (t) => {
+  // No account fingerprint, or no model, when the turn failed: there is nothing to verify against.
+  for (const [label, script] of [
+    ["no account", { effectiveModel: identity.effectiveModel, verifyIdentityResult: identity }],
+    ["no model", { accountFingerprint: identity.accountFingerprint, model: null, verifyIdentityResult: identity }],
+    ["no verifyIdentity", { ...identity }],
+  ] as const) {
+    const f = fixture(t, { ...script, confirmTurn: "immediate", turns: [{ failAfterConfirm: usageLimit, resetInMs: 200 }, { report: "must not run" }] });
+    assert.equal((await f.launch()).ok, true, f.screen());
+    const waited = await f.wait(await f.send(), 5000);
+    assert.deepEqual([waited.status, waited.failure?.class], ["error", "usage_limit"], label);
+    await sleep(400);
+    assert.deepEqual(ofType(f.events(), "turn.waiting"), [], label);
+    assert.deepEqual(ofType(f.events(), "turn.accepted").map((event) => event.turn), [1], label);
+  }
+  // The provider can't say who it is now, or the turn moved to another model mid-turn.
+  for (const [label, script, why] of [
+    ["unverified account", { verifyIdentityResult: { ...identity, accountFingerprint: null } }, /not continued: could not confirm the provider account/],
+    ["unverified model", { verifyIdentityResult: { ...identity, effectiveModel: null } }, /not continued: could not confirm the provider model/],
+    ["turn model event", { verifyIdentityResult: identity, model: "fake-model-2" }, /not continued: the provider no longer runs fake-model-2/],
+  ] as const) {
+    const { model: turnModel, ...rest } = script as { model?: string; verifyIdentityResult: unknown };
+    const f = fixture(t, {
+      ...identity, ...rest, confirmTurn: "immediate",
+      turns: [{ failAfterConfirm: usageLimit, resetInMs: 200, ...(turnModel ? { model: turnModel } : {}) }, { report: "must not run" }],
+    });
+    assert.equal((await f.launch()).ok, true, f.screen());
+    assert.equal((await f.wait(await f.send())).status, "waiting", label);
+    const ended = await until(() => ofType(f.events(), "turn.ended").find((event) => event.turn === 1));
+    assert.equal(ended.status, "failed", label);
+    assert.match(ended.failure?.message ?? "", why, label);
+    assert.deepEqual(ofType(f.events(), "turn.accepted").map((event) => event.turn), [1], label);
+  }
+});
+
+test("P3-03: one usage-limit reset gets one attempt per root turn; only a later reset waits again", async (t) => {
+  // The same reset, already a second overdue, on every failure: one continuation, then the turn fails.
+  const stale = new Date(Date.now() - 1000).toISOString();
+  const f = fixture(t, {
+    ...identity, verifyIdentityResult: identity, confirmTurn: "immediate",
+    turns: Array.from({ length: 7 }, () => ({ failAfterConfirm: { ...usageLimit, resetAt: stale } })),
+  });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  await until(() => ofType(f.events(), "turn.ended")[0]);
+  await sleep(300);
+  const waits = ofType(f.events(), "turn.waiting");
+  assert.deepEqual(waits.map((event) => [event.turn, event.rootTurn]), [[1, 1]]);
+  assert.equal(waits[0]?.continuationId, deterministicContinuationId(f.job.id, 1, "usage_limit", stale));
+  assert.deepEqual(ofType(f.events(), "turn.accepted").map((event) => [event.turn, event.rootTurn]), [[1, undefined], [2, 1]]);
+  assert.deepEqual(ofType(f.events(), "turn.ended").map((event) => [event.turn, event.status]), [[2, "failed"]]);
+  assert.equal((await f.wait({ ...row, status: "waiting" })).status, "error");
+
+  // A strictly later reset on the continuation is a new window: it waits once more.
+  const g = fixture(t, {
+    ...identity, verifyIdentityResult: identity, confirmTurn: "immediate",
+    turns: [
+      { failAfterConfirm: { ...usageLimit, resetAt: stale } },
+      { failAfterConfirm: usageLimit, resetInMs: 200 },
+      { report: "third: {text}" },
+    ],
+  });
+  assert.equal((await g.launch()).ok, true, g.screen());
+  const second = await g.send();
+  await until(() => ofType(g.events(), "turn.ended").find((event) => event.turn === 3));
+  const later = ofType(g.events(), "turn.waiting");
+  assert.deepEqual(later.map((event) => [event.turn, event.rootTurn, event.attempt]), [[1, 1, 1], [2, 1, 2]]);
+  assert.notEqual(later[0]?.continuationId, later[1]?.continuationId);
+  assert.deepEqual((await g.wait({ ...second, status: "waiting" })).status, "done");
+});
+
+test("P3-05: a backoff continuation held past the budget at dispatch is never sent", async (t) => {
+  const f = fixture(t, {
+    confirmTurn: "immediate", turns: [{ failAfterConfirm: overloaded }, { report: "must not run" }],
+  }, { env: { REX_PACK_FAKE_BACKOFF_MS: "100", REX_PACK_FAKE_BACKOFF_BUDGET_MS: "300" }, shortPath: true });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  const waiting = await until(() => ofType(f.events(), "turn.waiting")[0]);
+  // Something else holds the dispatch critical section past the budget's end.
+  const release = await takeLock(dispatchLockDirectory(join(f.root, "state"), f.job.id));
+  let released = false;
+  t.after(() => { if (!released) release(); });
+  await until(() => ofType(f.events(), "turn.accepted").find((event) => event.turn === 2));
+  await sleep(Math.max(0, Date.parse(waiting.at) + 500 - Date.now()));
+  release();
+  released = true;
+  const ended = await until(() => ofType(f.events(), "turn.ended").find((event) => event.turn === 2));
+  assert.equal(ended.status, "failed");
+  assert.match(ended.failure?.message ?? "", /not continued: the automatic retry budget ran out/);
+  assert.ok(!f.events().some((event) => event.type === "turn.dispatching" && event.turn === 2), "turn 2 was dispatched");
+  assert.ok(!existsSync(join(f.jobDir, "result.md")), "the provider ran turn 2");
+  assert.equal((await f.wait({ ...row, status: "waiting" })).status, "error");
+});
+
+test("P3-05: a fresh report that lands while the continuation waits for dispatch settles done, never overwritten", async (t) => {
+  const f = fixture(t, {
+    confirmTurn: "immediate", turns: [{ failAfterConfirm: overloaded }, { report: "must not run" }],
+  }, { env: { REX_PACK_FAKE_BACKOFF_MS: "100" }, shortPath: true });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  await until(() => ofType(f.events(), "turn.waiting")[0]);
+  const release = await takeLock(dispatchLockDirectory(join(f.root, "state"), f.job.id));
+  let released = false;
+  t.after(() => { if (!released) release(); });
+  await until(() => ofType(f.events(), "turn.accepted").find((event) => event.turn === 2));
+  await sleep(20);
+  writeFileSync(join(f.jobDir, "result.md"), "the worker's own report");
+  release();
+  released = true;
+  const ended = await until(() => ofType(f.events(), "turn.ended").find((event) => event.turn === 2));
+  assert.equal(ended.status, "completed");
+  assert.ok(ended.report, "the report was not snapshotted");
+  assert.ok(!f.events().some((event) => event.type === "turn.dispatching" && event.turn === 2), "turn 2 was dispatched");
+  const done = await f.wait({ ...row, status: "waiting" });
+  assert.deepEqual([done.status, done.turn], ["done", 2]);
+  assert.equal(f.report(2), "the worker's own report");
+  assert.equal(readFileSync(join(f.jobDir, "result.md"), "utf8"), "the worker's own report");
+});
+
+test("P3-06: a probe that confirms a failure always settles the turn, retryable or not", async (t) => {
+  for (const [label, probe, failureClass] of [
+    ["sign in", { state: "failed", detail: "signed out", failure: { class: "sign_in", code: null, message: "signed out", retryable: false } }, "sign_in"],
+    ["no reason", { state: "failed", detail: "Codex reports the turn was interrupted" }, "provider"],
+  ] as const) {
+    const f = fixture(t, {
+      confirmTurn: "immediate", turns: [{ ending: "hold", probe }, { report: "next" }],
+    }, { env: { REX_PACK_FAKE_QUIET_PROBE_MS: "200", REX_PACK_FAKE_BACKOFF_MS: "20" } });
+    assert.equal((await f.launch()).ok, true, f.screen());
+    const failed = await f.wait(await f.send());
+    assert.deepEqual([failed.status, failed.turn, failed.failure?.class], ["error", 1, failureClass], label);
+    assert.deepEqual(ofType(f.events(), "turn.ended").map((event) => [event.turn, event.status]), [[1, "failed"]], label);
+    assert.deepEqual(ofType(f.events(), "turn.waiting"), [], label);
+    // The host is idle again and takes the next turn.
+    assert.equal((await f.wait(await f.send())).status, "done", label);
+  }
+});
+
+test("P3-08: a turn being interrupted is never retried, after a probe or an ordinary failure", async (t) => {
+  for (const [label, step] of [
+    ["probe", { ending: "hold", ignoreInterrupt: true, probe: { state: "failed", detail: "overloaded", failure: overloaded } }],
+    ["ordinary failure", { failAfterConfirm: overloaded, failAfterMs: 500, ignoreInterrupt: true }],
+  ] as const) {
+    const f = fixture(t, {
+      confirmTurn: "immediate", turns: [step, { report: "must not run" }],
+    }, { env: { REX_PACK_FAKE_QUIET_PROBE_MS: "300", REX_PACK_FAKE_BACKOFF_MS: "20" } });
+    assert.equal((await f.launch()).ok, true, f.screen());
+    const row = await f.send();
+    await until(() => ofType(f.events(), "turn.started")[0]);
+    await f.rpc({ op: "interrupt" });
+    const failed = await f.wait(row);
+    assert.deepEqual([failed.status, failed.turn, failed.failure?.class], ["error", 1, "overloaded"], label);
+    await sleep(200);
+    assert.deepEqual(ofType(f.events(), "turn.waiting"), [], label);
+    assert.deepEqual(ofType(f.events(), "turn.accepted").map((event) => event.turn), [1], label);
+  }
+});
+
+test("P3-09: a replacement takes input after a retried turn's continuation chain ended", async (t) => {
+  const f = fixture(t, {
+    confirmTurn: "immediate", turns: [{ failAfterConfirm: overloaded }, { report: "retried" }, { report: "third" }],
+  }, { env: { REX_PACK_FAKE_BACKOFF_MS: "20" }, shortPath: true });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const done = await f.wait(await f.send());
+  assert.deepEqual([done.status, done.turn], ["done", 2]);
+  await f.killHost();
+  const e2 = startEpoch(t, f, 2);
+  await e2.settled();
+  assert.deepEqual(await rawRpc(join(f.hostDir, "host-e2.sock"), e2.token(), { op: "hello" }), { ok: true, value: { ready: true } });
+  const third = await f.send("third");
+  assert.equal(third.turn, 3);
 });

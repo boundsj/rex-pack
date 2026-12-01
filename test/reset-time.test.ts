@@ -87,3 +87,24 @@ test("validateResetWindow: future resets are allowed, overdue up to 24 hours wai
   }
   assert.deepEqual(validateResetWindow(new Date(NOW).toISOString(), Number.NaN), { ok: false, reason: "invalid" });
 });
+
+test("P3-07: a named weekday or tomorrow resolves in the reset's zone, and unreadable date wording is null", () => {
+  // Noon UTC on Tuesday, December 1.
+  const tuesdayNoon = Date.parse("2026-12-01T12:00:00.000Z");
+  assert.equal(parseResetTime("weekly limit resets on Friday at 3:37 PM UTC", tuesdayNoon), "2026-12-04T15:38:00.000Z");
+  assert.equal(parseResetTime("resets Fri, 3:37 PM UTC", tuesdayNoon), "2026-12-04T15:38:00.000Z");
+  assert.equal(parseResetTime("Monday 9:00 AM UTC", tuesdayNoon), "2026-12-07T09:01:00.000Z");
+  assert.equal(parseResetTime("resets tomorrow at 3pm UTC", tuesdayNoon), "2026-12-02T15:01:00.000Z");
+  // Today's weekday: later today if the time is ahead, else a week on.
+  assert.equal(parseResetTime("resets Tuesday at 1:00 PM UTC", tuesdayNoon), "2026-12-01T13:01:00.000Z");
+  assert.equal(parseResetTime("resets Tuesday at 11:00 AM UTC", tuesdayNoon), "2026-12-08T11:01:00.000Z");
+  // The weekday is the day in the reset's zone: Friday 9 AM in Tokyo is Friday 00:00 UTC.
+  assert.equal(parseResetTime("resets Friday 9:00 AM (Asia/Tokyo)", tuesdayNoon), "2026-12-04T00:01:00.000Z");
+  // Date wording the parser can't read is never dropped to mean today.
+  for (const text of [
+    "resets 12/04 at 3pm UTC", "resets on the 5th at 3pm UTC", "resets next week at 3pm UTC",
+    "resets Friday or Monday at 3pm UTC", "resets the day after tomorrow at 3pm UTC",
+  ]) assert.equal(parseResetTime(text, tuesdayNoon), null, text);
+  // Prose that only looks like a short day name is not a day.
+  assert.equal(parseResetTime("the sun sets; resets at 3:37 PM UTC", tuesdayNoon), "2026-12-01T15:38:00.000Z");
+});
