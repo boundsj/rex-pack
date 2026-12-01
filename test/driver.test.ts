@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { send, start, waitTurn, writePath } from "../src/driver.ts";
+import { closePane, send, start, waitTurn, writePath } from "../src/driver.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 
 const base = { label: "w", command: "claude", args: [], anchor: "block:p", kind: "claude" as const };
@@ -126,4 +126,100 @@ test("send: codex's startup 'working' isn't busy; its working line is", async ()
   await send(rex, "b", "go", "codex", clock);
   rex.screenText = "• Working (3s • esc to interrupt)";
   await assert.rejects(send(rex, "b", "again", "codex", clock), /is working/);
+});
+
+/** Run fn after the clock has slept `times` times; the outage tests use it to bring Rex back. */
+function afterSleeps(clock: FakeClock, times: number, fn: () => void) {
+  const sleep = clock.sleep.bind(clock);
+  let n = 0;
+  clock.sleep = async (ms) => {
+    await sleep(ms);
+    if (++n === times) fn();
+  };
+}
+
+test("waitTurn: a temporary Rex outage is retried within the timeout and the turn still ends done", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const since = clock.t;
+  rex.report("working");
+  rex.unreachable = true;
+  await assert.rejects(rex.screen("b"), /no server/);
+  assert.equal(await rex.alive("b"), null);
+  afterSleeps(clock, 3, () => {
+    rex.unreachable = false;
+    rex.report("done");
+  });
+  const r = await waitTurn(rex, "b", { since, timeoutMs: 30_000 }, clock);
+  assert.deepEqual(r, { status: "done", detail: "done" });
+  assert(clock.t - since < 30_000, "recovered before the timeout");
+});
+
+test("waitTurn: an outage that outlasts the timeout is running and unreachable, never exited", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const since = clock.t;
+  rex.report("working");
+  rex.unreachable = true;
+  const r = await waitTurn(rex, "b", { since, timeoutMs: 5000 }, clock);
+  assert.equal(r.status, "running");
+  assert.match(r.detail, /Rex is unreachable/);
+  assert.equal(r.status === "running" && r.unreachable, true);
+  assert(clock.t - since >= 5000, "it kept trying until the timeout");
+});
+
+test("waitTurn: a genuine exit (pane gone, or its process ended) is still exited", async () => {
+  for (const end of [(r: FakeRex) => { r.present = false; }, (r: FakeRex) => { r.isAlive = false; }]) {
+    const clock = new FakeClock();
+    const rex = new FakeRex(clock);
+    const since = clock.t;
+    rex.report("working");
+    rex.onChanged = () => end(rex);
+    const r = await waitTurn(rex, "b", { since, timeoutMs: 30_000 }, clock);
+    assert.deepEqual(r, { status: "exited", detail: "the worker's process exited" });
+  }
+});
+
+test("start: a timeout with the pane open or Rex unreachable stays launching with its block", async () => {
+  for (const unreachable of [false, true]) {
+    const clock = new FakeClock();
+    const rex = new FakeRex(clock);
+    rex.rec = null;
+    rex.screenText = "loading…";
+    let opened = "";
+    const open = rex.open.bind(rex);
+    rex.open = async (o) => {
+      const block = await open(o);
+      rex.unreachable = unreachable;
+      return block;
+    };
+    const r = await start(rex, { ...base, dir: DIR, trust: false, timeoutMs: 5000, opened: (b) => { opened = b; } }, clock);
+    assert.equal(r.ok, false);
+    assert.equal(!r.ok && r.status, "launching", `unreachable=${unreachable}`);
+    assert.equal(r.block, "block:w1");
+    assert.equal(opened, "block:w1");
+    assert.match(!r.ok ? r.detail : "", unreachable ? /Rex is unreachable.*; the prompt was not sent$/ : /the prompt was not sent; look at the pane/);
+    assert.ok(!rex.calls.some((c) => c[0] === "type" || c[0] === "key"), "nothing was typed");
+  }
+});
+
+test("start: a pane that is gone during startup is still exited", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  rex.screenText = "loading…";
+  rex.isAlive = false;
+  const r = await start(rex, { ...base, dir: DIR, trust: false, timeoutMs: 5000 }, clock);
+  assert.equal(!r.ok && r.status, "exited");
+});
+
+test("closePane: Rex unreachable is unconfirmed, and only a gone pane is closed", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  rex.unreachable = true;
+  assert.equal(await closePane(rex, "block:w1", clock), "unconfirmed");
+  rex.unreachable = false;
+  rex.closeWorks = false;
+  assert.equal(await closePane(rex, "block:w1", clock), "unconfirmed");
+  rex.closeWorks = true;
+  assert.equal(await closePane(rex, "block:w1", clock), "closed");
 });

@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { gitBranch, hostDirectory, paneLockDirectory, processInfo, socketFor } from "../src/host/hoststate.ts";
+import { gitBranch, hostDirectory, paneLockDirectory, processInfo, readStopIntent, socketFor, stopRecordPath, writeStopIntent } from "../src/host/hoststate.ts";
 import { renderTranscript, statusOsc, type HeaderInfo } from "../src/host/render.ts";
 import { followUp, result, takeLock, wait as waitJob, type Ctx } from "../src/jobs.ts";
 import { isUnknownDelivery } from "../src/host/control.ts";
@@ -119,6 +119,7 @@ function fixture(t: TestContext, script: unknown, options: {
     key: async () => {},
     close: async () => { listed = false; if (alive()) child?.kill("SIGHUP"); },
     exists: async () => listed,
+    lookup: async () => (listed ? "open" : "gone"),
     changed: async () => {},
   };
   const transport = new HostTransport(rex, state, { cliDecisions: () => options.cliDecisions ?? false });
@@ -1544,7 +1545,7 @@ test("steer: followUp keeps the unknown outcome when the pane closes after the h
   const ctx = jobsCtx(t, f, row);
   await started(f);
   let calls = 0;
-  f.rex.exists = async () => ++calls === 1; // the pane is listed when followUp starts and gone after
+  f.rex.lookup = async () => (++calls === 1 ? "open" : "gone"); // listed when followUp starts and gone after
   const pending = followUp(ctx, row.id, "B").catch((error: Error) => error);
   await until(() => f.steers().length === 1 ? true : undefined);
   assert.deepEqual(await f.rpc({ op: "shutdown" }), { ok: true });
@@ -1598,7 +1599,7 @@ test("steer: a slow followUp keeps the pane lock past 30s and a second caller do
   let open!: () => void;
   const gate = new Promise<void>((resolve) => { open = resolve; });
   let probes = 0;
-  f.rex.exists = async () => { probes += 1; if (probes === 1) await gate; return true; };
+  f.rex.lookup = async () => { probes += 1; if (probes === 1) await gate; return "open"; };
   const first = followUp(ctx, row.id, "B").catch((error: Error) => error);
   await until(() => probes === 1 ? true : undefined);
   const owner = readFileSync(join(lock, "owner"), "utf8");
@@ -1752,4 +1753,106 @@ test("steer: a lost reply that races a terminal row is settled from the log with
   assert.equal(settled.sent_at, row.sent_at);
   assert.equal(settled.finished_at, terminal.finished_at);
   assert.equal(settled.event_seq, terminal.event_seq);
+});
+
+// Rex quit/reopen and unknown host liveness.
+
+/** Make the host's control socket fail every call, as when the host can't be reached. */
+function failHello(t: TestContext, f: ReturnType<typeof fixture>) {
+  const transport = f.transport as unknown as { call: (...args: unknown[]) => Promise<unknown> };
+  return t.mock.method(transport, "call", async () => { throw new Error("connect ECONNREFUSED"); });
+}
+
+for (const why of ["no recorded host start", "an unverifiable host PID"] as const) {
+  test(`unknown host liveness (${why}) keeps the group, socket, and pending request, and stays blocked`, async (t) => {
+    const f = fixture(t, { child: "normal", turns: [{ requests: [commandRequest], ending: "hold" }] });
+    assert.equal((await f.launch()).ok, true, f.screen());
+    const row = await f.send();
+    const blocked = await f.wait(row);
+    assert.equal(blocked.status, "blocked");
+    const [request] = blocked.requests!;
+    assert(request);
+    const group = f.events().find((event) => event.type === "provider.spawned");
+    const host = f.events().find((event) => event.type === "host.started");
+    assert(group && host);
+    const socket = host.socketPath ?? join(f.hostDir, "host.sock");
+    assert(existsSync(socket));
+    const resolvedBefore = kinds(f, "request.resolved").length;
+
+    const hello = failHello(t, f);
+    const kill = process.kill.bind(process);
+    if (why === "no recorded host start") {
+      const events = f.transport.events.bind(f.transport);
+      t.mock.method(f.transport, "events", (job: Job) => events(job).filter((event) => event.type !== "host.started"));
+    } else {
+      // signal 0 answers EPERM: the PID exists but can't be checked, so it is not proof of death.
+      t.mock.method(process, "kill", (pid: number, sig?: NodeJS.Signals | number) => {
+        if (pid === host.pid && sig === 0) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+        return kill(pid, sig);
+      });
+    }
+    try {
+      for (let i = 0; i < 2; i++) {
+        const outcome = await f.wait({ ...row, status: "blocked" }, 400);
+        assert.equal(outcome.status, "blocked", outcome.detail);
+        assert.match(outcome.detail, /host liveness could not be confirmed/);
+        assert.deepEqual(outcome.requests?.map((r) => [r.id, r.seq]), [[request.id, request.seq]]);
+      }
+      const running = await f.wait(row, 200);
+      assert.notEqual(running.status, "exited");
+      const live = await f.transport.live(row);
+      assert.equal(live.alive, null);
+      assert.equal(live.unreachable, true);
+      assert.deepEqual(live.requests.map((r) => r.id), [request.id]);
+    } finally {
+      hello.mock.restore();
+      t.mock.restoreAll();
+    }
+    assert(processInfo(group.pid), "the provider group was not reaped");
+    assert(existsSync(socket), "the socket was not unlinked");
+    assert.equal(kinds(f, "request.resolved").length, resolvedBefore, "no request was expired");
+
+    // Once the host answers again, the same request is still open and answerable.
+    const again = await f.wait({ ...row, status: "blocked" }, 0);
+    assert.equal(again.status, "blocked");
+    assert.deepEqual(again.requests?.map((r) => [r.id, r.seq]), [[request.id, request.seq]]);
+
+    // Confirmed death (SIGKILL, then ESRCH) still reaps the group, expires the request, and is exited.
+    await f.killHost();
+    const dead = await f.wait(row);
+    assert.equal(dead.status, "exited");
+    assert.match(dead.detail, /expired requests: r1/);
+    assert.equal(processInfo(group.pid), null);
+    assert.equal(existsSync(socket), false);
+  });
+}
+
+test("a stop record makes the host refuse a new turn and a steer, and /exit records a pane_exit stop", async (t) => {
+  const state = (f: ReturnType<typeof fixture>) => join(f.root, "state");
+  const stop = (f: ReturnType<typeof fixture>) =>
+    writeStopIntent(state(f), f.job.id, { requestedAt: new Date().toISOString(), by: "cli_cancel" });
+
+  const fresh = fixture(t, { turns: [{ report: "never" }] });
+  assert.equal((await fresh.launch()).ok, true, fresh.screen());
+  stop(fresh);
+  await assert.rejects(fresh.send("A"), /this job was stopped; it takes no more input/);
+  assert.equal(kinds(fresh, "turn.accepted").length, 0);
+
+  const steering = fixture(t, { steer: "accept", turns: [{ ending: "hold" }] });
+  assert.equal((await steering.launch()).ok, true, steering.screen());
+  await steering.send("A");
+  await started(steering);
+  stop(steering);
+  await assert.rejects(steering.steer("B"), /this job was stopped/);
+  assert.deepEqual(steering.steers(), []);
+  assert.equal(kinds(steering, "turn.steered").length, 0);
+
+  const exiting = fixture(t, { child: "normal" });
+  assert.equal((await exiting.launch()).ok, true, exiting.screen());
+  assert.equal(readStopIntent(state(exiting), exiting.job.id), null);
+  await exiting.rex.type(exiting.pane, "/exit\n");
+  await until(async () => (await exiting.rex.alive(exiting.pane)) ? undefined : true);
+  const record = readStopIntent(state(exiting), exiting.job.id);
+  assert.equal(record?.by, "pane_exit");
+  assert.equal(statSync(stopRecordPath(state(exiting), exiting.job.id)).mode & 0o777, 0o600);
 });

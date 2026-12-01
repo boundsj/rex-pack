@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -11,7 +11,7 @@ import type { Config } from "../src/config.ts";
 import { randomUUID } from "node:crypto";
 import { HostTransport } from "../src/transports/host.ts";
 import { providers } from "../src/providers/index.ts";
-import { hostDirectory, socketFor } from "../src/host/hoststate.ts";
+import { hostDirectory, socketFor, stopRecordPath } from "../src/host/hoststate.ts";
 import { readEvents } from "../src/host/eventlog.ts";
 import { HostSpec } from "../src/host/protocol.ts";
 import { briefPath, resultPath, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
@@ -820,4 +820,169 @@ test("launch and run behave identically with no playbooks folder, an empty one, 
     assert.deepEqual(seen[1], seen[0], `${action}: empty playbooks folder`);
     assert.deepEqual(seen[2], seen[0], `${action}: saved playbooks`);
   }
+});
+
+/** Finish the pane worker's current turn: write its report, then report done after the clock moves on. */
+function finishPaneTurn(f: ReturnType<typeof fixture>, id: string, text: string) {
+  writeFileSync(resultPath(f.ctx.store.get(id)), text);
+  f.rex.report("done", { app: "codex" });
+}
+
+const typedPrompts = (f: ReturnType<typeof fixture>) => f.rex.calls.filter((c) => c[0] === "type").map((c) => c[2]);
+
+test("outage regression: a pane worker's wait during a Rex outage is 124 and running, then done once Rex is back", async (t) => {
+  const f = fixture(t);
+  const launched = await f.start("launch");
+  assert.equal(launched.code, 0, launched.err);
+  const { id } = JSON.parse(launched.out);
+  assert.equal(f.ctx.store.get(id).status, "running");
+  f.rex.report("working", { app: "codex" });
+
+  f.rex.unreachable = true;
+  const during = await f.run(["wait", id, "--timeout", "200ms"]);
+  assert.equal(during.code, 124, `${during.out}${during.err}`);
+  const [row] = JSON.parse(during.out);
+  assert.equal(row.status, "running");
+  assert.match(row.detail, /Rex is unreachable/);
+  assert.equal(f.ctx.store.get(id).status, "running");
+  assert.equal(f.ctx.store.get(id).finished_at, null);
+  assert.equal(f.ctx.store.get(id).block_id, row.block_id);
+
+  f.rex.unreachable = false;
+  finishPaneTurn(f, id, "Model: m\n\nfirst report\n");
+  const after = await f.run(["wait", id, "--timeout", "5s"]);
+  assert.equal(after.code, 0, `${after.out}${after.err}`);
+  assert.equal(JSON.parse(after.out)[0].status, "done");
+  assert.equal((await f.run(["result", id, "--keep"])).out, "Model: m\n\nfirst report\n");
+});
+
+test("a pane worker whose process really exited is still exited (11)", async (t) => {
+  const f = fixture(t);
+  const launched = await f.start("launch");
+  const { id } = JSON.parse(launched.out);
+  f.rex.isAlive = false;
+  const waited = await f.run(["wait", id, "--timeout", "5s"]);
+  assert.equal(waited.code, 11, waited.out);
+  assert.equal(f.ctx.store.get(id).status, "exited");
+
+  const gone = fixture(t);
+  const second = JSON.parse((await gone.start("launch")).out).id;
+  gone.rex.present = false;
+  assert.equal((await gone.run(["wait", second, "--timeout", "5s"])).code, 11);
+  assert.equal(gone.ctx.store.get(second).status, "exited");
+});
+
+test("a pending approval stays blocked with its sequence across a Rex disconnect, and is answered once afterwards", async (t) => {
+  const f = fixture(t, { turns: [{ requests: [command], report: "{decisions}" }] }, true);
+  const started = await f.start("run");
+  assert.equal(started.code, 10, started.out);
+  const job: ObservedJob = JSON.parse(started.out);
+  const request = job.requests?.[0]!;
+
+  f.rex.unreachable = true;
+  for (let i = 0; i < 2; i++) {
+    const waited = await f.run(["wait", job.id, "--timeout", "300ms"]);
+    assert.equal(waited.code, 10, `${waited.out}${waited.err}`);
+    const [row] = JSON.parse(waited.out);
+    assert.equal(row.status, "blocked");
+    assert.deepEqual(row.requests.map((r: { id: string; seq: number }) => [r.id, r.seq]), [[request.id, request.seq]]);
+    assert.equal(f.ctx.store.get(job.id).status, "blocked");
+  }
+  f.rex.unreachable = false;
+
+  const approved = await f.run(["approve", job.id, request.id, "--seq", String(request.seq)]);
+  assert.equal(approved.code, 0, approved.err);
+  assert.equal((await f.run(["wait", job.id])).code, 0);
+  const again = await f.run(["approve", job.id, request.id, "--seq", String(request.seq)]);
+  assert.equal(again.code, 2);
+  assert.match(again.err, /already resolved by cli/);
+  const decisions = readEvents(hostDirectory(f.ctx.stateDir, job.id))
+    .filter((event) => event.type === "request.resolved" && event.id === request.id);
+  assert.deepEqual(decisions.map((event) => event.type === "request.resolved" && [event.outcome, event.by]), [["approve", "cli"]],
+    "the request was answered exactly once");
+});
+
+test("a parent that reconnects twice follows the same job, reads each report once, and sends its next step once", async (t) => {
+  const f = fixture(t);
+  const launched = await f.start("launch");
+  const { id } = JSON.parse(launched.out);
+  const reports: string[] = [];
+  const sentSteps: string[] = [];
+
+  // The surviving parent's loop: wait on the original job ID; on a turn it has not handled yet
+  // (keyed by when that turn's prompt was sent), read the report once and take its next step once.
+  const handled = new Set<string>();
+  async function reconnect(next: string | null) {
+    const waited = await f.run(["wait", id, "--timeout", "200ms"]);
+    if (waited.code === 124) return "running";
+    assert.equal(waited.code, 0, `${waited.out}${waited.err}`);
+    const row = JSON.parse(waited.out)[0];
+    if (!handled.has(row.sent_at)) {
+      handled.add(row.sent_at);
+      reports.push((await f.run(["result", id, "--keep"])).out);
+      if (next) {
+        const sent = await f.run(["send", id, next]);
+        assert.equal(sent.code, 0, sent.err);
+        sentSteps.push(next);
+      }
+    }
+    return "done";
+  }
+
+  f.rex.report("working", { app: "codex" });
+  f.rex.unreachable = true;
+  assert.equal(await reconnect("step two"), "running", "Rex is down: nothing settles");
+  f.rex.unreachable = false;
+  finishPaneTurn(f, id, "Model: m\n\nreport one\n");
+  assert.equal(await reconnect("step two"), "done");
+
+  f.rex.report("working", { app: "codex" });
+  f.rex.unreachable = true;
+  assert.equal(await reconnect(null), "running");
+  f.rex.unreachable = false;
+  finishPaneTurn(f, id, "Model: m\n\nreport two\n");
+  assert.equal(await reconnect(null), "done");
+  // A later reconnect sees the same settled turn and does nothing new.
+  assert.equal(await reconnect("must not be sent"), "done");
+
+  assert.deepEqual(reports, ["Model: m\n\nreport one\n", "Model: m\n\nreport two\n"]);
+  assert.deepEqual(sentSteps, ["step two"]);
+  assert.equal(f.ctx.store.list().length, 1, "no duplicate jobs");
+  assert.equal(f.rex.opened.length, 1, "no duplicate panes");
+  const prompts = typedPrompts(f);
+  assert.equal(prompts.length, 2, `prompts: ${JSON.stringify(prompts)}`);
+  assert.match(String(prompts[0]), /^Read .*brief\.md and do what it says\.$/);
+  assert.equal(prompts[1], "step two");
+});
+
+test("cancel while the pane is still opening records the stop before any host folder, and launch never sends the brief", async (t) => {
+  const f = fixture(t);
+  const open = f.rex.open.bind(f.rex);
+  let cancelled: { code: number; out: string; err: string } | undefined;
+  f.rex.open = async (o) => {
+    const [row] = f.ctx.store.list();
+    assert.equal(row!.block_id, null);
+    cancelled = await f.run(["cancel", row!.id]);
+    assert(existsSync(stopRecordPath(f.ctx.stateDir, row!.id)), "the stop record exists before the pane does");
+    assert.equal(existsSync(hostDirectory(f.ctx.stateDir, row!.id)), false);
+    return open(o);
+  };
+  const launched = await f.start("launch");
+  assert.equal(launched.code, 0, launched.err);
+  const job = JSON.parse(launched.out);
+  assert.equal(cancelled?.code, 0, cancelled?.err);
+  assert.match(JSON.parse(cancelled!.out).detail, /still opening; closure is unconfirmed/);
+  const row = f.ctx.store.get(job.id);
+  assert.equal(row.status, "launching");
+  assert.equal(row.block_id, "block:w1", "the unconfirmed close keeps the pane ID");
+  assert.notEqual(row.cancel_requested_at, null);
+  assert.equal(row.sent_at, null);
+  assert.deepEqual(typedPrompts(f), [], "the brief was never sent");
+  const sent = await f.run(["send", job.id, "go"]);
+  assert.notEqual(sent.code, 0);
+  assert.match(sent.err, /was stopped/);
+  assert.deepEqual(typedPrompts(f), []);
+  // A second cancel can now close the pane it knows about.
+  assert.equal((await f.run(["cancel", job.id])).code, 0);
+  assert.equal(f.ctx.store.get(job.id).status, "cancelled");
 });

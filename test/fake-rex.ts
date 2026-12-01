@@ -21,6 +21,8 @@ export class FakeRex implements Rex {
   opened: OpenPane[] = [];
   typed = "";
   closeWorks = true;
+  /** Rex is down: lookup says "unknown", alive is null, status is null, and screen and close throw. */
+  unreachable = false;
   private n = 0;
   /** Called on each wait for a change: advance the scenario here. */
   onChanged: (() => void) | undefined;
@@ -43,12 +45,15 @@ export class FakeRex implements Rex {
     return `block:w${++this.n}`;
   }
   async status() {
+    if (this.unreachable) return null;
     return this.rec;
   }
-  async alive() {
+  async alive(): Promise<boolean | null> {
+    if (this.unreachable) return null;
     return this.isAlive;
   }
   async screen() {
+    if (this.unreachable) throw new Error("rex capture failed: no server");
     return this.screenText;
   }
   async type(block: string, text: string) {
@@ -62,12 +67,14 @@ export class FakeRex implements Rex {
   }
   async close(block: string) {
     this.calls.push(["close", block]);
+    if (this.unreachable) throw new Error("rex block close failed: no server");
     if (this.closeWorks) this.present = false;
   }
   async exists(_block?: string) {
     return this.present;
   }
   async lookup(block: string): Promise<"open" | "gone" | "unknown"> {
+    if (this.unreachable) return "unknown";
     return (await this.exists(block)) ? "open" : "gone";
   }
   async changed(_block: string, ms: number) {

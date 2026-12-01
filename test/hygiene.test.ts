@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { main } from "../src/cli.ts";
 import { cliRex } from "../src/rex.ts";
+import { stopRecordPath } from "../src/host/hoststate.ts";
 import { createWorktree } from "../src/worktrees.ts";
 import type { Ctx } from "../src/jobs.ts";
 import { Store, type Job, type JobStatus } from "../src/store.ts";
@@ -125,7 +126,7 @@ test("cleanup --done preserves worktrees and active panes, and keeps the parent 
     { id: done.id, pane: "closed", worktree: "kept", reason: null });
   assert.deepEqual([...f.panes], [running.block_id, blocked.block_id, other.block_id]);
   assert.equal(readFileSync(join(done.workdir, "work.txt"), "utf8"), "worker changes");
-  assert.deepEqual(f.ctx.store.get(done.id), { ...done, block_id: null, pending_command_id: null });
+  assert.deepEqual(f.ctx.store.get(done.id), { ...done, block_id: null, pending_command_id: null, cancel_requested_at: null });
   const plain = await f.run("cleanup", running.id);
   assert.equal(plain.code, 0, plain.err);
   assert.equal(f.ctx.store.get(running.id).status, "cancelled");
@@ -204,4 +205,64 @@ test("bulk cleanup preserves a worktree while its pane is still opening, even wi
     id: job.id, pane: "unconfirmed", worktree: "kept", reason: "the worker pane is still opening; closure is unconfirmed",
   }]);
   assert.equal(f.ctx.store.get(job.id).branch, wt.branch);
+});
+
+test("cleanup --done and wait --close leave panes and block IDs alone while Rex is unreachable", async (t) => {
+  const f = fixture(t);
+  const done = f.add("done", { worktree: true });
+  f.rex.unreachable = true;
+  const result = await f.run("cleanup", "--done");
+  const row = JSON.parse(result.out).find((r: { id: string }) => r.id === done.id);
+  assert.equal(row.pane, "unconfirmed", result.out);
+  assert.match(row.reason, /Rex is unreachable/);
+  assert.equal(f.ctx.store.get(done.id).block_id, done.block_id);
+  assert(f.panes.has(done.block_id!));
+  const waited = await f.run("wait", "--close", done.id);
+  assert.equal(waited.code, 0, waited.err);
+  assert.equal(JSON.parse(waited.out)[0].block_id, done.block_id);
+  assert.equal(f.ctx.store.get(done.id).block_id, done.block_id);
+  assert.equal(existsSync(stopRecordPath(f.ctx.stateDir, done.id)), false, "closing a settled pane is not a deliberate stop");
+  assert.equal(f.ctx.store.get(done.id).cancel_requested_at, null);
+  f.rex.unreachable = false;
+  const later = await f.run("cleanup", "--done");
+  assert.equal(JSON.parse(later.out).find((r: { id: string }) => r.id === done.id).pane, "closed");
+  assert.equal(f.ctx.store.get(done.id).block_id, null);
+});
+
+test("cancel records the stop privately first; an unconfirmed close keeps the pane ID and worktree, and send refuses", async (t) => {
+  const f = fixture(t);
+  const running = f.add("running", { worktree: true });
+  const close = f.rex.close;
+  let before: { record: boolean; mirrored: string | null } | undefined;
+  f.rex.closeWorks = false;
+  f.rex.close = async (block) => {
+    before = { record: existsSync(stopRecordPath(f.ctx.stateDir, running.id)), mirrored: f.ctx.store.get(running.id).cancel_requested_at };
+    await close(block);
+  };
+  const cancelled = await f.run("cancel", running.id);
+  assert.equal(before?.record, true, "the stop record was written before Rex was asked to close");
+  assert.notEqual(before?.mirrored, null, "cancel_requested_at was set before Rex was asked to close");
+  const record = JSON.parse(readFileSync(stopRecordPath(f.ctx.stateDir, running.id), "utf8"));
+  assert.equal(record.by, "cli_cancel");
+  const row = f.ctx.store.get(running.id);
+  assert.equal(row.cancel_requested_at, record.requestedAt);
+  assert.equal(row.block_id, running.block_id, `${cancelled.out}${cancelled.err}`);
+  assert.equal(row.status, "running");
+  assert(f.panes.has(running.block_id!));
+  assert.equal(readFileSync(join(running.workdir, "work.txt"), "utf8"), "worker changes");
+  const typed = f.rex.calls.filter((c) => c[0] === "type").length;
+  const sent = await f.run("send", running.id, "more work");
+  assert.notEqual(sent.code, 0);
+  assert.match(sent.err, /was stopped; it takes no more input/);
+  assert.equal(f.rex.calls.filter((c) => c[0] === "type").length, typed);
+
+  // While Rex is unreachable the close can't be confirmed either, and the record still holds.
+  const other = f.add("blocked", { worktree: true });
+  f.rex.closeWorks = true;
+  f.rex.unreachable = true;
+  await f.run("cancel", other.id);
+  assert.equal(f.ctx.store.get(other.id).block_id, other.block_id);
+  assert.notEqual(f.ctx.store.get(other.id).cancel_requested_at, null);
+  assert(existsSync(stopRecordPath(f.ctx.stateDir, other.id)));
+  assert(existsSync(join(other.workdir, "work.txt")));
 });
