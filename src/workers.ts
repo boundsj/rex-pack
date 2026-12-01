@@ -185,6 +185,14 @@ const aliases: Record<string, string> = {
 /** The model a worker runs when none is picked: whatever its CLI is set up to use. */
 export const CLI_DEFAULT = "cli-default";
 
+/** Effective retry behavior for a job: retry after a usage limit resets, resume after an interruption. */
+export interface RetryPolicy {
+  usageLimits: boolean;
+  afterInterruption: boolean;
+}
+/** Retry settings given for one launch (CLI flags). Omitted fields fall back to the saved config. */
+export type RetryOverrides = Partial<RetryPolicy>;
+
 export interface Worker {
   /** Name the user asked for (built-in or from the config file). */
   name: string;
@@ -199,6 +207,7 @@ export interface Worker {
   launchDetail: string | null;
   /** Advice about args that were read as settings, or null. Also part of launchDetail. */
   migration: string | null;
+  retry: RetryPolicy;
   /** Args after `--` for the driver. */
   args: (jobDir: string) => string[];
 }
@@ -365,9 +374,9 @@ function migrationAdvice(owner: string, m: Migrated): string | null {
   return `${owner}: args ${pairs} were read as ${read}; run: ${commands.join(" && ")}`;
 }
 
-/** Explicit model, effort and approvals take precedence over the saved defaults. */
+/** Explicit model, effort, approvals, speed and retry take precedence over the saved defaults. */
 export function resolveWorker(
-  name: string, config: Config, model?: string, effort?: string, approvals?: Approvals, speed?: string,
+  name: string, config: Config, model?: string, effort?: string, approvals?: Approvals, speed?: string, retry?: RetryOverrides,
 ): Worker {
   const key = name.toLowerCase();
   const own: WorkerConfig = workerConfig(config, key) ?? {};
@@ -394,6 +403,10 @@ export function resolveWorker(
   const pickedEffort = effort ?? saved.effort ?? inheritedSettings.effort;
   const pickedSpeed = speed ?? saved.speed ?? baseSettings.speed;
   const pickedApprovals = approvals ?? own.approvals ?? inherited?.approvals ?? "auto";
+  // Retry: launch flag, then this worker, then the built-in it is an alias or variant of, then the global setting.
+  const retryFor = (field: keyof RetryPolicy): boolean =>
+    retry?.[field] ?? own.retry?.[field] ?? baseOwner?.retry?.[field] ?? config.retry?.[field] ?? true;
+  const pickedRetry: RetryPolicy = { usageLimits: retryFor("usageLimits"), afterInterruption: retryFor("afterInterruption") };
   if (pickedApprovals === "ask" && base.neverAsks) {
     throw new Error(`worker "${name}" does not provide ask-first approvals, so approvals ask is unavailable`);
   }
@@ -441,6 +454,7 @@ export function resolveWorker(
     transport,
     launchDetail: detail.join("; ") || null,
     migration: advice.join("; ") || null,
+    retry: pickedRetry,
     args: (jobDir) => {
       // Options go before a `--` end-of-options separator in the saved args. Speed comes last so it wins.
       const sep = saved.args.indexOf("--");

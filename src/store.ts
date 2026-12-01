@@ -47,8 +47,23 @@ export const Job = z.object({
   speed_note: z.string().nullable().default(null),
   // When a deliberate stop (cancel or full cleanup) was requested; mirrors the private stop record.
   cancel_requested_at: z.string().nullable().default(null),
+  // The worker name given at launch (e.g. opus, a config alias), to resolve it again for a retry.
+  worker_name: z.string().nullable().default(null),
+  // The provider's own session or thread ID, to resume the conversation.
+  native_session_id: z.string().nullable().default(null),
+  // Retry settings resolved at launch. Null (older rows) means the default, true.
+  retry_usage_limits: z.boolean().nullable().default(null),
+  retry_after_interruption: z.boolean().nullable().default(null),
+  // The host epoch whose observation produced this row state; fences writers from an older epoch.
+  host_epoch: z.int().positive().nullable().default(null),
 });
-export type Job = z.infer<typeof Job>;
+type JobRow = z.infer<typeof Job>;
+/**
+ * Durability columns that launch() does not set yet. They are optional in the type only until
+ * jobs.ts fills them at launch; rows read back always have them (null when unset).
+ */
+type PendingColumns = "worker_name" | "native_session_id" | "retry_usage_limits" | "retry_after_interruption" | "host_epoch";
+export type Job = Omit<JobRow, PendingColumns> & Partial<Pick<JobRow, PendingColumns>>;
 
 const ADDED_COLUMNS = {
   origin_dir: "TEXT",
@@ -65,7 +80,14 @@ const ADDED_COLUMNS = {
   speed: "TEXT",
   speed_note: "TEXT",
   cancel_requested_at: "TEXT",
+  worker_name: "TEXT",
+  native_session_id: "TEXT",
+  retry_usage_limits: "INTEGER",
+  retry_after_interruption: "INTEGER",
+  host_epoch: "INTEGER",
 } as const;
+
+const BOOLEAN_COLUMNS = ["retry_usage_limits", "retry_after_interruption"] as const;
 
 type JobFields = Partial<Omit<Job, "id">>;
 interface UpdateGuard {
@@ -73,18 +95,31 @@ interface UpdateGuard {
   maxSeq: number;
   statuses?: readonly JobStatus[];
   pendingCommandId?: string | null;
+  /** The host epoch the caller observed. The update applies only if the row has no newer epoch. */
+  hostEpoch?: number | null;
 }
 
+const sqlBoolean = (value: boolean | null | undefined) => (value === undefined ? {} : { value: value === null ? null : value ? 1 : 0 });
+
 function encodeFields(fields: JobFields) {
-  const { failure, ...rest } = fields;
+  const { failure, retry_usage_limits, retry_after_interruption, ...rest } = fields;
+  const usage = sqlBoolean(retry_usage_limits);
+  const interruption = sqlBoolean(retry_after_interruption);
   return {
     ...rest,
     ...(failure !== undefined ? { failure: failure === null ? null : JSON.stringify(failure) } : {}),
+    ...("value" in usage ? { retry_usage_limits: usage.value } : {}),
+    ...("value" in interruption ? { retry_after_interruption: interruption.value } : {}),
   };
 }
 
-function decodeJob(row: Record<string, unknown>): Job {
-  return Job.parse({ ...row, failure: typeof row.failure === "string" ? JSON.parse(row.failure) : row.failure });
+function decodeJob(row: Record<string, unknown>): JobRow {
+  const decoded: Record<string, unknown> = { ...row, failure: typeof row.failure === "string" ? JSON.parse(row.failure) : row.failure };
+  for (const col of BOOLEAN_COLUMNS) {
+    const value = row[col];
+    if (typeof value === "number" || typeof value === "bigint") decoded[col] = Number(value) !== 0;
+  }
+  return Job.parse(decoded);
 }
 
 export class Store {
@@ -144,12 +179,17 @@ export class Store {
       .prepare(
         `INSERT INTO jobs (id, parent_block, block_id, provider, model, label, workdir, job_dir, status, detail, created_at, sent_at, finished_at,
                            origin_dir, branch, base_commit, transport, turn, command_id, pending_command_id, event_seq, failure,
-                           effort, requested_speed, speed, speed_note, cancel_requested_at)
+                           effort, requested_speed, speed, speed_note, cancel_requested_at,
+                           worker_name, native_session_id, retry_usage_limits, retry_after_interruption, host_epoch)
          VALUES (:id, :parent_block, :block_id, :provider, :model, :label, :workdir, :job_dir, :status, :detail, :created_at, :sent_at, :finished_at,
                  :origin_dir, :branch, :base_commit, :transport, :turn, :command_id, :pending_command_id, :event_seq, :failure,
-                 :effort, :requested_speed, :speed, :speed_note, :cancel_requested_at)`,
+                 :effort, :requested_speed, :speed, :speed_note, :cancel_requested_at,
+                 :worker_name, :native_session_id, :retry_usage_limits, :retry_after_interruption, :host_epoch)`,
       )
-      .run({ ...encodeFields(job), id: job.id });
+      .run({
+        worker_name: null, native_session_id: null, retry_usage_limits: null, retry_after_interruption: null, host_epoch: null,
+        ...encodeFields(job), id: job.id,
+      });
   }
 
   update(id: string, fields: JobFields): Job {
@@ -157,12 +197,18 @@ export class Store {
   }
 
   /** Compare against the current row in the UPDATE so a stale observation cannot win a race. */
-  updateIf(id: string, { turn, maxSeq, statuses, pendingCommandId }: UpdateGuard, fields: JobFields): Job {
+  updateIf(id: string, { turn, maxSeq, statuses, pendingCommandId, hostEpoch }: UpdateGuard, fields: JobFields): Job {
     const statusGuard = statuses ? ` AND status IN (${statuses.map(() => "?").join(", ")})` : "";
     const pendingGuard = pendingCommandId === undefined ? "" : " AND pending_command_id IS ?";
+    // A writer that observed epoch N never overwrites a row a newer epoch already wrote. A writer with
+    // no epoch (null) only matches rows that have none either.
+    const epochGuard = hostEpoch === undefined ? ""
+      : hostEpoch === null ? " AND host_epoch IS NULL"
+      : " AND (host_epoch IS NULL OR host_epoch <= ?)";
     return this.updateWhere(id, fields,
-      ` AND turn IS ? AND event_seq <= ? AND status != 'cancelled'${statusGuard}${pendingGuard}`,
-      [turn, maxSeq, ...(statuses ?? []), ...(pendingCommandId === undefined ? [] : [pendingCommandId])],
+      ` AND turn IS ? AND event_seq <= ? AND status != 'cancelled'${statusGuard}${pendingGuard}${epochGuard}`,
+      [turn, maxSeq, ...(statuses ?? []), ...(pendingCommandId === undefined ? [] : [pendingCommandId]),
+        ...(hostEpoch === undefined || hostEpoch === null ? [] : [hostEpoch])],
     );
   }
 
