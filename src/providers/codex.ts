@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { delimiter, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -26,9 +27,25 @@ const optionalText = text.nullish();
 const object = z.record(text, z.unknown());
 const id = text.min(1);
 const accountSchema = z.object({
-  account: z.object({ type: id, planType: optionalText }).nullable(),
+  account: z.object({ type: id, planType: optionalText, email: optionalText }).nullable(),
   requiresOpenaiAuth: z.boolean(),
+  // Read only to fingerprint the account. Never exported.
+  workspaceRouting: z.object({ chatgptAccountId: z.unknown().optional() }).nullish(),
 });
+
+/**
+ * A private, stable digest of the signed-in Codex account and workspace, so a resumed or woken host
+ * can tell whether it changed without storing who it is. Null when Codex reports too little.
+ */
+export function codexAccountFingerprint(read: z.infer<typeof accountSchema>): string | null {
+  const routed = read.workspaceRouting?.chatgptAccountId;
+  const chatgptAccountId = typeof routed === "string" && routed !== "" ? routed : null;
+  const email = read.account?.email || null;
+  if (chatgptAccountId === null && email === null) return null;
+  return createHash("sha256")
+    .update(JSON.stringify(["codex", read.account?.type ?? null, read.account?.planType ?? null, email, chatgptAccountId]))
+    .digest("hex");
+}
 const threadSchema = z.object({
   thread: z.object({ id }),
   model: id,
@@ -129,6 +146,7 @@ export class CodexSession implements ProviderSession {
 
   async open(): Promise<{
     model: string; account: string | null; effective: Record<string, unknown>; speed?: string | null;
+    nativeSessionId: string; accountFingerprint: string | null; effectiveModel: string;
   }> {
     if (this.child || this.closing) {
       throw classifyCodexError(new RpcTransportError("Codex session can only be opened once"));
@@ -141,9 +159,10 @@ export class CodexSession implements ProviderSession {
       }), "initialize");
       rpc.notify("initialized");
 
-      const { account, requiresOpenaiAuth } = checked(accountSchema, await rpc.call("account/read", {
+      const accountRead = checked(accountSchema, await rpc.call("account/read", {
         refreshToken: false,
       }), "account/read");
+      const { account, requiresOpenaiAuth } = accountRead;
       if (account === null && requiresOpenaiAuth) {
         throw {
           class: "sign_in", message: "Codex is not signed in. Run codex login.",
@@ -185,6 +204,9 @@ export class CodexSession implements ProviderSession {
       this.threadModel = thread.model;
       return {
         model: thread.model,
+        nativeSessionId: thread.thread.id,
+        accountFingerprint: codexAccountFingerprint(accountRead),
+        effectiveModel: thread.model,
         ...(this.requestedSpeed !== null || applied !== null ? { speed: applied } : {}),
         account: account?.planType ?? account?.type ?? null,
         effective: {
@@ -207,9 +229,10 @@ export class CodexSession implements ProviderSession {
     }
   }
 
-  async startTurn(_turn: number, input: string, _commandId: string): Promise<{
+  async startTurn(_turn: number, input: string, commandId: string): Promise<{
     nativeTurnId: string;
     effective: Record<string, unknown>;
+    confirmed: boolean;
   }> {
     if (!this.threadId || !this.rpc || this.closing || this.exited) {
       throw classifyCodexError(new RpcTransportError("Codex session is closed"));
@@ -238,6 +261,8 @@ export class CodexSession implements ProviderSession {
     this.starting = this.rpc.call("turn/start", {
       threadId: this.threadId,
       input: [{ type: "text", text: input, text_elements: [] }],
+      // Codex stores it on the user message, so thread history can show whether this input arrived.
+      clientUserMessageId: commandId,
       ...effective,
     });
     try {
@@ -251,7 +276,8 @@ export class CodexSession implements ProviderSession {
         }
         this.flushEarlyFrames();
       });
-      return { nativeTurnId: turn.id, effective };
+      // Codex returned its own turn ID, so it has the input.
+      return { nativeTurnId: turn.id, effective, confirmed: true };
     } catch (error) {
       this.flushEarlyFrames();
       const failure = await this.failure(error);

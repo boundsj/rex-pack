@@ -40,6 +40,7 @@ async function main(args: string[]): Promise<void> {
   if (fakeSteerDeadline !== undefined && (!Number.isSafeInteger(fakeSteerDeadline) || fakeSteerDeadline <= 0)) {
     throw new Error("invalid fake steer deadline");
   }
+  const crashBeforeDispatch = fake !== undefined && process.env.REX_PACK_FAKE_CRASH_BEFORE_DISPATCH === "1";
   for (const key of Object.keys(process.env)) {
     if (key.startsWith("REX_PACK_") || (spec.provider === "claude" && isClaudeCredentialVariable(key))) {
       delete process.env[key];
@@ -57,6 +58,7 @@ async function main(args: string[]): Promise<void> {
   await runHost(spec, factory, {
     ...(fakeTimeout === undefined ? {} : { openTimeoutMs: fakeTimeout }),
     ...(fakeSteerDeadline === undefined ? {} : { steerDeadlineMs: fakeSteerDeadline }),
+    ...(crashBeforeDispatch ? { crashBeforeDispatch } : {}),
   });
 }
 

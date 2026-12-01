@@ -186,7 +186,7 @@ export class MuseSession implements ProviderSession {
     this.hooks = hooks;
   }
 
-  async open(): Promise<{ model: string | null; account: string; effective: Record<string, unknown> }> {
+  async open(): Promise<{ model: string | null; account: string; effective: Record<string, unknown>; nativeSessionId: string }> {
     if (this.child || this.closing) throw transportFailure("Muse session can only be opened once");
     const requested = effortTier.safeParse(this.spec.effort);
     if (this.spec.effort !== null && !requested.success) {
@@ -256,7 +256,7 @@ export class MuseSession implements ProviderSession {
           this.settingEffort = undefined;
         }
       }
-      return { model: session.modelId, account: account.state, effective: {
+      return { model: session.modelId, account: account.state, nativeSessionId: session.sessionId, effective: {
         protocolVersion: init.schema.version, sessionId: session.sessionId, modelProvider: session.providerId, cwd, workspaceRoots,
         approvalMode: session.approvalMode.mode, permissionState: permissions, sandboxAvailability: init.sandboxAvailability,
         reasoningEffort: this.effectiveEffort ?? null,
@@ -269,7 +269,7 @@ export class MuseSession implements ProviderSession {
   }
 
   async startTurn(_turn: number, text: string, _hostCommandId: string): Promise<{
-    nativeTurnId: string; effective: Record<string, unknown>;
+    nativeTurnId: string; effective: Record<string, unknown>; confirmed: boolean;
   }> {
     if (!this.rpc || !this.sessionId || this.closing || this.exited) throw transportFailure("Muse session is closed");
     if (this.active) throw new Error("A Muse turn is already active");
@@ -288,7 +288,8 @@ export class MuseSession implements ProviderSession {
       turn.id = started.turnId;
       for (const event of turn.early) event();
       turn.early.length = 0;
-      return { nativeTurnId: started.turnId, effective };
+      // MSP acknowledged this command with its own turn ID, so it has the input.
+      return { nativeTurnId: started.turnId, effective, confirmed: true };
     } catch (error) {
       this.active = undefined;
       const failure = classify(error);

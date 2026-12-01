@@ -8,13 +8,15 @@ import { PromptNotSent, PromptStopped, type Clock } from "./driver.ts";
 import { paneState, type Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
 import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
-import { dispatchLockDirectory, hostLiveness, paneLockDirectory, readStopIntent, writeStopIntent, type StopIntent } from "./host/hoststate.ts";
+import {
+  dispatchLockDirectory, eventsForEpoch, hostLiveness, paneLockDirectory, readStopIntent, writeStopIntent, type StopIntent,
+} from "./host/hoststate.ts";
 import type { LogEvent, PendingRequest } from "./host/protocol.ts";
 import { Failure, type Decision } from "./host/session.ts";
 import { briefPath, resultPath } from "./jobfiles.ts";
-import { CLI_DEFAULT, onPath, resolveWorker } from "./workers.ts";
+import { CLI_DEFAULT, onPath, resolveWorker, type RetryOverrides } from "./workers.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";
-import { HostTransport } from "./transports/host.ts";
+import { HostTransport, type HostTurnOutcome } from "./transports/host.ts";
 import { PaneTransport } from "./transports/pane.ts";
 import type { TurnOutcome } from "./transport.ts";
 import { createWorktree, integration, removeWorktree, type Worktree } from "./worktrees.ts";
@@ -115,6 +117,8 @@ export interface LaunchOptions {
   /** Run in a new git worktree (branch rex-pack/<id>) made from workdir's checkout, instead of workdir itself. */
   worktree?: boolean;
   launchTimeoutMs?: number;
+  /** Retry settings from launch flags. Omitted fields fall back to the saved config, then true. */
+  retry?: RetryOverrides;
 }
 
 export function transportFor(job: Pick<Job, "transport">, ctx: Ctx): PaneTransport | HostTransport {
@@ -149,7 +153,7 @@ export function durationMs(d: string): number {
 
 /** Open a worker pane, wait until it is ready, and send it the brief. Returns the job record. */
 export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
-  const worker = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort, opts.approvals, opts.speed);
+  const worker = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort, opts.approvals, opts.speed, opts.retry);
   if (worker.migration) opts.notice?.(worker.migration);
   const transport = transportFor({ transport: worker.transport === "structured" ? "host" : "pane" }, ctx);
   if (transport.name === "pane" && !ctx.skipInstallCheck && !onPath(worker.command)) {
@@ -192,6 +196,12 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     speed: null,
     speed_note: null,
     cancel_requested_at: null,
+    worker_name: worker.name,
+    native_session_id: null,
+    retry_usage_limits: worker.retry.usageLimits,
+    retry_after_interruption: worker.retry.afterInterruption,
+    // A host job starts at epoch 1; a pane job has no host.
+    host_epoch: transport.name === "host" ? 1 : null,
   };
   writeFileSync(briefPath(job), renderBrief(opts.task, job));
   ctx.store.insert(job);
@@ -244,10 +254,11 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
         finished_at: started.status === "blocked" ? null : iso(ctx),
       });
     }
-    const opened = ctx.store.updateIf(id, guard, {
+    let opened = ctx.store.updateIf(id, guard, {
       block_id: started.block,
       detail: [job.detail, started.detail].filter(Boolean).join("; ") || null,
     });
+    if (transport.name === "host") opened = recordNativeSession(ctx, opened, transport);
     if (opened.status !== "launching") return opened;
 
     const releasePane = await takeLock(paneLockDirectory(ctx.stateDir, id));
@@ -304,6 +315,27 @@ function outcomeFields(ctx: Ctx, outcome: TurnOutcome) {
 }
 
 type AcceptedEvent = Extract<LogEvent, { type: "turn.accepted" }>;
+
+/**
+ * Save the provider's native session ID once the host reports it: at readiness, or later through
+ * session.identified. Read from the current epoch only, and never written over a newer epoch's row.
+ */
+function recordNativeSession(ctx: Ctx, job: Job, transport: HostTransport): Job {
+  const all = transport.events(job);
+  const epoch = transport.observedEpoch(job, all);
+  let nativeSessionId: string | null = null;
+  for (const event of eventsForEpoch(all, epoch)) {
+    if (event.type === "session.ready" && event.nativeSessionId) nativeSessionId = event.nativeSessionId;
+    else if (event.type === "session.identified") nativeSessionId = event.nativeSessionId;
+  }
+  if (nativeSessionId === null || (nativeSessionId === job.native_session_id && job.host_epoch === epoch)) return job;
+  return ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: Number.MAX_SAFE_INTEGER, hostEpoch: epoch },
+    { native_session_id: nativeSessionId, host_epoch: epoch });
+}
+
+/** The host epoch a wait outcome was observed under, if it came from a host. */
+const outcomeEpoch = (outcome: TurnOutcome | HostTurnOutcome): number | undefined =>
+  "epoch" in outcome ? outcome.epoch : undefined;
 
 // For host jobs the event log, not the send reply, decides which turn the row follows, so a lost
 // reply or an exited CLI cannot lose an accepted turn.
@@ -370,16 +402,21 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Pr
   if (job.status === "launching") return settleUnsentLaunch(ctx, job, transport);
   if ((job.status !== "running" && job.status !== "blocked") || !job.sent_at) return job;
   const outcome = await transport.wait(job, { timeoutMs: durationMs(timeout) });
+  // A host outcome is fenced on the epoch it was observed under: an older waiter never overwrites a
+  // row a newer epoch already wrote.
+  const epoch = outcomeEpoch(outcome);
+  const fence = epoch === undefined ? {} : { hostEpoch: epoch };
   if (outcome.stale) {
     // No fresh turn status: the row as stored now stands, including a blocked state another waiter
     // recorded meanwhile. Only a row still running for the same turn takes the explanation.
     const current = ctx.store.get(job.id);
     if (current.status !== "running" || current.turn !== outcome.turn) return current;
-    return ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: ["running"] }, { detail: outcome.detail });
+    return ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: ["running"], ...fence }, { detail: outcome.detail });
   }
-  const fields = outcomeFields(ctx, outcome);
-  const current = ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn }, fields);
+  const fields = { ...outcomeFields(ctx, outcome), ...(epoch === undefined ? {} : { host_epoch: epoch }) };
+  let current = ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn, ...fence }, fields);
   if (transport.name === "pane") return current;
+  current = recordNativeSession(ctx, current, transport);
   if (current.turn !== outcome.turn) {
     return { ...job, ...fields, requests: outcome.requests ?? [] };
   }
@@ -406,7 +443,8 @@ async function settleUnsentLaunch(ctx: Ctx, job: Job, transport: ReturnType<type
     if (transport.name === "host") {
       // Only the recorded host's proven death counts. A pane can be gone while the host runs on,
       // and without a recorded start nothing proves the host never came up.
-      const started = transport.events(current).find((event) => event.type === "host.started");
+      const all = transport.events(current);
+      const started = eventsForEpoch(all, transport.observedEpoch(current, all)).find((event) => event.type === "host.started");
       gone = !!started && hostLiveness(started) === "dead";
     } else {
       // Rex saying the pane is gone, or that its process exited. The process query is asked even
@@ -693,7 +731,10 @@ export async function cleanupDone(ctx: Ctx, id: string): Promise<CleanupResult> 
       if (activeTurn.some((status) => status === job.status)) {
         const { outcome } = await transport.live(job);
         if (outcome && settled.includes(outcome.status)) {
-          job = ctx.store.updateIf(id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn }, outcomeFields(ctx, outcome));
+          const epoch = outcomeEpoch(outcome);
+          job = ctx.store.updateIf(id, {
+            turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn, ...(epoch === undefined ? {} : { hostEpoch: epoch }),
+          }, { ...outcomeFields(ctx, outcome), ...(epoch === undefined ? {} : { host_epoch: epoch }) });
         }
       }
     }

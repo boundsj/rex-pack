@@ -19,8 +19,18 @@ const FakeTool = z.strictObject({
   ...ToolOptionalFields,
 });
 
+const Confirm = z.enum(["immediate", "stream", "never"]);
+
 const Script = z.strictObject({
   model: z.string().nullable().default("fake-model"),
+  // Identity open() reports. Left out of session.ready when unset.
+  nativeSessionId: z.string().min(1).nullable().optional(),
+  accountFingerprint: z.string().min(1).nullable().optional(),
+  effectiveModel: z.string().min(1).nullable().optional(),
+  // Emitted as session.identified once open() returns, as Claude's late system/init would be.
+  identifyAfterOpen: z.string().min(1).optional(),
+  // How a turn's receipt is confirmed: by startTurn's reply, by a stream event, or not at all.
+  confirmTurn: Confirm.default("never"),
   readySpeed: z.string().nullable().optional(),
   openDelayMs: z.int().nonnegative().default(0),
   openFailure: Failure.optional(),
@@ -53,6 +63,10 @@ const Script = z.strictObject({
     ending: z.enum(["completed", "hold", "exited", "steer"]).default("completed"),
     // startTurn waits until this file exists beside the script.
     startGate: z.string().optional(),
+    // Overrides the script's confirmTurn for this turn.
+    confirmTurn: Confirm.optional(),
+    // Once the receipt is confirmed, end the turn failed with this failure instead of running it.
+    failAfterConfirm: Failure.optional(),
   })).default([]),
 });
 
@@ -104,9 +118,16 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         while (!existsSync(gate) && !closed) await sleep(10, undefined, { ref: false });
       }
       if (script.openFailure) throw script.openFailure;
+      if (script.identifyAfterOpen) {
+        const nativeSessionId = script.identifyAfterOpen;
+        setTimeout(() => { if (!closed) hooks.emit({ type: "session.identified", nativeSessionId }); }, 0);
+      }
       return {
         model: script.model, account: null, effective: { fake: true },
         ...(script.readySpeed !== undefined ? { speed: script.readySpeed } : {}),
+        ...(script.nativeSessionId !== undefined ? { nativeSessionId: script.nativeSessionId } : {}),
+        ...(script.accountFingerprint !== undefined ? { accountFingerprint: script.accountFingerprint } : {}),
+        ...(script.effectiveModel !== undefined ? { effectiveModel: script.effectiveModel } : {}),
       };
     },
     async startTurn(turn, text) {
@@ -119,6 +140,18 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       const nativeTurnId = `fake-${turn}`;
       active = nativeTurnId;
       activeStep = step;
+      const confirm = step?.confirmTurn ?? script.confirmTurn;
+      if (confirm === "stream") hooks.emit({ type: "turn.confirmed", nativeTurnId, evidence: "stream_echo" });
+      if (step?.failAfterConfirm && confirm !== "never") {
+        const failure = step.failAfterConfirm;
+        setTimeout(() => {
+          if (closed || active !== nativeTurnId) return;
+          active = null;
+          activeStep = undefined;
+          hooks.emit({ type: "turn.ended", nativeTurnId, status: "failed", failure });
+        }, 0);
+        return { nativeTurnId, effective: { fake: true }, confirmed: confirm === "immediate" };
+      }
       const requests = (step?.requests ?? []).map(({ withdrawMs, ...draft }) => {
         const withdrawn = new AbortController();
         const timeout = withdrawMs === undefined ? undefined : setTimeout(() => {
@@ -193,7 +226,7 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         hooks.emit({ type: "notice", text: String(error) });
         hooks.emit({ type: "exited", code: 1, signal: null, stderrTail: "fake turn failed" });
       });
-      return { nativeTurnId, effective: { fake: true } };
+      return { nativeTurnId, effective: { fake: true }, ...(confirm === "immediate" ? { confirmed: true } : {}) };
     },
     async interrupt() {
       if (active && !activeStep?.ignoreInterrupt) completion(active, "interrupted");

@@ -64,14 +64,17 @@ export function renderQuestionPrompt(question: Question, index: number, total: n
 
 export function renderEvent(event: LogEvent): string {
   switch (event.type) {
-    case "host.started": return `Host started (pid ${event.pid})`;
+    case "host.started": return `Host started (pid ${event.pid}${event.epoch > 1 ? `, epoch ${event.epoch}` : ""})`;
     case "provider.spawned": return `Provider started (pid ${event.pid})`;
     case "provider.spawn_unverified": return "Provider process identity could not be verified";
     case "session.ready": return `Ready${event.model ? ` · ${event.model}` : ""}${event.speed ? ` · speed ${event.speed}` : ""}`;
+    case "session.identified": return "Provider session identified";
     case "session.failed": return event.failure.message;
     case "session.exited": return `Provider exited${event.code === null ? "" : ` (${event.code})`}`;
     case "turn.accepted": return `Turn ${event.turn} accepted (${event.by})`;
     case "turn.steered": return `Turn ${event.turn} steered (cli)`;
+    case "turn.dispatching": return `Turn ${event.turn} dispatching (epoch ${event.epoch})`;
+    case "turn.confirmed": return `Turn ${event.turn} confirmed (${event.evidence})`;
     case "turn.started": return `Turn ${event.turn} started`;
     case "turn.ended": return `Turn ${event.turn} ${event.status}${event.model ? ` · ${event.model}` : ""}${event.speed ? ` · speed ${event.speed}` : ""}${event.speed_note ? ` · ${event.speed_note}` : ""}${event.failure ? ` · ${event.failure.message}` : ""}`;
     case "message": return event.text;
@@ -364,6 +367,9 @@ export function reduceEvent(
 
     case "provider.spawned":
     case "provider.spawn_unverified":
+    case "session.identified":
+    case "turn.dispatching":
+    case "turn.confirmed":
     case "turn.steered":
     case "turn.started":
       return { state, commit: [] };

@@ -7,7 +7,9 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { callControl, RejectedOperation, recordedSocketIdentity, socketIdentity, UnknownDelivery, type ControlOperation } from "../host/control.ts";
 import { readEvents } from "../host/eventlog.ts";
-import { hostAlive, hostDirectory, hostLiveness, reapGroup, snapshot, snapshotPath, validateState, within } from "../host/hoststate.ts";
+import {
+  eventsForEpoch, hostAlive, hostDirectory, hostLiveness, readHostLease, reapGroup, snapshot, snapshotPath, validateState, within,
+} from "../host/hoststate.ts";
 import { HostSpec, PANE_SHUTDOWN_CODE, PendingRequest, SHUTDOWN_CODE, type LogEvent } from "../host/protocol.ts";
 import { renderEvents } from "../host/render.ts";
 import { transportFailure, type Decision } from "../host/session.ts";
@@ -50,6 +52,33 @@ function acceptance(event: AcceptedEvent): z.infer<typeof Acceptance> {
   return { turn: event.turn, sentAt: Date.parse(event.at) };
 }
 
+/** A wait outcome plus the host epoch it was observed under, to fence the job row update. */
+export type HostTurnOutcome = TurnOutcome & { epoch?: number };
+
+/**
+ * One host epoch's view of the log. `all` is the whole log, for lookups keyed by turn number,
+ * command ID or request ID, which stay unique across epochs. Everything about the host process
+ * (its start, socket, provider group, readiness, exit, open requests) comes from `scoped` only.
+ */
+interface EpochView {
+  epoch: number;
+  all: LogEvent[];
+  scoped: LogEvent[];
+}
+
+/** The events of the epoch that holds `index`: from its host.started up to the next one. */
+function segmentAt(events: LogEvent[], index: number): LogEvent[] {
+  let start = 0;
+  for (let i = index; i >= 0; i--) {
+    if (events[i]?.type === "host.started") { start = i; break; }
+  }
+  let end = events.length;
+  for (let i = index + 1; i < events.length; i++) {
+    if (events[i]?.type === "host.started") { end = i; break; }
+  }
+  return events.slice(start, end);
+}
+
 export class HostTransport implements Transport {
   readonly name = "host";
 
@@ -69,6 +98,37 @@ export class HostTransport implements Transport {
 
   events(job: Pick<Job, "id">): LogEvent[] {
     return readEvents(this.directory(job));
+  }
+
+  /**
+   * The host epoch that owns the job now: the published lease, else the newest host.started, else 1.
+   * A lease may name an epoch whose host.started is not logged yet; its view is then empty.
+   */
+  observedEpoch(job: Pick<Job, "id">, events = this.events(job)): number {
+    let lease: number | undefined;
+    try {
+      lease = readHostLease(this.directory(job))?.epoch;
+    } catch {
+      // An unreadable lease: fall back to the log.
+    }
+    if (lease !== undefined) return lease;
+    const started = events.findLast((event) => event.type === "host.started");
+    return started?.type === "host.started" ? started.epoch : 1;
+  }
+
+  private view(job: Pick<Job, "id">, all = this.events(job)): EpochView {
+    const epoch = this.observedEpoch(job, all);
+    return { epoch, all, scoped: eventsForEpoch(all, epoch) };
+  }
+
+  /** Whether a newer epoch than `epoch` has claimed the job since it was observed. */
+  private superseded(job: Pick<Job, "id">, epoch: number): boolean {
+    try {
+      const current = readHostLease(this.directory(job))?.epoch;
+      return current !== undefined && current !== epoch;
+    } catch {
+      return true;
+    }
   }
 
   acceptedCommand(job: Pick<Job, "id">, commandId: string): AcceptedEvent | undefined {
@@ -92,7 +152,7 @@ export class HostTransport implements Transport {
   }
 
   hostExited(job: Pick<Job, "id">): boolean {
-    const host = this.events(job).find((event) => event.type === "host.started");
+    const host = this.view(job).scoped.find((event) => event.type === "host.started");
     return host !== undefined && !hostAlive(host);
   }
 
@@ -114,9 +174,12 @@ export class HostTransport implements Transport {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       return null;
     }
-    const events = this.events(job);
-    const ended = events.find((event) => event.type === "turn.ended" && event.turn === job.turn);
-    const started = events.find((event) => event.type === "turn.started" && event.turn === job.turn);
+    const all = this.events(job);
+    const ended = all.find((event) => event.type === "turn.ended" && event.turn === job.turn);
+    const startedAt = all.findIndex((event) => event.type === "turn.started" && event.turn === job.turn);
+    const started = all[startedAt];
+    // The model and readiness of the epoch that ran the turn, never another epoch's.
+    const events = startedAt >= 0 ? segmentAt(all, startedAt) : this.view(job, all).scoped;
     const turnModel = events.findLast((event) => event.type === "model" && started?.type === "turn.started"
       && event.nativeTurnId === started.nativeTurnId);
     const ready = events.find((event) => event.type === "session.ready");
@@ -129,8 +192,8 @@ export class HostTransport implements Transport {
     return `Model: ${model}${job.effort ? `\nEffort: ${job.effort}` : ""}${speedLine}\n\n${body}`;
   }
 
-  private async call(job: Job, op: ControlOperation, events = this.events(job), timeoutMs = 2000): Promise<unknown> {
-    const started = events.find((event) => event.type === "host.started");
+  private async call(job: Job, op: ControlOperation, view = this.view(job), timeoutMs = 2000): Promise<unknown> {
+    const started = view.scoped.find((event) => event.type === "host.started");
     if (!started) throw new Error("host has not started");
     const hostDir = this.directory(job);
     return callControl(hostDir, started.socketPath ?? join(hostDir, "host.sock"), op, timeoutMs);
@@ -166,6 +229,8 @@ export class HostTransport implements Transport {
         ...(worker.name ? { worker: worker.name } : {}),
         ...(job.label && job.label !== job.id ? { label: job.label } : {}),
         ...(job.branch ? { branch: job.branch } : {}),
+        retry: worker.retry,
+        epoch: 1,
       });
       mkdirSync(join(stateDir, "hosts"), { recursive: true, mode: 0o700 });
       mkdirSync(hostDir, { mode: 0o700 });
@@ -182,7 +247,7 @@ export class HostTransport implements Transport {
       const start = Date.now();
       const deadline = start + (timeoutMs ?? 90_000);
       for (;;) {
-        const events = this.events(job);
+        const events = eventsForEpoch(this.events(job), 1);
         const failed = events.find((event) => event.type === "session.failed");
         if (failed) {
           await saveScreen(this.rex, job, block);
@@ -227,7 +292,7 @@ export class HostTransport implements Transport {
         const op: ControlOperation = steer
           ? { op: "send", text, commandId, steer: true }
           : { op: "send", text, commandId };
-        return Acceptance.parse(await this.call(job, op, this.events(job), Math.max(1, end - Date.now())));
+        return Acceptance.parse(await this.call(job, op, this.view(job), Math.max(1, end - Date.now())));
       } catch (error) {
         const receipt = this.receipt(job, commandId);
         if (receipt) return receipt;
@@ -256,12 +321,12 @@ export class HostTransport implements Transport {
    * process. A host whose PID is alive counts as alive even when its socket or Rex does not answer,
    * and a host that never recorded its start is "unknown", because nothing shows it died.
    */
-  private async liveness(job: Job, events: LogEvent[]): Promise<Liveness> {
+  private async liveness(job: Job, view: EpochView): Promise<Liveness> {
     try {
-      await this.call(job, { op: "hello" }, events);
+      await this.call(job, { op: "hello" }, view);
       return "alive";
     } catch {
-      const host = events.findLast((event) => event.type === "host.started");
+      const host = view.scoped.findLast((event) => event.type === "host.started");
       if (!host) return "unknown";
       return hostLiveness(host);
     }
@@ -287,18 +352,21 @@ export class HostTransport implements Transport {
     return { ...base, status: "error", detail: failure.message, failure };
   }
 
-  private removeDeadSocket(job: Job, events: LogEvent[]): void {
-    const started = events.find((event) => event.type === "host.started");
+  private removeDeadSocket(job: Job, view: EpochView): void {
+    const started = view.scoped.find((event) => event.type === "host.started");
     if (!started || hostLiveness(started) !== "dead") return;
+    // A newer epoch owns the folder: its socket and identity are not this dead host's to remove.
+    if (this.superseded(job, view.epoch)) return;
     const directory = this.directory(job);
     const path = started.socketPath ?? join(directory, "host.sock");
     const expected = recordedSocketIdentity(directory);
     if (expected && socketIdentity(path) === expected) rmSync(path, { force: true });
   }
 
-  private async settleShutdown(job: Job, terminal: TurnOutcome, events: LogEvent[]): Promise<TurnOutcome> {
+  private async settleShutdown(job: Job, terminal: TurnOutcome, view: EpochView): Promise<HostTurnOutcome> {
     const code = terminal.failure?.code;
-    if (code !== SHUTDOWN_CODE && code !== PANE_SHUTDOWN_CODE) return terminal;
+    if (code !== SHUTDOWN_CODE && code !== PANE_SHUTDOWN_CODE) return { ...terminal, epoch: view.epoch };
+    const events = view.scoped;
     const started = events.find((event) => event.type === "host.started");
     const group = events.findLast((event) => event.type === "provider.spawned");
     const { failure, ...outcome } = terminal;
@@ -306,15 +374,18 @@ export class HostTransport implements Transport {
     // never reached its close request or if the pane received EOF.
     // Settle, and reap the provider group, only on proof the host exited: its recorded PID is dead.
     // Without a recorded start, a gone pane or an unreachable Rex proves nothing about the host.
-    const exited = started !== undefined && hostLiveness(started) === "dead";
+    // A newer epoch may own the job (and a new provider group) by now: never reap for it.
+    const exited = started !== undefined && hostLiveness(started) === "dead" && !this.superseded(job, view.epoch);
     if (exited && !providerExitUnconfirmed(events) && (!group || await reapGroup(group))) {
-      this.removeDeadSocket(job, events);
-      return { ...outcome, status: code === SHUTDOWN_CODE ? "cancelled" : "exited", detail: failure?.message ?? terminal.detail };
+      this.removeDeadSocket(job, view);
+      return {
+        ...outcome, status: code === SHUTDOWN_CODE ? "cancelled" : "exited", detail: failure?.message ?? terminal.detail, epoch: view.epoch,
+      };
     }
-    return { ...outcome, seq: job.event_seq, ...(job.failure ? { failure: job.failure } : {}) };
+    return { ...outcome, seq: job.event_seq, ...(job.failure ? { failure: job.failure } : {}), epoch: view.epoch };
   }
 
-  async wait(job: Job, { timeoutMs }: { timeoutMs: number }): Promise<TurnOutcome> {
+  async wait(job: Job, { timeoutMs }: { timeoutMs: number }): Promise<HostTurnOutcome> {
     if (job.turn === null || !["running", "blocked"].includes(job.status)) {
       return { turn: job.turn, seq: job.event_seq, status: job.status, detail: job.detail ?? "" };
     }
@@ -322,29 +393,50 @@ export class HostTransport implements Transport {
     const deadline = Date.now() + timeoutMs;
     let backoff = 100;
     for (;;) {
-      let events = this.events(job);
-      const terminal = this.terminal(job, events);
+      let view = this.view(job);
+      const terminal = this.terminal(job, view.all);
       if (terminal) {
         await saveScreen(this.rex, job, job.block_id);
-        return this.settleShutdown(job, terminal, events);
+        return this.settleShutdown(job, terminal, view);
       }
-      const liveness = await this.liveness(job, events);
-      // Use the log after the liveness probe rather than a possibly stale request set.
-      events = this.events(job);
-      const afterProbe = this.terminal(job, events);
+      const liveness = await this.liveness(job, view);
+      // Use the log after the liveness probe rather than a possibly stale request set. The probe
+      // judged the epoch it observed; a newer one means looking again.
+      const observed = view.epoch;
+      view = this.view(job);
+      // Look again (bounded by the deadline) when the epoch changed, or before cleanup under a newer lease.
+      const reobserve = async (): Promise<HostTurnOutcome | undefined> => {
+        if (Date.now() >= deadline) return { turn, seq: job.event_seq, status: "running", detail: UNCONFIRMED, requests: [] };
+        await sleep(Math.min(100, Math.max(0, deadline - Date.now())));
+        return undefined;
+      };
+      if (view.epoch !== observed) {
+        const timedOut = await reobserve();
+        if (timedOut) return timedOut;
+        continue;
+      }
+      const afterProbe = this.terminal(job, view.all);
       if (afterProbe) {
         await saveScreen(this.rex, job, job.block_id);
-        return this.settleShutdown(job, afterProbe, events);
+        return this.settleShutdown(job, afterProbe, view);
       }
+      const events = view.scoped;
+      // A dead epoch's open requests expired with it; only this epoch's can still be answered.
       const requests = requestsFrom(events).filter((request) => request.turn === turn);
-      const seq = events.at(-1)?.seq ?? job.event_seq;
-      const base = { turn, seq, requests };
+      const seq = view.all.at(-1)?.seq ?? job.event_seq;
+      const base = { turn, seq, requests, epoch: view.epoch };
       const blocking = requests.some((request) => request.blocking);
       if (liveness === "dead") {
-        this.removeDeadSocket(job, events);
+        // Recheck the lease right before cleanup: a replacement epoch's group is never this waiter's to reap.
+        if (this.superseded(job, view.epoch)) {
+          const timedOut = await reobserve();
+          if (timedOut) return timedOut;
+          continue;
+        }
+        this.removeDeadSocket(job, view);
         const group = events.findLast((event) => event.type === "provider.spawned");
         const reaped = !providerExitUnconfirmed(events) && (!group || await reapGroup(group));
-        const accepted = events.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === turn);
+        const accepted = view.all.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === turn);
         let report = existsSync(this.reportPath(job, turn));
         if (!report && accepted) {
           report = snapshot(this.directory(job), job.job_dir, turn, Date.parse(accepted.at)) !== null
@@ -381,22 +473,23 @@ export class HostTransport implements Transport {
 
   async respond(job: Job, id: string, decision: Decision, seq: number): Promise<PendingRequest> {
     if (decision.kind === "cancel") throw new Error("cancel is reserved for the host");
-    const events = this.events(job);
-    const opened = events.find((event) => event.type === "request.opened" && event.request.id === id);
+    const view = this.view(job);
+    // Only the current epoch's host can answer; an earlier epoch's request died with it.
+    const opened = view.scoped.find((event) => event.type === "request.opened" && event.request.id === id);
     if (opened?.type !== "request.opened") throw new Error(`unknown request ${id}`);
-    return PendingRequest.parse(await this.call(job, { op: "respond", id, seq, decision }, events));
+    return PendingRequest.parse(await this.call(job, { op: "respond", id, seq, decision }, view));
   }
 
   async stop(job: Job): Promise<"closed" | "unconfirmed"> {
     const deadline = Date.now() + 15_000;
     try {
       await within(async () => {
-        const events = this.events(job);
-        const started = events.find((event) => event.type === "host.started");
+        const view = this.view(job);
+        const started = view.scoped.find((event) => event.type === "host.started");
         const shutdownAt = Date.now();
         if (started && hostLiveness(started) !== "dead") {
           try {
-            await this.call(job, { op: "shutdown" }, events);
+            await this.call(job, { op: "shutdown" }, view);
             // Give the host time to settle requests before Rex sends SIGHUP on close.
             while (hostAlive(started) && Date.now() - shutdownAt < 11_000) await sleep(50);
           } catch {
@@ -404,8 +497,10 @@ export class HostTransport implements Transport {
           }
         }
         await saveScreen(this.rex, job, job.block_id);
-        const beforeClose = this.events(job);
-        if (providerExitUnconfirmed(beforeClose)) {
+        const beforeClose = this.view(job);
+        // A newer epoch took over meanwhile: this stop no longer describes the running host.
+        if (beforeClose.epoch !== view.epoch) throw new Error("a newer host epoch took over");
+        if (providerExitUnconfirmed(beforeClose.scoped)) {
           this.removeDeadSocket(job, beforeClose);
           throw new Error("provider exit is unconfirmed");
         }
@@ -415,7 +510,9 @@ export class HostTransport implements Transport {
           if (pane === "unknown") throw new Error("pane state is unknown");
           if (pane === "open") await this.rex.close(job.block_id);
         }
-        const finalEvents = this.events(job);
+        const finalView = this.view(job);
+        if (finalView.epoch !== view.epoch) throw new Error("a newer host epoch took over");
+        const finalEvents = finalView.scoped;
         const group = finalEvents.findLast((event) => event.type === "provider.spawned");
         const finalHost = finalEvents.find((event) => event.type === "host.started");
         // Reaping the provider group needs proof the host is gone: a recorded host that is dead.
@@ -424,8 +521,9 @@ export class HostTransport implements Transport {
           while (hostLiveness(finalHost) !== "dead" && Date.now() < Math.min(deadline - 1000, shutdownAt + 12_000)) await sleep(50);
           if (hostLiveness(finalHost) !== "dead") throw new Error("host exit is unconfirmed");
         }
-        this.removeDeadSocket(job, finalEvents);
+        this.removeDeadSocket(job, finalView);
         if (providerExitUnconfirmed(finalEvents)) throw new Error("provider exit is unconfirmed");
+        if (group && this.superseded(job, finalView.epoch)) throw new Error("a newer host epoch took over");
         if (group && !(await reapGroup(group, Math.max(0, Math.min(2000, (deadline - Date.now() - 100) / 2))))) {
           throw new Error("provider group is still alive");
         }
@@ -441,16 +539,19 @@ export class HostTransport implements Transport {
    * The host's state for status and follow-up checks. `alive` is null when liveness could not be
    * confirmed; pending requests are kept then, since nothing shows they expired.
    */
-  async live(job: Job): Promise<{ alive: boolean | null; unreachable?: true; requests: PendingRequest[]; outcome?: TurnOutcome }> {
-    const liveness = await this.liveness(job, this.events(job));
-    const events = this.events(job);
-    if (liveness === "dead") this.removeDeadSocket(job, events);
-    const terminal = this.terminal(job, events);
-    const outcome = terminal && await this.settleShutdown(job, terminal, events);
-    const alive = liveness === "unknown" ? null : liveness === "alive";
+  async live(job: Job): Promise<{ alive: boolean | null; unreachable?: true; requests: PendingRequest[]; outcome?: HostTurnOutcome }> {
+    const probed = this.view(job);
+    const liveness = await this.liveness(job, probed);
+    const view = this.view(job);
+    // The probe described an epoch that has since been replaced: report it as unconfirmed.
+    const state: Liveness = view.epoch === probed.epoch ? liveness : "unknown";
+    if (state === "dead") this.removeDeadSocket(job, view);
+    const terminal = this.terminal(job, view.all);
+    const outcome = terminal && await this.settleShutdown(job, terminal, view);
+    const alive = state === "unknown" ? null : state === "alive";
     return {
       alive, ...(alive === null ? { unreachable: true as const } : {}),
-      requests: liveness === "dead" ? [] : requestsFrom(events), ...(outcome ? { outcome } : {}),
+      requests: state === "dead" ? [] : requestsFrom(view.scoped), ...(outcome ? { outcome } : {}),
     };
   }
 }

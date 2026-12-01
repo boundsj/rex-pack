@@ -57,13 +57,7 @@ export const Job = z.object({
   // The host epoch whose observation produced this row state; fences writers from an older epoch.
   host_epoch: z.int().positive().nullable().default(null),
 });
-type JobRow = z.infer<typeof Job>;
-/**
- * Durability columns that launch() does not set yet. They are optional in the type only until
- * jobs.ts fills them at launch; rows read back always have them (null when unset).
- */
-type PendingColumns = "worker_name" | "native_session_id" | "retry_usage_limits" | "retry_after_interruption" | "host_epoch";
-export type Job = Omit<JobRow, PendingColumns> & Partial<Pick<JobRow, PendingColumns>>;
+export type Job = z.infer<typeof Job>;
 
 const ADDED_COLUMNS = {
   origin_dir: "TEXT",
@@ -113,7 +107,7 @@ function encodeFields(fields: JobFields) {
   };
 }
 
-function decodeJob(row: Record<string, unknown>): JobRow {
+function decodeJob(row: Record<string, unknown>): Job {
   const decoded: Record<string, unknown> = { ...row, failure: typeof row.failure === "string" ? JSON.parse(row.failure) : row.failure };
   for (const col of BOOLEAN_COLUMNS) {
     const value = row[col];
