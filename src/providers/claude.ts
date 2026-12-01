@@ -4,7 +4,8 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type {
-  AccountInfo, CanUseTool, Options, PermissionResult, Query, SDKMessage, SDKUserMessage, SpawnOptions, SpawnedProcess,
+  AccountInfo, CanUseTool, GetSessionMessagesOptions, Options, PermissionResult, Query, SDKMessage, SDKUserMessage,
+  SessionMessage, SpawnOptions, SpawnedProcess,
 } from "@anthropic-ai/claude-agent-sdk";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
@@ -14,7 +15,7 @@ import {
   sanitizeToolOptionalFields,
   type Capabilities, type Failure, type ProviderSession, type RequestDraft,
   SteerRefused, type SessionHooks, type ToolKind, type ToolLines, type ToolTests, type TurnConfirmationEvidence,
-  type TurnProbeResult,
+  type TurnInspection, type TurnProbeResult,
 } from "../host/session.ts";
 import {
   countPatchLines, parseTestCounts, redactedUrlOrigin, safePath, summarizeSafeCommand,
@@ -40,9 +41,77 @@ export interface ClaudeSessionOptions {
   loadQuery?: () => Promise<ClaudeQuery>;
   // How long a turn waits for a result to cover input that could not be cancelled. Default 30 s.
   drainMs?: number;
+  // Reads a session transcript for inspectTurn(). Defaults to the SDK's getSessionMessages.
+  getSessionMessages?: (sessionId: string, options?: GetSessionMessagesOptions) => Promise<SessionMessage[]>;
+  // How long a resumed open() waits for system/init to report the model it must verify. Default 10 s.
+  identityWaitMs?: number;
 }
 
 const DRAIN_MS = 30_000;
+const IDENTITY_WAIT_MS = 10_000;
+
+function resumeMismatch(message: string): ClaudeFailure {
+  return new ClaudeFailure({ class: "provider", code: "resume_identity_mismatch", retryable: false, message });
+}
+
+// The parts of a transcript message inspectTurn() reads. The SDK types `message` as unknown.
+type TranscriptBlock = { type?: unknown; text?: unknown };
+function transcriptContent(message: SessionMessage): { blocks: TranscriptBlock[]; text: string | null } {
+  const body = asRecord(message.message);
+  const content = body?.content;
+  if (typeof content === "string") return { blocks: [{ type: "text", text: content }], text: content };
+  if (!Array.isArray(content)) return { blocks: [], text: null };
+  const blocks = content.filter((block): block is TranscriptBlock => typeof block === "object" && block !== null);
+  const texts = blocks.flatMap((block) => block.type === "text" && typeof block.text === "string" ? [block.text] : []);
+  return { blocks, text: texts.length ? texts.join("\n") : null };
+}
+
+// Claude Code records a user interrupt as a plain user text message in the transcript.
+const interruptMarker = /^\[Request interrupted by user/;
+
+/**
+ * What a Claude transcript says became of the turn that `commandId` started. Never guesses
+ * "completed": it needs a final top-level assistant reply with no tool call outstanding.
+ */
+export function inspectClaudeTranscript(messages: SessionMessage[], commandId: string): TurnInspection {
+  if (messages.length === 0) return { state: "unknown", detail: "no session transcript found" };
+  const at = messages.findIndex((message) => message.type === "user" && message.uuid === commandId);
+  if (at < 0) return { state: "not_found", detail: "the transcript has no user message with this command ID" };
+  const nativeTurnId = commandId;
+  // Subagent messages and system notices do not end the main turn.
+  const segment: SessionMessage[] = [];
+  for (const message of messages.slice(at + 1)) {
+    if (message.parent_tool_use_id !== null || message.type === "system") continue;
+    if (message.type === "user") {
+      const { blocks, text } = transcriptContent(message);
+      if (text !== null && interruptMarker.test(text.trim())) {
+        return { state: "interrupted", nativeTurnId, detail: "Claude recorded an interrupt" };
+      }
+      const toolResult = blocks.some((block) => block.type === "tool_result");
+      // A later prompt starts another turn (or a steer). This turn's evidence ends there.
+      if (!toolResult) break;
+    }
+    segment.push(message);
+  }
+  const last = segment.at(-1);
+  if (!last) return { state: "interrupted", nativeTurnId, detail: "Claude recorded the input but no reply" };
+  if (last.type === "user") return { state: "interrupted", nativeTurnId, detail: "stopped after a tool result, before Claude replied" };
+  const body = asRecord(last.message);
+  const stop = body?.stop_reason;
+  const { blocks } = transcriptContent(last);
+  if (body?.model === "<synthetic>") return { state: "unknown", nativeTurnId, detail: "Claude's last reply is a synthetic error" };
+  if (blocks.some((block) => block.type === "tool_use") || stop === "tool_use") {
+    return { state: "interrupted", nativeTurnId, detail: "stopped mid-tool" };
+  }
+  if (stop === "max_tokens" || stop === "pause_turn" || stop === "refusal") {
+    return { state: "interrupted", nativeTurnId, detail: `Claude's last reply stopped with ${stop}` };
+  }
+  if (stop === "end_turn" || stop === "stop_sequence") return { state: "completed", nativeTurnId };
+  if ((stop === null || stop === undefined) && blocks.some((block) => block.type === "text")) {
+    return { state: "completed", nativeTurnId, detail: "final assistant reply has no tool call" };
+  }
+  return { state: "unknown", nativeTurnId, detail: "Claude's last reply does not show whether the turn finished" };
+}
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const effortValues = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -218,6 +287,10 @@ export class ClaudeSession implements ProviderSession {
   // The session ID and model system/init last reported.
   private identified?: string;
   private initModel?: string;
+  // Woken when system/init reports a model, for a resumed open() waiting to verify it.
+  private initArrived?: () => void;
+  // The session ID passed to the SDK: picked fresh, or the one being resumed.
+  private sessionId?: string;
   // Approval or question requests waiting on the host.
   private pendingRequests = 0;
 
@@ -262,15 +335,18 @@ export class ClaudeSession implements ProviderSession {
       ...(model !== null ? { model } : {}), ...(sdkEffort ? { effort: sdkEffort } : {}),
       ...(this.fast ? { fastMode: true } : {}) };
 
-    // Pick the session ID up front so it is known before Claude reports it.
-    const sessionId = randomUUID();
+    // A resumed host continues the earlier session. A fresh one picks its session ID up front so it
+    // is known before Claude reports it. The SDK refuses sessionId together with resume.
+    const resume = this.spec.resume;
+    const sessionId = resume ? resume.nativeSessionId : randomUUID();
+    this.sessionId = sessionId;
     try {
       if (this.closed) throw new Error("Claude session closed during launch.");
       this.query = sdkQuery({
         prompt: this.promptStream(),
         options: {
           cwd: workdir, additionalDirectories, pathToClaudeCodeExecutable: command,
-          env, permissionMode, settingSources, sessionId,
+          env, permissionMode, settingSources, ...(resume ? { resume: resume.nativeSessionId } : { sessionId }),
           abortController: this.abort, includePartialMessages: true,
           ...(model !== null ? { model } : {}), ...(sdkEffort ? { effort: sdkEffort } : {}),
           ...(this.fast ? { settings: { fastMode: true } } : {}),
@@ -295,6 +371,8 @@ export class ClaudeSession implements ProviderSession {
         else this.hooks.emit({ type: "notice", text: `Claude's advisory model list omits ${model}.` });
       }
       if (this.fast) await this.verifyFastMode(this.query, failed, model, resolvedModel, match);
+      const accountFingerprint = claudeAccountFingerprint(account);
+      if (resume) await this.verifyResumeIdentity(resume, accountFingerprint, failed);
       if (this.failure || this.closed) {
         throw new ClaudeFailure(this.failure ?? classifyClaudeFailure({ transport: true }));
       }
@@ -303,7 +381,7 @@ export class ClaudeSession implements ProviderSession {
         model: resolvedModel, account: account.subscriptionType ?? null, effective: this.effective,
         ...(this.fast ? { speed: "fast" } : {}),
         nativeSessionId: this.identified ?? sessionId,
-        accountFingerprint: claudeAccountFingerprint(account),
+        accountFingerprint,
         // Only Claude's own system/init says which model runs. The requested alias and the
         // advisory model list are not proof, so without system/init the model stays unknown.
         effectiveModel: this.initModel ?? null,
@@ -561,6 +639,58 @@ export class ClaudeSession implements ProviderSession {
     return { state: "unknown", detail: "Claude process is running, but no tool is in progress" };
   }
 
+  // A resumed session must run as the account and model the earlier host recorded. Checked before
+  // open() reports readiness, so no input reaches a different account or model.
+  private async verifyResumeIdentity(
+    resume: NonNullable<HostSpec["resume"]>, accountFingerprint: string | null, failed: Promise<never>,
+  ): Promise<void> {
+    const expectedAccount = resume.expectedAccountFingerprint ?? null;
+    if (expectedAccount !== null && accountFingerprint !== expectedAccount) {
+      throw resumeMismatch(accountFingerprint === null
+        ? "Claude did not report enough account detail to confirm the resumed session's account."
+        : "Claude is signed in to a different account than the session being resumed.");
+    }
+    const expectedModel = resume.expectedEffectiveModel ?? null;
+    if (expectedModel === null) return;
+    if (this.initModel === undefined) {
+      // Only system/init names the model Claude runs. Wait a bounded time for it.
+      const arrived = new Promise<void>((resolve) => { this.initArrived = resolve; });
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, this.deps.identityWaitMs ?? IDENTITY_WAIT_MS);
+      });
+      try {
+        await Promise.race([arrived, timeout, failed]);
+      } finally {
+        clearTimeout(timer);
+        delete this.initArrived;
+      }
+    }
+    if (this.initModel === undefined) {
+      throw resumeMismatch(`Claude did not report its model, so the resumed session's model ${expectedModel} could not be confirmed.`);
+    }
+    if (this.initModel !== expectedModel) {
+      throw resumeMismatch(`Claude now runs model ${this.initModel}, not ${expectedModel} as the session being resumed did.`);
+    }
+  }
+
+  // Reads the session transcript to learn what became of the turn commandId started. Never sends
+  // input. An empty transcript is "unknown", never a reason to replay.
+  async inspectTurn(_nativeTurnId: string | null, commandId: string): Promise<TurnInspection> {
+    const sessionId = this.spec.resume?.nativeSessionId ?? this.identified ?? this.sessionId;
+    if (!sessionId) return { state: "unknown", detail: "Claude session ID is not known" };
+    let messages: SessionMessage[];
+    try {
+      const read = this.deps.getSessionMessages
+        ?? await import("@anthropic-ai/claude-agent-sdk").then((sdk) => sdk.getSessionMessages);
+      if (!read) return { state: "unknown", detail: "this Claude SDK cannot read session transcripts" };
+      messages = await read(sessionId, { dir: this.spec.workdir });
+    } catch {
+      return { state: "unknown", detail: "could not read the Claude session transcript" };
+    }
+    return inspectClaudeTranscript(messages, commandId);
+  }
+
   // Re-reads the signed-in account and the model system/init last reported.
   async verifyIdentity(): Promise<{ accountFingerprint: string | null; effectiveModel: string | null }> {
     if (!this.query || !this.isUsable()) {
@@ -731,7 +861,10 @@ export class ClaudeSession implements ProviderSession {
       const model = typeof frame.model === "string" && frame.model ? frame.model : undefined;
       const changed = frame.session_id !== this.identified || (model !== undefined && model !== this.initModel);
       this.identified = frame.session_id;
-      if (model !== undefined) this.initModel = model;
+      if (model !== undefined) {
+        this.initModel = model;
+        this.initArrived?.();
+      }
       if (changed && this.ready) {
         this.hooks.emit({
           type: "session.identified", nativeSessionId: frame.session_id, ...(model !== undefined ? { effectiveModel: model } : {}),
