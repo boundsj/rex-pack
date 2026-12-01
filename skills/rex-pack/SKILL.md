@@ -227,6 +227,12 @@ with a symbol.
    Exit 0 all done · 10 a worker needs a person · 11 error / no report / exited / cancelled ·
    124 still running (run `wait` again). Read `failure.class` and `detail` before deciding whether
    to retry or ask the user to sign in.
+
+   **If Rex quits and reopens.** As long as Rex Server stays up, your workers keep running. Keep
+   using the same job IDs: `wait` them again and read each report once. Don't launch a job again or
+   resend its prompt. A pending approval stays pending; answer it once. A cancelled worker stays
+   stopped. While Rex is unreachable, `wait` returns 124 (or 10 if a worker was already blocked),
+   not 11, so just `wait` again.
 5. **Read each report** with `$RP result JOB` and continue the user's task. Verify claimed changes
    on disk (diff, tests) before integrating; a report is not proof. `result` closes a finished
    worker's pane; use `result JOB --keep` when you plan a follow-up `send`. `$RP cleanup --done`

@@ -34,9 +34,8 @@ export class PaneTransport implements Transport {
         anchor, split, opened, trust,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       }, this.clock);
-      // LaunchOutcome has no "launching" yet (Slice 1.4): until it does, an open, unsent pane is
-      // reported as an error with its block kept, so the pane stays findable.
-      started = !result.ok && result.status === "launching" ? { ...result, status: "error" } : result;
+      // An open, unsent pane comes back as "launching" with its block kept, so it stays findable.
+      started = result;
       if (!started.ok && report) {
         try {
           const failure = Failure.parse(JSON.parse(readFileSync(report, "utf8")));

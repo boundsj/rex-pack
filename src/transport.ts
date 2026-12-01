@@ -18,7 +18,7 @@ export interface LaunchSpec {
 
 export type LaunchOutcome =
   | { ok: true; block: string; detail?: string }
-  | { ok: false; block: string | null; status: "blocked" | "exited" | "error"; detail: string; failure?: Failure };
+  | { ok: false; block: string | null; status: "blocked" | "exited" | "error" | "launching"; detail: string; failure?: Failure };
 
 export interface Transport {
   readonly name: "pane" | "host";
