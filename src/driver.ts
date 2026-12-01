@@ -4,7 +4,7 @@
 import { homedir } from "node:os";
 import { isAbsolute, normalize, relative } from "node:path";
 import type { Kind } from "./workers.ts";
-import type { Rex, StatusRecord } from "./rex.ts";
+import { paneState, type Rex, type StatusRecord } from "./rex.ts";
 
 export interface Clock {
   now(): number;
@@ -14,14 +14,18 @@ export const realClock: Clock = { now: () => Date.now(), sleep: (ms) => new Prom
 
 export type StartResult =
   | { ok: true; block: string }
-  | { ok: false; block: string | null; status: "blocked" | "exited" | "error"; detail: string };
+  | { ok: false; block: string | null; status: "blocked" | "exited" | "error"; detail: string }
+  /** Startup timed out with the pane still open, or Rex unreachable, and no prompt sent: the launch stays observable. */
+  | { ok: false; block: string; status: "launching"; detail: string };
 
 export type TurnResult =
   | { status: "done"; detail: string }
   | { status: "blocked"; detail: string }
   | { status: "error"; detail: string }
   | { status: "exited"; detail: string }
-  | { status: "running"; detail: string };
+  | { status: "running"; detail: string; unreachable?: true };
+
+const UNREACHABLE = "Rex is unreachable; worker status could not be confirmed";
 
 /** Footers that mean an agent's input box is up (claude, codex, agy, grok, muse, pi). */
 const READY_RE = /for shortcuts|mode on|accept edits on|bypass permissions on|⏵⏵|⏸|^ *\? for( |$)/m;
@@ -83,12 +87,24 @@ export async function start(rex: Rex, o: StartOptions, clock: Clock = realClock)
   let trustAnsweredAt = 0;
   let movedAt = 0;
   let trustSeenAt = 0;
+  let unreachable = false;
   while (clock.now() < deadline) {
-    const alive = await rex.alive(block);
-    if (alive === false || (alive === null && !(await rex.exists(block)))) {
+    const alive = await rex.alive(block).catch(() => null);
+    const state = alive === null ? await paneState(rex, block) : "open";
+    if (alive === false || state === "gone") {
       return { ok: false, block, status: "exited", detail: `${o.command} exited during startup` };
     }
-    const screen = await rex.screen(block);
+    let screen: string;
+    try {
+      screen = await rex.screen(block);
+    } catch {
+      // Rex is down or restarting: an outage is not an exit, so keep looking until the deadline.
+      unreachable = true;
+      readyCount = 0;
+      await clock.sleep(Math.min(Math.max(deadline - clock.now(), 0), 1000));
+      continue;
+    }
+    unreachable = state === "unknown";
     const rec = await rex.status(block);
     const tail = screen.split("\n").slice(-40).join("\n");
 
@@ -120,7 +136,11 @@ export async function start(rex: Rex, o: StartOptions, clock: Clock = realClock)
     if (readyCount >= 2) return { ok: true, block };
     await clock.sleep(500);
   }
-  return { ok: false, block, status: "error", detail: `not ready after ${Math.round((o.timeoutMs ?? 120_000) / 1000)}s; look at the pane` };
+  const waited = `not ready after ${Math.round((o.timeoutMs ?? 120_000) / 1000)}s`;
+  return {
+    ok: false, block, status: "launching",
+    detail: unreachable ? `${waited}: ${UNREACHABLE}; the prompt was not sent` : `${waited}; the prompt was not sent; look at the pane`,
+  };
 }
 
 /** Type a prompt and submit it once the input box shows it. Returns when it was submitted (ms). */
@@ -174,10 +194,23 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
   let sawWorking = false;
   let approved = "";
   while (true) {
-    if (!(await rex.exists(block)) || (await rex.alive(block)) === false) {
-      return { status: "exited", detail: "the worker's process exited" };
+    const state = await paneState(rex, block);
+    let alive: boolean | null = null;
+    let rec: StatusRecord | null = null;
+    try {
+      alive = await rex.alive(block);
+      if (state === "open") rec = await rex.status(block);
+    } catch {
+      // A transient Rex failure proves nothing about the worker.
     }
-    const rec = await rex.status(block);
+    if (state === "gone" || alive === false) return { status: "exited", detail: "the worker's process exited" };
+    if (state === "unknown") {
+      // Rex could not answer: retry with a bounded backoff, and never report an exit we didn't see.
+      const left = deadline - clock.now();
+      if (left <= 0) return { status: "running", detail: UNREACHABLE, unreachable: true };
+      await clock.sleep(Math.min(left, 1000));
+      continue;
+    }
     if (after(rec, o.since)) {
       const msg = rec?.msg ?? "";
       switch (rec?.state) {
@@ -193,7 +226,8 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
         case "error":
           return { status: "error", detail: msg || "the worker reported an error" };
         case "blocked": {
-          const path = o.approveIn && rec.updated_at !== approved ? await approveWrite(rex, block, rec, o.approveIn) : null;
+          const path = o.approveIn && rec.updated_at !== approved
+            ? await approveWrite(rex, block, rec, o.approveIn).catch(() => null) : null;
           if (path) {
             approved = rec.updated_at ?? "";
             o.onApproved?.(path);
@@ -239,11 +273,11 @@ async function approveWrite(rex: Rex, block: string, rec: StatusRecord, dir: str
   return null;
 }
 
-/** Close the pane; "unconfirmed" if Rex still lists it afterwards. */
+/** Close the pane; "unconfirmed" unless Rex says it is gone afterwards (an unreachable Rex proves nothing). */
 export async function closePane(rex: Rex, block: string, clock: Clock = realClock): Promise<"closed" | "unconfirmed"> {
-  await rex.close(block);
+  await rex.close(block).catch(() => {});
   for (let i = 0; i < 10; i++) {
-    if (!(await rex.exists(block))) return "closed";
+    if ((await paneState(rex, block)) === "gone") return "closed";
     await clock.sleep(200);
   }
   return "unconfirmed";

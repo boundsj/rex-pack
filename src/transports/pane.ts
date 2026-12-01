@@ -1,10 +1,10 @@
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { closePane, realClock, send, start, waitTurn, type Clock } from "../driver.ts";
-import { resultPath, saveScreen } from "../jobfiles.ts";
+import { resultPath, saveScreen, screenPath } from "../jobfiles.ts";
 import { Failure, type Decision } from "../host/session.ts";
 import { claudePaneCommand } from "../providers/claude-pane.ts";
-import type { Rex, StatusRecord } from "../rex.ts";
+import { paneState, type Rex, type StatusRecord } from "../rex.ts";
 import type { Job } from "../store.ts";
 import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../transport.ts";
 import { adapters } from "../workers.ts";
@@ -28,12 +28,15 @@ export class PaneTransport implements Transport {
     const pane = report ? claudePaneCommand(worker.command, args, report, worker.speed) : { command: worker.command, args };
     let started: LaunchOutcome;
     try {
-      started = await start(this.rex, {
+      const result = await start(this.rex, {
         dir: job.workdir, label: job.label, command: pane.command, args: pane.args,
         ...(worker.adapter.kind ? { kind: worker.adapter.kind } : {}),
         anchor, split, opened, trust,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       }, this.clock);
+      // LaunchOutcome has no "launching" yet (Slice 1.4): until it does, an open, unsent pane is
+      // reported as an error with its block kept, so the pane stays findable.
+      started = !result.ok && result.status === "launching" ? { ...result, status: "error" } : result;
       if (!started.ok && report) {
         try {
           const failure = Failure.parse(JSON.parse(readFileSync(report, "utf8")));
@@ -70,12 +73,27 @@ export class PaneTransport implements Transport {
       finished: hasResult,
       onApproved: (path) => appendFileSync(join(job.job_dir, "approvals.log"), `${new Date().toISOString()} approved write ${path}\n`),
     }, this.clock);
-    await saveScreen(this.rex, job, job.block_id);
+    if (outcome.status === "running" && outcome.unreachable) {
+      // Rex could not answer: keep a blocked worker blocked rather than guessing it moved on.
+      if (job.status === "blocked") return { ...position, status: "blocked", detail: job.detail ?? outcome.detail };
+      return { ...position, status: "running", detail: outcome.detail };
+    }
+    const captured = await this.captureScreen(job, job.block_id);
     if (outcome.status === "done" && !hasResult()) {
       return { ...position, status: "no_result", detail: `the turn ended without writing ${report}` };
     }
-    if (outcome.status === "exited" && hasResult()) return { ...position, ...outcome, status: "done" };
-    return { ...position, ...outcome };
+    if (outcome.status === "exited" && hasResult()) return { ...position, status: "done", detail: outcome.detail };
+    const detail = captured && (outcome.status === "exited" || outcome.status === "error")
+      ? `${outcome.detail}; last screen saved to ${screenPath(job)}` : outcome.detail;
+    return { ...position, status: outcome.status, detail };
+  }
+
+  /** Save the pane's screen; true only when this call wrote screen.txt (a gone pane leaves none). */
+  private async captureScreen(job: Job, block: string): Promise<boolean> {
+    const before = statSync(screenPath(job), { throwIfNoEntry: false })?.ino;
+    await saveScreen(this.rex, job, block);
+    const after = statSync(screenPath(job), { throwIfNoEntry: false })?.ino;
+    return after !== undefined && after !== before;
   }
 
   async respond(_job: Job, _requestId: string, _decision: Decision, _seq: number): Promise<never> {
@@ -92,13 +110,21 @@ export class PaneTransport implements Transport {
   }
 
   async stop(job: Job): Promise<"closed" | "unconfirmed"> {
-    if (!job.block_id || !(await this.rex.exists(job.block_id))) return "closed";
+    if (!job.block_id) return "closed";
+    const state = await paneState(this.rex, job.block_id);
+    // Only Rex saying the pane is gone confirms closure; an unreachable Rex proves nothing.
+    if (state === "gone") return "closed";
+    if (state === "unknown") return "unconfirmed";
     await saveScreen(this.rex, job, job.block_id);
     return closePane(this.rex, job.block_id, this.clock);
   }
 
-  async live(job: Job): Promise<(StatusRecord & { alive: boolean | null }) | null> {
-    if (!job.block_id || !(await this.rex.exists(job.block_id))) return null;
+  /** null only when the pane is confirmed gone; an unreachable Rex gives alive: null and unreachable: true. */
+  async live(job: Job): Promise<(StatusRecord & { alive: boolean | null; unreachable?: true }) | null> {
+    if (!job.block_id) return null;
+    const state = await paneState(this.rex, job.block_id);
+    if (state === "gone") return null;
+    if (state === "unknown") return { alive: null, unreachable: true };
     const rec = await this.rex.status(job.block_id);
     return { ...(rec ?? {}), alive: await this.rex.alive(job.block_id) };
   }
