@@ -15,7 +15,8 @@ import {
 } from "../src/host/session.ts";
 import { codexAccountFingerprint, createCodexSession } from "../src/providers/codex.ts";
 import { classifyCodexError } from "../src/providers/codex-errors.ts";
-import { JsonRpc, RpcError, RpcTransportError } from "../src/providers/jsonrpc.ts";
+import { JsonRpc, RpcError, RpcTimeoutError, RpcTransportError } from "../src/providers/jsonrpc.ts";
+import type { Failure } from "../src/host/session.ts";
 
 const command = fileURLToPath(new URL("./fake-codex.ts", import.meta.url));
 const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -1049,4 +1050,75 @@ test("Codex sends the command ID as clientUserMessageId and confirms receipt on 
   assert.equal(fake.wire().findLast((frame) => frame.method === "turn/start").params.clientUserMessageId, "command-1");
   // The host turns `confirmed` into turn.confirmed; the provider itself emits no stream confirmation.
   assert.ok(!fake.events.some((event) => event.type === "turn.confirmed"));
+});
+
+test("Codex never retries an oversized request, a sign-in failure, or an RPC timeout whose outcome is unknown", () => {
+  for (const error of [
+    { codexErrorInfo: "contextWindowExceeded", message: "context window exceeded" },
+    { codexErrorInfo: "context_length_exceeded", message: "fixture" },
+    { codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 413 } }, message: "Payload Too Large" },
+    { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 413 } }, message: "fixture" },
+    { codexErrorInfo: "other", message: "Your input exceeds the context window of this model" },
+    new RpcError(-32000, "too big", { httpStatusCode: 413 }),
+  ]) {
+    const failure = classifyCodexError(error);
+    assert.deepEqual([failure.class, failure.retryable], ["provider", false], JSON.stringify(error));
+    assert.match(failure.message, /too large for the model's context window\. Retrying will not help/);
+  }
+  assert.deepEqual(classifyCodexError({ codexErrorInfo: "contextWindowExceeded", message: "fixture" }).code, "contextWindowExceeded");
+  for (const error of [{ codexErrorInfo: "unauthorized", message: "fixture" }, new RpcError(-32000, "auth", { httpStatusCode: 401 })]) {
+    assert.deepEqual([classifyCodexError(error).class, classifyCodexError(error).retryable], ["sign_in", false]);
+  }
+  const timeout = classifyCodexError(new RpcTimeoutError("codex app-server request timed out (turn/start)"));
+  assert.deepEqual([timeout.class, timeout.retryable], ["transport", false]);
+  assert.match(timeout.message, /The outcome is unknown, so rex-pack will not retry it\./);
+  // A dropped connection, unlike a timeout, is a retryable transport failure.
+  assert.deepEqual([classifyCodexError(new RpcTransportError("closed")).class, classifyCodexError(new RpcTransportError("closed")).retryable],
+    ["transport", true]);
+  assert(new RpcTimeoutError("x") instanceof RpcTransportError);
+});
+
+test("an RPC request with no reply in time rejects with RpcTimeoutError", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const rpc = new JsonRpc(input, output, { notification: () => {}, request: () => {}, fault: () => {} });
+  await assert.rejects(rpc.call("turn/start", {}, 20), (error: unknown) => error instanceof RpcTimeoutError && /timed out \(turn\/start\)/.test(String(error)));
+  assert.equal(rpc.stopped, false);
+  rpc.stop(new RpcTransportError("done"));
+  assert.equal(rpc.stopped, true);
+});
+
+test("Codex keeps a recent past reset from the quota snapshot so the host can judge it overdue", async (t) => {
+  const past = Math.floor(Date.now() / 1000) - 120;
+  const fake = fixture(t, { behavior: { scenario: "usage-limit", rateLimits: { rateLimits: {
+    primary: { usedPercent: 100, resetsAt: past }, secondary: { usedPercent: 20, resetsAt: past + 999_999 }, individualLimit: null,
+  } } } });
+  await fake.session.open();
+  await fake.session.startTurn(1, "fixture", "one");
+  const ended = await waitFor(fake.ended);
+  assert(ended.type === "turn.ended");
+  assert.deepEqual(ended.failure, {
+    class: "usage_limit", message: "fixture quota reached", code: "usageLimitExceeded", retryable: true,
+    resetAt: new Date(past * 1000).toISOString(),
+  });
+});
+
+test("Codex falls back to the reset named in the error text, and never guesses one", async (t) => {
+  // No exhausted window in the snapshot: the error text decides.
+  const fake = fixture(t, { behavior: { rateLimits: { rateLimits: {
+    primary: { usedPercent: 40, resetsAt: 4102444800 }, secondary: null, individualLimit: null,
+  } } } });
+  await fake.session.open();
+  const failure = (fake.session as unknown as { failure(error: unknown): Promise<Failure> }).failure.bind(fake.session);
+  const before = Date.now();
+  const parsed = await failure({ codexErrorInfo: "usageLimitExceeded", message: "You've hit your usage limit. Try again in 30s." });
+  assert.equal(parsed.class, "usage_limit");
+  const resetMs = Date.parse(parsed.resetAt!);
+  assert(resetMs >= before + 30_000 && resetMs <= Date.now() + 30_000, parsed.resetAt);
+  const zoned = await failure({ codexErrorInfo: "usageLimitExceeded", message: "Limit reached; resets at 2100-01-01T00:00:00Z" });
+  assert.equal(zoned.resetAt, "2100-01-01T00:00:00.000Z");
+  const unknown = await failure({ codexErrorInfo: "usageLimitExceeded", message: "You've hit your usage limit. Try again later." });
+  assert.equal(unknown.resetAt, undefined);
+  // Only a usage limit reads a reset at all.
+  assert.equal((await failure({ codexErrorInfo: "serverOverloaded", message: "try again in 30s" })).resetAt, undefined);
 });

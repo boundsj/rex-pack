@@ -1858,3 +1858,86 @@ test("Claude confirms a turn only on a non-error provider echo of its own ID, ne
     assert.ok(!confirmations().some((event) => event.nativeTurnId === id), JSON.stringify(failed));
   }
 });
+
+test("Claude never retries an oversized request or a sign-in failure", () => {
+  for (const input of [
+    { code: "request_too_large" }, { code: "prompt_too_long" }, { code: "context_length_exceeded" }, { status: 413 },
+    { code: "invalid_request", text: "Prompt is too long: 250000 tokens > 200000 maximum" },
+    { text: "API Error: 413 {\"type\":\"error\",\"error\":{\"type\":\"request_too_large\"}}" },
+  ]) {
+    const failure = classifyClaudeFailure(input);
+    assert.deepEqual([failure.class, failure.retryable], ["provider", false], JSON.stringify(input));
+    assert.match(failure.message, /too large for the model's context window\. Retrying will not help/);
+  }
+  assert.equal(classifyClaudeFailure({ status: 413 }).code, "413");
+  assert.equal(classifyClaudeFailure({ text: "request too large" }).code, "request_too_large");
+  for (const code of ["authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required"]) {
+    assert.equal(classifyClaudeFailure({ code }).retryable, false, code);
+  }
+  // A usage limit stays a usage limit even when its text mentions size.
+  assert.equal(classifyClaudeFailure({ code: "rate_limit", text: "request too large" }).class, "usage_limit");
+});
+
+test("a Claude 413 result fails the turn as not retryable", async (t) => {
+  const f = fixture(t);
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "big", id);
+  f.push({
+    type: "assistant", user_message_uuid: id, parent_tool_use_id: null,
+    message: { model: "claude-actual", content: [{ type: "text", text: "Prompt is too long" }] }, error: "invalid_request",
+  });
+  f.push({ type: "result", subtype: "success", is_error: true, user_message_uuid: id, api_error_status: 413, result: "Prompt is too long" });
+  await setImmediate();
+  const failure = f.endings()[0]?.failure;
+  assert.deepEqual([failure?.class, failure?.retryable], ["provider", false]);
+});
+
+test("Claude reads the reset from its message when no rate_limit_event names one, and never guesses", async (t) => {
+  const f = fixture(t);
+  await f.session.open();
+  const before = Date.now();
+  const limited = randomUUID();
+  await f.session.startTurn(1, "limited", limited);
+  f.push({
+    type: "assistant", user_message_uuid: limited, parent_tool_use_id: null,
+    message: { model: "claude-actual", content: [{ type: "text", text: "You've hit your limit · resets in 2h 5m" }] }, error: "rate_limit",
+  });
+  f.push({ type: "result", subtype: "success", is_error: true, user_message_uuid: limited, result: "You've hit your limit · resets in 2h 5m" });
+  await setImmediate();
+  const failure = f.endings()[0]?.failure;
+  assert.equal(failure?.class, "usage_limit");
+  const resetMs = Date.parse(failure!.resetAt!);
+  // 2h 5m, plus a minute because the text left out seconds.
+  const delta = (2 * 60 + 5 + 1) * 60_000;
+  assert(resetMs >= before + delta && resetMs <= Date.now() + delta, failure?.resetAt);
+
+  const vague = randomUUID();
+  await f.session.startTurn(2, "vague", vague);
+  f.push({
+    type: "assistant", user_message_uuid: vague, parent_tool_use_id: null,
+    message: { model: "claude-actual", content: [{ type: "text", text: "You've hit your limit. Try again later." }] }, error: "rate_limit",
+  });
+  f.push({ type: "result", subtype: "success", is_error: true, user_message_uuid: vague });
+  await setImmediate();
+  assert.equal(f.endings()[1]?.failure?.class, "usage_limit");
+  assert.equal(f.endings()[1]?.failure?.resetAt, undefined);
+});
+
+test("a Claude stream failure makes the runtime unusable, so the host never schedules a retry on it", async (t) => {
+  const f = fixture(t);
+  assert.equal(f.session.isUsable(), false);
+  await f.session.open();
+  assert.equal(f.session.isUsable(), true);
+  const id = randomUUID();
+  await f.session.startTurn(1, "work", id);
+  assert.deepEqual(await f.session.probeTurn(id), { state: "unknown", detail: "Claude process is running, but no tool is in progress" });
+  assert.deepEqual(await f.session.probeTurn("other"), { state: "unknown", detail: "Claude has no running turn with this ID" });
+  f.fail();
+  await setImmediate();
+  assert.equal(f.endings().at(-1)?.failure?.class, "transport");
+  assert.equal(f.session.isUsable(), false);
+  const probed = await f.session.probeTurn(id);
+  assert.deepEqual([probed.state, probed.failure?.class], ["failed", "transport"]);
+  await assert.rejects(f.session.verifyIdentity(), { class: "transport", retryable: true });
+});

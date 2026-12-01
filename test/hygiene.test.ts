@@ -129,6 +129,7 @@ test("cleanup --done preserves worktrees and active panes, and keeps the parent 
   assert.deepEqual(f.ctx.store.get(done.id), {
     ...done, block_id: null, pending_command_id: null, cancel_requested_at: null,
     worker_name: null, native_session_id: null, retry_usage_limits: null, retry_after_interruption: null, host_epoch: null,
+    reset_at: null, wait_reason: null,
   });
   const plain = await f.run("cleanup", running.id);
   assert.equal(plain.code, 0, plain.err);
@@ -268,4 +269,28 @@ test("cancel records the stop privately first; an unconfirmed close keeps the pa
   assert.notEqual(f.ctx.store.get(other.id).cancel_requested_at, null);
   assert(existsSync(stopRecordPath(f.ctx.stateDir, other.id)));
   assert(existsSync(join(other.workdir, "work.txt")));
+});
+
+test("wait --close and cleanup --done keep a waiting job's pane open, and wait exits 12 for it", async (t) => {
+  const f = fixture(t);
+  const done = f.add("done");
+  const waiting = f.add("waiting");
+  const resetAt = "2026-12-01T21:30:00.000Z";
+  f.ctx.store.update(waiting.id, { reset_at: resetAt, wait_reason: "usage_limit" });
+  const waited = await f.run("wait", "--close", waiting.id);
+  assert.equal(waited.code, 12, waited.err);
+  const [row] = JSON.parse(waited.out) as Job[];
+  assert.deepEqual([row?.status, row?.block_id, row?.reset_at, row?.wait_reason], ["waiting", waiting.block_id, resetAt, "usage_limit"]);
+  // A done job beside it is closed and drops to exit 12, not 0.
+  const both = await f.run("wait", "--close", done.id, waiting.id);
+  assert.equal(both.code, 12, both.err);
+  assert.deepEqual([...f.panes], [waiting.block_id]);
+  const cleaned = await f.run("cleanup", "--done");
+  assert.equal(cleaned.code, 0, cleaned.err);
+  assert.deepEqual([...f.panes], [waiting.block_id]);
+  assert.equal(f.ctx.store.get(waiting.id).block_id, waiting.block_id);
+  assert.equal(f.ctx.store.get(waiting.id).status, "waiting");
+  // result does not close it either.
+  await f.run("result", waiting.id);
+  assert.deepEqual([...f.panes], [waiting.block_id]);
 });

@@ -822,3 +822,39 @@ test("D10 re-review: a takeover can't publish between prune's final lease check 
   assert.ok(!existsSync(job.job_dir) && !existsSync(hostDir) && !existsSync(stopRecordPath(f.stateDir, job.id)));
 });
 
+
+test("prune keeps waiting jobs, and a dead host's logged usage-limit wait, until the wait ends or continues", async (t) => {
+  const f = fixture(t);
+  const clock = f.ctx.clock as FakeClock;
+  f.add("waiting-row", { status: "waiting", daysAgo: 90 });
+  const failure = { class: "usage_limit", code: null, message: "out of turns", retryable: true };
+  const waiting = (turn: number, seq: number) => JSON.stringify({
+    type: "turn.waiting", turn, rootTurn: 1, reason: "usage_limit", resetAt: ago(clock, 89), attempt: 1,
+    continuationId: `k${turn}`, failure, seq, at: ago(clock, 90),
+  });
+  const accepted = (turn: number, seq: number, by = "cli") => JSON.stringify({
+    type: "turn.accepted", turn, commandId: `c${turn}`, by, seq, at: ago(clock, 90),
+    ...(by === "retry" ? { rootTurn: 1, sourceTurn: turn - 1, continuationId: `k${turn - 1}` } : {}),
+  });
+  const write = (id: string, lines: string[]) => {
+    const path = join(hostDirectory(f.stateDir, id), "events.jsonl");
+    writeFileSync(path, readFileSync(path, "utf8") + lines.join("\n") + "\n");
+  };
+  // The row says done, but the dead host's log still has an open wait: a later host may restore it.
+  const open = f.add("host-waiting", { status: "done", host: "dead", daysAgo: 90 });
+  write(open.id, [accepted(1, 2), waiting(1, 3)]);
+  // A wait that ended (a stop, or a refused wakeup) is finished.
+  const stopped = f.add("host-wait-ended", { status: "waiting", host: "dead", daysAgo: 90 });
+  write(stopped.id, [accepted(1, 2), waiting(1, 3), JSON.stringify({ ...ended(1), status: "interrupted", seq: 4, at: ago(clock, 89) })]);
+  // A wait the host continued, whose continuation ended, is finished too.
+  const continued = f.add("host-wait-continued", { status: "waiting", host: "dead", daysAgo: 90 });
+  write(continued.id, [accepted(1, 2), waiting(1, 3), accepted(2, 4, "retry"), JSON.stringify({ ...ended(2), seq: 5, at: ago(clock, 89) })]);
+
+  const report = await run(f.ctx);
+  assert.deepEqual(report.jobs.map((j) => j.id).sort(), ["host-wait-continued", "host-wait-ended"]);
+  const kept = Object.fromEntries(report.kept.map((k) => [k.id, [k.reason, k.status]]));
+  assert.deepEqual(kept["waiting-row"], ["job is waiting", "waiting"]);
+  assert.deepEqual(kept["host-waiting"], ["turn 1 is waiting to retry", "waiting"]);
+  assert.deepEqual(f.ids(), ["host-waiting", "waiting-row"]);
+  assert(existsSync(hostDirectory(f.stateDir, open.id)));
+});

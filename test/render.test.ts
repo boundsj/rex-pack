@@ -20,6 +20,8 @@ import {
   renderTranscript,
   safeText,
   statusOsc,
+  formatResetClock,
+  waitingLine,
   type HeaderInfo,
 } from "../src/host/render.ts";
 import { PaneWriter } from "../src/host/tty.ts";
@@ -1402,4 +1404,93 @@ test("a steered event renders as one line, commits nothing, and rejects extra ke
   assert.deepEqual(reduced.commit, []);
   assert.equal(reduced.state, state);
   assert(!LogEvent.safeParse({ ...steered, text: "secret" }).success);
+});
+
+test("waiting phase: turn.waiting renders a notice and a usage-limit countdown footer that clears on the continuation", () => {
+  const opts: RenderOptions = { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir, timeZone: "America/Los_Angeles" };
+  let state = createViewState(SAMPLE_HEADER);
+  const failure = { class: "usage_limit" as const, code: null, message: "You've hit your limit", retryable: true };
+  for (const event of [
+    { seq: 1, at: "2026-12-01T23:00:00.000Z", type: "session.ready", model: "gpt-5.4", account: null, effective: {} },
+    { seq: 2, at: "2026-12-01T23:00:01.000Z", type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" },
+    { seq: 3, at: "2026-12-01T23:00:01.000Z", type: "turn.started", turn: 1, nativeTurnId: "n1", effective: {} },
+  ] as LogEvent[]) state = reduceEvent(state, event).state;
+  assert.equal(state.phase, "working");
+
+  const waitingEvent = LogEvent.parse({
+    seq: 4, at: "2026-12-01T23:00:02.000Z", type: "turn.waiting", turn: 1, rootTurn: 1, reason: "usage_limit",
+    resetAt: "2026-12-01T23:37:00.000Z", attempt: 1, continuationId: "k1", failure,
+  });
+  const res = reduceEvent(state, waitingEvent);
+  state = res.state;
+  assert.equal(state.phase, "waiting");
+  assert.deepEqual(state.waiting, { reason: "usage_limit", resetAtMs: Date.parse("2026-12-01T23:37:00.000Z"), attempt: 1 });
+  assert.deepEqual(res.commit, [{ kind: "notice", text: "Usage limit reached: You've hit your limit. The turn continues by itself once it resets." }]);
+
+  // 3:37 PM in Los Angeles, 4m 12s away.
+  const now = Date.parse("2026-12-01T23:32:48.000Z");
+  assert.equal(renderLiveFooter(state, 0, now, opts), " ⏳ Usage limit. Resumes at 3:37 PM (in 4m 12s)");
+  assert.equal(renderLiveFooter(state, 7, now + 2_000, opts), " ⏳ Usage limit. Resumes at 3:37 PM (in 4m 10s)");
+  // ASCII terminals drop the icon; a past reset counts down to zero rather than going negative.
+  assert.equal(renderLiveFooter(state, 0, Date.parse("2026-12-01T23:40:00.000Z"), { ...opts, utf8: false }),
+    " Usage limit. Resumes at 3:37 PM (in 0.0s)");
+  // Too narrow for a footer, as with the working spinner.
+  assert.equal(renderLiveFooter(state, 0, now, { ...opts, width: 10 }), null);
+  assert.equal(renderEvents([waitingEvent]),
+    "4 2026-12-01T23:00:02.000Z Turn 1 waiting for the usage limit to reset at 2026-12-01T23:37:00.000Z · You've hit your limit");
+
+  // The continuation turn ends the wait.
+  state = reduceEvent(state, LogEvent.parse({
+    seq: 5, at: "2026-12-01T23:37:01.000Z", type: "turn.accepted", turn: 2, commandId: "k1", by: "retry",
+    rootTurn: 1, sourceTurn: 1, continuationId: "k1",
+  })).state;
+  state = reduceEvent(state, LogEvent.parse({ seq: 6, at: "2026-12-01T23:37:01.000Z", type: "turn.started", turn: 2, nativeTurnId: "n2", effective: {} })).state;
+  assert.equal(state.phase, "working");
+  assert.equal(state.waiting, undefined);
+  assert.doesNotMatch(renderLiveFooter(state, 0, Date.parse("2026-12-01T23:37:02.000Z"), opts) ?? "", /Usage limit/);
+});
+
+test("waiting phase: a backoff retry counts down by attempt, and a wait that ends clears the footer", () => {
+  const opts: RenderOptions = { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" };
+  let state = createViewState(SAMPLE_HEADER);
+  const failure = { class: "overloaded" as const, code: "529", message: "Overloaded", retryable: true };
+  state = reduceEvent(state, LogEvent.parse({ seq: 1, at: "2026-12-01T23:00:00.000Z", type: "session.ready", model: "m", account: null, effective: {} })).state;
+  const res = reduceEvent(state, LogEvent.parse({
+    seq: 2, at: "2026-12-01T23:00:00.000Z", type: "turn.waiting", turn: 1, rootTurn: 1, reason: "backoff",
+    resetAt: "2026-12-01T23:00:08.000Z", attempt: 3, continuationId: "k1", failure,
+  }));
+  state = res.state;
+  assert.deepEqual(res.commit, [{ kind: "notice", text: "Overloaded. Retrying (attempt 3)." }]);
+  assert.equal(renderLiveFooter(state, 0, Date.parse("2026-12-01T23:00:02.500Z"), opts), " ⏳ Retrying in 5.5s (attempt 3)");
+  const ended = reduceEvent(state, LogEvent.parse({
+    seq: 3, at: "2026-12-01T23:00:03.000Z", type: "turn.ended", turn: 1, status: "interrupted", report: null,
+  }));
+  assert.equal(ended.state.phase, "failed");
+  assert.equal(ended.state.waiting, undefined);
+  assert.equal(renderLiveFooter(ended.state, 0, Date.parse("2026-12-01T23:00:04.000Z"), opts), null);
+});
+
+test("waiting phase: probe notices, the reset clock, and statusOsc's base64 message", () => {
+  const now = Date.parse("2026-12-01T23:00:00.000Z");
+  assert.equal(formatResetClock("2026-12-01T23:37:00.000Z", now, "UTC"), "11:37 PM");
+  // A day or more away shows the date too.
+  assert.equal(formatResetClock("2026-12-05T15:00:00.000Z", now, "UTC"), "Sat, Dec 5, 3:00 PM");
+  assert.equal(formatResetClock("not a time", now, "UTC"), "not a time");
+  assert.equal(waitingLine({ reason: "usage_limit", resetAtMs: Date.parse("2026-12-01T23:37:00.000Z"), attempt: 1 }, now, { utf8: true, timeZone: "UTC" }),
+    "⏳ Usage limit. Resumes at 11:37 PM (in 37m 0s)");
+
+  const message = "⏳ Usage limit. Resumes at 11:37 PM (in 37m 0s)";
+  const osc = statusOsc("working", message);
+  assert.equal(osc, `\x1b]7501;state=working:app=rex-pack:msg=${Buffer.from(message, "utf8").toString("base64")}\x1b\\`);
+  const encoded = /:msg=([A-Za-z0-9+/=]+)\x1b/.exec(osc)?.[1];
+  assert.equal(Buffer.from(encoded!, "base64").toString("utf8"), message);
+  // No message keeps the old sequence exactly.
+  assert.equal(statusOsc("working"), "\x1b]7501;state=working:app=rex-pack\x1b\\");
+
+  let state = createViewState(SAMPLE_HEADER);
+  state = reduceEvent(state, LogEvent.parse({ seq: 1, at: "2026-12-01T23:00:00.000Z", type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" })).state;
+  const probed = LogEvent.parse({ seq: 2, at: "2026-12-01T23:10:00.000Z", type: "turn.probed", turn: 1, quietMs: 600_000, state: "active", detail: "still thinking" });
+  const res = reduceEvent(state, probed);
+  assert.deepEqual(res.commit, [{ kind: "notice", text: "No activity for 10m 0s; the provider reports the turn active (still thinking)." }]);
+  assert.equal(renderEvents([probed]), "2 2026-12-01T23:10:00.000Z Turn 1 probed after 600 s quiet: active · still thinking");
 });

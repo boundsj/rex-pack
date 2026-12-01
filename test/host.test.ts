@@ -28,6 +28,7 @@ import { Store, type Job } from "../src/store.ts";
 import type { OpenPane, Rex } from "../src/rex.ts";
 import { HostTransport } from "../src/transports/host.ts";
 import { resolveWorker } from "../src/workers.ts";
+import { deterministicContinuationId, TRANSIENT_NUDGE, USAGE_LIMIT_NUDGE } from "../src/host/retry.ts";
 
 const commandRequest = {
   nativeId: "command", method: "fake/command", kind: "command",
@@ -3211,3 +3212,227 @@ test("D10 re-review: closing an epoch 1 observation never stops epoch 2, even af
   assert.ok(!h.rex.calls.some((call) => call[0] === "close"), "the pane was closed");
 });
 
+
+// --- PR 3: usage-limit waits, transient backoff, and the silent-turn probe ---
+
+const usageLimit = { class: "usage_limit", code: "fake-limit", message: "You've hit your limit", retryable: true };
+const overloaded = { class: "overloaded", code: "529", message: "Overloaded", retryable: true };
+const dropped = { class: "transport", code: null, message: "stream dropped", retryable: true };
+const identity = { accountFingerprint: "a".repeat(64), effectiveModel: "fake-model-1" };
+
+type Ev<T extends LogEvent["type"]> = Extract<LogEvent, { type: T }>;
+function ofType<T extends LogEvent["type"]>(events: LogEvent[], type: T): Ev<T>[] {
+  return events.filter((event): event is Ev<T> => event.type === type);
+}
+
+test("usage limit: a confirmed turn waits with one turn.waiting, wait returns at once, and the wakeup sends the fixed nudge", async (t) => {
+  const f = fixture(t, {
+    ...identity, confirmTurn: "immediate", verifyIdentityResult: identity,
+    turns: [{ failAfterConfirm: usageLimit, resetInMs: 1500 }, { report: "continued: {text}" }],
+  });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send("the brief", "brief-1");
+  const started = Date.now();
+  const waited = await f.wait(row, 20_000);
+  // The wait comes back as soon as the turn is waiting, long before its timeout or the reset.
+  assert(Date.now() - started < 3000, `wait took ${Date.now() - started} ms`);
+  assert.equal(waited.status, "waiting");
+  assert.equal(waited.waitReason, "usage_limit");
+  assert.deepEqual(waited.failure && { ...waited.failure, resetAt: undefined }, { ...usageLimit, resetAt: undefined });
+  const waiting = ofType(f.events(), "turn.waiting");
+  assert.equal(waiting.length, 1);
+  const [w] = waiting;
+  assert(w);
+  assert.equal(waited.resetAt, w.resetAt);
+  assert.deepEqual([w.turn, w.rootTurn, w.reason, w.attempt], [1, 1, "usage_limit", 1]);
+  assert.equal(w.failure.resetAt, w.resetAt);
+  assert.equal(w.continuationId, deterministicContinuationId(f.job.id, 1, "usage_limit", w.failure.resetAt!));
+  // A wait never settles the turn as failed first.
+  assert.deepEqual(ofType(f.events(), "turn.ended").filter((event) => event.turn === 1), []);
+  // The pane shows the countdown while it waits.
+  await until(() => f.screen().includes("Usage limit reached: You've hit your limit") || undefined);
+
+  // Only the continuation may follow a waiting turn.
+  await assert.rejects(f.send("unrelated", "other-1"), /waiting for the usage limit to reset/);
+
+  const continued = await until(() => ofType(f.events(), "turn.accepted").find((event) => event.turn === 2));
+  assert(Date.parse(continued.at) >= Date.parse(w.resetAt), `${continued.at} < ${w.resetAt}`);
+  assert.deepEqual(
+    [continued.by, continued.rootTurn, continued.sourceTurn, continued.continuationId, continued.commandId],
+    ["retry", 1, 1, w.continuationId, w.continuationId],
+  );
+  assert.equal(readFileSync(turnInputPath(f.hostDir, 2), "utf8"), USAGE_LIMIT_NUDGE);
+  const done = await f.wait({ ...row, status: "waiting" });
+  assert.deepEqual([done.status, done.continuationTurn, done.turn], ["done", 2, 2]);
+  assert.equal(f.report(2), `continued: ${USAGE_LIMIT_NUDGE}`);
+  // Turn 1 never ended; turn 2 ended once.
+  assert.deepEqual(ofType(f.events(), "turn.ended").map((event) => [event.turn, event.status]), [[2, "completed"]]);
+});
+
+test("usage limit: a wait with no reset time, an overdue reset, or retries turned off fails at once", async (t) => {
+  for (const [label, script, retry] of [
+    ["no reset", { confirmTurn: "immediate", turns: [{ failAfterConfirm: usageLimit }] }, true],
+    ["overdue", { confirmTurn: "immediate", turns: [{ failAfterConfirm: usageLimit, resetInMs: -25 * 60 * 60 * 1000 }] }, true],
+    ["retry off", { confirmTurn: "immediate", turns: [{ failAfterConfirm: usageLimit, resetInMs: 1000 }] }, false],
+  ] as const) {
+    const f = fixture(t, script);
+    if (!retry) {
+      // The same launch the CLI makes for --no-retry-usage-limits.
+      const worker = { ...resolveWorker("codex", {}, undefined, undefined, undefined, undefined, { usageLimits: false }), command: process.execPath };
+      assert.equal((await f.transport.launch(f.job, {
+        worker, trust: true, trustHooks: false, timeoutMs: 8000, anchor: "parent", split: "right",
+        opened: (block) => { f.job.block_id = block; },
+      })).ok, true, f.screen());
+    } else {
+      assert.equal((await f.launch()).ok, true, f.screen());
+    }
+    const row = await f.send();
+    const waited = await f.wait(row, 5000);
+    assert.equal(waited.status, "error", label);
+    assert.equal(waited.failure?.class, "usage_limit", label);
+    assert.deepEqual(ofType(f.events(), "turn.waiting"), [], label);
+    assert.deepEqual(ofType(f.events(), "turn.accepted").map((event) => event.turn), [1], label);
+  }
+});
+
+test("usage limit: an account or model change at wakeup ends the turn without sending the continuation", async (t) => {
+  for (const [changed, why] of [
+    [{ ...identity, accountFingerprint: "b".repeat(64) }, /not continued: the provider is no longer signed in to the same account/],
+    [{ ...identity, effectiveModel: "fake-model-2" }, /not continued: the provider no longer runs fake-model-1/],
+  ] as const) {
+    const f = fixture(t, {
+      ...identity, confirmTurn: "immediate", verifyIdentityResult: changed,
+      turns: [{ failAfterConfirm: usageLimit, resetInMs: 300 }, { report: "must not run" }],
+    });
+    assert.equal((await f.launch()).ok, true, f.screen());
+    const row = await f.send();
+    assert.equal((await f.wait(row)).status, "waiting");
+    const ended = await until(() => ofType(f.events(), "turn.ended").find((event) => event.turn === 1));
+    assert.equal(ended.status, "failed");
+    assert.match(ended.failure?.message ?? "", why);
+    assert.equal(ended.failure?.class, "usage_limit");
+    const after = await f.wait({ ...row, status: "waiting" });
+    assert.deepEqual([after.status, after.turn, after.continuationTurn], ["error", 1, undefined]);
+    assert.deepEqual(ofType(f.events(), "turn.accepted").map((event) => event.turn), [1]);
+    assert.equal(existsSync(turnInputPath(f.hostDir, 2)), false);
+  }
+});
+
+test("usage limit: stopping the host during a wait ends the turn and the wakeup never fires", async (t) => {
+  const f = fixture(t, {
+    confirmTurn: "immediate", turns: [{ failAfterConfirm: usageLimit, resetInMs: 800 }, { report: "must not run" }],
+  });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  assert.equal((await f.wait(row)).status, "waiting");
+  assert.equal(await f.transport.stop(f.job), "closed");
+  const ended = ofType(f.events(), "turn.ended");
+  assert.deepEqual(ended.map((event) => [event.turn, event.status]), [[1, "interrupted"]]);
+  await sleep(1200);
+  assert.deepEqual(ofType(f.events(), "turn.accepted").map((event) => event.turn), [1]);
+});
+
+test("transient backoff: overloaded and dropped-stream turns retry with the transient nudge and succeed", async (t) => {
+  const f = fixture(t, {
+    confirmTurn: "immediate",
+    turns: [{ failAfterConfirm: overloaded }, { failAfterConfirm: dropped }, { report: "third time: {text}" }],
+  }, { env: { REX_PACK_FAKE_BACKOFF_MS: "30,60" } });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send("the brief", "brief-1");
+  const done = await f.wait(row);
+  assert.deepEqual([done.status, done.turn, done.continuationTurn], ["done", 3, 3]);
+  assert.equal(f.report(3), `third time: ${TRANSIENT_NUDGE}`);
+  const waits = ofType(f.events(), "turn.waiting");
+  assert.deepEqual(waits.map((event) => [event.turn, event.rootTurn, event.reason, event.attempt, event.failure.class]),
+    [[1, 1, "backoff", 1, "overloaded"], [2, 1, "backoff", 2, "transport"]]);
+  assert.deepEqual(waits.map((event) => event.continuationId), [
+    deterministicContinuationId(f.job.id, 1, "backoff", "1"), deterministicContinuationId(f.job.id, 2, "backoff", "2"),
+  ]);
+  const accepted = ofType(f.events(), "turn.accepted");
+  assert.deepEqual(accepted.map((event) => [event.turn, event.by, event.rootTurn, event.sourceTurn]),
+    [[1, "cli", undefined, undefined], [2, "retry", 1, 1], [3, "retry", 1, 2]]);
+  // The delays between failure and retry follow the schedule.
+  const gap = (turn: number) => Date.parse(accepted[turn]!.at) - Date.parse(waits[turn - 1]!.at);
+  assert(gap(1) >= 30 && gap(2) >= 60, `${gap(1)} ${gap(2)}`);
+  assert.deepEqual(ofType(f.events(), "turn.ended").map((event) => [event.turn, event.status]), [[3, "completed"]]);
+});
+
+test("transient backoff: five retries are the limit, then the turn fails once with how many were tried", async (t) => {
+  const f = fixture(t, {
+    confirmTurn: "immediate", turns: Array.from({ length: 7 }, () => ({ failAfterConfirm: overloaded })),
+  }, { env: { REX_PACK_FAKE_BACKOFF_MS: "5" } });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  const failed = await f.wait(row);
+  assert.deepEqual([failed.status, failed.turn, failed.continuationTurn], ["error", 6, 6]);
+  assert.equal(failed.failure?.class, "overloaded");
+  assert.match(failed.failure?.message ?? "", /Overloaded \(gave up after 5 automatic retries\)/);
+  assert.deepEqual(ofType(f.events(), "turn.waiting").map((event) => event.attempt), [1, 2, 3, 4, 5]);
+  assert.deepEqual(ofType(f.events(), "turn.ended").map((event) => [event.turn, event.status]), [[6, "failed"]]);
+  assert.deepEqual(ofType(f.events(), "turn.accepted").map((event) => event.turn), [1, 2, 3, 4, 5, 6]);
+});
+
+test("no automatic retry on an unusable runtime, an unconfirmed dispatch, or a non-retryable failure", async (t) => {
+  for (const [label, script] of [
+    ["unusable", { usable: false, confirmTurn: "immediate", turns: [{ failAfterConfirm: overloaded }, {}] }],
+    ["unusable after turn 1", { unusableAfterTurn: 1, confirmTurn: "immediate", turns: [{ failAfterConfirm: dropped }, {}] }],
+    ["start failure", { turns: [{ startFailure: overloaded }, {}] }],
+    ["start failure, usage limit", { turns: [{ startFailure: { ...usageLimit, resetAt: new Date(Date.now() + 1000).toISOString() } }, {}] }],
+    ["not retryable", { confirmTurn: "immediate", turns: [{ failAfterConfirm: { ...overloaded, retryable: false } }, {}] }],
+    ["sign in", { confirmTurn: "immediate", turns: [{ failAfterConfirm: { class: "sign_in", code: null, message: "signed out", retryable: false } }, {}] }],
+  ] as const) {
+    const f = fixture(t, script, { env: { REX_PACK_FAKE_BACKOFF_MS: "5" } });
+    assert.equal((await f.launch()).ok, true, f.screen());
+    const row = await f.send();
+    const waited = await f.wait(row);
+    assert.equal(waited.status, "error", label);
+    await sleep(100);
+    assert.deepEqual(ofType(f.events(), "turn.waiting"), [], label);
+    assert.deepEqual(ofType(f.events(), "turn.accepted").map((event) => event.turn), [1], label);
+    assert.deepEqual(ofType(f.events(), "turn.ended").map((event) => [event.turn, event.status]), [[1, "failed"]], label);
+  }
+});
+
+test("silent-turn probe: an active or blocked answer keeps the turn alive without a retry", async (t) => {
+  const f = fixture(t, {
+    confirmTurn: "immediate",
+    turns: [
+      { delayMs: 900, report: "first", probe: { state: "active", detail: "still thinking" } },
+      { delayMs: 900, report: "second", probe: { state: "blocked", detail: "waiting on a tool" } },
+    ],
+  }, { env: { REX_PACK_FAKE_QUIET_PROBE_MS: "200" } });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  for (const [turn, state] of [[1, "active"], [2, "blocked"]] as const) {
+    const row = await f.send();
+    const done = await f.wait(row);
+    assert.deepEqual([done.status, done.turn], ["done", turn]);
+    const probes = ofType(f.events(), "turn.probed").filter((event) => event.turn === turn);
+    assert(probes.length >= 1, `turn ${turn} was never probed`);
+    for (const probe of probes) {
+      assert.equal(probe.state, state);
+      assert(probe.quietMs >= 200, String(probe.quietMs));
+    }
+  }
+  assert.deepEqual(ofType(f.events(), "turn.waiting"), []);
+  assert.deepEqual(ofType(f.events(), "turn.accepted").map((event) => event.by), ["cli", "cli"]);
+});
+
+test("silent-turn probe: a confirmed retryable failure is retried with backoff", async (t) => {
+  const f = fixture(t, {
+    confirmTurn: "immediate",
+    turns: [
+      { ending: "hold", probe: { state: "failed", detail: "stream went quiet", failure: dropped } },
+      { report: "recovered" },
+    ],
+  }, { env: { REX_PACK_FAKE_QUIET_PROBE_MS: "200", REX_PACK_FAKE_BACKOFF_MS: "20" } });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  const done = await f.wait(row);
+  assert.deepEqual([done.status, done.turn, done.continuationTurn], ["done", 2, 2]);
+  const [probe] = ofType(f.events(), "turn.probed");
+  assert.deepEqual([probe?.turn, probe?.state, probe?.detail], [1, "failed", "stream went quiet"]);
+  const [waiting] = ofType(f.events(), "turn.waiting");
+  assert.deepEqual([waiting?.turn, waiting?.reason, waiting?.failure.class], [1, "backoff", "transport"]);
+  assert(probe && waiting && probe.seq < waiting.seq);
+  assert.deepEqual(ofType(f.events(), "turn.ended").map((event) => [event.turn, event.status]), [[2, "completed"]]);
+});
