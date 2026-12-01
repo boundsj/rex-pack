@@ -12,7 +12,7 @@ import type { Config } from "../src/config.ts";
 import { randomUUID } from "node:crypto";
 import { HostTransport } from "../src/transports/host.ts";
 import { providers } from "../src/providers/index.ts";
-import { hostDirectory, socketFor, stopRecordPath } from "../src/host/hoststate.ts";
+import { hostDirectory, socketFor, stopRecordPath, turnInputPath } from "../src/host/hoststate.ts";
 import { readEvents } from "../src/host/eventlog.ts";
 import { HostSpec, type LogEvent } from "../src/host/protocol.ts";
 import { briefPath, resultPath, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
@@ -32,7 +32,11 @@ const question = {
 };
 const failure = { class: "usage_limit", code: "fixture-limit", message: "out of turns", retryable: true };
 
-function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean) {
+function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean, options: {
+  // Track each pane on its own: a closed pane is gone while a newer one stays open, and closing a
+  // pane stops only that pane's host. Resume tests need this; the default keeps one shared flag.
+  perBlock?: boolean;
+} = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-cli-")));
   const stateDir = join(root, "state");
   const workdir = join(root, "work");
@@ -53,6 +57,7 @@ function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean) {
   const running = (child: ChildProcessWithoutNullStreams | undefined) => !!child && child.exitCode === null && child.signalCode === null;
   const alive = () => running(host);
   const scriptPath = join(root, "fake.json");
+  const openBlocks = new Set<string>();
   if (script) {
     writeFileSync(scriptPath, JSON.stringify(script));
     const open = rex.open.bind(rex);
@@ -71,6 +76,26 @@ function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean) {
       await close(block);
       if (!rex.present) host?.kill("SIGHUP");
     };
+    if (options.perBlock) {
+      const open = rex.open.bind(rex);
+      rex.open = async (opts: OpenPane) => {
+        const block = await open(opts);
+        openBlocks.add(block);
+        return block;
+      };
+      rex.close = async (block) => {
+        rex.calls.push(["close", block]);
+        if (rex.unreachable) throw new Error("rex block close failed: no server");
+        if (!rex.closeWorks) return;
+        openBlocks.delete(block);
+        hosts.get(block)?.kill("SIGHUP");
+      };
+      rex.exists = async (block?: string) => !rex.unreachable && block !== undefined && openBlocks.has(block);
+      rex.alive = async (block?: string) => {
+        if (rex.unreachable || rex.queriesFail) return null;
+        return running(block === undefined ? host : hosts.get(block));
+      };
+    }
   }
   t.after(async () => {
     for (const job of ctx.store.list()) {
@@ -110,6 +135,9 @@ function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean) {
       host.kill("SIGKILL");
       await exited;
     },
+    /** The host process currently running a pane, if any. */
+    hostOf: (block: string) => hosts.get(block),
+    openBlocks,
   };
 }
 
@@ -1220,4 +1248,358 @@ test("usage limit: cancel during a wait records the stop, ends the turn, and the
   const after = await f.run(["wait", id]);
   assert.equal(after.code, 11);
   assert.equal(JSON.parse(after.out)[0].status, "cancelled");
+});
+
+// --- PR 4: interruption resume ---
+
+const RESUME_NUDGE_TEXT = "The previous run was interrupted before finishing. Inspect the workspace and any partial changes before repeating anything, then finish and write your report.";
+// A resumable worker: a confirmed turn on a known session, account and model, which hangs until the
+// host is killed. The resumed session reports the turn interrupted and finishes the nudge.
+const resumableScript = (extra: Record<string, unknown> = {}) => ({
+  nativeSessionId: "thread-r", accountFingerprint: "b".repeat(64), effectiveModel: "fake-model-1",
+  confirmTurn: "immediate", turns: [{ ending: "hold" }],
+  inspectResult: { state: "interrupted" }, resumeTurns: [{ report: "resumed: {text}" }],
+  ...extra,
+});
+
+function turnInput(f: ReturnType<typeof fixture>, id: string, turn: number): string {
+  return readFileSync(turnInputPath(hostDirectory(f.ctx.stateDir, id), turn), "utf8");
+}
+
+async function launchConfirmed(f: ReturnType<typeof fixture>, ...flags: string[]): Promise<string> {
+  const launched = await f.start("launch", "5s", ...flags);
+  assert.equal(launched.code, 0, launched.err);
+  const { id } = JSON.parse(launched.out);
+  await untilEvent(f, id, (event) => event.type === "turn.confirmed" && event.turn === 1);
+  return id;
+}
+
+test("resume: a host killed mid-turn is resumed by the next wait in epoch 2, nudged once, and finishes done", async (t) => {
+  const f = fixture(t, resumableScript(), undefined, { perBlock: true });
+  const id = await launchConfirmed(f);
+  const firstBlock = f.ctx.store.get(id).block_id!;
+  await f.killHost();
+  const waited = await f.run(["wait", id, "--timeout", "20s"]);
+  assert.equal(waited.code, 0, waited.out + waited.err);
+  const [row] = JSON.parse(waited.out);
+  assert.deepEqual([row.status, row.turn, row.host_epoch, row.held_for_inspection], ["done", 2, 2, false]);
+  const events = hostEvents(f, id);
+  assert.deepEqual(events.filter((event) => event.type === "host.started").map((event) => event.type === "host.started" && event.epoch), [1, 2]);
+  // Exactly one new turn, the nudge; the brief is never sent again.
+  const accepted = events.filter((event) => event.type === "turn.accepted");
+  assert.deepEqual(accepted.map((event) => event.type === "turn.accepted" && [event.turn, event.by, event.sourceTurn ?? null]),
+    [[1, "cli", null], [2, "resume", 1]]);
+  assert.equal(turnInput(f, id, 2), RESUME_NUDGE_TEXT);
+  assert.match(turnInput(f, id, 1), /test task/);
+  // The epoch-2 host reattached the same native session.
+  const spec = HostSpec.parse(JSON.parse(readFileSync(join(hostDirectory(f.ctx.stateDir, id), "spec.json"), "utf8")));
+  assert.deepEqual([spec.epoch, spec.resume?.nativeSessionId, spec.resume?.mode, spec.resume?.delivery], [2, "thread-r", "auto", "confirmed"]);
+  assert.equal((await f.run(["result", id, "--keep"])).out, `Model: fake-model\n\nresumed: ${RESUME_NUDGE_TEXT}`);
+  // The dead host's pane was closed; the new one runs on.
+  assert.equal(f.openBlocks.has(firstBlock), false);
+  assert.equal(f.openBlocks.has(f.ctx.store.get(id).block_id!), true);
+  assert.equal(JSON.parse(readFileSync(join(hostDirectory(f.ctx.stateDir, id), "auto-resumes.json"), "utf8")).length, 1);
+});
+
+test("resume: a provider that dies inside a live host releases it without Press Enter, and wait resumes it in epoch 2 (B11)", async (t) => {
+  const f = fixture(t, resumableScript({ turns: [{ delayMs: 50, ending: "exited" }] }), undefined, { perBlock: true });
+  const launched = await f.start("launch");
+  assert.equal(launched.code, 0, launched.err);
+  const { id } = JSON.parse(launched.out);
+  const firstBlock = f.ctx.store.get(id).block_id!;
+  const first = f.hostOf(firstBlock)!;
+  // The host exits by itself: nobody has to press Enter in its pane.
+  if (first.exitCode === null && first.signalCode === null) await once(first, "exit");
+  assert.doesNotMatch(f.rex.screenText, /Press Enter to close/);
+  const ended = hostEvents(f, id).find((event) => event.type === "turn.ended" && event.turn === 1);
+  assert(ended?.type === "turn.ended");
+  assert.deepEqual([ended.status, ended.interruptionReason], ["interrupted", "provider_exited"]);
+  const waited = await f.run(["wait", id, "--timeout", "20s"]);
+  assert.equal(waited.code, 0, waited.out + waited.err);
+  const [row] = JSON.parse(waited.out);
+  assert.deepEqual([row.status, row.turn, row.host_epoch], ["done", 2, 2]);
+  assert.equal(turnInput(f, id, 2), RESUME_NUDGE_TEXT);
+});
+
+test("resume: a host killed while waiting out a usage limit is restored as a wait in epoch 2 (12), then wakes and finishes (B8)", async (t) => {
+  const f = fixture(t, {
+    ...limitedIdentity, verifyIdentityResult: limitedIdentity, nativeSessionId: "thread-w", confirmTurn: "immediate",
+    turns: [{ failAfterConfirm: limit, resetInMs: 2500 }], resumeTurns: [{ report: "continued: {text}" }],
+  }, undefined, { perBlock: true });
+  const { id } = JSON.parse((await f.start("launch")).out);
+  assert.equal((await f.run(["wait", id])).code, 12);
+  const waiting = hostEvents(f, id).find((event) => event.type === "turn.waiting");
+  assert(waiting?.type === "turn.waiting");
+  await f.killHost();
+  const restored = await f.run(["wait", id, "--timeout", "20s"]);
+  assert.equal(restored.code, 12, restored.out + restored.err);
+  const [row] = JSON.parse(restored.out);
+  assert.deepEqual([row.status, row.reset_at, row.wait_reason, row.host_epoch], ["waiting", waiting.resetAt, "usage_limit", 2]);
+  const spec = HostSpec.parse(JSON.parse(readFileSync(join(hostDirectory(f.ctx.stateDir, id), "spec.json"), "utf8")));
+  assert.equal(spec.resume?.restoreWaitResetAt, waiting.resetAt);
+  // At the reset the epoch-2 host sends the same continuation the dead host would have.
+  await untilEvent(f, id, (event) => event.type === "turn.accepted" && event.turn === 2);
+  assert(Date.now() >= Date.parse(waiting.resetAt));
+  const done = await f.run(["wait", id, "--timeout", "15s"]);
+  assert.equal(done.code, 0, done.out + done.err);
+  assert.deepEqual(JSON.parse(done.out).map((r: ObservedJob) => [r.status, r.turn, r.reset_at]), [["done", 2, null]]);
+  const accepted = hostEvents(f, id).filter((event) => event.type === "turn.accepted");
+  assert.deepEqual(accepted.map((event) => event.type === "turn.accepted" && [event.turn, event.by, event.continuationId ?? null]),
+    [[1, "cli", null], [2, "retry", waiting.continuationId]]);
+  assert.equal(turnInput(f, id, 2), NUDGE);
+});
+
+test("resume: rex-pack resume works with retry.afterInterruption off, skips the auto cap, and refuses a cancelled job", async (t) => {
+  const f = fixture(t, resumableScript(), undefined, { perBlock: true });
+  const id = await launchConfirmed(f, "--no-retry-after-interruption");
+  await f.killHost();
+  // With resume after interruption off, wait reports the interruption and resumes nothing.
+  const waited = await f.run(["wait", id, "--timeout", "10s"]);
+  assert.equal(waited.code, 11, waited.out + waited.err);
+  const [exited] = JSON.parse(waited.out);
+  assert.deepEqual([exited.status, exited.interruption_reason, exited.held_for_inspection], ["exited", "host_stopped", false]);
+  assert.equal(hostEvents(f, id).filter((event) => event.type === "host.started").length, 1);
+  // recover skips it too.
+  assert.deepEqual(JSON.parse((await f.run(["recover"])).out), []);
+  const resumed = await f.run(["resume", id, "--timeout", "20s"]);
+  assert.equal(resumed.code, 0, resumed.out + resumed.err);
+  const out = JSON.parse(resumed.out);
+  assert.deepEqual([out.status, out.turn, out.action, out.resumed, out.host_epoch], ["done", 2, "resume", true, 2]);
+  const hostDir = hostDirectory(f.ctx.stateDir, id);
+  assert.equal(existsSync(join(hostDir, "auto-resumes.json")), false, "a manual resume never reserves an automatic one");
+  assert.equal(HostSpec.parse(JSON.parse(readFileSync(join(hostDir, "spec.json"), "utf8"))).resume?.mode, "manual");
+
+  // A cancelled job is never resumed.
+  f.setScript(resumableScript());
+  const second = await launchConfirmed(f);
+  await f.killHost();
+  assert.equal((await f.run(["cancel", second])).code, 0);
+  const refused = await f.run(["resume", second]);
+  assert.equal(refused.code, 1, refused.out + refused.err);
+  const refusal = JSON.parse(refused.out);
+  assert.deepEqual([refusal.action, refusal.resumed, refusal.status], ["keep_stopped", false, "cancelled"]);
+  assert.match(refused.err, /a stopped job is never resumed/);
+  assert.equal(hostEvents(f, second).filter((event) => event.type === "host.started").length, 1);
+});
+
+test("resume: an uncertain dispatch is held for inspection, sends nothing again, and cleanup --done keeps its pane (B3, B12)", async (t) => {
+  const f = fixture(t, resumableScript({ confirmTurn: "never", inspectResult: { state: "unknown", detail: "no history" } }),
+    undefined, { perBlock: true });
+  const { id } = JSON.parse((await f.start("launch")).out);
+  await untilEvent(f, id, (event) => event.type === "turn.dispatching" && event.turn === 1);
+  await f.killHost();
+  assert.equal(hostEvents(f, id).some((event) => event.type === "turn.confirmed"), false);
+  const waited = await f.run(["wait", id, "--timeout", "20s"]);
+  assert.notEqual(waited.code, 0, waited.out + waited.err);
+  const [row] = JSON.parse(waited.out);
+  assert.equal(row.held_for_inspection, true, JSON.stringify(row));
+  assert.match(row.detail, /held for inspection/);
+  const events = hostEvents(f, id);
+  const spec = HostSpec.parse(JSON.parse(readFileSync(join(hostDirectory(f.ctx.stateDir, id), "spec.json"), "utf8")));
+  assert.equal(spec.resume?.delivery, "uncertain_dispatch");
+  // Zero duplicate prompts: turn 1 is the only turn ever accepted or dispatched.
+  assert.deepEqual(events.filter((event) => event.type === "turn.accepted").map((event) => event.type === "turn.accepted" && event.turn), [1]);
+  assert.equal(events.filter((event) => event.type === "turn.dispatching").length, 1);
+  const held = events.find((event) => event.type === "turn.ended" && event.turn === 1);
+  assert(held?.type === "turn.ended" && held.held === true);
+  // A held job is not resumed again by a later wait.
+  assert.notEqual((await f.run(["wait", id, "--timeout", "2s"])).code, 0);
+  assert.equal(hostEvents(f, id).filter((event) => event.type === "host.started").length, 2);
+  // cleanup --done leaves its pane open for a person.
+  const block = f.ctx.store.get(id).block_id!;
+  const cleaned = await f.run(["cleanup", "--done"]);
+  assert.equal(cleaned.code, 0, cleaned.err);
+  assert.equal(f.openBlocks.has(block), true);
+  assert.equal(f.ctx.store.get(id).block_id, block);
+});
+
+test("resume: a report written right before the host died is recovered without opening a replacement host", async (t) => {
+  const f = fixture(t, resumableScript(), undefined, { perBlock: true });
+  const id = await launchConfirmed(f);
+  writeFileSync(resultPath(f.ctx.store.get(id)), "finished before the crash");
+  await f.killHost();
+  const waited = await f.run(["wait", id, "--timeout", "10s"]);
+  assert.equal(waited.code, 0, waited.out + waited.err);
+  assert.equal(JSON.parse(waited.out)[0].status, "done");
+  assert.equal(f.rex.opened.length, 1, "no replacement host was opened");
+  assert.equal(hostEvents(f, id).filter((event) => event.type === "host.started").length, 1);
+  assert.equal((await f.run(["result", id, "--keep"])).out, "Model: fake-model\n\nfinished before the crash");
+
+  // A report that shows up after the interruption was recorded is collected by resume, not resumed.
+  f.setScript(resumableScript());
+  const late = await launchConfirmed(f, "--no-retry-after-interruption");
+  await f.killHost();
+  assert.equal((await f.run(["wait", late, "--timeout", "10s"])).code, 11);
+  writeFileSync(resultPath(f.ctx.store.get(late)), "written after the crash");
+  const opened = f.rex.opened.length;
+  const collected = await f.run(["resume", late]);
+  assert.equal(collected.code, 0, collected.out + collected.err);
+  const out = JSON.parse(collected.out);
+  assert.deepEqual([out.action, out.resumed, out.status, out.turn], ["collect_report", false, "done", 1]);
+  assert.equal(f.rex.opened.length, opened, "no replacement host was opened");
+  assert.equal((await f.run(["result", late, "--keep"])).out, "Model: fake-model\n\nwritten after the crash");
+});
+
+test("resume: three rapid crashes resume automatically; the fourth stops at the cap and says so (B13)", async (t) => {
+  const f = fixture(t, resumableScript({ resumeTurns: [{ ending: "hold" }] }), undefined, { perBlock: true });
+  const id = await launchConfirmed(f);
+  for (let epoch = 2; epoch <= 4; epoch++) {
+    await f.killHost();
+    const waited = await f.run(["wait", id, "--timeout", "1500ms"]);
+    assert.equal(waited.code, 124, waited.out + waited.err);
+    const [row] = JSON.parse(waited.out);
+    assert.deepEqual([row.status, row.host_epoch, row.turn], ["running", epoch, epoch]);
+    await untilEvent(f, id, (event) => event.type === "turn.confirmed" && event.turn === epoch);
+  }
+  await f.killHost();
+  const capped = await f.run(["wait", id, "--timeout", "10s"]);
+  assert.equal(capped.code, 11, capped.out + capped.err);
+  const [row] = JSON.parse(capped.out);
+  assert.equal(row.held_for_inspection, true);
+  assert.match(row.detail, /3 automatic resumes in the last 5 minutes/);
+  assert.deepEqual(hostEvents(f, id).filter((event) => event.type === "host.started").map((event) => event.type === "host.started" && event.epoch),
+    [1, 2, 3, 4]);
+  // Each resume nudged once; the brief went out once.
+  const accepted = hostEvents(f, id).filter((event) => event.type === "turn.accepted");
+  assert.deepEqual(accepted.map((event) => event.type === "turn.accepted" && event.by), ["cli", "resume", "resume", "resume"]);
+  // A person can still resume it by hand.
+  const manual = await f.run(["resume", id, "--timeout", "1s"]);
+  assert.equal(JSON.parse(manual.out).resumed, true, manual.out + manual.err);
+});
+
+test("resume: a user stop (cancel or /exit) beats recovery, even on a later wait (B12)", async (t) => {
+  const f = fixture(t, resumableScript(), undefined, { perBlock: true });
+  const cancelled = await launchConfirmed(f);
+  await f.killHost();
+  assert.equal((await f.run(["cancel", cancelled])).code, 0);
+  const afterCancel = await f.run(["wait", cancelled, "--timeout", "5s"]);
+  assert.equal(afterCancel.code, 11, afterCancel.out);
+  assert.equal(JSON.parse(afterCancel.out)[0].status, "cancelled");
+  assert.equal(hostEvents(f, cancelled).filter((event) => event.type === "host.started").length, 1);
+
+  f.setScript(resumableScript());
+  const exited = await launchConfirmed(f);
+  f.typeInHost("/exit\n");
+  const host = f.hostOf(f.ctx.store.get(exited).block_id!)!;
+  if (host.exitCode === null && host.signalCode === null) await once(host, "exit");
+  assert(existsSync(stopRecordPath(f.ctx.stateDir, exited)), "/exit records a deliberate stop");
+  for (let i = 0; i < 2; i++) {
+    const waited = await f.run(["wait", exited, "--timeout", "5s"]);
+    assert.notEqual(waited.code, 0, waited.out);
+    assert.notEqual(JSON.parse(waited.out)[0].status, "done");
+  }
+  assert.equal(hostEvents(f, exited).filter((event) => event.type === "host.started").length, 1);
+  assert.deepEqual(JSON.parse((await f.run(["recover"])).out).filter((entry: { resumed: boolean }) => entry.resumed), []);
+});
+
+test("resume: wait from another parent never resumes its child; recover resumes by parent pane or parent identity (B13)", async (t) => {
+  const f = fixture(t, resumableScript(), undefined, { perBlock: true });
+  f.ctx.parentIdentity = "session-a";
+  const id = await launchConfirmed(f);
+  assert.equal(f.ctx.store.get(id).parent_identity, "session-a");
+  await f.killHost();
+  // Another parent: neither wait nor recover touches the job.
+  f.ctx.parentBlock = "other-parent";
+  f.ctx.parentIdentity = "session-b";
+  const foreign = await f.run(["wait", id, "--timeout", "5s"]);
+  assert.equal(foreign.code, 11, foreign.out + foreign.err);
+  assert.equal(JSON.parse(foreign.out)[0].status, "exited");
+  assert.deepEqual(JSON.parse((await f.run(["recover"])).out), []);
+  assert.equal(hostEvents(f, id).filter((event) => event.type === "host.started").length, 1);
+  // The same parent, back in a new pane: its identity matches, so recover resumes the job.
+  f.ctx.parentBlock = "new-parent-pane";
+  f.ctx.parentIdentity = "session-a";
+  const recovered = await f.run(["recover"]);
+  assert.equal(recovered.code, 0, recovered.err);
+  assert.deepEqual(JSON.parse(recovered.out).map((entry: { id: string; action: string; resumed: boolean }) =>
+    [entry.id, entry.action, entry.resumed]), [[id, "resume", true]]);
+  const done = await f.run(["wait", id, "--timeout", "15s"]);
+  assert.equal(done.code, 0, done.out + done.err);
+  assert.deepEqual(JSON.parse(done.out).map((r: ObservedJob) => [r.status, r.turn]), [["done", 2]]);
+
+  // The original parent pane also recovers its own child, with no identity at all.
+  f.ctx.parentBlock = "parent";
+  f.ctx.parentIdentity = "";
+  f.setScript(resumableScript());
+  const second = await launchConfirmed(f);
+  await f.killHost();
+  const byPane = JSON.parse((await f.run(["recover"])).out);
+  assert.deepEqual(byPane.filter((entry: { resumed: boolean }) => entry.resumed).map((entry: { id: string }) => entry.id), [second]);
+});
+
+test("resume: a killed agy pane reports exited with pane_closed and manual guidance; rex-pack resume refuses", async (t) => {
+  const f = fixture(t);
+  const launched = await f.run(["launch", "-w", "agy", "-d", join(f.root, "work"), "-t", "test task", "--trust"]);
+  assert.equal(launched.code, 0, launched.err);
+  const { id } = JSON.parse(launched.out);
+  f.rex.isAlive = false;
+  const waited = await f.run(["wait", id, "--timeout", "5s"]);
+  assert.equal(waited.code, 11, waited.out);
+  const [row] = JSON.parse(waited.out);
+  assert.deepEqual([row.status, row.interruption_reason], ["exited", "pane_closed"]);
+  assert.match(row.detail, /agy --resume <id>/);
+  assert.match(row.detail, /don't guess with --continue/);
+  // The saved screen is linked only because it was captured.
+  const screen = join(f.ctx.store.get(id).job_dir, "screen.txt");
+  if (existsSync(screen)) assert(row.detail.includes(screen), row.detail);
+  else assert.doesNotMatch(row.detail, /screen\.txt/);
+  const refused = await f.run(["resume", id]);
+  assert.equal(refused.code, 1, refused.out + refused.err);
+  const out = JSON.parse(refused.out);
+  assert.deepEqual([out.action, out.resumed], ["hold", false]);
+  assert.match(out.reason, /agy --resume <id>/);
+  assert.match(refused.err, /was not resumed/);
+
+  // Rex unreachable: no screen is captured, so none is linked.
+  const g = fixture(t);
+  const other = JSON.parse((await g.run(["launch", "-w", "agy", "-d", join(g.root, "work"), "-t", "test task", "--trust"])).out).id;
+  g.rex.screen = async () => { throw new Error("capture failed"); };
+  g.rex.isAlive = false;
+  const blind = JSON.parse((await g.run(["wait", other, "--timeout", "5s"])).out)[0];
+  assert.equal(blind.interruption_reason, "pane_closed");
+  assert.doesNotMatch(blind.detail, /screen\.txt/);
+});
+
+test("resume: the provider's history decides; a live turn is followed, a completed one settled, neither is sent again", async (t) => {
+  const live = fixture(t, resumableScript({ inspectResult: { state: "running" }, attachTurn: { report: "attached" } }),
+    undefined, { perBlock: true });
+  const followed = await launchConfirmed(live);
+  await live.killHost();
+  const waited = await live.run(["wait", followed, "--timeout", "20s"]);
+  assert.equal(waited.code, 0, waited.out + waited.err);
+  assert.deepEqual(JSON.parse(waited.out).map((r: ObservedJob) => [r.status, r.turn, r.host_epoch]), [["done", 1, 2]]);
+  assert.equal(hostEvents(live, followed).filter((event) => event.type === "turn.accepted").length, 1);
+  assert.equal((await live.run(["result", followed, "--keep"])).out, "Model: fake-model\n\nattached");
+
+  const finished = fixture(t, resumableScript({ inspectResult: { state: "completed" } }), undefined, { perBlock: true });
+  const settled = await launchConfirmed(finished);
+  await finished.killHost();
+  const outcome = await finished.run(["wait", settled, "--timeout", "20s"]);
+  // The provider finished the turn but no report was written: nothing to repeat, nothing sent.
+  assert.deepEqual(JSON.parse(outcome.out).map((r: ObservedJob) => [r.status, r.turn]), [["no_result", 1]]);
+  assert.equal(hostEvents(finished, settled).filter((event) => event.type === "turn.accepted").length, 1);
+});
+
+test("resume: a replacement signed in to another account or model refuses the session and holds the job (B5)", async (t) => {
+  for (const swap of [{ resumeAccountFingerprint: "c".repeat(64) }, { resumeEffectiveModel: "other-model" }]) {
+    const f = fixture(t, resumableScript(swap), undefined, { perBlock: true });
+    const id = await launchConfirmed(f);
+    await f.killHost();
+    const waited = await f.run(["wait", id, "--timeout", "20s"]);
+    assert.notEqual(waited.code, 0, waited.out + waited.err);
+    const row = f.ctx.store.get(id);
+    assert.equal(row.held_for_inspection, true, JSON.stringify(swap));
+    assert.match(row.detail ?? "", /differs from the resumed session/);
+    // Nothing was sent in the wrong context.
+    assert.equal(hostEvents(f, id).filter((event) => event.type === "turn.accepted").length, 1);
+  }
+});
+
+test("resume: refuses a job whose host is still running", async (t) => {
+  const f = fixture(t, resumableScript(), undefined, { perBlock: true });
+  const id = await launchConfirmed(f);
+  const refused = await f.run(["resume", id]);
+  assert.equal(refused.code, 1, refused.out + refused.err);
+  assert.match(JSON.parse(refused.out).reason, /host is still running/);
+  assert.equal(f.rex.opened.length, 1);
 });

@@ -1147,3 +1147,136 @@ test("P3-06: a probe that finds the turn completed delivers the lost completion 
   assert.equal(fake.events.filter((event) => event.type === "turn.ended").length, 1);
   assert.equal((await fake.session.startTurn(2, "next", "two")).nativeTurnId, "native-2");
 });
+
+// ---------------------------------------------------------------------------------------------
+// Resume (PR 4)
+// ---------------------------------------------------------------------------------------------
+
+const fixtureAccount = JSON.parse(readFileSync(new URL("./fixtures/codex/session.json", import.meta.url), "utf8"))["account/read"];
+const resumeHost = (overrides: Record<string, unknown> = {}): Partial<HostSpec> => ({
+  resume: {
+    nativeSessionId: "fixture-thread", sourceTurn: 1,
+    expectedAccountFingerprint: codexAccountFingerprint(fixtureAccount), expectedEffectiveModel: "resolved-model",
+    ...overrides,
+  } as NonNullable<HostSpec["resume"]>,
+});
+const userItem = (clientId: string) => ({ type: "userMessage", id: `item-${clientId}`, clientId });
+
+test("a resumed Codex open calls thread/resume for the recorded thread and verifies account and model", async (t) => {
+  const f = fixture(t, { host: resumeHost() });
+  const ready = await f.session.open();
+  assert.deepEqual(f.methods(), ["initialize", "initialized", "account/read", "thread/resume"]);
+  const resume = f.wire().find((frame) => frame.method === "thread/resume");
+  assert.deepEqual(resume.params, {
+    threadId: "fixture-thread", cwd: f.spec.workdir, approvalPolicy: "on-request", approvalsReviewer: "auto_review",
+    sandbox: "workspace-write",
+  });
+  assert.deepEqual([ready.nativeSessionId, ready.accountFingerprint, ready.effectiveModel],
+    ["fixture-thread", codexAccountFingerprint(fixtureAccount), "resolved-model"]);
+});
+
+test("a resumed Codex open refuses another account, another model, or another thread", async (t) => {
+  const rejects = async (options: Parameters<typeof fixture>[1], message: RegExp) => {
+    const f = fixture(t, options);
+    await assert.rejects(f.session.open(), (error: Failure) => error.code === "resume_identity_mismatch" && message.test(error.message));
+    return f;
+  };
+  const account = await rejects({ host: resumeHost({ expectedAccountFingerprint: "someone-else" }) }, /different account or workspace/);
+  // The account is checked before the thread is touched.
+  assert.equal(account.methods().includes("thread/resume"), false);
+  await rejects({
+    host: resumeHost(), behavior: { account: { ...fixtureAccount, account: { ...fixtureAccount.account, email: "other@example.invalid" } } },
+  }, /different account or workspace/);
+  await rejects({
+    host: resumeHost(), behavior: { account: { account: { type: "apiKey" }, requiresOpenaiAuth: false } },
+  }, /enough account detail/);
+  await rejects({ host: resumeHost(), behavior: { thread: { model: "other-model" } } }, /runs model other-model, not resolved-model/);
+  await rejects({ host: resumeHost(), behavior: { resumeThreadId: "another-thread" } }, /resumed thread another-thread, not fixture-thread/);
+});
+
+test("Codex inspectTurn re-binds a turn still in progress and delivers the notifications it buffered", async (t) => {
+  const f = fixture(t, {
+    host: resumeHost(),
+    behavior: {
+      resumeTurns: [{ id: "native-live", status: "inProgress", items: [userItem("cmd-1")] }],
+      // Sent with the resume reply, before anyone knows which turn they belong to.
+      resumeNotifications: [
+        { method: "item/agentMessage/delta", params: { threadId: "fixture-thread", turnId: "native-live", itemId: "m", delta: "still going" } },
+        { method: "turn/completed", params: { threadId: "fixture-thread", turn: { id: "native-live", status: "completed", error: null } } },
+      ],
+    },
+  });
+  await f.session.open();
+  await sleep(50);
+  // Held until reconciliation decides which turn they belong to.
+  assert.equal(f.ended(), undefined);
+  const inspection = await f.session.inspectTurn!(null, "cmd-1");
+  assert.deepEqual(inspection, { state: "running", nativeTurnId: "native-live", detail: "Codex reports the turn is still in progress" });
+  const ended = await waitFor(f.ended);
+  assert.deepEqual([ended.type === "turn.ended" && ended.nativeTurnId, ended.type === "turn.ended" && ended.status], ["native-live", "completed"]);
+});
+
+test("Codex inspectTurn matches by native turn ID or clientId and reports completed, interrupted, and failed", async (t) => {
+  for (const [status, state] of [["completed", "completed"], ["interrupted", "interrupted"], ["failed", "failed"]] as const) {
+    const f = fixture(t, {
+      host: resumeHost(),
+      behavior: {
+        resumeTurns: [
+          { id: "native-old", status: "completed", items: [userItem("cmd-0")] },
+          { id: "native-1", status, error: status === "failed" ? { message: "model crashed" } : null, items: [userItem("cmd-1")] },
+        ],
+        resumeNotifications: [
+          { method: "turn/completed", params: { threadId: "fixture-thread", turn: { id: "native-1", status, error: null } } },
+        ],
+      },
+    });
+    await f.session.open();
+    const byClientId = await f.session.inspectTurn!(null, "cmd-1");
+    assert.equal(byClientId.state, state);
+    assert.equal(byClientId.nativeTurnId, "native-1");
+    if (status === "failed") assert.equal(byClientId.failure?.message !== undefined, true);
+    // Nothing was live to follow: the buffered completion reaches no turn.
+    await sleep(30);
+    assert.equal(f.ended(), undefined);
+    // A new turn can start once reconciliation ended.
+    assert.equal((await f.session.startTurn(2, "next", "cmd-2")).nativeTurnId, "native-1");
+  }
+  // By native turn ID, even when the clientId differs.
+  const byId = fixture(t, { host: resumeHost(), behavior: { resumeTurns: [{ id: "native-9", status: "completed", items: [userItem("x")] }] } });
+  await byId.session.open();
+  assert.deepEqual(await byId.session.inspectTurn!("native-9", "cmd-unknown"), { state: "completed", nativeTurnId: "native-9" });
+});
+
+test("Codex inspectTurn pages through thread/turns/list and thread/items/list; no match is not_found", async (t) => {
+  const f = fixture(t, {
+    host: resumeHost(),
+    behavior: {
+      resumeTurns: [{ id: "native-new", status: "completed", items: [userItem("someone-else")] }],
+      resumeCursor: "page-2",
+      turnPages: {
+        "page-2": { data: [{ id: "native-older", status: "interrupted", items: [] }], nextCursor: "page-3" },
+        "page-3": { data: [{ id: "native-oldest", status: "completed", items: [userItem("older")] }], nextCursor: null },
+      },
+      itemPages: {
+        "native-older:": { data: [{ type: "agentMessage", id: "a" }], nextCursor: "items-2" },
+        "native-older:items-2": { data: [userItem("cmd-1")], nextCursor: null },
+      },
+    },
+  });
+  await f.session.open();
+  assert.deepEqual(await f.session.inspectTurn!(null, "cmd-1"),
+    { state: "interrupted", nativeTurnId: "native-older", detail: "Codex reports the turn was interrupted" });
+  const methods = f.methods();
+  assert.deepEqual(methods.filter((method) => method.startsWith("thread/")),
+    ["thread/resume", "thread/turns/list", "thread/items/list", "thread/items/list"]);
+  // No input was ever sent while inspecting.
+  assert.equal(methods.includes("turn/start"), false);
+
+  const missing = fixture(t, {
+    host: resumeHost(),
+    behavior: { resumeTurns: [{ id: "native-1", status: "completed", items: [userItem("other")] }] },
+  });
+  await missing.session.open();
+  assert.deepEqual(await missing.session.inspectTurn!(null, "cmd-1"),
+    { state: "not_found", detail: "Codex thread history has no turn for this input" });
+});

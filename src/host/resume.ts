@@ -51,11 +51,12 @@ function readReservations(hostDir: string): number[] | null {
   }
 }
 
-const inWindow = (ms: number, nowMs: number): boolean => ms >= nowMs - AUTO_RESUME_WINDOW_MS && ms <= nowMs;
+const inWindow = (ms: number, nowMs: number): boolean => ms >= nowMs - AUTO_RESUME_WINDOW_MS;
 
 /**
- * How many automatic resumes were reserved in `[nowMs - AUTO_RESUME_WINDOW_MS, nowMs]`. A damaged
- * reservation file counts as the cap, so it can never let extra resumes through.
+ * How many automatic resumes were reserved in `[nowMs - AUTO_RESUME_WINDOW_MS, ∞)`. Entries ahead
+ * of `nowMs` (a clock skew or another process reserving while this caller waited for the lock)
+ * still count. A damaged reservation file counts as the cap, so it can never let extra resumes through.
  */
 export function recentAutoResumeCount(hostDir: string, nowMs: number = Date.now()): number {
   const times = readReservations(hostDir);
@@ -68,17 +69,18 @@ export function recentAutoResumeCount(hostDir: string, nowMs: number = Date.now(
  * nothing written) once the window already holds AUTO_RESUME_CAP reservations. A reservation whose
  * resume then fails still counts. Manual `rex-pack resume` never calls this.
  */
-export function reserveAutoResume(hostDir: string, nowMs: number = Date.now()): { allowed: boolean; count: number } {
+export function reserveAutoResume(hostDir: string, nowMs?: number): { allowed: boolean; count: number } {
   mkdirSync(hostDir, { recursive: true, mode: 0o700 });
   // Two reservers must not both read a count under the cap and both write.
   const release = takeLockSync(autoResumesLock(hostDir));
   try {
-    const count = recentAutoResumeCount(hostDir, nowMs);
+    const at = nowMs ?? Date.now();
+    const count = recentAutoResumeCount(hostDir, at);
     if (count >= AUTO_RESUME_CAP) return { allowed: false, count };
-    // Keep the file bounded: drop entries that fell out of the window. Entries ahead of nowMs (a
-    // clock that moved back) are kept, so they still count once the clock catches up.
-    const kept = (readReservations(hostDir) ?? []).filter((ms) => ms >= nowMs - AUTO_RESUME_WINDOW_MS);
-    kept.push(nowMs);
+    // Keep the file bounded: drop entries that fell out of the window. Entries ahead of `at` (a
+    // clock that moved back or a concurrent reserver) are kept and counted.
+    const kept = (readReservations(hostDir) ?? []).filter((ms) => ms >= at - AUTO_RESUME_WINDOW_MS);
+    kept.push(at);
     kept.sort((a, b) => a - b);
     writeFileAtomic(autoResumesPath(hostDir), JSON.stringify(kept.map((ms) => new Date(ms).toISOString())) + "\n", 0o600);
     return { allowed: true, count: count + 1 };

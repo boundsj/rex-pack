@@ -51,6 +51,22 @@ for await (const line of lines) {
       write({ id, result: { ...fixture[method], approvalsReviewer: params.approvalsReviewer, ...spec.thread } },
         ...(spec.startupSettings ?? []).map((settings: unknown) => notify("thread/settings/updated", settings)));
       break;
+    case "thread/resume":
+      // Resume: `resumeTurns` is the history the reply carries, `resumeCursor` points at older pages
+      // (thread/turns/list reads `turnPages[cursor]`), and `resumeNotifications` follow the reply at once.
+      write({ id, result: {
+        ...fixture["thread/start"], approvalsReviewer: params.approvalsReviewer, ...spec.thread,
+        thread: { id: spec.resumeThreadId ?? params.threadId, turns: spec.resumeTurns ?? [] },
+        ...(spec.resumeCursor ? { nextCursor: spec.resumeCursor } : {}),
+      } }, ...(spec.resumeNotifications ?? []));
+      break;
+    case "thread/turns/list":
+      reply(spec.turnPages?.[params.cursor] ?? { data: [], nextCursor: null });
+      break;
+    case "thread/items/list":
+      // `itemPages["<turnId>:<cursor or empty>"]`.
+      reply(spec.itemPages?.[`${params.turnId}:${params.cursor ?? ""}`] ?? { data: [], nextCursor: null });
+      break;
     case "model/list":
       reply(spec.models ? { data: spec.models, nextCursor: null } : fixture[method][params.cursor ? 1 : 0]);
       break;

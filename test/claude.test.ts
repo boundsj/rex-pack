@@ -6,12 +6,12 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import type { AccountInfo, ModelInfo, Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { AccountInfo, ModelInfo, Options, SDKUserMessage, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { EventLog, readEvents } from "../src/host/eventlog.ts";
 import { LogEvent, type HostSpec } from "../src/host/protocol.ts";
 import { renderEvents, renderRequest } from "../src/host/render.ts";
 import { Failure, SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
-import { ClaudeSession, claudeAccountFingerprint, type ClaudeQuery } from "../src/providers/claude.ts";
+import { ClaudeSession, claudeAccountFingerprint, inspectClaudeTranscript, type ClaudeQuery } from "../src/providers/claude.ts";
 import { classifyClaudeFailure } from "../src/providers/claude-errors.ts";
 
 const rejectsAs = (error: unknown, code: string) => Failure.safeParse(error).data?.code === code;
@@ -30,6 +30,9 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
   interruptError?: Error;
   // Awaited inside the SDK interrupt, with the 1-based call number.
   interruptHold?: (call: number) => Promise<void>;
+  // Stands in for the SDK's getSessionMessages in inspectTurn().
+  getSessionMessages?: (sessionId: string, options?: { dir?: string }) => Promise<SessionMessage[]>;
+  identityWaitMs?: number;
 } = {}) {
   const jobDir = mkdtempSync(join(realpathSync(tmpdir()), "rex-claude-"));
   const spec: HostSpec = {
@@ -93,7 +96,11 @@ function fixture(t: TestContext, account: Promise<AccountInfo> | AccountInfo = p
       requests.push(draft);
       return onRequest(draft, signal);
     },
-  }, { query, ...(extra.drainMs !== undefined ? { drainMs: extra.drainMs } : {}) });
+  }, {
+    query, ...(extra.drainMs !== undefined ? { drainMs: extra.drainMs } : {}),
+    ...(extra.getSessionMessages ? { getSessionMessages: extra.getSessionMessages } : {}),
+    ...(extra.identityWaitMs !== undefined ? { identityWaitMs: extra.identityWaitMs } : {}),
+  });
   t.after(async () => {
     await session.close();
     await inputDone;
@@ -1940,4 +1947,124 @@ test("a Claude stream failure makes the runtime unusable, so the host never sche
   const probed = await f.session.probeTurn(id);
   assert.deepEqual([probed.state, probed.failure?.class], ["failed", "transport"]);
   await assert.rejects(f.session.verifyIdentity(), { class: "transport", retryable: true });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Resume (PR 4)
+// ---------------------------------------------------------------------------------------------
+
+const resumeAccount: AccountInfo = { email: "me@example.com", organization: "Org", subscriptionType: "max", apiProvider: "firstParty" };
+const resumeSpec = (overrides: Partial<NonNullable<HostSpec["resume"]>> = {}): Partial<HostSpec> => ({
+  resume: {
+    nativeSessionId: "11111111-2222-4333-8444-555555555555", sourceTurn: 1,
+    expectedAccountFingerprint: claudeAccountFingerprint(resumeAccount), expectedEffectiveModel: "claude-opus-4-9",
+    ...overrides,
+  } as NonNullable<HostSpec["resume"]>,
+});
+
+test("a resumed Claude open passes resume (never sessionId) and verifies account and model from system/init", async (t) => {
+  const f = fixture(t, resumeAccount, resumeSpec(), undefined, { identityWaitMs: 2_000 });
+  const opening = f.session.open();
+  await setImmediate();
+  f.push({ type: "system", subtype: "init", session_id: "11111111-2222-4333-8444-555555555555", model: "claude-opus-4-9" });
+  const ready = await opening;
+  assert.equal(f.options.resume, "11111111-2222-4333-8444-555555555555");
+  assert.equal("sessionId" in f.options, false, "the SDK refuses sessionId together with resume");
+  assert.deepEqual([ready.nativeSessionId, ready.accountFingerprint, ready.effectiveModel],
+    ["11111111-2222-4333-8444-555555555555", claudeAccountFingerprint(resumeAccount), "claude-opus-4-9"]);
+
+  // A fresh session still picks its own sessionId and never resumes.
+  const fresh = fixture(t);
+  await fresh.session.open();
+  assert.equal(typeof fresh.options.sessionId, "string");
+  assert.equal("resume" in fresh.options, false);
+});
+
+test("a resumed Claude open refuses a different account, a different model, or a model it can't confirm", async (t) => {
+  const otherAccount = fixture(t, { ...resumeAccount, email: "other@example.com" }, resumeSpec(), undefined, { identityWaitMs: 50 });
+  await assert.rejects(otherAccount.session.open(), (error) => rejectsAs(error, "resume_identity_mismatch")
+    && /different account/.test(Failure.parse(error).message));
+
+  const anonymous = fixture(t, plan, resumeSpec(), undefined, { identityWaitMs: 50 });
+  await assert.rejects(anonymous.session.open(), (error) => rejectsAs(error, "resume_identity_mismatch")
+    && /enough account detail/.test(Failure.parse(error).message));
+
+  const otherModel = fixture(t, resumeAccount, resumeSpec(), undefined, { identityWaitMs: 2_000 });
+  const opening = otherModel.session.open();
+  await setImmediate();
+  otherModel.push({ type: "system", subtype: "init", session_id: "s", model: "claude-sonnet-9" });
+  await assert.rejects(opening, (error) => rejectsAs(error, "resume_identity_mismatch")
+    && /claude-sonnet-9, not claude-opus-4-9/.test(Failure.parse(error).message));
+
+  const silent = fixture(t, resumeAccount, resumeSpec(), undefined, { identityWaitMs: 30 });
+  await assert.rejects(silent.session.open(), (error) => rejectsAs(error, "resume_identity_mismatch")
+    && /did not report its model/.test(Failure.parse(error).message));
+
+  // No expected model recorded: the account alone is checked.
+  const accountOnly = fixture(t, resumeAccount, resumeSpec({ expectedEffectiveModel: null }), undefined, { identityWaitMs: 30 });
+  assert.equal((await accountOnly.session.open()).accountFingerprint, claudeAccountFingerprint(resumeAccount));
+});
+
+const message = (type: "user" | "assistant" | "system", uuid: string, body: unknown, parent: string | null = null): SessionMessage => ({
+  type, uuid, session_id: "s", message: body, parent_tool_use_id: parent, parent_agent_id: null,
+});
+
+test("Claude inspectTurn reads the transcript: empty is unknown, mid-tool is interrupted, end_turn is completed", async (t) => {
+  const command = "cmd-uuid";
+  const prompt = message("user", command, { role: "user", content: "do the work" });
+  const toolUse = message("assistant", "a1", { stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: "Bash" }] });
+  const toolResult = message("user", "u2", { content: [{ type: "tool_result", tool_use_id: "t1" }] });
+  const final = message("assistant", "a2", { stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] });
+  const reads: { sessionId: string; dir: string | undefined }[] = [];
+  let current: SessionMessage[] = [];
+  const f = fixture(t, resumeAccount, resumeSpec({ expectedEffectiveModel: null }), undefined, {
+    getSessionMessages: async (sessionId, options) => {
+      reads.push({ sessionId, dir: options?.dir });
+      return current;
+    },
+  });
+  await f.session.open();
+  const inspect = async (messages: SessionMessage[], id = command) => {
+    current = messages;
+    return f.session.inspectTurn(null, id);
+  };
+  assert.deepEqual(await inspect([]), { state: "unknown", detail: "no session transcript found" });
+  assert.deepEqual(reads[0], { sessionId: "11111111-2222-4333-8444-555555555555", dir: "/work" });
+  assert.equal((await inspect([prompt, toolUse])).state, "interrupted");
+  assert.deepEqual(await inspect([prompt, toolUse]), { state: "interrupted", nativeTurnId: command, detail: "stopped mid-tool" });
+  assert.equal((await inspect([prompt, toolUse, toolResult])).state, "interrupted");
+  assert.deepEqual(await inspect([prompt, toolUse, toolResult, final]), { state: "completed", nativeTurnId: command });
+  assert.equal((await inspect([prompt])).state, "interrupted");
+  assert.deepEqual(await inspect([prompt, final], "missing-command"),
+    { state: "not_found", detail: "the transcript has no user message with this command ID" });
+  // A subagent's own messages and system notices don't end the main turn.
+  const subagentFinal = message("assistant", "s1", { stop_reason: "end_turn", content: [{ type: "text", text: "sub" }] }, "t1");
+  assert.equal((await inspect([prompt, toolUse, subagentFinal])).state, "interrupted");
+  // A recorded user interrupt, and a synthetic error reply.
+  const interrupt = message("user", "u3", { content: [{ type: "text", text: "[Request interrupted by user for tool use]" }] });
+  assert.equal((await inspect([prompt, toolUse, interrupt])).state, "interrupted");
+  const synthetic = message("assistant", "a3", { model: "<synthetic>", content: [{ type: "text", text: "API Error" }] });
+  assert.equal((await inspect([prompt, synthetic])).state, "unknown");
+  // A later prompt ends this turn's evidence.
+  const next = message("user", "next", { content: "another prompt" });
+  assert.equal((await inspect([prompt, final, next, toolUse])).state, "completed");
+
+  // A transcript that can't be read is unknown, never a reason to replay.
+  const broken = fixture(t, resumeAccount, resumeSpec({ expectedEffectiveModel: null }), undefined, {
+    getSessionMessages: async () => { throw new Error("disk"); },
+  });
+  await broken.session.open();
+  assert.deepEqual(await broken.session.inspectTurn(null, command), { state: "unknown", detail: "could not read the Claude session transcript" });
+});
+
+test("inspectClaudeTranscript never guesses completed from an ambiguous final reply", () => {
+  const prompt = message("user", "c", { content: "go" });
+  for (const stop of ["max_tokens", "pause_turn", "refusal"]) {
+    const reply = message("assistant", "a", { stop_reason: stop, content: [{ type: "text", text: "partial" }] });
+    assert.equal(inspectClaudeTranscript([prompt, reply], "c").state, "interrupted", stop);
+  }
+  const noStop = message("assistant", "a", { content: [{ type: "text", text: "final" }] });
+  assert.equal(inspectClaudeTranscript([prompt, noStop], "c").state, "completed");
+  const empty = message("assistant", "a", { content: [] });
+  assert.equal(inspectClaudeTranscript([prompt, empty], "c").state, "unknown");
 });
