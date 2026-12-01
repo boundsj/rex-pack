@@ -26,6 +26,7 @@ export type TurnResult =
   | { status: "running"; detail: string; unreachable?: true };
 
 const UNREACHABLE = "Rex is unreachable; worker status could not be confirmed";
+const NO_FRESH_STATUS = "the worker reported no status for this turn, so its state could not be confirmed";
 const STOPPED_NOT_SENT = "the job was stopped, so the prompt was not sent";
 
 /** Footers that mean an agent's input box is up (claude, codex, agy, grok, muse, pi). */
@@ -154,11 +155,20 @@ export class PromptNotSent extends Error {}
 export class PromptStopped extends Error {}
 
 /**
+ * Runs the final stop check and the keystroke that submits or approves, as one critical section
+ * shared with the code that records a stop. A stop is then recorded either before the check (and
+ * wins) or after the keystroke (and closes the pane), never in between.
+ */
+export type Dispatch = <T>(work: () => Promise<T>) => Promise<T>;
+const direct: Dispatch = (work) => work();
+
+/**
  * Type a prompt and submit it once the input box shows it. Returns when it was submitted (ms).
  * `isStopped` is read right before typing and again right before Enter, so a recorded stop wins.
  */
 export async function send(
   rex: Rex, block: string, text: string, kind: Kind | undefined, clock: Clock = realClock, isStopped?: () => boolean,
+  dispatch: Dispatch = direct,
 ): Promise<number> {
   const flat = text.replace(/[\r\n\t]+/g, " ").trim();
   if (!flat) throw new Error("empty prompt");
@@ -176,9 +186,20 @@ export async function send(
     throw new PromptNotSent(`${UNREACHABLE}; the prompt was not sent (${(error as Error).message})`);
   }
   // codex reports working from its start until its first turn ends: only its working line means busy.
-  const busy =
-    rec?.state === "blocked" ||
-    (rec?.state === "working" && (kind !== "codex" || /esc to interrupt/i.test(await rex.screen(block))));
+  let busy = rec?.state === "blocked";
+  if (!busy && rec?.state === "working") {
+    if (kind !== "codex") busy = true;
+    else {
+      let screen: string;
+      try {
+        screen = await rex.screen(block);
+      } catch (error) {
+        // Nothing has been typed yet, so a failed look is an unsent prompt, not a failed one.
+        throw new PromptNotSent(`${UNREACHABLE}; the prompt was not sent (${(error as Error).message})`);
+      }
+      busy = /esc to interrupt/i.test(screen);
+    }
+  }
   if (busy) throw new Error(`the worker is ${rec?.state}; pane workers can't take input during a turn. Wait for it to end, then send again`);
 
   if (isStopped?.()) throw new PromptNotSent(STOPPED_NOT_SENT);
@@ -189,11 +210,13 @@ export async function send(
     const screen = squeeze(await rex.screen(block));
     // codex shows a long paste as a placeholder.
     if (screen.includes(probe) || /\[Pasted (Content|text)/.test(screen)) {
-      // Checked synchronously right before Enter: a cancel recorded while typing wins.
-      if (isStopped?.()) throw new PromptStopped("the job was stopped while its prompt was typed, so it was not submitted");
-      const at = clock.now();
-      await rex.key(block, "enter");
-      return at;
+      // Checked right before Enter, inside the section a stop is recorded in: a cancel recorded while typing wins.
+      return await dispatch(async () => {
+        if (isStopped?.()) throw new PromptStopped("the job was stopped while its prompt was typed, so it was not submitted");
+        const at = clock.now();
+        await rex.key(block, "enter");
+        return at;
+      });
     }
   }
   throw new Error("the prompt was typed but the input box doesn't show it, so it was not submitted; look at the pane");
@@ -211,6 +234,8 @@ export interface WaitOptions {
   onApproved?: (path: string) => void;
   /** Whether a stop was recorded: a stopped job's prompts are never approved. */
   isStopped?: () => boolean;
+  /** The critical section shared with stop recording, around the final stop check and the approving key. */
+  dispatch?: Dispatch;
 }
 
 /** Wait for the turn started at `since` to end, follow Rex events, and wake on each change. */
@@ -222,11 +247,14 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
     const state = await paneState(rex, block);
     let alive: boolean | null = null;
     let rec: StatusRecord | null = null;
+    // A transient Rex failure proves nothing about the worker, so each query fails on its own.
     try {
       alive = await rex.alive(block);
-      if (state === "open") rec = await rex.status(block);
-    } catch {
-      // A transient Rex failure proves nothing about the worker.
+    } catch {}
+    if (state === "open") {
+      try {
+        rec = await rex.status(block);
+      } catch {}
     }
     if (state === "gone" || alive === false) return { status: "exited", detail: "the worker's process exited" };
     // Inspect answered but neither the process nor the status query did: a partial outage gives
@@ -254,7 +282,7 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
           return { status: "error", detail: msg || "the worker reported an error" };
         case "blocked": {
           const path = o.approveIn && rec.updated_at !== approved && !o.isStopped?.()
-            ? await approveWrite(rex, block, rec, o.approveIn, o.isStopped).catch(() => null) : null;
+            ? await approveWrite(rex, block, rec, o.approveIn, o.isStopped, o.dispatch).catch(() => null) : null;
           if (path) {
             approved = rec.updated_at ?? "";
             o.onApproved?.(path);
@@ -265,7 +293,12 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
       }
     }
     const left = deadline - clock.now();
-    if (left <= 0) return { status: "running", detail: `still ${rec?.state ?? "working"}` };
+    if (left <= 0) {
+      // Without a fresh status for this turn (none, or the query failed), the wait learned nothing,
+      // so it must not replace what the job already recorded, such as a pending approval.
+      if (!after(rec, o.since)) return { status: "running", detail: NO_FRESH_STATUS, unreachable: true };
+      return { status: "running", detail: `still ${rec?.state ?? "working"}` };
+    }
     await rex.changed(block, Math.min(left, 3000));
   }
 }
@@ -283,7 +316,7 @@ export function writePath(app: string, msg: string): string | null {
 
 /** Answer Yes once to a prompt to write a plain file inside dir. Returns the path approved; anything else is left to the user. */
 async function approveWrite(
-  rex: Rex, block: string, rec: StatusRecord, dir: string, isStopped?: () => boolean,
+  rex: Rex, block: string, rec: StatusRecord, dir: string, isStopped?: () => boolean, dispatch: Dispatch = direct,
 ): Promise<string | null> {
   if (rec.kind !== "permission") return null;
   const path = writePath(rec.effective_app ?? rec.app ?? "", rec.msg ?? "");
@@ -294,10 +327,12 @@ async function approveWrite(
   for (let i = 0; i < 8; i++) {
     const tail = (await rex.screen(block)).split("\n").slice(-30).join("\n");
     if (tail.includes(path.split("/").pop()!) && /(❯|>|›) ?1\. ?Yes/.test(tail)) {
-      // Checked synchronously right before Yes: a cancel recorded meanwhile wins.
-      if (isStopped?.()) return null;
-      await rex.key(block, "enter");
-      return path;
+      // Checked right before Yes, inside the section a stop is recorded in: a cancel recorded meanwhile wins.
+      return await dispatch(async () => {
+        if (isStopped?.()) return null;
+        await rex.key(block, "enter");
+        return path;
+      });
     }
     await new Promise((r) => setTimeout(r, 250));
   }

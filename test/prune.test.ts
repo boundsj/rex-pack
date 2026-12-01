@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync } from "node:fs";
@@ -11,7 +11,7 @@ import { test, type TestContext } from "node:test";
 import { main } from "../src/cli.ts";
 import { socketIdentity } from "../src/host/control.ts";
 import { EventLog } from "../src/host/eventlog.ts";
-import { hostDirectory, processInfo } from "../src/host/hoststate.ts";
+import { hostDirectory, processInfo, stopRecordPath, writeStopIntent } from "../src/host/hoststate.ts";
 import { durationMs, type Ctx } from "../src/jobs.ts";
 import { diskUsage, prune, pruneHint } from "../src/prune.ts";
 import { Store, type Job, type JobStatus } from "../src/store.ts";
@@ -725,4 +725,45 @@ test("prune refuses a stops folder that links elsewhere and never removes a stop
   assert.deepEqual(report.jobs.map((j) => j.id), ["old"]);
   assert.match(report.errors.join("\n"), /old\.json is not a plain file, so it is left/);
   assert(existsSync(join(f.stateDir, "stops", "old.json", "keep.txt")), "never removed recursively");
+});
+
+// PR 1 re-review: R9 (alias IDs with spaces) and the stop-file byte accounting nit.
+
+test("an alias job ID with a space is pruned with its stop record; unsafe IDs are still kept (R9)", async (t) => {
+  const f = fixture(t);
+  const id = "night shift-20260101T000000-abc123";
+  const job = f.add(id);
+  writeStopIntent(f.stateDir, id, { requestedAt: new Date(f.rex.clock.t - 40 * DAY).toISOString(), by: "cli_cancel" });
+  for (const unsafe of [".", "..", "a\\b", "nul\0id"]) f.add(unsafe, { jobDir: join(f.stateDir, "jobs", `x${f.ids().length}`) });
+  const dry = await run(f.ctx, 30, true);
+  assert.deepEqual(dry.jobs.map((j) => j.id), [id]);
+  for (const kept of dry.kept) assert.match(kept.reason, /not a plain folder name/, JSON.stringify(kept.id));
+  const real = await run(f.ctx);
+  assert.deepEqual(real.jobs.map((j) => j.id), [id]);
+  assert.deepEqual(real.errors, []);
+  assert.equal(existsSync(job.job_dir), false);
+  assert.equal(existsSync(stopRecordPath(f.stateDir, id)), false, "its stop record went with it");
+  assert.equal(f.ids().includes(id), false);
+});
+
+test("a job folder that doesn't match its ID is kept even when the ID is a safe component (R9)", async (t) => {
+  const f = fixture(t);
+  f.add("night shift-1", { jobDir: join(f.stateDir, "jobs", "night shift-2") });
+  const report = await run(f.ctx);
+  assert.deepEqual(report.jobs, []);
+  assert.match(report.kept[0]!.reason, /is not .*night shift-1/);
+});
+
+test("prune's preview counts the stop file the way removal does, so the totals match", async (t) => {
+  const f = fixture(t);
+  f.add("old");
+  writeStopIntent(f.stateDir, "old", { requestedAt: new Date(f.rex.clock.t - 40 * DAY).toISOString(), by: "cli_cancel" });
+  const stop = lstatSync(stopRecordPath(f.stateDir, "old"));
+  assert(stop.blocks * 512 > stop.size, "the fixture's stop file uses more space than its length");
+  const dry = await run(f.ctx, 30, true);
+  const real = await run(f.ctx);
+  assert.deepEqual(real.jobs.map((j) => j.id), ["old"]);
+  assert.equal(real.jobs[0]!.bytes, dry.jobs[0]!.bytes);
+  assert.equal(real.bytes, dry.bytes);
+  assert.equal(dry.jobs[0]!.bytes % 512, 0, "allocated blocks, not a logical length");
 });

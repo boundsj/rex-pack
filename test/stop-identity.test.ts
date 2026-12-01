@@ -112,3 +112,34 @@ test("stop records use a safe key for alias job IDs and plain IDs keep their nam
   assert.deepEqual(readdirSync(join(state, "stops")).filter((name) => name.endsWith(".tmp")), []);
   assert.throws(() => stopRecordPath(state, ""), /invalid job ID/);
 });
+
+test("a stop fails loudly when the stops folder can't be opened for sync: EACCES or EIO (R7)", (t) => {
+  const state = stateDir(t);
+  const info = { requestedAt: "2026-12-01T00:00:00.000Z", by: "cli_cancel" as const };
+  const stops = join(state, "stops");
+  fs.mkdirSync(stops, { mode: 0o700 });
+  fs.chmodSync(stops, 0o300); // write and search only: the record links, but the folder can't be opened
+  try {
+    assert.throws(() => writeStopIntent(state, "job-acces", info), /EACCES/);
+  } finally {
+    fs.chmodSync(stops, 0o700);
+  }
+
+  const real = { openSync: fs.openSync };
+  let code = "EIO";
+  const mock = t.mock.method(fs, "openSync", (path: fs.PathLike, ...rest: unknown[]) => {
+    if (String(path) === stops) throw Object.assign(new Error(`${code}: open ${String(path)}`), { code });
+    return (real.openSync as (...a: unknown[]) => number)(path, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => writeStopIntent(state, "job-eio", info), /EIO/);
+    // A platform that can't open a folder for sync at all is not a failed sync.
+    code = "EISDIR";
+    writeStopIntent(state, "job-unsupported", info);
+    assert.equal(readStopIntent(state, "job-unsupported")?.by, "cli_cancel");
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});

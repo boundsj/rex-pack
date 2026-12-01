@@ -18,6 +18,12 @@ export function hostDirectory(stateDir: string, id: string): string {
 }
 
 export const paneLockDirectory = (stateDir: string, jobId: string): string => join(stateDir, `${jobId}.pane.lock`);
+/** Held only while a stop is recorded, or around the final stop check and keystroke of a dispatch. */
+export const dispatchLockDirectory = (stateDir: string, jobId: string): string => join(stateDir, `${jobId}.dispatch.lock`);
+
+/** A name that is one path component: not empty, not "." or "..", and without "/", "\\", or NUL. */
+export const isPathComponent = (name: string): boolean =>
+  name !== "" && name !== "." && name !== ".." && !/[/\\\0]/.test(name);
 
 function inside(parent: string, path: string): boolean {
   const rel = relative(parent, path);
@@ -224,18 +230,23 @@ export function writeStopIntent(stateDir: string, jobId: string, info: StopInten
   syncDirectory(dir);
 }
 
+/** Errors that mean this system can't open or fsync a folder at all, not that this sync failed. */
+const UNSUPPORTED_DIRECTORY_SYNC = ["EINVAL", "EBADF", "ENOTSUP", "EOPNOTSUPP", "EISDIR"];
+
 function syncDirectory(dir: string): void {
   let fd: number;
   try {
     fd = openSync(dir, constants.O_RDONLY);
-  } catch {
-    return;
+  } catch (error) {
+    // EACCES, EIO, and the like mean the record may not be durable: say so before anything relies on it.
+    if (UNSUPPORTED_DIRECTORY_SYNC.includes((error as NodeJS.ErrnoException).code ?? "")) return;
+    throw error;
   }
   try {
     fsyncSync(fd);
   } catch (error) {
     // Some systems can't fsync a directory; the rename is still atomic.
-    if (!["EINVAL", "EBADF", "ENOTSUP", "EISDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    if (!UNSUPPORTED_DIRECTORY_SYNC.includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
   } finally {
     closeSync(fd);
   }

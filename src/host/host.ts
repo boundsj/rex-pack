@@ -114,6 +114,7 @@ async function runClaimed(
   // The private stop record is the one authority on a deliberate stop; read it right before any provider write.
   const stopRequested = () => readStopIntent(spec.stateDir, spec.jobId) !== null;
   const STOPPED = "this job was stopped; it takes no more input";
+  const WAITING_FOR_BRIEF = "Waiting for the initial task from rex-pack; type again once it starts.";
   const rawOutput = (text: string) => process.stdout.write(text);
   const status = (state: Parameters<typeof statusOsc>[0]) => rawOutput(statusOsc(state));
 
@@ -569,6 +570,8 @@ async function runClaimed(
     if (stopping || exited || !open || !session) throw new Error("host session is not ready");
     if (stopRequested()) throw new Error(STOPPED);
     if (active) throw new Error(`turn ${active.turn} is already running`);
+    // Turn 1 belongs to the brief rex-pack sends: text typed in the pane before it can't take its place.
+    if (by === "pane" && nextTurn === 0) throw new Error(WAITING_FOR_BRIEF);
     const provider = session;
     const sentAt = Date.now();
     const accepted = { turn: ++nextTurn, sentAt };

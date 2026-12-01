@@ -1485,8 +1485,10 @@ test("steer: a turn that has not started yet is refused", async (t) => {
 });
 
 test("steer: a turn typed in the worker pane is refused", async (t) => {
-  const f = fixture(t, { steer: "accept", turns: [{ ending: "hold" }] });
+  const f = fixture(t, { steer: "accept", turns: [{ report: "brief" }, { ending: "hold" }] });
   assert.equal((await f.launch()).ok, true, f.screen());
+  // Turn 1 belongs to the brief, so the pane can only start a turn after it.
+  assert.equal((await f.wait(await f.send())).status, "done");
   await f.rex.type(f.pane, "typed in the pane\n");
   await until(() => f.events().find((event) => event.type === "turn.accepted" && event.by === "pane"));
   await assert.rejects(f.steer("B"), /typed in the worker pane/);
@@ -1962,4 +1964,23 @@ test("a structured launch that times out without proof the host died stays launc
   assert.equal(outcome.block, f.pane);
   assert.match(!outcome.ok ? outcome.detail : "", /the prompt was not sent/);
   assert.equal(kinds(f, "turn.accepted").length, 0);
+});
+
+// PR 1 re-review: R6 (turn 1 belongs to the brief, also at host acceptance).
+
+test("text typed in the host pane before the brief never takes turn 1, and the brief still runs (R6)", async (t) => {
+  const f = fixture(t, { turns: [{ report: "brief {text}" }, { report: "pane {text}" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  await f.rex.type(f.pane, "typed during startup\n");
+  await until(() => f.screen().includes("Waiting for the initial task") ? true : undefined);
+  assert.equal(kinds(f, "turn.accepted").length, 0, "the pane took no turn");
+  const row = await f.send("the brief");
+  assert.equal(row.turn, 1);
+  assert.equal((await f.wait(row)).status, "done");
+  assert.equal(f.report(1), "brief the brief");
+  const accepted = kinds(f, "turn.accepted");
+  assert.deepEqual(accepted.map((event) => event.type === "turn.accepted" && [event.turn, event.by]), [[1, "cli"]]);
+  // After the brief, the pane can start its own turn.
+  await f.rex.type(f.pane, "now from the pane\n");
+  await until(() => kinds(f, "turn.accepted").find((event) => event.type === "turn.accepted" && event.by === "pane"));
 });

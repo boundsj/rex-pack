@@ -44,4 +44,6 @@ export interface TurnOutcome {
   /** Provider-observed speed for the turn. null clears it; omitted leaves it unchanged. */
   speed?: string | null;
   speedNote?: string | null;
+  /** The wait saw no fresh turn status, so the job's stored status and detail stand. */
+  stale?: true;
 }

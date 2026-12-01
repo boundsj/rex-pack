@@ -1,6 +1,6 @@
 import { after, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { EventLog } from "../src/host/eventlog.ts";
@@ -486,4 +486,137 @@ test("a pane worker alias with a space launches, cancels, and keeps a safe stop 
   const path = stopRecordPath(ctx.stateDir, job.id);
   assert.equal(dirname(path), join(ctx.stateDir, "stops"));
   assert.equal(readStopIntent(ctx.stateDir, job.id)?.by, "cli_cancel");
+});
+
+// PR 1 re-review regressions (R1, R4, R5, R7).
+
+/** A launching row with an unsent brief, as a launch whose startup timed out leaves it. */
+function unsentRow(ctx: Ctx, id: string, transport: "pane" | "host"): Job {
+  const at = new Date(ctx.now!()).toISOString();
+  const job: Job = {
+    id, status: "launching", job_dir: join(ctx.stateDir, "jobs", id), workdir: ctx.stateDir, block_id: `block:${id}`,
+    parent_block: ctx.parentBlock, provider: "codex", model: "cli-default", label: id, created_at: at, sent_at: null,
+    detail: "not ready after 1s; the prompt was not sent", finished_at: null, transport, turn: null,
+    command_id: null, pending_command_id: null, event_seq: 0, failure: null, origin_dir: null, branch: null,
+    base_commit: null, effort: null, requested_speed: null, speed: null, speed_note: null, cancel_requested_at: null,
+  };
+  mkdirSync(job.job_dir, { recursive: true });
+  ctx.store.insert(job);
+  return job;
+}
+
+test("cancel during the final Enter waits for it, then stops the job; it never lands between check and Enter (R1)", async (t) => {
+  const { ctx, rex, workdir } = setup(t);
+  let cancelling: Promise<Job> | undefined;
+  let recordedDuringEnter: boolean | undefined;
+  const key = rex.key.bind(rex);
+  rex.key = async (block, k) => {
+    if (!cancelling) {
+      // The sender has passed its last stop check. A second CLI cancels now.
+      const [row] = ctx.store.list();
+      cancelling = cancel(ctx, row!.id);
+      await new Promise((r) => setTimeout(r, 300));
+      recordedDuringEnter = readStopIntent(ctx.stateDir, row!.id) !== null;
+    }
+    await key(block, k);
+  };
+  const launched = await launch(ctx, { worker: "codex", task: "x", workdir });
+  assert.equal(recordedDuringEnter, false, "the stop waited for the dispatch section");
+  assert.equal(launched.status, "running", "Enter went out before the stop, so the launch is sent");
+  const cancelled = await cancelling!;
+  assert.equal(cancelled.status, "cancelled");
+  assert.notEqual(cancelled.cancel_requested_at, null);
+  assert.ok(rex.calls.some((c) => c[0] === "close"), "the cancel closed the pane after Enter");
+  assert.equal(existsSync(join(ctx.stateDir, `${launched.id}.dispatch.lock`)), false, "the section was released");
+});
+
+test("wait: a live process whose status query fails keeps a blocked row blocked (R4)", async (t) => {
+  const { ctx, rex, workdir } = setup(t);
+  const job = await launch(ctx, { worker: "codex", task: "x", workdir });
+  rex.report("blocked", { kind: "permission", msg: "approve Bash: make" });
+  const blocked = await wait(ctx, job.id, "2s");
+  assert.equal(blocked.status, "blocked");
+  rex.status = async () => null; // the process answers, the status query does not
+  const again = await wait(ctx, job.id, "2s");
+  assert.equal(again.status, "blocked");
+  assert.equal(again.detail, blocked.detail);
+  assert.equal(ctx.store.get(job.id).status, "blocked");
+});
+
+test("wait: an older waiter with no fresh status never overwrites a newer waiter's blocked row (R4)", async (t) => {
+  const { ctx, rex, workdir } = setup(t);
+  const job = await launch(ctx, { worker: "codex", task: "x", workdir });
+  assert.equal(job.status, "running");
+  rex.status = async () => null; // this waiter is cut off from status
+  let once = false;
+  rex.onChanged = () => {
+    if (once) return;
+    once = true;
+    // Meanwhile a newer waiter confirmed a pending approval.
+    ctx.store.update(job.id, { status: "blocked", detail: "permission: approve Bash: make" });
+  };
+  const observed = await wait(ctx, job.id, "3s");
+  assert.equal(observed.status, "blocked");
+  assert.equal(observed.detail, "permission: approve Bash: make");
+  assert.equal(ctx.store.get(job.id).status, "blocked");
+});
+
+test("launch: codex's busy-screen capture failing before the first write keeps the launch, never error (R5)", async (t) => {
+  const { ctx, rex, workdir } = setup(t);
+  rex.report("working", { app: "codex" }); // codex reports working from its start until its first turn
+  let calls = 0;
+  const alive = rex.alive.bind(rex);
+  const screen = rex.screen.bind(rex);
+  // start() checks the process twice before it is ready; the third check is send's.
+  rex.alive = async (block) => { ++calls; return alive(block); };
+  rex.screen = async (block) => {
+    if (calls >= 3) throw new Error("rex capture failed: timeout");
+    return screen(block);
+  };
+  const job = await launch(ctx, { worker: "codex", task: "x", workdir });
+  assert.equal(job.status, "launching", job.detail ?? "");
+  assert.equal(job.sent_at, null);
+  assert.equal(job.finished_at, null);
+  assert.match(job.detail ?? "", /the prompt was not sent \(rex capture failed/);
+  assert.ok(!rex.calls.some((c) => c[0] === "type" || c[0] === "key"), "nothing was typed");
+  rex.screen = screen;
+  assert.equal((await wait(ctx, job.id, "1s")).status, "launching");
+});
+
+test("wait: a retained structured launch with no recorded host start stays launching when its pane is gone (R5)", async (t) => {
+  const { ctx, rex } = setup(t);
+  const job = unsentRow(ctx, "host-unstarted", "host");
+  mkdirSync(hostDirectory(ctx.stateDir, job.id), { recursive: true });
+  rex.present = false;
+  const observed = await wait(ctx, job.id, "1s");
+  assert.equal(observed.status, "launching");
+  assert.equal(observed.finished_at, null);
+});
+
+test("wait: a retained pane launch settles on a confirmed dead process even while its pane is listed (R5)", async (t) => {
+  const { ctx, rex } = setup(t);
+  const job = unsentRow(ctx, "pane-dead", "pane");
+  rex.present = true;
+  rex.queriesFail = true; // the process can't be checked: no proof, keep it
+  assert.equal((await wait(ctx, job.id, "1s")).status, "launching");
+  rex.queriesFail = false;
+  rex.isAlive = false;
+  const settled = await wait(ctx, job.id, "1s");
+  assert.equal(settled.status, "exited");
+  assert.match(settled.detail ?? "", /closed before its brief was sent/);
+});
+
+test("cancel fails before closing the pane when the stops folder can't be opened for sync (R7)", async (t) => {
+  const { ctx, rex, workdir } = setup(t);
+  const job = await launch(ctx, { worker: "codex", task: "x", workdir });
+  const stops = join(ctx.stateDir, "stops");
+  mkdirSync(stops, { recursive: true });
+  chmodSync(stops, 0o300); // write and search, but no read: the folder can't be opened to sync
+  try {
+    await assert.rejects(cancel(ctx, job.id), /EACCES/);
+  } finally {
+    chmodSync(stops, 0o700);
+  }
+  assert.ok(!rex.calls.some((c) => c[0] === "close"), "the pane stays open");
+  assert.equal(ctx.store.get(job.id).status, "running");
 });

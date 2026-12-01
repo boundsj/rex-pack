@@ -7,7 +7,7 @@ import { lstatSync, readdirSync, realpathSync, rmSync, unlinkSync } from "node:f
 import { join, relative, resolve, isAbsolute, sep } from "node:path";
 import { recordedSocketIdentity, socketIdentity } from "./host/control.ts";
 import { readEvents } from "./host/eventlog.ts";
-import { hostLiveness, isJobId, paneLockDirectory, stopRecordPath } from "./host/hoststate.ts";
+import { hostLiveness, isJobId, isPathComponent, paneLockDirectory, stopRecordPath } from "./host/hoststate.ts";
 import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "./host/protocol.ts";
 import { nonTerminal, takeLock, worktreeOf, type Ctx } from "./jobs.ts";
 import { paneState } from "./rex.ts";
@@ -173,7 +173,9 @@ type Verdict =
 /** Whether prune may remove this row, and when the job last did anything. Read-only. */
 async function judge(ctx: Ctx, job: Job): Promise<Verdict> {
   const keep = (reason: string, status = job.status): Verdict => ({ keep: reason, status });
-  if (!isJobId(job.id)) return keep("job ID is not a plain folder name");
+  // A pane worker's alias can hold spaces; any single path component is fine, since the folder
+  // checks below still require the job folder to be exactly jobs/<id> inside the state folder.
+  if (!isPathComponent(job.id)) return keep("job ID is not a plain folder name");
   for (const [field, value] of [["created_at", job.created_at], ["sent_at", job.sent_at], ["finished_at", job.finished_at]] as const) {
     if (value !== null && !Number.isFinite(Date.parse(value))) return keep(`${field} is not a valid time: ${value}`);
   }
@@ -236,6 +238,16 @@ function checkRoot(stateDir: string, name: string): void {
   }
 }
 
+/** The space the job's stop record uses, counted like diskUsage. Only a plain file is ever removed, so only it counts. */
+function stopRecordBytes(stateDir: string, id: string): number {
+  try {
+    const entry = lstatSync(stopRecordPath(stateDir, id), { throwIfNoEntry: false });
+    return entry?.isFile() ? entry.blocks * 512 : 0;
+  } catch {
+    return 0;
+  }
+}
+
 /** Unlink the job's one stop record. Never recursive: anything but a plain file is reported and left. */
 function removeStopRecord(stateDir: string, id: string): { freed: number; error?: string } {
   const path = stopRecordPath(stateDir, id);
@@ -244,7 +256,7 @@ function removeStopRecord(stateDir: string, id: string): { freed: number; error?
     if (!entry) return { freed: 0 };
     if (!entry.isFile()) return { freed: 0, error: `${path} is not a plain file, so it is left; remove it by hand` };
     unlinkSync(path);
-    return { freed: entry.size };
+    return { freed: entry.blocks * 512 };
   } catch (error) {
     if (missing(error)) return { freed: 0 };
     return { freed: 0, error: `${path} is left; remove it by hand: ${message(error)}` };
@@ -294,7 +306,7 @@ export async function prune(ctx: Ctx, { olderThanMs, dryRun }: { olderThanMs: nu
     }
     const entry = { id: row.id, status: verdict.status, finished_at: new Date(verdict.at).toISOString(), bytes: 0 };
     if (dryRun) {
-      entry.bytes = diskUsage(row.job_dir) + diskUsage(join(ctx.stateDir, "hosts", row.id));
+      entry.bytes = diskUsage(row.job_dir) + diskUsage(join(ctx.stateDir, "hosts", row.id)) + stopRecordBytes(ctx.stateDir, row.id);
     } else {
       const outcome = await removeJob(ctx, row.id, cutoff);
       report.errors.push(...outcome.errors);

@@ -1,6 +1,6 @@
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { closePane, realClock, send, start, waitTurn, type Clock } from "../driver.ts";
+import { closePane, realClock, send, start, waitTurn, type Clock, type Dispatch } from "../driver.ts";
 import { resultPath, saveScreen, screenPath } from "../jobfiles.ts";
 import { Failure, type Decision } from "../host/session.ts";
 import { claudePaneCommand } from "../providers/claude-pane.ts";
@@ -14,12 +14,21 @@ export class PaneTransport implements Transport {
   private readonly rex: Rex;
   private readonly clock: Clock;
   private readonly isStopped: (jobId: string) => boolean;
+  private readonly dispatch: (jobId: string) => Dispatch;
 
-  /** `isStopped` says whether a stop was recorded for a job; it is read right before each keystroke that submits or approves. */
-  constructor(rex: Rex, clock: Clock = realClock, isStopped: (jobId: string) => boolean = () => false) {
+  /**
+   * `isStopped` says whether a stop was recorded for a job; it is read right before each keystroke
+   * that submits or approves. `dispatch` wraps that check and keystroke in the job's critical
+   * section shared with stop recording.
+   */
+  constructor(
+    rex: Rex, clock: Clock = realClock, isStopped: (jobId: string) => boolean = () => false,
+    dispatch: (jobId: string) => Dispatch = () => (work) => work(),
+  ) {
     this.rex = rex;
     this.clock = clock;
     this.isStopped = isStopped;
+    this.dispatch = dispatch;
   }
 
   async launch(job: Job, spec: LaunchSpec): Promise<LaunchOutcome> {
@@ -57,7 +66,9 @@ export class PaneTransport implements Transport {
 
   async send(job: Job, text: string, _commandId: string): Promise<{ turn: null; sentAt: number }> {
     if (!job.block_id) throw new Error(`job ${job.id} has no pane`);
-    const sentAt = await send(this.rex, job.block_id, text, adapters[job.provider]?.kind, this.clock, () => this.isStopped(job.id));
+    const sentAt = await send(
+      this.rex, job.block_id, text, adapters[job.provider]?.kind, this.clock, () => this.isStopped(job.id), this.dispatch(job.id),
+    );
     return { turn: null, sentAt };
   }
 
@@ -75,11 +86,13 @@ export class PaneTransport implements Transport {
       finished: hasResult,
       onApproved: (path) => appendFileSync(join(job.job_dir, "approvals.log"), `${new Date().toISOString()} approved write ${path}\n`),
       isStopped: () => this.isStopped(job.id),
+      dispatch: this.dispatch(job.id),
     }, this.clock);
     if (outcome.status === "running" && outcome.unreachable) {
-      // Rex could not answer: keep a blocked worker blocked rather than guessing it moved on.
-      if (job.status === "blocked") return { ...position, status: "blocked", detail: job.detail ?? outcome.detail };
-      return { ...position, status: "running", detail: outcome.detail };
+      // No fresh turn status: keep a blocked worker blocked rather than guessing it moved on, and
+      // tell the caller so it keeps whatever the row holds by now.
+      if (job.status === "blocked") return { ...position, status: "blocked", detail: job.detail ?? outcome.detail, stale: true };
+      return { ...position, status: "running", detail: outcome.detail, stale: true };
     }
     const captured = await saveScreen(this.rex, job, job.block_id);
     if (outcome.status === "done" && !hasResult()) {

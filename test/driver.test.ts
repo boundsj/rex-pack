@@ -281,3 +281,69 @@ test("fake Rex: exists() is false while Rex is unreachable, as the real CLI's fa
   assert.equal(await rex.exists("b"), false);
   assert.equal(await rex.lookup("b"), "unknown");
 });
+
+// PR 1 re-review: R1 (shared stop/Enter section), R4 (no fresh status), R5 (pre-write capture failure).
+
+test("send: the final stop check and Enter run inside the dispatch section, so a stop is wholly before or after (R1)", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  let stopped = false;
+  const order: string[] = [];
+  // The section the caller shares with stop recording: a stop lands only once Enter is out.
+  const dispatch = async <T>(work: () => Promise<T>): Promise<T> => {
+    order.push("enter section");
+    try {
+      return await work();
+    } finally {
+      order.push("leave section");
+      stopped = true; // the cancel that waited for the section records now
+    }
+  };
+  const key = rex.key.bind(rex);
+  rex.key = async (block, k) => {
+    order.push(`key ${k}`);
+    await key(block, k);
+  };
+  await send(rex, "b", "do it", "claude", clock, () => stopped, dispatch);
+  assert.deepEqual(order, ["enter section", "key enter", "leave section"]);
+  // A stop recorded before the section is entered wins.
+  rex.calls.length = 0;
+  await assert.rejects(send(rex, "b", "again", "claude", clock, () => stopped, dispatch), PromptNotSent);
+  stopped = false;
+  const type = rex.type.bind(rex);
+  rex.type = async (block, text) => {
+    await type(block, text);
+    stopped = true;
+  };
+  await assert.rejects(send(rex, "b", "third", "claude", clock, () => stopped, dispatch), PromptStopped);
+  assert.ok(!rex.calls.some((c) => c[0] === "key"), "Enter was never pressed");
+});
+
+test("waitTurn: a live process with no status for the turn is unreachable, not a fresh running (R4)", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const since = clock.t;
+  rex.status = async () => null; // the status query fails while the process answers
+  assert.equal(await rex.alive("b"), true);
+  const r = await waitTurn(rex, "b", { since, timeoutMs: 2000 }, clock);
+  assert.equal(r.status, "running");
+  assert.equal(r.status === "running" && r.unreachable, true);
+  // A stale record from before the prompt is not fresh evidence either.
+  rex.status = async () => ({ state: "working", app: "claude-code", updated_at: new Date(since - 1000).toISOString() });
+  const stale = await waitTurn(rex, "b", { since, timeoutMs: 2000 }, clock);
+  assert.equal(stale.status === "running" && stale.unreachable, true);
+  // A fresh working status is real evidence: plain running.
+  rex.status = FakeRex.prototype.status.bind(rex);
+  rex.report("working");
+  const fresh = await waitTurn(rex, "b", { since, timeoutMs: 2000 }, clock);
+  assert.deepEqual(fresh, { status: "running", detail: "still working" });
+});
+
+test("send: codex's busy-screen capture failing before the first write is provably unsent (R5)", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  rex.report("working", { app: "codex" });
+  rex.screen = async () => { throw new Error("rex capture failed: timeout"); };
+  await assert.rejects(send(rex, "b", "go", "codex", clock), PromptNotSent);
+  assert.ok(!rex.calls.some((c) => c[0] === "type" || c[0] === "key"), "nothing reached the pane");
+});
