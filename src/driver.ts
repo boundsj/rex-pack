@@ -316,8 +316,16 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
               approved = rec.updated_at;
               break;
             }
-            // An Enter was attempted but never confirmed: pressing again could answer the next question.
-            if (seen === "reserved") return { status: "blocked", detail: `${question}${UNCONFIRMED}` };
+            // An Enter was attempted: recheck under the dispatch lock so an in-flight send can finish
+            // before we tell the user to check the pane.
+            if (seen === "reserved") {
+              const confirmed = await (o.dispatch ?? direct)(async () => approvalState(o.handled, rec));
+              if (confirmed === "sent") {
+                approved = rec.updated_at;
+                break;
+              }
+              return { status: "blocked", detail: `${question}${UNCONFIRMED}` };
+            }
           }
           const answer = o.approveIn && !o.isStopped?.()
             ? await approveWrite(rex, block, rec, o.approveIn, o.isStopped, o.dispatch, o.handled).catch(() => null) : null;
@@ -384,28 +392,52 @@ const UNCERTAIN = Symbol("uncertain");
 const sameRecord = (a: StatusRecord | null, b: StatusRecord) =>
   !!a && a.state === "blocked" && a.kind === b.kind && a.updated_at === b.updated_at && a.msg === b.msg;
 
-const SELECTED_YES = /(❯|>|›) ?1\. ?Yes/;
+const SELECTED_OPTION = /(❯|>|›) ?\d+\./;
+const SELECTED_YES = /(❯|>|›) ?1\. ?Yes\b/;
 const WRITE_ASK = /\b(?:write|edit|create|overwrite|update|save)\b/i;
+const NON_APPROVAL_ASK = /\b(?:cancel|abort|discard|undo|delete|remove|reject|skip|revert|keep)\b/i;
+const BORDER_LINE = /^[─━═\-╭╮╰╯┌┐└┘├┤┬┴┼]+$/;
+const OPTION_LINE = /^(?:[❯>›]\s*)?\d+\.\s/;
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Complete filename match: rejects suffix matches like result.md.bak when expecting result.md. */
+const namesExactFile = (text: string, name: string) =>
+  new RegExp(`(?:^|[\\s/"'\`([:])(${escapeRe(name)})(?=$|[\\s"'\\x60)\\]?!,:;])`).test(text);
 
 /**
- * The dialog for path is on screen with its Yes selected: the question nearest above the selected
- * Yes asks to write, edit, create or overwrite that file, so the Yes belongs to that question.
+ * The active dialog for path is on screen with its 1. Yes selected: the last selected option on
+ * screen is 1. Yes (not a later selected No), and the question directly above it (joining wrapped
+ * lines in the same dialog) asks to write/edit/create/overwrite that exact file.
  */
 export const showsYes = (screen: string, path: string) => {
   const name = path.split("/").pop()!;
   const lines = screen.split("\n").slice(-30).map((l) => l.replace(/^[\s│|]+|[\s│|]+$/g, ""));
-  let yes = -1;
+  let selected = -1;
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (SELECTED_YES.test(lines[i]!)) {
-      yes = i;
+    if (SELECTED_OPTION.test(lines[i]!)) {
+      selected = i;
       break;
     }
   }
-  for (let i = yes - 1; i >= 0 && i >= yes - 8; i--) {
+  if (selected < 0 || !SELECTED_YES.test(lines[selected]!)) return false;
+  let qEnd = -1;
+  for (let i = selected - 1; i >= 0 && i >= selected - 8; i--) {
     const line = lines[i]!;
-    if (line.endsWith("?")) return line.includes(name) && WRITE_ASK.test(line);
+    if (line.endsWith("?")) {
+      qEnd = i;
+      break;
+    }
   }
-  return false;
+  if (qEnd < 0) return false;
+  const parts: string[] = [lines[qEnd]!];
+  for (let i = qEnd - 1; i >= 0 && i >= qEnd - 4; i--) {
+    const line = lines[i]!;
+    if (!line || BORDER_LINE.test(line) || OPTION_LINE.test(line) || line.endsWith("?")) break;
+    parts.unshift(line);
+  }
+  const question = parts.join(" ");
+  return namesExactFile(question, name) && WRITE_ASK.test(question) && !NON_APPROVAL_ASK.test(question);
 };
 
 /**

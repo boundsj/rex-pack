@@ -147,7 +147,8 @@ export class PaneTransport implements Transport {
 /**
  * Write prompts answered for a job, in its folder: "reserved <key>" before the Enter and "sent <key>"
  * once Rex took it. Read and appended inside the job's dispatch section, so every wait, in any process,
- * sees each attempt before it presses a key. A bare key line, from an older rex-pack, counts as sent.
+ * sees each attempt before it presses a key. A bare key line, from an older rex-pack, was written
+ * before dispatch and is therefore treated as reserved (unconfirmed).
  */
 export function handledApprovals(jobDir: string): HandledApprovals {
   const file = join(jobDir, "approved-prompts.log");
@@ -172,8 +173,8 @@ export function handledApprovals(jobDir: string): HandledApprovals {
         return "none";
       }
       const k = line(key);
-      if (lines.includes(`sent ${k}`) || lines.includes(k)) return "sent";
-      return lines.includes(`reserved ${k}`) ? "reserved" : "none";
+      if (lines.includes(`sent ${k}`)) return "sent";
+      return lines.includes(`reserved ${k}`) || lines.includes(k) ? "reserved" : "none";
     },
     reserve: (key) => append(`reserved ${line(key)}`),
     markSent: (key) => append(`sent ${line(key)}`),

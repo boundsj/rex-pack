@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closePane, PromptNotSent, PromptStopped, send, start, waitTurn, writePath } from "../src/driver.ts";
@@ -491,6 +491,14 @@ test("waitTurn: a dialog that changes inside the lock is left to the user, never
   assert.equal(showsYes("Keep result.md as is?\n❯ 1. Yes\n  2. No", "/jobs/x/result.md"), false);
   assert.equal(showsYes("Do you want to create result.md?\n❯ 1. Yes\n  2. No", "/jobs/x/result.md"), true);
   assert.equal(showsYes("Do you want to create result.md?\nKeep it?\n❯ 1. Yes\n  2. No", "/jobs/x/result.md"), false);
+  // Complete filename, non-cancel phrasing, active selected option, and wrapped question checks.
+  assert.equal(showsYes("Do you want to create result.md.bak?\n❯ 1. Yes\n  2. No", "/jobs/x/result.md"), false);
+  assert.equal(showsYes("Cancel edit to result.md?\n❯ 1. Yes\n  2. No", "/jobs/x/result.md"), false);
+  assert.equal(
+    showsYes("Do you want to create result.md?\n❯ 1. Yes\n  2. No\nProceed?\n  1. Yes\n❯ 2. No", "/jobs/x/result.md"),
+    false,
+  );
+  assert.equal(showsYes("Do you want to create\nresult.md?\n❯ 1. Yes\n  2. No", "/jobs/x/result.md"), true);
 });
 
 test("waitTurn: one unreadable status inside the lock does not hide the write prompt (R12)", async () => {
@@ -588,5 +596,56 @@ test("start: a stop recorded while the --trust prompt is up wins, so the folder 
     assert.equal(!r.ok && r.status, "launching");
     assert.equal(!r.ok && r.block, "block:w1");
     assert.match(!r.ok ? r.detail : "", /stopped/);
+  }
+});
+
+test("waitTurn: concurrent wait rechecks an in-flight reservation under the dispatch lock (R13)", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const since = clock.t;
+  writePrompt(rex);
+  let releaseKey!: () => void;
+  const keyInFlight = new Promise<void>((resolve) => { releaseKey = resolve; });
+  let keyStarted!: () => void;
+  const waitForKey = new Promise<void>((resolve) => { keyStarted = resolve; });
+  rex.key = async (block, key) => {
+    rex.calls.push(["key", block, key]);
+    keyStarted();
+    await keyInFlight;
+    rex.report("done");
+  };
+  const jobDir = mkdtempSync(join(tmpdir(), "rex-pack-approvals-"));
+  try {
+    const dispatch = mutex();
+    const approvals: string[] = [];
+    const opts = () => ({
+      since, timeoutMs: 5000, approveIn: "/jobs/x", dispatch, onApproved: (p: string) => approvals.push(p),
+      handled: handledApprovals(jobDir),
+    });
+    const first = waitTurn(rex, "b", opts(), clock);
+    await waitForKey;
+    // Reservation is on disk while first wait's key call is still in flight; second wait must wait
+    // for the dispatch lock and observe "sent" instead of returning blocked.
+    const second = waitTurn(rex, "b", opts(), clock);
+    await Promise.resolve();
+    releaseKey();
+    const [r1, r2] = await Promise.all([first, second]);
+    assert.equal(r1.status, "done");
+    assert.equal(r2.status, "done");
+    assert.equal(rex.calls.filter((c) => c[0] === "key").length, 1);
+    assert.deepEqual(approvals, ["/jobs/x/result.md"]);
+  } finally {
+    rmSync(jobDir, { recursive: true, force: true });
+  }
+});
+
+test("handledApprovals: bare legacy journal entry is treated as reserved (R13)", () => {
+  const jobDir = mkdtempSync(join(tmpdir(), "rex-pack-approvals-"));
+  try {
+    writeFileSync(join(jobDir, "approved-prompts.log"), "2026-12-01T00:00:00Z Approve WriteFile: Write: /jobs/x/result.md\n");
+    const h = handledApprovals(jobDir);
+    assert.equal(h.state("2026-12-01T00:00:00Z Approve WriteFile: Write: /jobs/x/result.md"), "reserved");
+  } finally {
+    rmSync(jobDir, { recursive: true, force: true });
   }
 });
