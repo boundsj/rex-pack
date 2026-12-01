@@ -14,6 +14,10 @@ const requestId = z.string().regex(/^r[1-9]\d*$/);
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const effective = z.record(z.string(), z.unknown());
 
+/** Why a turn stopped without finishing when nobody asked it to. */
+export const InterruptionReason = z.enum(["host_stopped", "provider_exited", "machine_restarted", "pane_closed", "cli_shutdown", "pane_shutdown"]);
+export type InterruptionReason = z.infer<typeof InterruptionReason>;
+
 export const HostSpec = z.strictObject({
   version: z.literal(1),
   jobId: z.string(),
@@ -47,6 +51,17 @@ export const HostSpec = z.strictObject({
     sourceTurn: turnNumber,
     expectedAccountFingerprint: z.string().min(1).nullable().optional(),
     expectedEffectiveModel: z.string().min(1).nullable().optional(),
+    // What the resume decided from the earlier epochs' log; read by the host's startup reconciliation.
+    mode: z.enum(["auto", "manual"]).exactOptional(),
+    // How far the source turn got: never dispatched, dispatched without confirmation, or confirmed.
+    delivery: z.enum(["not_dispatched", "uncertain_dispatch", "confirmed"]).exactOptional(),
+    rootTurn: turnNumber.exactOptional(),
+    commandId: z.string().min(1).exactOptional(),
+    nativeTurnId: z.string().min(1).nullable().exactOptional(),
+    continuationId: z.string().min(1).exactOptional(),
+    // Set when the dead host was waiting out a usage limit: the new host waits on until this reset.
+    restoreWaitResetAt: z.iso.datetime().nullable().exactOptional(),
+    restoreWaitFailure: Failure.exactOptional(),
   }).exactOptional(),
 });
 export type HostSpec = z.infer<typeof HostSpec>;
@@ -137,6 +152,9 @@ export const LogEvent = z.discriminatedUnion("type", [
   }),
   event.extend({ type: z.literal("model"), nativeTurnId: z.string(), model: z.string() }),
   event.extend({ type: z.literal("request.opened"), request: PendingRequest }),
+  // The provider took the decision on a request: its callback returned. Lets a later epoch tell a
+  // decision that reached the provider from one that died with the host.
+  event.extend({ type: z.literal("request.delivered"), turn: turnNumber.nullable(), id: requestId }),
   event.extend({
     type: z.literal("request.resolved"),
     id: requestId,
@@ -153,6 +171,10 @@ export const LogEvent = z.discriminatedUnion("type", [
     speed: z.string().nullable().exactOptional(),
     speed_note: z.string().nullable().exactOptional(),
     report: z.strictObject({ sha256: hash, mtime: z.number() }).nullable(),
+    // Set on an "interrupted" end nobody asked for: why the turn stopped.
+    interruptionReason: InterruptionReason.exactOptional(),
+    // Set when the host could not tell what became of the turn, so nothing continues it by itself.
+    held: z.literal(true).exactOptional(),
   }),
   event.extend({ type: z.literal("session.exited"), code: z.int().nullable(), stderrTail: z.string() }),
 ]);

@@ -60,6 +60,13 @@ export const Job = z.object({
   // While waiting: when the usage limit resets (ISO 8601), and why the job waits ("usage_limit").
   reset_at: z.string().nullable().default(null),
   wait_reason: z.string().nullable().default(null),
+  // Why the turn stopped without finishing: host_stopped, provider_exited, machine_restarted, pane_closed.
+  interruption_reason: z.string().nullable().default(null),
+  // Set when rex-pack could not tell what became of the work, so nothing resumes or closes it by itself.
+  held_for_inspection: z.boolean().default(false),
+  // The parent's durable identity (REX_PACK_PARENT_ID, else REX_SESSION), so a parent that comes
+  // back in a new pane can still find and recover its children.
+  parent_identity: z.string().nullable().default(null),
 });
 export type Job = z.infer<typeof Job>;
 
@@ -85,9 +92,12 @@ const ADDED_COLUMNS = {
   host_epoch: "INTEGER",
   reset_at: "TEXT",
   wait_reason: "TEXT",
+  interruption_reason: "TEXT",
+  held_for_inspection: "INTEGER",
+  parent_identity: "TEXT",
 } as const;
 
-const BOOLEAN_COLUMNS = ["retry_usage_limits", "retry_after_interruption"] as const;
+const BOOLEAN_COLUMNS = ["retry_usage_limits", "retry_after_interruption", "held_for_inspection"] as const;
 
 type JobFields = Partial<Omit<Job, "id">>;
 interface UpdateGuard {
@@ -102,14 +112,16 @@ interface UpdateGuard {
 const sqlBoolean = (value: boolean | null | undefined) => (value === undefined ? {} : { value: value === null ? null : value ? 1 : 0 });
 
 function encodeFields(fields: JobFields) {
-  const { failure, retry_usage_limits, retry_after_interruption, ...rest } = fields;
+  const { failure, retry_usage_limits, retry_after_interruption, held_for_inspection, ...rest } = fields;
   const usage = sqlBoolean(retry_usage_limits);
   const interruption = sqlBoolean(retry_after_interruption);
+  const held = sqlBoolean(held_for_inspection);
   return {
     ...rest,
     ...(failure !== undefined ? { failure: failure === null ? null : JSON.stringify(failure) } : {}),
     ...("value" in usage ? { retry_usage_limits: usage.value } : {}),
     ...("value" in interruption ? { retry_after_interruption: interruption.value } : {}),
+    ...("value" in held ? { held_for_inspection: held.value } : {}),
   };
 }
 
@@ -119,6 +131,8 @@ function decodeJob(row: Record<string, unknown>): Job {
     const value = row[col];
     if (typeof value === "number" || typeof value === "bigint") decoded[col] = Number(value) !== 0;
   }
+  // Rows from before the column, or written with NULL, are not held.
+  if (decoded.held_for_inspection === null) decoded.held_for_inspection = false;
   return Job.parse(decoded);
 }
 
@@ -181,16 +195,16 @@ export class Store {
                            origin_dir, branch, base_commit, transport, turn, command_id, pending_command_id, event_seq, failure,
                            effort, requested_speed, speed, speed_note, cancel_requested_at,
                            worker_name, native_session_id, retry_usage_limits, retry_after_interruption, host_epoch,
-                           reset_at, wait_reason)
+                           reset_at, wait_reason, interruption_reason, held_for_inspection, parent_identity)
          VALUES (:id, :parent_block, :block_id, :provider, :model, :label, :workdir, :job_dir, :status, :detail, :created_at, :sent_at, :finished_at,
                  :origin_dir, :branch, :base_commit, :transport, :turn, :command_id, :pending_command_id, :event_seq, :failure,
                  :effort, :requested_speed, :speed, :speed_note, :cancel_requested_at,
                  :worker_name, :native_session_id, :retry_usage_limits, :retry_after_interruption, :host_epoch,
-                 :reset_at, :wait_reason)`,
+                 :reset_at, :wait_reason, :interruption_reason, :held_for_inspection, :parent_identity)`,
       )
       .run({
         worker_name: null, native_session_id: null, retry_usage_limits: null, retry_after_interruption: null, host_epoch: null,
-        reset_at: null, wait_reason: null,
+        reset_at: null, wait_reason: null, interruption_reason: null, held_for_inspection: 0, parent_identity: null,
         ...encodeFields(job), id: job.id,
       });
   }

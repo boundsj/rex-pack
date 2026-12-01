@@ -30,7 +30,10 @@ import {
   BACKOFF_BUDGET_MS, BACKOFF_SCHEDULE_MS, deterministicContinuationId, isRetryableTransient, nextBackoffDelay, QUIET_PROBE_MS,
   supportsAutoRetry, TRANSIENT_NUDGE, USAGE_LIMIT_NUDGE,
 } from "./retry.ts";
-import { HostSpec, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent, type PendingRequest, type SocketRequest } from "./protocol.ts";
+import {
+  HostSpec, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type InterruptionReason, type LogEvent, type PendingRequest, type SocketRequest,
+} from "./protocol.ts";
+import { RESUME_NUDGE } from "./resume.ts";
 import {
   Failure, STEER_DEADLINE_MS, SteerRefused, transportFailure,
   type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks, type TurnConfirmationEvidence,
@@ -67,7 +70,7 @@ interface ActiveTurn extends Acceptance {
   model: string | null;
   early: NativeEvent[];
   interruptPending: boolean;
-  by: "cli" | "pane" | "retry";
+  by: "cli" | "pane" | "retry" | "resume";
   /** The first turn of this turn's continuation chain (itself unless the host retried it). */
   rootTurn: number;
   /** Set by ctrlC for the rest of the turn, so a steer cannot land in a turn being interrupted. */
@@ -104,7 +107,8 @@ interface Continuation {
   rootTurn: number;
   sourceTurn: number;
   continuationId: string;
-  reason: WaitState["reason"];
+  /** "interruption": a resumed host continues a turn its predecessor never finished. */
+  reason: WaitState["reason"] | "interruption";
   /** When the source turn was sent: a report written after it means the work may be done. */
   sourceSentAt: number;
   /** Past this, the continuation is never sent. */
@@ -193,17 +197,16 @@ export async function runHost(input: HostSpec, factory: Factory, options: HostOp
 }
 
 /**
- * Why a replacement host must keep refusing new input until reconciliation (a later change) has
- * verified the earlier epoch's work, or null when it may take input now: a resume, an earlier turn
- * with no recorded end, a provider identity that differs from the earlier epoch's, or an earlier
- * epoch's model this one has not confirmed yet. `current` is this epoch's latest reported identity,
- * from session.ready and any later session.identified.
+ * Why a replacement host started without a resume plan must keep refusing new input, or null when
+ * it may take input now: an earlier turn with no recorded end, a provider identity that differs from
+ * the earlier epoch's, or an earlier epoch's model this one has not confirmed yet. A resumed host
+ * (spec.resume) is judged by its own startup reconciliation instead. `current` is this epoch's
+ * latest reported identity, from session.ready and any later session.identified.
  */
 function replacementHold(
   spec: HostSpec, current: { accountFingerprint?: string | null; effectiveModel?: string | null },
 ): string | null {
   if (spec.epoch === 1) return null;
-  if (spec.resume) return `host epoch ${spec.epoch} can't verify the resumed session yet; it takes no input until it is reconciled`;
   const all = readEvents(spec.hostDir);
   const ownStart = all.findIndex((event) => event.type === "host.started" && event.epoch === spec.epoch);
   const prior = ownStart < 0 ? all : all.slice(0, ownStart);
@@ -571,6 +574,19 @@ async function runClaimed(
       }));
     }
     entry.resolve(decision);
+    // A decision someone made is handed to the provider's callback above. Once the callback's own
+    // continuation has run, record that it reached the provider, so a later epoch can tell a decision
+    // the provider took from one that died with this host.
+    if (request && (by === "cli" || by === "pane" || by === "policy")) {
+      setImmediate(() => {
+        if (exited) return;
+        try {
+          applyEvent(log.append({ type: "request.delivered", turn: request.turn, id: request.id }));
+        } catch {
+          // A newer epoch owns the log; it never saw this decision reach a provider.
+        }
+      });
+    }
     updatePane();
     syncLiveFooter();
   }
@@ -625,8 +641,8 @@ async function runClaimed(
   }
 
   function endTurn(
-    turn: ActiveTurn, ended: Pick<Terminal, "status" | "failure" | "speed" | "speedNote">, by: "turn_end" | "stop" | "death",
-    reportSince: number = turn.sentAt,
+    turn: ActiveTurn, ended: Pick<Terminal, "status" | "failure" | "speed" | "speedNote"> & { interruptionReason?: InterruptionReason },
+    by: "turn_end" | "stop" | "death", reportSince: number = turn.sentAt,
   ): void {
     if (active !== turn) return;
     for (const entry of pending) if (entry.turn === turn.turn) settle(entry, { kind: "cancel" }, by);
@@ -651,6 +667,7 @@ async function runClaimed(
       ...(turn.model ? { model: turn.model } : {}),
       ...(ended.speed !== undefined ? { speed: ended.speed } : {}),
       ...(ended.speedNote !== undefined ? { speed_note: ended.speedNote } : {}),
+      ...(ended.status === "interrupted" && ended.interruptionReason ? { interruptionReason: ended.interruptionReason } : {}),
     });
     active = null;
     idleStatus = ended.status === "completed" ? "done" : "error";
@@ -735,7 +752,11 @@ async function runClaimed(
     };
     waiting = w;
     applyEvent(event);
-    // The pane countdown and Rex's status message, once a second.
+    startWait(w);
+  }
+
+  /** Run a wait: the pane countdown and Rex's status message once a second, and the wakeup timer. */
+  function startWait(w: WaitState): void {
     w.tick = setInterval(() => {
       if (waiting !== w) return;
       updatePane();
@@ -950,6 +971,15 @@ async function runClaimed(
   const probeTimer = setInterval(() => void probeQuiet(), Math.max(25, Math.min(30_000, Math.floor(quietProbeMs / 4))));
   probeTimer.unref();
 
+  /**
+   * Why a shutdown interrupts a turn. A pane close (SIGHUP, stdin closed) with no stop recorded is
+   * "pane_closed": nobody asked rex-pack to stop, so a person may resume it. A recorded stop is not.
+   */
+  function shutdownReason(): InterruptionReason {
+    if (shutdownOrigin === "cli") return "cli_shutdown";
+    return stopRequested() ? "pane_shutdown" : "pane_closed";
+  }
+
   function shutdownFailure(): Failure {
     return shutdownOrigin === "cli"
       ? { ...transportFailure("interrupted by CLI shutdown"), code: SHUTDOWN_CODE }
@@ -970,6 +1000,7 @@ async function runClaimed(
         endTurn(turn, stopping && event.status === "interrupted" ? {
           status: "interrupted",
           failure: shutdownFailure(),
+          interruptionReason: shutdownReason(),
         } : event, stopping ? "stop" : "turn_end");
         break;
       case "text.delta":
@@ -1026,7 +1057,7 @@ async function runClaimed(
    * readiness and again on every later identification: a mismatch closes input again at once.
    */
   function judgeReplacement(): void {
-    const reason = replacementHold(spec, identity);
+    const reason = spec.resume ? resumeHold() : replacementHold(spec, identity);
     const changed = reason !== held;
     held = reason;
     reconciling = reason !== null;
@@ -1084,18 +1115,26 @@ async function runClaimed(
         const normal = !active && event.code === 0 && event.signal === null;
         exited = true;
         const failure = transportFailure("provider process exited");
+        // The provider died under a live host: the turn was interrupted, not failed by the provider.
+        // With resume after interruption on, the host then exits by itself (reaping the provider
+        // group and giving up its lease) so rex-pack can resume the turn in a new host.
+        const resumable = !stopping && spec.retry.afterInterruption;
         if (active) {
           if (stopping) {
-            endTurn(active, { status: "interrupted", failure: shutdownFailure() }, "stop");
+            endTurn(active, { status: "interrupted", failure: shutdownFailure(), interruptionReason: shutdownReason() }, "stop");
           } else {
-            endTurn(active, { status: "failed", failure }, "death");
+            endTurn(active, { status: "interrupted", failure, interruptionReason: "provider_exited" }, "death");
           }
         }
-        if (waiting) endWaiting(waiting, stopping ? "interrupted" : "failed", stopping ? shutdownFailure() : failure);
+        if (waiting) {
+          // A wait the new host can restore keeps its turn.waiting as the turn's last record.
+          if (resumable) clearWait(waiting);
+          else endWaiting(waiting, stopping ? "interrupted" : "failed", stopping ? shutdownFailure() : failure);
+        }
         for (const entry of pending) settle(entry, { kind: "cancel" }, stopping ? "stop" : "death");
         logProviderExit(event);
         if (!stopping) {
-          if (normal) void shutdown();
+          if (normal || resumable) void shutdown();
           else showExit(event.code, event.signal);
         }
         break;
@@ -1116,8 +1155,249 @@ async function runClaimed(
     }
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Startup reconciliation of a resumed host
+  // ---------------------------------------------------------------------------------------------
+
+  // A resumed host takes no input until it has settled the turn its predecessor left unfinished.
+  // "closed": it stays closed for good (an identity mismatch, a stop), with `resumeClosed` saying why.
+  let resumeState: "pending" | "done" | "closed" = "pending";
+  let resumeClosed: string | null = null;
+
+  /** Why the resumed session runs as someone or something other than the interrupted one, or null. */
+  function resumeIdentityMismatch(strict: boolean): string | null {
+    const r = spec.resume;
+    if (!r) return null;
+    const expectedAccount = r.expectedAccountFingerprint ?? null;
+    const expectedModel = r.expectedEffectiveModel ?? null;
+    const account = identity.accountFingerprint ?? null;
+    const model = identity.effectiveModel ?? runModel ?? null;
+    if (strict && expectedAccount === null) return "the interrupted session's provider account was never verified";
+    if (strict && expectedModel === null) return "the interrupted session's model was never recorded";
+    if (expectedAccount !== null && (strict ? account !== expectedAccount : account !== null && account !== expectedAccount)) {
+      return account === null ? "the provider account could not be confirmed"
+        : "the provider is signed in to a different account than the interrupted session";
+    }
+    if (expectedModel !== null && (strict ? model !== expectedModel : model !== null && model !== expectedModel)) {
+      return model === null ? `the provider could not confirm it runs ${expectedModel}`
+        : `the provider runs ${model}, not the interrupted session's ${expectedModel}`;
+    }
+    return null;
+  }
+
+  function resumeHold(): string | null {
+    if (resumeState === "pending") {
+      return `host epoch ${spec.epoch} is reconciling turn ${spec.resume?.sourceTurn ?? "?"} from the earlier host; ${RECONCILING}`;
+    }
+    if (resumeState === "closed") return resumeClosed;
+    // A late identification may still contradict the resumed session.
+    const mismatch = resumeIdentityMismatch(false);
+    return mismatch ? `${mismatch}; host epoch ${spec.epoch} takes no input` : null;
+  }
+
+  /** Whether the source turn already has a turn.ended in this epoch's log. */
+  let sourceSettled = false;
+
+  /**
+   * End the resumed source turn without sending anything. `held` marks an outcome rex-pack could not
+   * determine: nothing continues it by itself, and its pane is left open for a person.
+   */
+  function settleSource(
+    turn: number, sentAt: number, model: string | null, status: "completed" | "interrupted" | "failed",
+    opts: { failure?: Failure; held?: true } = {},
+  ): void {
+    if (sourceSettled) return;
+    sourceSettled = true;
+    let report = null;
+    try {
+      report = snapshot(spec.hostDir, spec.jobDir, turn, sentAt);
+    } catch {}
+    const ended = log.append({
+      type: "turn.ended", turn, status, report,
+      ...(opts.failure ? { failure: opts.failure } : {}),
+      ...(model ? { model } : {}),
+      ...(opts.held ? { held: true as const } : {}),
+    });
+    idleStatus = status === "completed" && report ? "done" : "error";
+    applyEvent(ended);
+    updatePane();
+    syncLiveFooter();
+  }
+
+  /** When the earlier host accepted `turn`; a report must be newer than this to belong to it. */
+  function sourceSentAt(turn: number): number {
+    const accepted = readEvents(spec.hostDir).find((event) => event.type === "turn.accepted" && event.turn === turn);
+    return accepted ? Date.parse(accepted.at) : Number.POSITIVE_INFINITY;
+  }
+
+  const heldFailure = (why: string): Failure => ({
+    class: "provider", message: `held for inspection: ${why}`, code: "held_for_inspection", retryable: false,
+  });
+
+  /**
+   * Settle the turn the earlier host left unfinished, before any input is taken: wait on a usage
+   * limit it was waiting out, follow the turn if the provider is still running it, collect a report
+   * that already exists, send its saved input once if it was never dispatched, nudge it once if the
+   * provider shows it was interrupted, and otherwise hold it for a person. Never sends the original
+   * input again once its dispatch may have begun.
+   */
+  async function reconcileResume(r: NonNullable<HostSpec["resume"]>): Promise<void> {
+    const source = r.sourceTurn;
+    const prior = readEvents(spec.hostDir);
+    const accepted = prior.find((event): event is Extract<LogEvent, { type: "turn.accepted" }> =>
+      event.type === "turn.accepted" && event.turn === source);
+    const sentAt = accepted ? Date.parse(accepted.at) : Number.POSITIVE_INFINITY;
+    const modelEvent = prior.findLast((event) => event.type === "turn.ended" && event.turn === source && event.model !== undefined);
+    const model = modelEvent?.type === "turn.ended" ? modelEvent.model ?? sessionModel : sessionModel;
+    const close = (why: string, status: "failed" | "interrupted" = "failed", failure: Failure = heldFailure(why)) => {
+      settleSource(source, sentAt, model, status, status === "failed" ? { failure, held: true } : { failure });
+      resumeState = "closed";
+      resumeClosed = `${why}; host epoch ${spec.epoch} takes no input`;
+    };
+    const hold = (why: string) => {
+      // The session itself is the right one: a person may still send to it on purpose.
+      settleSource(source, sentAt, model, "failed", { failure: heldFailure(why), held: true });
+      resumeState = "done";
+    };
+    if (!accepted) return close(`turn ${source} has no record of being accepted`);
+    // B5: never continue as a different account or on a different model.
+    const mismatch = resumeIdentityMismatch(true);
+    if (mismatch) return close(mismatch);
+    // B2: a stop recorded since the resume was decided wins.
+    if (stopRequested()) {
+      close(STOPPED, "interrupted", transportFailure(STOPPED));
+      queueMicrotask(() => void shutdown());
+      return;
+    }
+    // B8: the earlier host was waiting out a usage limit. Wait on here, with the same continuation.
+    if (r.restoreWaitResetAt) {
+      const saved = prior.findLast((event): event is Extract<LogEvent, { type: "turn.waiting" }> =>
+        event.type === "turn.waiting" && event.turn === source);
+      if (!saved) return hold(`turn ${source} has no recorded usage-limit wait to restore`);
+      const now = Date.now();
+      const window = validateResetWindow(r.restoreWaitResetAt, now);
+      if (!window.ok) {
+        const failure = r.restoreWaitFailure ?? saved.failure;
+        settleSource(source, sentAt, model, "failed", {
+          failure: { ...failure, message: `${failure.message}; not continued: the usage limit reset is more than 24 hours overdue` },
+        });
+        resumeState = "done";
+        return;
+      }
+      if (log.seenContinuationIds.has(saved.continuationId)) return hold("the usage-limit continuation was already sent");
+      const resetAt = new Date(window.resetAtMs).toISOString();
+      retryRoots.set(saved.rootTurn, { firstFailureAt: now, backoffs: 0, usageWaits: saved.attempt, lastUsageResetMs: window.resetAtMs });
+      const w: WaitState = {
+        turn: source, rootTurn: saved.rootTurn, sentAt, model, reason: "usage_limit", resetAt, resetAtMs: window.resetAtMs,
+        attempt: saved.attempt, continuationId: saved.continuationId, deadlineMs: window.resetAtMs + OVERDUE_RESET_CAP_MS,
+        failure: r.restoreWaitFailure ?? saved.failure,
+        confirmed: prior.some((event) => event.type === "turn.confirmed" && event.turn === source),
+        accountFingerprint: r.expectedAccountFingerprint ?? identity.accountFingerprint,
+        effectiveModel: r.expectedEffectiveModel ?? runModel,
+        settled: false,
+      };
+      waiting = w;
+      resumeState = "done";
+      // Show the wait in the new pane, from the record the earlier host wrote.
+      applyEvent(saved);
+      startWait(w);
+      return;
+    }
+    const continuation = (failure: Failure): Continuation | null => {
+      if (!r.continuationId) return null;
+      return {
+        rootTurn: r.rootTurn ?? accepted.rootTurn ?? source, sourceTurn: source, continuationId: r.continuationId,
+        reason: "interruption", sourceSentAt: sentAt, deadlineMs: Date.now() + 10 * 60_000, failure,
+      };
+    };
+    const send = (text: string, why: string): void => {
+      const c = continuation(transportFailure(why));
+      if (!c) return hold("no continuation ID was given for the resume");
+      if (log.seenContinuationIds.has(c.continuationId) || log.seenCommandIds.has(c.continuationId)) {
+        return hold("the resume continuation was already sent");
+      }
+      resumeState = "done";
+      judgeReplacement();
+      accept(text, c.continuationId, "resume", c);
+    };
+    // The worker already wrote its report: that report is the turn's result.
+    if (freshReport(sentAt)) {
+      settleSource(source, sentAt, model, "completed");
+      resumeState = "done";
+      return;
+    }
+    const delivery = r.delivery ?? "uncertain_dispatch";
+    // Proved never dispatched (protocol 2 logs dispatch before any provider write): send the saved
+    // input, once.
+    if (delivery === "not_dispatched") {
+      if (prior.some((event) => event.type === "turn.dispatching" && event.turn === source)) {
+        return hold(`turn ${source} may have been sent before the host stopped`);
+      }
+      const text = readTurnInput(spec.hostDir, source);
+      if (text === null) return hold(`turn ${source}'s input was not saved`);
+      return send(text, `turn ${source} was never sent before the host stopped`);
+    }
+    const provider = session;
+    if (!provider?.inspectTurn) {
+      return hold(`${spec.worker ?? spec.provider} can't report what became of turn ${source}`);
+    }
+    let inspection: Awaited<ReturnType<NonNullable<ProviderSession["inspectTurn"]>>>;
+    try {
+      inspection = await within(
+        () => provider.inspectTurn!(r.nativeTurnId ?? null, r.commandId ?? accepted.commandId), 30_000, "provider history check timed out",
+      );
+    } catch (error) {
+      return hold(`could not read the provider's history (${error instanceof Error ? error.message : String(error)})`);
+    }
+    if (stopping || exited) return;
+    if (stopRequested()) {
+      close(STOPPED, "interrupted", transportFailure(STOPPED));
+      queueMicrotask(() => void shutdown());
+      return;
+    }
+    // Look once more: the worker may have finished its report while the history was read.
+    if (freshReport(sentAt)) {
+      settleSource(source, sentAt, model, "completed");
+      resumeState = "done";
+      return;
+    }
+    const detail = inspection.detail ? ` (${inspection.detail})` : "";
+    switch (inspection.state) {
+      case "running": {
+        const nativeId = inspection.nativeTurnId ?? r.nativeTurnId ?? undefined;
+        if (!nativeId) return hold(`the provider reports turn ${source} running but gave no turn ID${detail}`);
+        // Follow the live turn without sending anything: it ends as it would have.
+        const turn: ActiveTurn = {
+          turn: source, sentAt, commandId: accepted.commandId, nativeId, confirmed: true, dispatched: true, model,
+          early: [], interruptPending: false, by: accepted.by, rootTurn: accepted.rootTurn ?? source,
+          interrupting: false, lastActivityAt: Date.now(),
+        };
+        active = turn;
+        resumeState = "done";
+        applyNotice(`Following turn ${source}, which the provider is still running.`);
+        updatePane();
+        syncLiveFooter();
+        return;
+      }
+      case "completed":
+        settleSource(source, sentAt, model, "completed");
+        resumeState = "done";
+        return;
+      case "interrupted":
+      case "failed":
+        // The provider's history shows it took the input and stopped: nudge it once to finish.
+        return send(RESUME_NUDGE, `turn ${source} was interrupted when the host stopped`);
+      case "not_found":
+      case "unknown":
+        // Never replay input whose dispatch may have begun: a person decides.
+        return hold(delivery === "uncertain_dispatch"
+          ? `rex-pack can't tell whether the provider got turn ${source}'s input${detail}; it was not sent again`
+          : `the provider has no record of how turn ${source} ended${detail}`);
+    }
+  }
+
   let session: ProviderSession | undefined;
-  function accept(text: string, commandId: string, by: "cli" | "pane" | "retry", continuation?: Continuation): Acceptance {
+  function accept(text: string, commandId: string, by: "cli" | "pane" | "retry" | "resume", continuation?: Continuation): Acceptance {
     if (stopping || exited || !open || !session) throw new Error("host session is not ready");
     fence();
     if (stopRequested()) throw new Error(STOPPED);
@@ -1376,6 +1656,7 @@ async function runClaimed(
         if (active) endTurn(active, {
           status: "interrupted",
           failure: shutdownFailure(),
+          interruptionReason: shutdownReason(),
         }, "stop");
         // A stop during a wait ends the waiting turn; its wakeup never fires.
         if (waiting) endWaiting(waiting, "interrupted", shutdownFailure());
@@ -1427,6 +1708,7 @@ async function runClaimed(
   applyEvent(log.append({
     type: "host.started", pid: process.pid, startedAt, protocolVersion: 2, epoch: spec.epoch,
     ...(socketPath !== join(spec.hostDir, "host.sock") ? { socketPath } : {}),
+    ...(spec.resume ? { resumedFromTurn: spec.resume.sourceTurn } : {}),
   }));
   const stopSignal = () => { void shutdown(); };
   const ctrlC = () => {
@@ -1564,19 +1846,44 @@ async function runClaimed(
         ...(ready.accountFingerprint !== undefined ? { accountFingerprint: ready.accountFingerprint } : {}),
         ...(ready.effectiveModel !== undefined ? { effectiveModel: ready.effectiveModel } : {}),
       }));
-      // Startup reconciliation of an earlier epoch's turn goes here; a fresh host has none. Until it
-      // exists, a replacement whose predecessor left unfinished work, or whose provider identity
-      // differs, stays closed to input rather than run new work in the wrong context.
+      // A resumed host reconciles its predecessor's unfinished turn before it takes input. Any other
+      // replacement whose predecessor left unfinished work, or whose provider identity differs,
+      // stays closed to input rather than run new work in the wrong context.
       if (ready.accountFingerprint !== undefined) identity.accountFingerprint ??= ready.accountFingerprint;
       if (ready.effectiveModel !== undefined) identity.effectiveModel ??= ready.effectiveModel;
       runModel ??= ready.effectiveModel ?? undefined;
       judgeReplacement();
+      if (spec.resume) {
+        const resume = spec.resume;
+        try {
+          await reconcileResume(resume);
+        } catch (error) {
+          // Whatever went wrong, the turn is not continued by itself.
+          const why = `reconciling turn ${resume.sourceTurn} failed: ${error instanceof Error ? error.message : String(error)}`;
+          try {
+            settleSource(resume.sourceTurn, sourceSentAt(resume.sourceTurn), sessionModel, "failed", { failure: heldFailure(why), held: true });
+          } catch {}
+          resumeState = "closed";
+          resumeClosed = why;
+        }
+        // An accepted continuation already opened input; anything else is judged here.
+        if (!stopping && !exited) judgeReplacement();
+      }
     } catch (error) {
       if (stopping || exited) return;
       exited = true;
       const failure = failureOf(error, "transport");
       for (const entry of pending) settle(entry, { kind: "cancel" }, "death");
       applyEvent(log.append({ type: "session.failed", failure }));
+      // A resumed provider that would not open (an identity mismatch, say) leaves its source turn
+      // held: nothing resumes it again by itself.
+      if (spec.resume) {
+        try {
+          const source = spec.resume.sourceTurn;
+          settleSource(source, sourceSentAt(source), sessionModel, "failed",
+            { failure: { ...heldFailure(failure.message), class: failure.class }, held: true });
+        } catch {}
+      }
       if (openingExit) logProviderExit(openingExit);
       if (openingExit) {
         showExit(openingExit.code, openingExit.signal);

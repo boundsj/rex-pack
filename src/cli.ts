@@ -8,7 +8,10 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import { cliRex } from "./rex.ts";
 import { DEFAULT_PRUNE_AGE, emptyReport, prune, pruneHint } from "./prune.ts";
-import { cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, durationMs, stateRoot, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type LaunchOptions, type ObservedJob } from "./jobs.ts";
+import {
+  cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, durationMs, stateRoot, eventTranscript, followUp, launch, liveStatus, recover,
+  requestFor, result, resume, wait, type Ctx, type LaunchOptions, type ObservedJob,
+} from "./jobs.ts";
 import { Approvals, configPath, loadConfig, saveConfig, setField } from "./config.ts";
 import type { Decision } from "./host/session.ts";
 import { AcpSession } from "./providers/acp.ts";
@@ -38,6 +41,13 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
                                              worker's pane; --keep leaves it open for a follow-up send.
   rex-pack send JOB TEXT                     Follow-up prompt to an idle worker, or add TEXT to a running
                                              claude/codex/muse turn
+  rex-pack resume JOB [--timeout 540s]       Resume a claude/codex worker whose host or provider stopped
+                                             mid-turn, in a new pane on the same session, then wait like
+                                             wait. Never resumes a cancelled job or repeats input that may
+                                             have been sent; such jobs are held for inspection instead.
+  rex-pack recover                           Resume this parent's interrupted claude/codex workers (same pane
+                                             or same REX_PACK_PARENT_ID / REX_SESSION) that may resume by
+                                             themselves; print what happened to each
   rex-pack cancel JOB                        Close the worker pane (files and any worktree are kept)
   rex-pack cleanup [JOB...] [--force]        Close panes and remove the worktrees rex-pack made, once their
                                              changes are in your checkout (default: this pane's jobs)
@@ -66,7 +76,10 @@ usage (local), retry.usageLimits and retry.afterInterruption (true or false; def
 Run inside a Rex pane (REX_BLOCK set).
 Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited/cancelled,
 12 any waiting (a usage limit; the worker resumes by itself at reset_at), 124 any still running.
-wait returns as soon as any job is blocked or waiting, with the others' current status.`;
+wait returns as soon as any job is blocked or waiting, with the others' current status.
+wait resumes a claude/codex worker it launched whose host or provider died mid-turn (at most 3 times
+in 5 minutes; --no-retry-after-interruption turns this off). held_for_inspection: true means rex-pack
+could not tell what the worker did; its pane stays open and nothing resumes it by itself.`;
 
 function ctx(): Ctx {
   const parentBlock = process.env.REX_BLOCK;
@@ -454,6 +467,32 @@ async function dispatch(
       const [id, ...words] = rest;
       if (!id || !words.length) throw new Error("send needs JOB and TEXT");
       print(await followUp(context(), id, words.join(" ")));
+      return 0;
+    }
+
+    case "resume": {
+      const { values: v, positionals: [id, ...extra] } = parseArgs({
+        args: rest, allowPositionals: true, options: { timeout: { type: "string" } },
+      });
+      if (!id || extra.length) throw new Error("resume needs JOB");
+      const timeoutMs = durationMs(v.timeout ?? "540s");
+      const c = context();
+      const outcome = await resume(c, id, { mode: "manual" });
+      if (!outcome.resumed) {
+        print({ ...outcome.job, action: outcome.action, resumed: false, reason: outcome.reason });
+        if (outcome.job.status === "done") return 0;
+        stderr.write(`rex-pack: ${id} was not resumed: ${outcome.reason ?? outcome.action}\n`);
+        return 1;
+      }
+      const observed = await wait(c, outcome.job, `${timeoutMs}ms`);
+      print({ ...withRequests(observed), action: outcome.action, resumed: true, reason: null });
+      return exitFor([observed]);
+    }
+
+    case "recover": {
+      const { positionals } = parseArgs({ args: rest, allowPositionals: true, options: {} });
+      if (positionals.length) throw new Error("usage: rex-pack recover");
+      print(await recover(context()));
       return 0;
     }
 
