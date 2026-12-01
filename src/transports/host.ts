@@ -89,6 +89,10 @@ export interface ResumeOpen {
   split: "right" | "below";
   opened: (block: string, epoch: number) => void;
   timeoutMs?: number;
+  /** An absolute deadline (ms since the epoch) shared with the caller's wait; wins over timeoutMs. */
+  deadline?: number;
+  /** Stop waiting for readiness when this aborts; the replacement keeps starting by itself. */
+  signal?: AbortSignal;
 }
 
 /** Interruptions that came from the host or provider going away, which rex-pack may resume. */
@@ -98,7 +102,7 @@ const CRASHES: ReadonlySet<string> = new Set(["host_stopped", "provider_exited",
  * Why a host proven dead stopped: the machine restarted since it started, or it stopped by itself.
  * A start time that can't be read says nothing about a restart.
  */
-function deadHostReason(host: ProcessIdentity): InterruptionReason {
+export function deadHostReason(host: ProcessIdentity): InterruptionReason {
   const started = Date.parse(host.startedAt.trim().replace(/\s+/g, " "));
   const bootedAt = Date.now() - uptime() * 1000;
   return Number.isFinite(started) && started < bootedAt ? "machine_restarted" : "host_stopped";
@@ -173,8 +177,13 @@ export class HostTransport implements Transport {
     return hostDirectory(this.stateDir, job.id);
   }
 
+  /**
+   * The job's log. A malformed final frame is skipped: only a crashed writer leaves one, and the next
+   * epoch repairs it, so `resume` and `recover` must be able to read past it to start that epoch. A
+   * bad frame before the last still throws.
+   */
   events(job: Pick<Job, "id">): LogEvent[] {
-    return readEvents(this.directory(job));
+    return readEvents(this.directory(job), { tolerateTornTail: true });
   }
 
   /**
@@ -323,6 +332,7 @@ export class HostTransport implements Transport {
         ...(worker.name ? { worker: worker.name } : {}),
         ...(job.label && job.label !== job.id ? { label: job.label } : {}),
         ...(job.branch ? { branch: job.branch } : {}),
+        ...(job.parent_job_id ? { parentJobId: job.parent_job_id } : {}),
         retry: worker.retry,
         epoch: 1,
       });
@@ -377,7 +387,7 @@ export class HostTransport implements Transport {
    * rewritten atomically with the new epoch and plan; the new host claims the epoch itself. Returns
    * once the new epoch has started and its provider is ready; reconciliation continues in the host.
    */
-  async resume(job: Job, plan: ResumePlan, { anchor, split, opened, timeoutMs }: ResumeOpen): Promise<ResumeOutcome> {
+  async resume(job: Job, plan: ResumePlan, { anchor, split, opened, timeoutMs, deadline: until, signal }: ResumeOpen): Promise<ResumeOutcome> {
     const hostDir = this.directory(job);
     const refuse = (detail: string, held = false): ResumeOutcome => ({ ok: false, block: null, epoch: null, status: "error", held, detail });
     const view = this.view(job);
@@ -398,7 +408,7 @@ export class HostTransport implements Transport {
     const file = join(hostDir, "spec.json");
     const previous = HostSpec.parse(JSON.parse(readFileSync(file, "utf8")));
     const epoch = Math.max(view.epoch, ...claimedEpochs(hostDir)) + 1;
-    const spec = HostSpec.parse({ ...previous, epoch, resume: plan });
+    const spec = HostSpec.parse({ ...previous, epoch, resume: plan, ...(job.parent_job_id ? { parentJobId: job.parent_job_id } : {}) });
     validateState(spec);
     writeFileAtomic(file, JSON.stringify(spec) + "\n", 0o600);
     let block: string | null = null;
@@ -406,7 +416,7 @@ export class HostTransport implements Transport {
       block = await this.rex.open({ dir: spec.workdir, label: job.label, command: process.execPath, args: hostArgs(file), anchor, split });
       opened(block, epoch);
       const start = Date.now();
-      const deadline = start + (timeoutMs ?? 90_000);
+      const deadline = until ?? start + (timeoutMs ?? 90_000);
       for (;;) {
         const events = eventsForEpoch(this.events(job), epoch);
         const failed = events.find((event) => event.type === "session.failed");
@@ -420,11 +430,14 @@ export class HostTransport implements Transport {
         if ((await this.rex.alive(block)) === false || (started !== undefined && hostLiveness(started) === "dead")) {
           throw new Error(`replacement host epoch ${epoch} failed to start`);
         }
+        if (signal?.aborted) {
+          return { ok: false, block, epoch, status: "launching", held: false, detail: "stopped waiting for the replacement host to start; look at the pane" };
+        }
         if ((!started && now - start >= 30_000) || now >= deadline) {
           const waited = started ? "replacement host readiness timed out" : "replacement host did not start in time";
           return { ok: false, block, epoch, status: "launching", held: false, detail: `${waited}; look at the pane` };
         }
-        await sleep(Math.min(100, deadline - now));
+        await pause(Math.max(0, Math.min(100, deadline - now)), signal);
       }
     } catch (error) {
       if (block) await saveScreen(this.rex, job, block);
@@ -835,16 +848,16 @@ function endOf(events: readonly LogEvent[], turn: number | null): Extract<LogEve
 }
 
 /**
- * Requests in `events` (one epoch's) that were opened and never reached the provider: still open, or
- * decided by a person (or policy) with no request.delivered after. Cancels at a turn's end, a stop,
- * or the host's death need no delivery.
+ * Requests in `events` (one epoch's) that were opened and never reached the provider: still open,
+ * decided by a person (or policy) with no request.delivered after, or cancelled because the provider
+ * or host died while it waited on them (the question was never answered). Only a request.delivered,
+ * the provider withdrawing the request, the turn ending, or a deliberate stop settles one.
  */
 export function undeliveredRequests(events: readonly LogEvent[]): string[] {
   const opened = new Set<string>();
   for (const event of events) {
     if (event.type === "request.opened") opened.add(event.request.id);
-    // A decision someone made stays undelivered until request.delivered; any other settlement needs none.
-    else if (event.type === "request.resolved" && !["cli", "pane", "policy"].includes(event.by)) opened.delete(event.id);
+    else if (event.type === "request.resolved" && ["provider", "turn_end", "stop"].includes(event.by)) opened.delete(event.id);
     else if (event.type === "request.delivered") opened.delete(event.id);
   }
   return [...opened];

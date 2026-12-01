@@ -267,6 +267,9 @@ async function runClaimed(
   const resolved = new Map<string, Source>();
   // The private stop record is the one authority on a deliberate stop; read it right before any provider write.
   const stopRequested = () => readStopIntent(spec.stateDir, spec.jobId) !== null;
+  // The job that launched this one was stopped. Checked before any continuation the host starts by
+  // itself (a resume or a retry) reaches the provider: a stopped parent's child never carries on.
+  const parentStopRequested = () => spec.parentJobId !== undefined && readStopIntent(spec.stateDir, spec.parentJobId) !== null;
   // Whether a newer host epoch took over. An unreadable lease counts as superseded.
   const superseded = () => {
     try {
@@ -816,7 +819,7 @@ async function runClaimed(
    */
   function continuationCheck(c: Pick<Continuation, "reason" | "sourceSentAt" | "deadlineMs">): ContinuationCheck | null {
     if (superseded()) return { kind: "superseded" };
-    if (stopRequested()) return { kind: "stopped" };
+    if (stopRequested() || parentStopRequested()) return { kind: "stopped" };
     if (Date.now() > c.deadlineMs) {
       return {
         kind: "refuse",
@@ -1263,8 +1266,8 @@ async function runClaimed(
     // B5: never continue as a different account or on a different model.
     const mismatch = resumeIdentityMismatch(true);
     if (mismatch) return close(mismatch);
-    // B2: a stop recorded since the resume was decided wins.
-    if (stopRequested()) {
+    // B2: a stop (this job's or its parent's) recorded since the resume was decided wins.
+    if (stopRequested() || parentStopRequested()) {
       close(STOPPED, "interrupted", transportFailure(STOPPED));
       queueMicrotask(() => void shutdown());
       return;
@@ -1341,16 +1344,18 @@ async function runClaimed(
     if (!provider?.inspectTurn) {
       return hold(`${spec.worker ?? spec.provider} can't report what became of turn ${source}`);
     }
+    // Steers the earlier host added to the source turn are part of it, not later turns.
+    const steerIds = prior.flatMap((event) => event.type === "turn.steered" && event.turn === source ? [event.commandId] : []);
     let inspection: Awaited<ReturnType<NonNullable<ProviderSession["inspectTurn"]>>>;
     try {
       inspection = await within(
-        () => provider.inspectTurn!(r.nativeTurnId ?? null, r.commandId ?? accepted.commandId), 30_000, "provider history check timed out",
+        () => provider.inspectTurn!(r.nativeTurnId ?? null, r.commandId ?? accepted.commandId, steerIds), 30_000, "provider history check timed out",
       );
     } catch (error) {
       return hold(`could not read the provider's history (${error instanceof Error ? error.message : String(error)})`);
     }
     if (stopping || exited) return;
-    if (stopRequested()) {
+    if (stopRequested() || parentStopRequested()) {
       close(STOPPED, "interrupted", transportFailure(STOPPED));
       queueMicrotask(() => void shutdown());
       return;
@@ -1383,8 +1388,16 @@ async function runClaimed(
         settleSource(source, sentAt, model, "completed");
         resumeState = "done";
         return;
-      case "interrupted":
       case "failed":
+        // A failure nothing can fix by asking again (signed out, a request too large) is the turn's
+        // end: settle it as failed and send nothing.
+        if (inspection.failure && !inspection.failure.retryable) {
+          settleSource(source, sentAt, model, "failed", { failure: inspection.failure });
+          resumeState = "done";
+          return;
+        }
+        return send(RESUME_NUDGE, `turn ${source} failed when the host stopped`);
+      case "interrupted":
         // The provider's history shows it took the input and stopped: nudge it once to finish.
         return send(RESUME_NUDGE, `turn ${source} was interrupted when the host stopped`);
       case "not_found":
@@ -1443,10 +1456,18 @@ async function runClaimed(
         // the job's dispatch critical section, the one a CLI stop is recorded in. A stop is therefore
         // wholly before them (and wins) or wholly after (and interrupts the started turn).
         const release = await takeLock(dispatchLockDirectory(spec.stateDir, spec.jobId));
+        // A continuation also holds the parent's dispatch section, the one a parent's stop is recorded
+        // in, so that stop lands wholly before this check (and wins) or wholly after the submission.
+        let releaseParent: Awaited<ReturnType<typeof takeLock>> | undefined;
+        // Whether a stop that ends this turn was recorded: the job's own, or for a continuation its parent's.
+        const stopped = () => stopRequested() || (continuation !== undefined && parentStopRequested());
         let starting: ReturnType<ProviderSession["startTurn"]> | undefined;
         try {
+          if (continuation && spec.parentJobId !== undefined) {
+            releaseParent = await takeLock(dispatchLockDirectory(spec.stateDir, spec.parentJobId));
+          }
           if (active !== turn || stopping) return;
-          if (stopRequested()) {
+          if (stopped()) {
             endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
             return;
           }
@@ -1463,7 +1484,7 @@ async function runClaimed(
           log.append({ type: "turn.dispatching", turn: turn.turn, commandId, epoch: spec.epoch }, { sync: true });
           turn.dispatched = true;
           // Checked again once the fsync returned, synchronously before the submission.
-          if (stopRequested()) {
+          if (stopped()) {
             endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
             return;
           }
@@ -1475,6 +1496,7 @@ async function runClaimed(
           }
           starting = provider.startTurn(turn.turn, text, commandId);
         } finally {
+          releaseParent?.();
           release();
         }
         return starting;

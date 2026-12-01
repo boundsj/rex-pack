@@ -67,6 +67,9 @@ export const Job = z.object({
   // The parent's durable identity (REX_PACK_PARENT_ID, else REX_SESSION), so a parent that comes
   // back in a new pane can still find and recover its children.
   parent_identity: z.string().nullable().default(null),
+  // The job whose pane launched this one, resolved once at launch: a stable reference that survives
+  // the parent's pane being cleaned up or replaced.
+  parent_job_id: z.string().nullable().default(null),
 });
 export type Job = z.infer<typeof Job>;
 
@@ -95,6 +98,7 @@ const ADDED_COLUMNS = {
   interruption_reason: "TEXT",
   held_for_inspection: "INTEGER",
   parent_identity: "TEXT",
+  parent_job_id: "TEXT",
 } as const;
 
 const BOOLEAN_COLUMNS = ["retry_usage_limits", "retry_after_interruption", "held_for_inspection"] as const;
@@ -195,16 +199,16 @@ export class Store {
                            origin_dir, branch, base_commit, transport, turn, command_id, pending_command_id, event_seq, failure,
                            effort, requested_speed, speed, speed_note, cancel_requested_at,
                            worker_name, native_session_id, retry_usage_limits, retry_after_interruption, host_epoch,
-                           reset_at, wait_reason, interruption_reason, held_for_inspection, parent_identity)
+                           reset_at, wait_reason, interruption_reason, held_for_inspection, parent_identity, parent_job_id)
          VALUES (:id, :parent_block, :block_id, :provider, :model, :label, :workdir, :job_dir, :status, :detail, :created_at, :sent_at, :finished_at,
                  :origin_dir, :branch, :base_commit, :transport, :turn, :command_id, :pending_command_id, :event_seq, :failure,
                  :effort, :requested_speed, :speed, :speed_note, :cancel_requested_at,
                  :worker_name, :native_session_id, :retry_usage_limits, :retry_after_interruption, :host_epoch,
-                 :reset_at, :wait_reason, :interruption_reason, :held_for_inspection, :parent_identity)`,
+                 :reset_at, :wait_reason, :interruption_reason, :held_for_inspection, :parent_identity, :parent_job_id)`,
       )
       .run({
         worker_name: null, native_session_id: null, retry_usage_limits: null, retry_after_interruption: null, host_epoch: null,
-        reset_at: null, wait_reason: null, interruption_reason: null, held_for_inspection: 0, parent_identity: null,
+        reset_at: null, wait_reason: null, interruption_reason: null, held_for_inspection: 0, parent_identity: null, parent_job_id: null,
         ...encodeFields(job), id: job.id,
       });
   }

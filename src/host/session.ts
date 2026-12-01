@@ -34,7 +34,8 @@ export interface ProviderSession {
   // uncertain after a crash. Never sends input. Matches by nativeTurnId when known, otherwise by
   // the commandId the host sent with the input. Resolves "unknown" rather than guessing, and
   // "completed" only on positive evidence that the turn finished.
-  inspectTurn?(nativeTurnId: string | null, commandId: string): Promise<TurnInspection>;
+  // `steerIds` are the command IDs of steers the host added to that turn: they belong to it.
+  inspectTurn?(nativeTurnId: string | null, commandId: string, steerIds?: readonly string[]): Promise<TurnInspection>;
 }
 
 // What inspectTurn() learned. `failure` is set only for "failed" when the provider said why.

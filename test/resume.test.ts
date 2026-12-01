@@ -141,8 +141,13 @@ test("pane workers (agy, pi) are held with manual guidance, never resumed", () =
     assert.equal(decision.action, "hold", provider);
     if (decision.action === "hold") assert.match(decision.reason, /pane mode, which rex-pack can't resume/);
   }
-  const agy = evaluate({ job: job({ provider: "agy", transport: "pane" }), events: [], mode: "manual" });
+  // P4-N1: screen.txt is mentioned only when it was saved.
+  const agy = evaluate({ job: job({ provider: "agy", transport: "pane" }), events: [], mode: "manual", screenSaved: true });
   assert(agy.action === "hold" && /agy --resume <id>/.test(agy.reason) && /screen\.txt/.test(agy.reason));
+  const noScreen = evaluate({ job: job({ provider: "agy", transport: "pane" }), events: [], mode: "manual" });
+  assert(noScreen.action === "hold" && /agy --resume <id>/.test(noScreen.reason) && !/screen\.txt/.test(noScreen.reason), JSON.stringify(noScreen));
+  const piNoScreen = evaluate({ job: job({ provider: "pi", transport: "pane" }), events: [] });
+  assert(piNoScreen.action === "hold" && !/screen\.txt/.test(piNoScreen.reason));
   // A pane job's fresh report is still collected, and a finished one needs nothing.
   assert.deepEqual(evaluate({ job: job({ provider: "agy", transport: "pane", turn: 3 }), events: [], reportFresh: true }),
     { action: "collect_report", sourceTurn: 3 });
@@ -212,10 +217,66 @@ test("a dead host's usage-limit wait is restored with its own continuation", () 
   // The cap applies to a restored wait too, in auto mode only.
   assert.equal(evaluate({ events: log({ extra: [waiting as never] }), recentAutoResumes: AUTO_RESUME_CAP }).action, "cap_reached");
   assert.equal(evaluate({ events: log({ extra: [waiting as never] }), recentAutoResumes: AUTO_RESUME_CAP, mode: "manual" }).action, "restore_wait");
-  // A backoff wait, or a reset more than a day overdue, resumes the turn instead.
+  // A backoff wait resumes the turn instead.
   assert.equal(evaluate({ events: log({ extra: [{ ...waiting, reason: "backoff" } as never] }) }).action, "resume");
-  const stale = { ...waiting, resetAt: new Date(NOW - 25 * 3_600_000).toISOString() };
-  assert.equal(evaluate({ events: log({ extra: [stale as never] }) }).action, "resume");
+});
+
+test("P4-07: a saved usage-limit reset more than 24h overdue is held, never resumed as an interruption", () => {
+  const stale = {
+    type: "turn.waiting", turn: 1, rootTurn: 1, reason: "usage_limit", resetAt: new Date(NOW - 25 * 3_600_000).toISOString(),
+    attempt: 1, continuationId: "wait-continuation", failure,
+  };
+  for (const mode of ["auto", "manual"] as const) {
+    assert.deepEqual(evaluate({ events: log({ extra: [stale as never] }), mode }),
+      { action: "hold", reason: "usage-limit reset is more than 24h overdue" });
+  }
+  // Just inside the day it is still restored.
+  const recent = { ...stale, resetAt: new Date(NOW - 23 * 3_600_000).toISOString() };
+  assert.equal(evaluate({ events: log({ extra: [recent as never] }) }).action, "restore_wait");
+});
+
+test("P4-08: the expected model is the source turn's latest reported model, not the first readiness", () => {
+  // A reroute during the turn (a model event) wins over the model readiness reported.
+  const rerouted = evaluate({ events: log({ extra: [{ type: "model", nativeTurnId: "native-1", model: "gpt-b" } as never] }) });
+  assert(rerouted.action === "resume" && rerouted.effectiveModel === "gpt-b", JSON.stringify(rerouted));
+  // A later identification wins too.
+  const identified = evaluate({ events: log({ extra: [
+    { type: "session.identified", nativeSessionId: "thread-1", effectiveModel: "gpt-c" } as never,
+  ] }) });
+  assert(identified.action === "resume" && identified.effectiveModel === "gpt-c");
+  // A turn's requested settings (possibly an alias) don't override a model the provider reported...
+  const alias = evaluate({ events: log({ started: true, extra: [] }).map((event) =>
+    event.type === "turn.started" ? { ...event, effective: { model: "alias" } } : event) });
+  assert(alias.action === "resume" && alias.effectiveModel === "gpt-x", JSON.stringify(alias));
+  // ...but count when nothing else reported one.
+  const onlyRequested = log({ started: true }).map((event) => event.type === "turn.started" ? { ...event, effective: { model: "gpt-req" } }
+    : event.type === "session.ready" ? { ...event, effectiveModel: null } : event) as LogEvent[];
+  const requested = evaluate({ events: onlyRequested });
+  assert(requested.action === "resume" && requested.effectiveModel === "gpt-req", JSON.stringify(requested));
+});
+
+test("P4-09: a pinned source turn resumes its own chain, never an unrelated newer follow-up", () => {
+  const followUp = log({ extra: [
+    { type: "turn.ended", turn: 1, status: "completed", report: null } as never,
+    { type: "turn.accepted", turn: 2, commandId: "cmd-2", by: "cli" } as never,
+    { type: "turn.dispatching", turn: 2, commandId: "cmd-2", epoch: 1 } as never,
+  ] });
+  // Unpinned, the newest turn is the source.
+  const unpinned = evaluate({ events: followUp });
+  assert(unpinned.action === "resume" && unpinned.sourceTurn === 2);
+  // Pinned to turn 1, the newer unrelated turn is not this caller's.
+  const pinned = evaluate({ events: followUp, sourceTurn: 1 });
+  assert(pinned.action === "none" && /turn 2 was accepted after turn 1/.test(pinned.reason), JSON.stringify(pinned));
+  // Not even a fresh report is collected for it.
+  assert.equal(evaluate({ events: followUp, sourceTurn: 1, reportFresh: true }).action, "none");
+  // A continuation the host started for turn 1 belongs to the pinned chain: it is the source.
+  const chain = log({ extra: [
+    { type: "host.started", pid: 2, startedAt: "y", protocolVersion: 2, epoch: 2 } as never,
+    { type: "turn.accepted", turn: 2, commandId: "c2", by: "resume", rootTurn: 1, sourceTurn: 1, continuationId: "k" } as never,
+    { type: "turn.dispatching", turn: 2, commandId: "c2", epoch: 2 } as never,
+  ] });
+  const followed = evaluate({ events: chain, sourceTurn: 1 });
+  assert(followed.action === "resume" && followed.sourceTurn === 2 && followed.rootTurn === 1, JSON.stringify(followed));
 });
 
 test("the auto cap stops a fourth automatic resume; manual resumes ignore it", () => {
@@ -323,3 +384,33 @@ test("reservers in separate processes never exceed the cap together", async (t) 
 function readText(path: string): string {
   return readFileSync(path, "utf8");
 }
+
+test("P4-01: a request the provider's or host's death cancelled stays undelivered; only delivery, withdrawal, turn end or stop settle it", async () => {
+  const { undeliveredRequests } = await import("../src/transports/host.ts");
+  const request = { id: "r1", turn: 1, seq: 3, kind: "command", blocking: true, title: "Run", nativeId: "n", method: "m", nativeTurnId: null };
+  const opened = { seq: 3, at: at(), type: "request.opened", request } as unknown as LogEvent;
+  const resolved = (by: string) => ({ seq: 4, at: at(), type: "request.resolved", id: "r1", outcome: "cancel", by }) as unknown as LogEvent;
+  assert.deepEqual(undeliveredRequests([opened]), ["r1"]);
+  assert.deepEqual(undeliveredRequests([opened, resolved("death")]), ["r1"], "a death cancel never answered the request");
+  for (const by of ["cli", "pane", "policy"]) assert.deepEqual(undeliveredRequests([opened, resolved(by)]), ["r1"], by);
+  for (const by of ["provider", "turn_end", "stop"]) assert.deepEqual(undeliveredRequests([opened, resolved(by)]), [], by);
+  const delivered = { seq: 5, at: at(), type: "request.delivered", turn: 1, id: "r1" } as unknown as LogEvent;
+  assert.deepEqual(undeliveredRequests([opened, resolved("cli"), delivered]), []);
+});
+
+test("P4-11: a malformed final frame is skipped by a tolerant read; a corrupt interior frame still throws", async (t) => {
+  const { readEvents } = await import("../src/host/eventlog.ts");
+  const dir = mkdtempSync(join(tmpdir(), "rex-pack-torn-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const good = log().slice(0, 3).map((event) => JSON.stringify(event)).join("\n") + "\n";
+  writeFileSync(join(dir, "events.jsonl"), `${good}{"seq":4,"at":"torn\n`);
+  assert.throws(() => readEvents(dir));
+  assert.equal(readEvents(dir, { tolerateTornTail: true }).length, 3);
+  // Without its LF the torn frame was always ignored.
+  writeFileSync(join(dir, "events.jsonl"), `${good}{"seq":4,"at":"torn`);
+  assert.equal(readEvents(dir).length, 3);
+  // A bad frame followed by a good one is corruption, tolerated or not.
+  const [first, second, third] = good.trim().split("\n");
+  writeFileSync(join(dir, "events.jsonl"), `${first}\n{broken\n${second}\n${third}\n`);
+  assert.throws(() => readEvents(dir, { tolerateTornTail: true }));
+});

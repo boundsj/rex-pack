@@ -9,8 +9,12 @@ import type { Job } from "../store.ts";
 import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../transport.ts";
 import { adapters } from "../workers.ts";
 
-/** A pane outcome; `interruptionReason` is set when the worker's pane closed mid-turn with nobody asking. */
-export type PaneTurnOutcome = TurnOutcome & { interruptionReason?: "pane_closed" };
+/**
+ * A pane outcome. `interruptionReason` is set when the worker's pane closed mid-turn with nobody
+ * asking; such an outcome is also `heldForInspection`, so nothing closes the pane or resumes the work
+ * by itself.
+ */
+export type PaneTurnOutcome = TurnOutcome & { interruptionReason?: "pane_closed"; heldForInspection?: true };
 
 export class PaneTransport implements Transport {
   readonly name = "pane";
@@ -115,10 +119,14 @@ export class PaneTransport implements Transport {
     if (outcome.status === "exited" && !this.isStopped(job.id)) {
       // The worker went away mid-turn with no report and nobody asked it to stop. Pane workers
       // aren't resumed automatically: say what a person can do.
+      const look = screen ? "the saved screen and the job folder" : "the job folder";
       const manual = job.provider === "agy"
-        ? "agy runs in pane mode, which rex-pack doesn't resume by itself. Inspect the saved screen and the job folder, or run `agy --resume <id>` yourself; rex-pack doesn't record a verified agy conversation ID, so don't guess with --continue"
-        : `${job.provider} runs in pane mode, which rex-pack doesn't resume by itself; inspect the saved screen and the job folder`;
-      return { ...position, status: "exited", detail: `${outcome.detail}${screen}; ${manual}`, interruptionReason: "pane_closed" };
+        ? `agy runs in pane mode, which rex-pack doesn't resume by itself. Inspect ${look}, or run \`agy --resume <id>\` yourself; rex-pack doesn't record a verified agy conversation ID, so don't guess with --continue`
+        : `${job.provider} runs in pane mode, which rex-pack doesn't resume by itself; inspect ${look}`;
+      return {
+        ...position, status: "exited", detail: `${outcome.detail}${screen}; ${manual}`, interruptionReason: "pane_closed",
+        heldForInspection: true,
+      };
     }
     const detail = outcome.status === "exited" || outcome.status === "error" ? `${outcome.detail}${screen}` : outcome.detail;
     return { ...position, status: outcome.status, detail };

@@ -34,6 +34,7 @@ export function validateState(spec: HostSpec, additionalRoots: string[] = []): v
   const state = realpathSync(spec.stateDir);
   const host = realpathSync(spec.hostDir);
   if (host !== hostDirectory(state, spec.jobId)) throw new Error("hostDir must be the job's private state directory");
+  if (spec.parentJobId !== undefined && !isPathComponent(spec.parentJobId)) throw new Error("parentJobId must be a job ID");
   for (const root of [spec.workdir, spec.jobDir, ...additionalRoots]) {
     const canonical = realpathSync(root);
     if (inside(canonical, state) || inside(canonical, host)) {

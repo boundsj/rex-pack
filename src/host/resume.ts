@@ -7,7 +7,7 @@ import type { Job } from "../store.ts";
 import type { LogEvent } from "./protocol.ts";
 import { takeLockSync, writeFileAtomic, type StopIntent } from "./hoststate.ts";
 import { validateResetWindow } from "./reset-time.ts";
-import { deterministicContinuationId, supportsAutoRetry } from "./retry.ts";
+import { chainForRootTurn, deterministicContinuationId, supportsAutoRetry } from "./retry.ts";
 
 /** At most this many automatic resumes per job in any AUTO_RESUME_WINDOW_MS. Manual resumes don't count. */
 export const AUTO_RESUME_CAP = 3;
@@ -115,6 +115,13 @@ export interface ResumeEvalInput {
   unresolvedSteer?: boolean;
   /** The dead epoch opened an approval or question whose decision never reached the provider. */
   undeliveredRequest?: boolean;
+  /**
+   * The turn a pinned caller follows. Its continuation chain's newest turn is the source; a newer
+   * turn outside that chain (someone else's follow-up) is never resumed for this caller.
+   */
+  sourceTurn?: number;
+  /** For pane jobs: whether the job folder holds a saved screen.txt to point a person at. */
+  screenSaved?: boolean;
 }
 
 export type DeliveryState = "not_dispatched" | "uncertain_dispatch" | "confirmed";
@@ -165,6 +172,19 @@ function latestAccepted(events: readonly LogEvent[]): { accepted: Accepted; inde
   return null;
 }
 
+/** The accepted turn `turn`, with its index in the log. */
+function acceptedTurn(events: readonly LogEvent[], turn: number): { accepted: Accepted; index: number } | null {
+  const index = events.findIndex((event) => event.type === "turn.accepted" && event.turn === turn);
+  const accepted = events[index];
+  return accepted?.type === "turn.accepted" ? { accepted, index } : null;
+}
+
+/** The newest turn of `pinned`'s continuation chain: retries and resumes the host started for it. */
+function chainHead(events: readonly LogEvent[], pinned: number): number {
+  const accepted = acceptedTurn(events, pinned)?.accepted;
+  return Math.max(pinned, ...chainForRootTurn(events, accepted?.rootTurn ?? pinned));
+}
+
 /** The root of `accepted`'s continuation chain. Older events without rootTurn follow sourceTurn links. */
 function rootOf(events: readonly LogEvent[], accepted: Accepted): number {
   if (accepted.rootTurn !== undefined) return accepted.rootTurn;
@@ -191,20 +211,32 @@ function protocolAt(events: readonly LogEvent[], index: number): number {
   return 1;
 }
 
-/** The latest non-null session identity the log recorded. */
-function sessionIdentity(events: readonly LogEvent[]): {
+/**
+ * The latest non-null session identity the log recorded up to `end` (exclusive). The model is the
+ * latest one the provider reported for the session or the source turn: at readiness, in a later
+ * identification, or as a model change (a reroute) during the turn. A turn's requested settings
+ * (turn.started's effective model, which may be an alias) count only when nothing else reported one.
+ */
+function sessionIdentity(events: readonly LogEvent[], end = events.length): {
   nativeSessionId: string | null; accountFingerprint: string | null; effectiveModel: string | null;
 } {
   let nativeSessionId: string | null = null;
   let accountFingerprint: string | null = null;
-  let effectiveModel: string | null = null;
-  for (const event of events) {
-    if (event.type !== "session.ready" && event.type !== "session.identified") continue;
-    if (event.nativeSessionId) nativeSessionId = event.nativeSessionId;
-    if (event.accountFingerprint) accountFingerprint = event.accountFingerprint;
-    if (event.effectiveModel) effectiveModel = event.effectiveModel;
+  let reported: string | null = null;
+  let requested: string | null = null;
+  for (const event of events.slice(0, end)) {
+    if (event.type === "model") {
+      if (event.model) reported = event.model;
+    } else if (event.type === "turn.started") {
+      const model = event.effective.model;
+      if (typeof model === "string" && model) requested = model;
+    } else if (event.type === "session.ready" || event.type === "session.identified") {
+      if (event.nativeSessionId) nativeSessionId = event.nativeSessionId;
+      if (event.accountFingerprint) accountFingerprint = event.accountFingerprint;
+      if (event.effectiveModel) reported = event.effectiveModel;
+    }
   }
-  return { nativeSessionId, accountFingerprint, effectiveModel };
+  return { nativeSessionId, accountFingerprint, effectiveModel: reported ?? requested };
 }
 
 function deliveryOf(events: readonly LogEvent[], turn: number): { delivery: DeliveryState; nativeTurnId: string | null } {
@@ -235,10 +267,11 @@ const interruptionReasonOf = (ended: Ended): string | undefined => {
   return typeof reason === "string" ? reason : undefined;
 };
 
-function agyHoldReason(job: Job): string {
+function agyHoldReason(job: Job, screenSaved: boolean): string {
+  const files = screenSaved ? "screen.txt and result.md in the job folder" : "the job folder";
   return job.provider === "agy"
-    ? "agy runs in pane mode, which rex-pack can't resume. Inspect screen.txt and result.md in the job folder, or run `agy --resume <id>` yourself; rex-pack doesn't record a verified agy conversation ID in pane mode"
-    : `${job.provider} runs in pane mode, which rex-pack can't resume; inspect the pane output and result.md`;
+    ? `agy runs in pane mode, which rex-pack can't resume. Inspect ${files}, or run \`agy --resume <id>\` yourself; rex-pack doesn't record a verified agy conversation ID in pane mode`
+    : `${job.provider} runs in pane mode, which rex-pack can't resume; inspect the pane output and ${screenSaved ? "screen.txt and " : ""}result.md`;
 }
 
 /**
@@ -257,14 +290,22 @@ export function evaluateResume(input: ResumeEvalInput): ResumeDecision {
     return { action: "keep_stopped", reason };
   }
 
-  const latest = latestAccepted(events);
+  // A pinned caller's source is its own chain's newest turn; anyone else's is the log's newest turn.
+  const newest = latestAccepted(events);
+  const latest = input.sourceTurn === undefined ? newest : acceptedTurn(events, chainHead(events, input.sourceTurn));
 
   // Pane jobs have no host event log; their row is all there is.
   if (job.transport === "pane") {
     const sourceTurn = job.turn ?? 1;
     if (input.reportFresh) return { action: "collect_report", sourceTurn };
     if (job.status === "done") return { action: "none", reason: "the turn already finished" };
-    return { action: "hold", reason: agyHoldReason(job) };
+    return { action: "hold", reason: agyHoldReason(job, input.screenSaved === true) };
+  }
+
+  // A newer turn outside the pinned chain moved the conversation on: it is not this caller's to
+  // resume, and a fresh report may be that turn's.
+  if (latest && newest && newest.accepted.turn > latest.accepted.turn) {
+    return { action: "none", reason: `turn ${newest.accepted.turn} was accepted after turn ${latest.accepted.turn}; it is not this caller's turn to resume` };
   }
 
   // 2. The worker already finished the work.
@@ -274,7 +315,9 @@ export function evaluateResume(input: ResumeEvalInput): ResumeDecision {
   }
 
   // 3. Something must be left unfinished.
-  if (!latest) return { action: "none", reason: "no turn was ever accepted" };
+  if (!latest) {
+    return { action: "none", reason: input.sourceTurn === undefined ? "no turn was ever accepted" : `turn ${input.sourceTurn} was never accepted` };
+  }
   const { accepted, index } = latest;
   const sourceTurn = accepted.turn;
   const ended = events.findLast((event): event is Ended => event.type === "turn.ended" && event.turn === sourceTurn);
@@ -320,8 +363,10 @@ export function evaluateResume(input: ResumeEvalInput): ResumeDecision {
     };
   }
 
-  // 11. Resuming needs the same native session, verified against the same account.
-  const identity = sessionIdentity(events);
+  // 11. Resuming needs the same native session, verified against the same account, on the model the
+  // source turn last ran on.
+  const nextTurn = events.findIndex((event, i) => i > index && event.type === "turn.accepted");
+  const identity = sessionIdentity(events, nextTurn < 0 ? events.length : nextTurn);
   const nativeSessionId = identity.nativeSessionId ?? job.native_session_id;
   if (!nativeSessionId) return { action: "hold", reason: "no native session ID was recorded, so the conversation can't be resumed" };
   if (!identity.accountFingerprint) {
@@ -339,7 +384,12 @@ export function evaluateResume(input: ResumeEvalInput): ResumeDecision {
   // 12. The dead host was waiting out a usage limit: wait on in the new host.
   if (!ended) {
     const waiting = events.findLast((event): event is Waiting => event.type === "turn.waiting" && event.turn === sourceTurn);
-    if (waiting?.reason === "usage_limit" && validateResetWindow(waiting.resetAt, nowMs).ok) {
+    const window = waiting?.reason === "usage_limit" ? validateResetWindow(waiting.resetAt, nowMs) : null;
+    // A reset long overdue is not waited on, and not resumed as an ordinary interruption either.
+    if (window && !window.ok && window.reason === "overdue") {
+      return { action: "hold", reason: "usage-limit reset is more than 24h overdue" };
+    }
+    if (waiting && window?.ok) {
       if (capReached) return capDecision();
       return {
         action: "restore_wait",

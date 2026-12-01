@@ -475,16 +475,17 @@ async function dispatch(
         args: rest, allowPositionals: true, options: { timeout: { type: "string" } },
       });
       if (!id || extra.length) throw new Error("resume needs JOB");
-      const timeoutMs = durationMs(v.timeout ?? "540s");
+      // One deadline covers the replacement's startup and the wait that follows it.
+      const deadline = Date.now() + durationMs(v.timeout ?? "540s");
       const c = context();
-      const outcome = await resume(c, id, { mode: "manual" });
+      const outcome = await resume(c, id, { mode: "manual", deadline });
       if (!outcome.resumed) {
         print({ ...outcome.job, action: outcome.action, resumed: false, reason: outcome.reason });
         if (outcome.job.status === "done") return 0;
         stderr.write(`rex-pack: ${id} was not resumed: ${outcome.reason ?? outcome.action}\n`);
         return 1;
       }
-      const observed = await wait(c, outcome.job, `${timeoutMs}ms`);
+      const observed = await wait(c, outcome.job, `${Math.max(0, deadline - Date.now())}ms`);
       print({ ...withRequests(observed), action: outcome.action, resumed: true, reason: null });
       return exitFor([observed]);
     }

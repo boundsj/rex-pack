@@ -43,6 +43,9 @@ export const HostSpec = z.strictObject({
   // Specs written before automatic retry existed get both retries on.
   retry: z.strictObject({ usageLimits: z.boolean(), afterInterruption: z.boolean() })
     .default({ usageLimits: true, afterInterruption: true }),
+  // The job that launched this one, when there is one. A replacement host checks its stop record
+  // too, right before it hands a continuation to the provider.
+  parentJobId: z.string().min(1).exactOptional(),
   // The host generation. A resumed host runs as epoch 2, 3, and so on.
   epoch: z.int().positive().default(1),
   // Set only when this host resumes an earlier host's native session.

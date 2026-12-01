@@ -82,17 +82,25 @@ const threadReadSchema = z.object({
   }),
 });
 const PROBE_TIMEOUT_MS = 10_000;
-// Thread history read by inspectTurn(). A turn's items can be left out; they are then listed apart.
+// Thread history read by inspectTurn(), in Codex 0.172's shapes. A turn's `itemsView` says how much of
+// `items` it carries ("notLoaded", "summary", "full"); anything short of "full" is listed apart with
+// thread/items/list, whose entries wrap each item in `item`. Older turn pages without `itemsView`
+// count as full only when they carry items.
 const historyItem = z.looseObject({ type: text, clientId: optionalText });
 const historyTurn = z.looseObject({
   id, status: text, error: object.nullish(), items: z.array(historyItem).nullish(),
-});
-const resumeHistorySchema = z.looseObject({
-  thread: z.looseObject({ turns: z.array(historyTurn).nullish(), turnsNextCursor: id.nullish() }),
-  nextCursor: id.nullish(),
+  itemsView: z.enum(["notLoaded", "summary", "full"]).nullish().catch(null),
 });
 const turnsPageSchema = z.looseObject({ data: z.array(historyTurn), nextCursor: id.nullish() });
-const itemsPageSchema = z.looseObject({ data: z.array(historyItem), nextCursor: id.nullish() });
+const resumeHistorySchema = z.looseObject({
+  thread: z.looseObject({ turns: z.array(historyTurn).nullish() }),
+  // Pass to thread/turns/list with sortDirection "desc"; the first page includes the anchor turn.
+  turnsBackwardsCursor: id.nullish(),
+  initialTurnsPage: turnsPageSchema.nullish(),
+});
+const itemEntry = z.looseObject({ item: historyItem });
+const itemsPageSchema = z.looseObject({ data: z.array(itemEntry), nextCursor: id.nullish() });
+type ResumedHistory = z.infer<typeof resumeHistorySchema>;
 type HistoryTurn = z.infer<typeof historyTurn>;
 // Bounds how many history pages inspectTurn() reads.
 const HISTORY_PAGE_LIMIT = 100;
@@ -152,8 +160,7 @@ export class CodexSession implements ProviderSession {
   // Notifications stay buffered in earlyFrames meanwhile.
   private reconciling = false;
   // The thread history thread/resume returned, read once by inspectTurn().
-  private resumedTurns: HistoryTurn[] | undefined;
-  private resumedCursor: string | undefined;
+  private resumedHistory: ResumedHistory | undefined;
   private terminal: Promise<void> | undefined;
   private closing: Promise<void> | undefined;
   private modelList: Capabilities["modelList"] = "advisory";
@@ -237,10 +244,7 @@ export class CodexSession implements ProviderSession {
           throw resumeMismatch(`Codex now runs model ${thread.model}, not ${expectedModel} as the thread being resumed did.`);
         }
         const history = resumeHistorySchema.safeParse(started);
-        if (history.success) {
-          this.resumedTurns = history.data.thread.turns ?? undefined;
-          this.resumedCursor = history.data.nextCursor ?? history.data.thread.turnsNextCursor ?? undefined;
-        }
+        if (history.success) this.resumedHistory = history.data;
       }
       if (thread.approvalPolicy !== "on-request" || thread.approvalsReviewer !== approvalsReviewer
         || thread.sandbox.type !== "workspaceWrite" || thread.sandbox.networkAccess !== false) {
@@ -500,39 +504,55 @@ export class CodexSession implements ProviderSession {
   }
 
   // Searches thread history, newest first, for the turn. `turn` is unset when none matched;
-  // `complete` is false when part of the history could not be read.
+  // `complete` is false when part of the history could not be read. Starts with the turns the
+  // thread/resume reply carried, then pages backwards with thread/turns/list (sortDirection "desc")
+  // from the reply's turnsBackwardsCursor, or from the newest turn when there is none.
   private async findHistoryTurn(
     rpc: JsonRpc, threadId: string, nativeTurnId: string | null, commandId: string,
   ): Promise<{ turn?: HistoryTurn; complete: boolean }> {
-    let turns = this.resumedTurns;
-    let cursor = this.resumedCursor;
-    this.resumedTurns = undefined;
-    this.resumedCursor = undefined;
-    if (!turns) {
-      const read = checked(resumeHistorySchema, await rpc.call("thread/read", {
-        threadId, includeTurns: true,
-      }, PROBE_TIMEOUT_MS), "thread/read");
-      turns = read.thread.turns ?? [];
-      cursor = read.nextCursor ?? read.thread.turnsNextCursor ?? undefined;
-    }
+    const resumed = this.resumedHistory;
+    this.resumedHistory = undefined;
+    const checkedTurns = new Set<string>();
     let complete = true;
-    const seen = new Set<string>();
-    for (let page = 0; ; page++) {
-      const match = await this.matchTurn(rpc, threadId, turns, nativeTurnId, commandId);
-      if (match.turn) return { turn: match.turn, complete: true };
+    const scan = async (newestFirst: HistoryTurn[]): Promise<HistoryTurn | undefined> => {
+      const fresh = newestFirst.filter((turn) => !checkedTurns.has(turn.id));
+      for (const turn of fresh) checkedTurns.add(turn.id);
+      const match = await this.matchTurn(rpc, threadId, fresh, nativeTurnId, commandId);
       if (!match.complete) complete = false;
-      if (!cursor) break;
-      if (seen.has(cursor) || page >= HISTORY_PAGE_LIMIT) return { complete: false };
-      seen.add(cursor);
+      return match.turn;
+    };
+    // The reply's turns are oldest first; an initial turns page is newest first (its default).
+    const carried = [...(resumed?.thread.turns ?? [])].reverse();
+    let found = await scan(carried);
+    if (found) return { turn: found, complete: true };
+    let cursor: string | undefined;
+    let more: boolean;
+    if (resumed?.initialTurnsPage) {
+      found = await scan(resumed.initialTurnsPage.data);
+      if (found) return { turn: found, complete: true };
+      cursor = resumed.initialTurnsPage.nextCursor ?? undefined;
+      more = cursor !== undefined;
+    } else {
+      cursor = resumed?.turnsBackwardsCursor ?? undefined;
+      // Full turns with no cursor are the whole history; anything else is read page by page.
+      more = cursor !== undefined || carried.length === 0;
+    }
+    const seen = new Set<string>();
+    for (let page = 0; more; page++) {
+      if (page >= HISTORY_PAGE_LIMIT || (cursor !== undefined && seen.has(cursor))) return { complete: false };
+      if (cursor !== undefined) seen.add(cursor);
       const next = checked(turnsPageSchema, await rpc.call("thread/turns/list", {
-        threadId, cursor,
+        threadId, sortDirection: "desc", itemsView: "full", ...(cursor !== undefined ? { cursor } : {}),
       }, PROBE_TIMEOUT_MS), "thread/turns/list");
-      turns = next.data;
+      found = await scan(next.data);
+      if (found) return { turn: found, complete: true };
       cursor = next.nextCursor ?? undefined;
+      more = cursor !== undefined;
     }
     return { complete };
   }
 
+  // `turns` is newest first.
   private async matchTurn(
     rpc: JsonRpc, threadId: string, turns: HistoryTurn[], nativeTurnId: string | null, commandId: string,
   ): Promise<{ turn?: HistoryTurn; complete: boolean }> {
@@ -540,18 +560,24 @@ export class CodexSession implements ProviderSession {
       const byId = turns.find((turn) => turn.id === nativeTurnId);
       if (byId) return { turn: byId, complete: true };
     }
+    const matches = (items: z.infer<typeof historyItem>[]) =>
+      items.some((item) => item.type === "userMessage" && item.clientId === commandId);
     let complete = true;
-    for (const turn of [...turns].reverse()) {
-      let items = turn.items ?? undefined;
-      if (!items || items.length === 0) {
-        try {
-          items = await this.listTurnItems(rpc, threadId, turn.id);
-        } catch {
-          complete = false;
-          continue;
-        }
+    for (const turn of turns) {
+      const carried = turn.items ?? [];
+      if (matches(carried)) return { turn, complete: true };
+      // A full item list without the input settles it; a summary, an unloaded list, or (from an
+      // older Codex with no itemsView) an empty one is listed in full first.
+      const full = turn.itemsView === "full" || (turn.itemsView == null && carried.length > 0);
+      if (full) continue;
+      let items: z.infer<typeof historyItem>[];
+      try {
+        items = await this.listTurnItems(rpc, threadId, turn.id);
+      } catch {
+        complete = false;
+        continue;
       }
-      if (items.some((item) => item.type === "userMessage" && item.clientId === commandId)) return { turn, complete: true };
+      if (matches(items)) return { turn, complete: true };
     }
     return { complete };
   }
@@ -564,7 +590,7 @@ export class CodexSession implements ProviderSession {
       const next = checked(itemsPageSchema, await rpc.call("thread/items/list", {
         threadId, turnId, ...(cursor ? { cursor } : {}),
       }, PROBE_TIMEOUT_MS), "thread/items/list");
-      items.push(...next.data);
+      items.push(...next.data.map((entry) => entry.item));
       cursor = next.nextCursor ?? undefined;
       if (!cursor) return items;
       if (seen.has(cursor)) break;

@@ -1280,3 +1280,58 @@ test("Codex inspectTurn pages through thread/turns/list and thread/items/list; n
   assert.deepEqual(await missing.session.inspectTurn!(null, "cmd-1"),
     { state: "not_found", detail: "Codex thread history has no turn for this input" });
 });
+
+test("P4-04: Codex 0.172 history: descending turnsBackwardsCursor pages, itemsView, and entry.item", async (t) => {
+  // A turn on the second descending page is found (it was not_found before).
+  const paged = fixture(t, {
+    host: resumeHost(),
+    behavior: {
+      // Paginated thread: the resume reply carries no turns, only the backwards cursor.
+      resumeTurns: [],
+      resumeCursor: "anchor",
+      turnPages: {
+        anchor: { data: [{ id: "native-3", status: "completed", items: [userItem("later")] }], nextCursor: "older" },
+        older: { data: [{ id: "native-2", status: "interrupted", items: [userItem("cmd-1")] }], nextCursor: null },
+      },
+    },
+  });
+  await paged.session.open();
+  assert.deepEqual(await paged.session.inspectTurn!(null, "cmd-1"),
+    { state: "interrupted", nativeTurnId: "native-2", detail: "Codex reports the turn was interrupted" });
+  const lists = paged.wire().filter((frame) => frame.method === "thread/turns/list");
+  assert.deepEqual(lists.map((frame) => [frame.params.cursor, frame.params.sortDirection, frame.params.itemsView]),
+    [["anchor", "desc", "full"], ["older", "desc", "full"]]);
+
+  // A summary item list without the input is listed in full; the wrapped entry.item matches (unknown before).
+  const summary = fixture(t, {
+    host: resumeHost(),
+    behavior: {
+      resumeTurns: [{ id: "native-1", status: "failed", error: { message: "model crashed" }, itemsView: "summary", items: [{ type: "agentMessage", id: "a" }] }],
+      itemPages: {
+        "native-1:": { data: [{ turnId: "native-1", item: userItem("cmd-1"), startedAtMs: null, completedAtMs: null }], nextCursor: null },
+      },
+    },
+  });
+  await summary.session.open();
+  const failed = await summary.session.inspectTurn!(null, "cmd-1");
+  assert.deepEqual([failed.state, failed.nativeTurnId], ["failed", "native-1"]);
+  assert(summary.methods().includes("thread/items/list"));
+
+  // A full item list that lacks the input is settled without listing it again.
+  const full = fixture(t, {
+    host: resumeHost(),
+    behavior: { resumeTurns: [{ id: "native-1", status: "completed", itemsView: "full", items: [userItem("other")] }] },
+  });
+  await full.session.open();
+  assert.deepEqual(await full.session.inspectTurn!(null, "cmd-1"),
+    { state: "not_found", detail: "Codex thread history has no turn for this input" });
+  assert.equal(full.methods().includes("thread/items/list"), false);
+
+  // With no resume history at all, the newest page is read descending.
+  const fresh = fixture(t, {
+    host: resumeHost(),
+    behavior: { turnPages: { "": { data: [{ id: "native-7", status: "completed", items: [userItem("cmd-1")] }], nextCursor: null } } },
+  });
+  await fresh.session.open();
+  assert.deepEqual(await fresh.session.inspectTurn!(null, "cmd-1"), { state: "completed", nativeTurnId: "native-7" });
+});

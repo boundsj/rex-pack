@@ -27,6 +27,16 @@ function completion(turn: string, status = "completed", error = null): object {
   });
 }
 
+// A Turn as Codex 0.172 sends it. Scripts may set `itemsView`; otherwise a turn with items is "full"
+// and one without is "notLoaded".
+function nativeTurn(turn: Record<string, unknown>) {
+  const items = Array.isArray(turn.items) ? turn.items : [];
+  return {
+    rootTurnId: null, error: null, startedAt: null, completedAt: null, durationMs: null,
+    itemsView: items.length ? "full" : "notLoaded", ...turn, items,
+  };
+}
+
 const lines = createInterface({ input: process.stdin });
 for await (const line of lines) {
   const frame = JSON.parse(line);
@@ -52,21 +62,38 @@ for await (const line of lines) {
         ...(spec.startupSettings ?? []).map((settings: unknown) => notify("thread/settings/updated", settings)));
       break;
     case "thread/resume":
-      // Resume: `resumeTurns` is the history the reply carries, `resumeCursor` points at older pages
-      // (thread/turns/list reads `turnPages[cursor]`), and `resumeNotifications` follow the reply at once.
+      // Resume, in Codex 0.172's shape: `resumeTurns` is the history the reply carries (oldest first),
+      // `resumeCursor` is its turnsBackwardsCursor (thread/turns/list with sortDirection "desc" reads
+      // `turnPages[cursor]`, newest first; no cursor reads `turnPages[""]`), and `resumeNotifications`
+      // follow the reply at once.
       write({ id, result: {
         ...fixture["thread/start"], approvalsReviewer: params.approvalsReviewer, ...spec.thread,
-        thread: { id: spec.resumeThreadId ?? params.threadId, turns: spec.resumeTurns ?? [] },
-        ...(spec.resumeCursor ? { nextCursor: spec.resumeCursor } : {}),
+        thread: { id: spec.resumeThreadId ?? params.threadId, turns: (spec.resumeTurns ?? []).map(nativeTurn) },
+        turnsBackwardsCursor: spec.resumeCursor ?? null,
+        itemsBackwardsCursor: null,
+        initialTurnsPage: null,
       } }, ...(spec.resumeNotifications ?? []));
       break;
-    case "thread/turns/list":
-      reply(spec.turnPages?.[params.cursor] ?? { data: [], nextCursor: null });
+    case "thread/turns/list": {
+      // Backwards cursors are only valid with a descending listing.
+      if (params.sortDirection !== "desc") {
+        write({ id, error: { code: -32600, message: "turnsBackwardsCursor requires sortDirection desc" } });
+        break;
+      }
+      const page = spec.turnPages?.[params.cursor ?? ""] ?? { data: [], nextCursor: null };
+      reply({ backwardsCursor: null, ...page, data: page.data.map(nativeTurn) });
       break;
-    case "thread/items/list":
-      // `itemPages["<turnId>:<cursor or empty>"]`.
-      reply(spec.itemPages?.[`${params.turnId}:${params.cursor ?? ""}`] ?? { data: [], nextCursor: null });
+    }
+    case "thread/items/list": {
+      // `itemPages["<turnId>:<cursor or empty>"]`. Each item is sent wrapped in a ThreadItemEntry.
+      const page = spec.itemPages?.[`${params.turnId}:${params.cursor ?? ""}`] ?? { data: [], nextCursor: null };
+      reply({
+        backwardsCursor: null, ...page,
+        data: page.data.map((item: Record<string, unknown>) => "item" in item ? item
+          : { turnId: params.turnId, item, startedAtMs: null, completedAtMs: null }),
+      });
       break;
+    }
     case "model/list":
       reply(spec.models ? { data: spec.models, nextCursor: null } : fixture[method][params.cursor ? 1 : 0]);
       break;
