@@ -327,8 +327,7 @@ async function dispatch(
         ...(v["retry-after-interruption"] !== undefined ? { afterInterruption: v["retry-after-interruption"] } : {}),
       };
       const c = context();
-      // `retry` is read by launch() once jobs.ts wires it (LaunchOptions has no retry field yet).
-      const opts: LaunchOptions & { retry?: RetryOverrides } = {
+      const opts: LaunchOptions = {
         worker,
         workdir: v.dir ?? process.cwd(),
         task,

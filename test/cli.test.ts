@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -985,4 +986,67 @@ test("cancel while the pane is still opening records the stop before any host fo
   // A second cancel can now close the pane it knows about.
   assert.equal((await f.run(["cancel", job.id])).code, 0);
   assert.equal(f.ctx.store.get(job.id).status, "cancelled");
+});
+
+test("--[no-]retry-* flags override saved config, and the launch persists retry, worker, native session and epoch", async (t) => {
+  const f = fixture(t, { nativeSessionId: "thread-1", identifyAfterOpen: "thread-2", turns: [{ report: "done" }] });
+  const structured = { transport: "structured" as const, command: process.execPath };
+  // Saved: usage-limit retry off for everyone, resume off for codex.
+  const saved: Config = { retry: { usageLimits: false }, workers: { codex: { ...structured, retry: { afterInterruption: false } } } };
+  const raw = (id: string) => {
+    using db = new DatabaseSync(join(f.ctx.stateDir, "jobs.sqlite"));
+    return db.prepare("SELECT retry_usage_limits AS u, retry_after_interruption AS a FROM jobs WHERE id = ?").get(id);
+  };
+  const cases: { config: Config; flags: string[]; expect: [boolean, boolean] }[] = [
+    { config: saved, flags: [], expect: [false, false] },
+    { config: saved, flags: ["--retry-usage-limits"], expect: [true, false] },
+    { config: saved, flags: ["--retry-after-interruption", "--retry-usage-limits"], expect: [true, true] },
+    { config: { workers: { codex: structured } }, flags: [], expect: [true, true] },
+    { config: { workers: { codex: structured } }, flags: ["--no-retry-usage-limits"], expect: [false, true] },
+    { config: { workers: { codex: structured } }, flags: ["--no-retry-usage-limits", "--no-retry-after-interruption"], expect: [false, false] },
+  ];
+  for (const [index, { config, flags, expect }] of cases.entries()) {
+    const label = `${index}: ${flags.join(" ") || "(no flags)"}`;
+    f.ctx.config = config;
+    const before = new Set(f.ctx.store.list().map((job) => job.id));
+    const ran = await f.start("run", "5s", ...flags);
+    assert.equal(ran.code, 0, `${label}: ${ran.err}`);
+    const job = f.ctx.store.list().find((row) => !before.has(row.id));
+    assert(job, label);
+    assert.deepEqual(
+      [job.retry_usage_limits, job.retry_after_interruption, job.worker_name, job.host_epoch, job.status],
+      [...expect, "codex", 1, "done"], label,
+    );
+    // Stored as 0/1, never as text or left NULL.
+    assert.deepEqual({ ...raw(job.id) }, { u: expect[0] ? 1 : 0, a: expect[1] ? 1 : 0 }, label);
+    // The session ID the provider confirmed after readiness replaces the one it opened with.
+    assert.equal(job.native_session_id, "thread-2", label);
+    // The host gets the same resolved settings, at epoch 1.
+    const spec = HostSpec.parse(JSON.parse(readFileSync(join(hostDirectory(f.ctx.stateDir, job.id), "spec.json"), "utf8")));
+    assert.deepEqual([spec.retry, spec.epoch, spec.worker], [{ usageLimits: expect[0], afterInterruption: expect[1] }, 1, "codex"], label);
+  }
+  // A launch reports the ID the session opened with before any later one arrives.
+  f.ctx.config = { workers: { codex: structured } };
+  const launched = await f.start("launch", "5s", "--no-retry-after-interruption");
+  assert.equal(launched.code, 0, launched.err);
+  const row = JSON.parse(launched.out);
+  assert.ok(["thread-1", "thread-2"].includes(row.native_session_id), row.native_session_id);
+  assert.deepEqual([row.retry_usage_limits, row.retry_after_interruption, row.host_epoch], [true, false, 1]);
+  assert.equal((await f.run(["wait", row.id])).code, 0);
+  assert.equal(f.ctx.store.get(row.id).native_session_id, "thread-2");
+  // A flag given a value is a usage error, not a silent true.
+  const valued = await f.start("launch", "5s", "--retry-usage-limits=false");
+  assert.notEqual(valued.code, 0);
+});
+
+test("a pane worker persists its worker name and retry flags with no host epoch or native session", async (t) => {
+  const f = fixture(t);
+  f.ctx.config = { retry: { afterInterruption: false }, workers: { codex: { transport: "pane" } } };
+  const launched = await f.start("launch", "5s", "--no-retry-usage-limits");
+  assert.equal(launched.code, 0, launched.err);
+  const row = f.ctx.store.get(JSON.parse(launched.out).id);
+  assert.deepEqual(
+    [row.worker_name, row.retry_usage_limits, row.retry_after_interruption, row.host_epoch, row.native_session_id],
+    ["codex", false, false, null, null],
+  );
 });

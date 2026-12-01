@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +13,7 @@ import { renderEvents, renderTranscript } from "../src/host/render.ts";
 import {
   SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent, type SessionHooks,
 } from "../src/host/session.ts";
-import { createCodexSession } from "../src/providers/codex.ts";
+import { codexAccountFingerprint, createCodexSession } from "../src/providers/codex.ts";
 import { classifyCodexError } from "../src/providers/codex-errors.ts";
 import { JsonRpc, RpcError, RpcTransportError } from "../src/providers/jsonrpc.ts";
 
@@ -195,7 +196,8 @@ test("checks every hidden catalog page and sends effort and sandbox on each turn
       excludeSlashTmp: false, excludeTmpdirEnvVar: false,
     });
     assert.deepEqual(fake.wire().findLast((frame) => frame.method === "turn/start").params, {
-      threadId: "fixture-thread", input: [{ type: "text", text: "fixture prompt", text_elements: [] }], ...effective,
+      threadId: "fixture-thread", input: [{ type: "text", text: "fixture prompt", text_elements: [] }],
+      clientUserMessageId: String(n), ...effective,
     });
     await fake.session.interrupt();
     await waitFor(() => fake.events.find((event) => event.type === "turn.ended" && event.nativeTurnId === nativeTurnId));
@@ -996,4 +998,55 @@ test("steer refuses while turn/start is pending and after close", async (t) => {
   await fake.session.close();
   await assert.rejects(fake.session.steer?.(nativeTurnId, "more", "s1") ?? Promise.resolve(), SteerRefused);
   assert.equal(steerCalls(fake.wire()).length, 0);
+});
+
+test("Codex reports the thread ID as its native session and a private account and workspace fingerprint", async (t) => {
+  const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(["codex", ...fields])).digest("hex");
+
+  // The recorded fixture: a ChatGPT account with an email and no workspace routing.
+  const plain = fixture(t);
+  const ready = await plain.session.open();
+  assert.equal(ready.nativeSessionId, "fixture-thread");
+  assert.equal(ready.effectiveModel, "resolved-model");
+  assert.equal(ready.accountFingerprint, digest("chatgpt", "pro", "fixture@example.invalid", null));
+  assert.equal(ready.account, "pro");
+  assert.ok(!JSON.stringify(ready).includes("fixture@example.invalid"), "the email never leaves the provider");
+
+  // The workspace's ChatGPT account ID is enough on its own, and never leaves the provider either.
+  const routed = fixture(t, { behavior: { account: {
+    account: { type: "chatgpt", planType: "team" }, requiresOpenaiAuth: true,
+    workspaceRouting: { chatgptAccountId: "workspace-account-1" },
+  } } });
+  const routedReady = await routed.session.open();
+  assert.equal(routedReady.accountFingerprint, digest("chatgpt", "team", null, "workspace-account-1"));
+  assert.ok(!JSON.stringify(routedReady).includes("workspace-account-1"));
+
+  // An API key login reports neither, so there is no fingerprint.
+  const apiKey = fixture(t, { behavior: { account: { account: { type: "apiKey" }, requiresOpenaiAuth: false } } });
+  assert.equal((await apiKey.session.open()).accountFingerprint, null);
+
+  // The digest itself.
+  const read = (account: Record<string, unknown> | null, workspaceRouting?: unknown) =>
+    ({ account, requiresOpenaiAuth: true, ...(workspaceRouting !== undefined ? { workspaceRouting } : {}) }) as Parameters<typeof codexAccountFingerprint>[0];
+  const both = read({ type: "chatgpt", planType: "pro", email: "a@example.com" }, { chatgptAccountId: "acct" });
+  assert.equal(codexAccountFingerprint(both), digest("chatgpt", "pro", "a@example.com", "acct"));
+  // A different workspace on the same login, or a different login on the same plan, changes it.
+  assert.notEqual(codexAccountFingerprint(both),
+    codexAccountFingerprint(read({ type: "chatgpt", planType: "pro", email: "a@example.com" }, { chatgptAccountId: "other" })));
+  assert.notEqual(codexAccountFingerprint(both),
+    codexAccountFingerprint(read({ type: "chatgpt", planType: "pro", email: "b@example.com" }, { chatgptAccountId: "acct" })));
+  // A blank or non-string workspace ID and an empty email count as missing.
+  assert.equal(codexAccountFingerprint(read({ type: "chatgpt", planType: "pro" }, { chatgptAccountId: 42 })), null);
+  assert.equal(codexAccountFingerprint(read({ type: "chatgpt", planType: "pro", email: "" }, { chatgptAccountId: "" })), null);
+  assert.equal(codexAccountFingerprint(read(null, null)), null);
+});
+
+test("Codex sends the command ID as clientUserMessageId and confirms receipt on the server's turn ID", async (t) => {
+  const fake = fixture(t);
+  await fake.session.open();
+  const started = await fake.session.startTurn(1, "fixture prompt", "command-1");
+  assert.deepEqual([started.nativeTurnId, started.confirmed], ["native-1", true]);
+  assert.equal(fake.wire().findLast((frame) => frame.method === "turn/start").params.clientUserMessageId, "command-1");
+  // The host turns `confirmed` into turn.confirmed; the provider itself emits no stream confirmation.
+  assert.ok(!fake.events.some((event) => event.type === "turn.confirmed"));
 });

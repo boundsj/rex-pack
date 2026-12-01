@@ -215,6 +215,9 @@ test("host schemas bind socket decisions and exclude secret answers from resolut
   assert.ok(!HostSpec.safeParse({ ...spec, command: "codex" }).success);
 });
 
+// What HostSpec fills in for a spec written before automatic retry and host epochs existed.
+const specDefaults = { retry: { usageLimits: true, afterInterruption: true }, epoch: 1 };
+
 test("host specs round-trip the approval posture and config paths", () => {
   const base = {
     version: 1, jobId: "job", stateDir: "/state", hostDir: "/state/hosts/job", jobDir: "/state/jobs/job", workdir: "/work",
@@ -225,7 +228,7 @@ test("host specs round-trip the approval posture and config paths", () => {
     for (const configDirEnv of [null, "/config", ""]) {
       for (const approvals of ["auto", "ask"]) {
         const spec = { ...base, provider, configDirEnv, approvals };
-        assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(spec))), spec);
+        assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(spec))), { ...spec, ...specDefaults });
       }
     }
     assert.equal(HostSpec.parse({ ...base, provider, configDirEnv: null }).approvals, "ask");
@@ -271,9 +274,9 @@ test("tool log events and HostSpec header fields remain backwards-compatible and
     provider: "codex", command: "/bin/codex", model: null, effort: null, approvals: "ask",
     trust: { folder: true, hooks: true, reason: "test" }, configHome: "/config", configDirEnv: null, cliDecisions: false,
   };
-  assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(baseSpec))), baseSpec);
+  assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(baseSpec))), { ...baseSpec, ...specDefaults });
   const withHeader = { ...baseSpec, worker: "codex-high", label: "reskin", branch: "feat/tui" };
-  assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(withHeader))), withHeader);
+  assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(withHeader))), { ...withHeader, ...specDefaults });
   assert.equal(HostSpec.safeParse({ ...baseSpec, worker: "" }).success, false);
   assert.equal(HostSpec.safeParse({ ...baseSpec, label: "" }).success, false);
   assert.equal(HostSpec.safeParse({ ...baseSpec, branch: "" }).success, false);

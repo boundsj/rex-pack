@@ -126,7 +126,10 @@ test("cleanup --done preserves worktrees and active panes, and keeps the parent 
     { id: done.id, pane: "closed", worktree: "kept", reason: null });
   assert.deepEqual([...f.panes], [running.block_id, blocked.block_id, other.block_id]);
   assert.equal(readFileSync(join(done.workdir, "work.txt"), "utf8"), "worker changes");
-  assert.deepEqual(f.ctx.store.get(done.id), { ...done, block_id: null, pending_command_id: null, cancel_requested_at: null });
+  assert.deepEqual(f.ctx.store.get(done.id), {
+    ...done, block_id: null, pending_command_id: null, cancel_requested_at: null,
+    worker_name: null, native_session_id: null, retry_usage_limits: null, retry_after_interruption: null, host_epoch: null,
+  });
   const plain = await f.run("cleanup", running.id);
   assert.equal(plain.code, 0, plain.err);
   assert.equal(f.ctx.store.get(running.id).status, "cancelled");
