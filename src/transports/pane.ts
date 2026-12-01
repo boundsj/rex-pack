@@ -145,30 +145,37 @@ export class PaneTransport implements Transport {
 }
 
 /**
- * Write prompts already answered for a job, one key per line in its folder. Read and appended inside
- * the job's dispatch section, so every wait, in any process, sees each answer before it presses a key.
+ * Write prompts answered for a job, in its folder: "reserved <key>" before the Enter and "sent <key>"
+ * once Rex took it. Read and appended inside the job's dispatch section, so every wait, in any process,
+ * sees each attempt before it presses a key. A bare key line, from an older rex-pack, counts as sent.
  */
 export function handledApprovals(jobDir: string): HandledApprovals {
   const file = join(jobDir, "approved-prompts.log");
   const line = (key: string) => key.replace(/[\r\n]+/g, " ");
+  const append = (text: string) => {
+    // Synced before (and after) the key is pressed, so a crash can't let a later wait answer again.
+    const fd = openSync(file, "a");
+    try {
+      writeSync(fd, `${text}\n`);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
   return {
-    has(key) {
+    state(key) {
+      let lines: string[];
       try {
-        return readFileSync(file, "utf8").split("\n").includes(line(key));
+        lines = readFileSync(file, "utf8").split("\n");
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        return false;
+        return "none";
       }
+      const k = line(key);
+      if (lines.includes(`sent ${k}`) || lines.includes(k)) return "sent";
+      return lines.includes(`reserved ${k}`) ? "reserved" : "none";
     },
-    add(key) {
-      // Synced before the key is pressed, so a crash right after Enter can't let a later wait answer again.
-      const fd = openSync(file, "a");
-      try {
-        writeSync(fd, `${line(key)}\n`);
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-    },
+    reserve: (key) => append(`reserved ${line(key)}`),
+    markSent: (key) => append(`sent ${line(key)}`),
   };
 }

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closePane, PromptNotSent, PromptStopped, send, start, waitTurn, writePath } from "../src/driver.ts";
@@ -381,7 +381,13 @@ test("waitTurn: two concurrent waits on one write prompt press Yes once, never a
       rex.screenText = "Keep result.md as is?\n❯ 1. Yes\n  2. No";
     };
     const keys = new Set<string>();
-    const handled = shared ? { has: (k: string) => keys.has(k), add: (k: string) => void keys.add(k) } : undefined;
+    const handled = shared
+      ? {
+          state: (k: string) => (keys.has(k) ? ("sent" as const) : ("none" as const)),
+          reserve: () => {},
+          markSent: (k: string) => void keys.add(k),
+        }
+      : undefined;
     const approvals: string[] = [];
     const lock = mutex();
     let sections = 0;
@@ -426,6 +432,130 @@ test("waitTurn: sequential waits that see the same timestamped write prompt answ
     writePrompt(rex);
     rex.onKey = () => rex.report("done");
     assert.equal((await waitTurn(rex, "b", opts(), clock)).status, "done");
+    assert.equal(rex.calls.filter((c) => c[0] === "key").length, 2);
+  } finally {
+    rmSync(jobDir, { recursive: true, force: true });
+  }
+});
+
+// PR 1 fourth review: R10 (the dialog must still be the write), R12 (a failed read answers nothing),
+// R13 (an unconfirmed Enter is reported, never repeated).
+
+/** Runs work in the lock and tells the scenario whether it is inside. */
+function trackedLock() {
+  const lock = mutex();
+  const s = { inside: false };
+  const dispatch = <T>(work: () => Promise<T>) =>
+    lock(async () => {
+      s.inside = true;
+      try {
+        return await work();
+      } finally {
+        s.inside = false;
+      }
+    });
+  return { s, dispatch };
+}
+
+test("waitTurn: a dialog that changes inside the lock is left to the user, never answered (R10)", async () => {
+  // Case 1: the screen becomes another question between the status read and the capture.
+  // Case 2: the screen still shows the write, but the status changes while it is captured.
+  for (const when of ["screen", "status"] as const) {
+    const clock = new FakeClock();
+    const rex = new FakeRex(clock);
+    const since = clock.t;
+    writePrompt(rex);
+    const { s, dispatch } = trackedLock();
+    let inLockReads = 0;
+    const status = rex.status.bind(rex);
+    rex.status = async (b) => {
+      if (s.inside && ++inLockReads === 1) {
+        const rec = await status(b);
+        if (when === "screen") rex.screenText = "Keep result.md as is?\n❯ 1. Yes\n  2. No";
+        else rex.report("blocked", { kind: "question", app: "antigravity", msg: "Keep result.md as is?" });
+        return rec;
+      }
+      return status(b);
+    };
+    const approvals: string[] = [];
+    const r = await waitTurn(rex, "b", {
+      since, timeoutMs: 2000, approveIn: "/jobs/x", dispatch, onApproved: (p: string) => approvals.push(p),
+    }, clock);
+    assert.equal(rex.calls.filter((c) => c[0] === "key").length, 0, `no Enter (${when})`);
+    assert.deepEqual(approvals, []);
+    assert.equal(r.status, "blocked", when);
+    if (when === "status") assert.match(r.detail, /Keep result\.md/);
+  }
+  // The question's own Yes is not a write's Yes, even with the file named and Yes selected.
+  const { showsYes } = await import("../src/driver.ts");
+  assert.equal(showsYes("Keep result.md as is?\n❯ 1. Yes\n  2. No", "/jobs/x/result.md"), false);
+  assert.equal(showsYes("Do you want to create result.md?\n❯ 1. Yes\n  2. No", "/jobs/x/result.md"), true);
+  assert.equal(showsYes("Do you want to create result.md?\nKeep it?\n❯ 1. Yes\n  2. No", "/jobs/x/result.md"), false);
+});
+
+test("waitTurn: one unreadable status inside the lock does not hide the write prompt (R12)", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const since = clock.t;
+  writePrompt(rex);
+  rex.onKey = () => rex.report("done");
+  const { s, dispatch } = trackedLock();
+  let failed = 0;
+  const status = rex.status.bind(rex);
+  rex.status = async (b) => (s.inside && failed++ === 0 ? null : status(b));
+  const jobDir = mkdtempSync(join(tmpdir(), "rex-pack-approvals-"));
+  try {
+    const approvals: string[] = [];
+    const r = await waitTurn(rex, "b", {
+      since, timeoutMs: 5000, approveIn: "/jobs/x", dispatch, onApproved: (p: string) => approvals.push(p),
+      handled: handledApprovals(jobDir),
+    }, clock);
+    assert.equal(failed > 1, true, "the failed read was followed by a fresh one");
+    assert.equal(r.status, "done");
+    assert.equal(rex.calls.filter((c) => c[0] === "key").length, 1);
+    assert.deepEqual(approvals, ["/jobs/x/result.md"]);
+  } finally {
+    rmSync(jobDir, { recursive: true, force: true });
+  }
+});
+
+test("waitTurn: a failed Enter keeps its reservation and later waits report blocked, never running (R13)", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const since = clock.t;
+  writePrompt(rex);
+  let presses = 0;
+  rex.key = async (block, key) => {
+    presses++;
+    rex.calls.push(["key", block, key]);
+    throw new Error("rex send-key failed: no server");
+  };
+  const jobDir = mkdtempSync(join(tmpdir(), "rex-pack-approvals-"));
+  try {
+    const approvals: string[] = [];
+    const opts = () => ({
+      since, timeoutMs: 2000, approveIn: "/jobs/x", dispatch: mutex(), onApproved: (p: string) => approvals.push(p),
+      handled: handledApprovals(jobDir),
+    });
+    const results = [];
+    for (let i = 0; i < 3; i++) results.push(await waitTurn(rex, "b", opts(), clock));
+    assert.equal(presses, 1, "Enter was tried once and never repeated");
+    assert.deepEqual(approvals, []);
+    for (const r of results) {
+      assert.equal(r.status, "blocked");
+      assert.match(r.detail, /Approve WriteFile/);
+      assert.match(r.detail, /check the pane/);
+    }
+    const log = readFileSync(join(jobDir, "approved-prompts.log"), "utf8");
+    assert.match(log, /^reserved /m);
+    assert.doesNotMatch(log, /^sent /m);
+    // A successful Enter records the send, and a later wait counts the prompt as answered.
+    writePrompt(rex);
+    rex.key = async (block, key) => void rex.calls.push(["key", block, key]);
+    const ok = await waitTurn(rex, "b", opts(), clock);
+    assert.equal(ok.status, "running");
+    assert.match(readFileSync(join(jobDir, "approved-prompts.log"), "utf8"), /^sent /m);
+    assert.equal((await waitTurn(rex, "b", opts(), clock)).status, "running");
     assert.equal(rex.calls.filter((c) => c[0] === "key").length, 2);
   } finally {
     rmSync(jobDir, { recursive: true, force: true });

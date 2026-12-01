@@ -254,10 +254,15 @@ export interface WaitOptions {
   handled?: HandledApprovals;
 }
 
-/** A durable record of answered write prompts, keyed by the prompt's status time and text. */
+/**
+ * A durable record of answered write prompts, keyed by the prompt's status time and text. A prompt is
+ * reserved before its Enter and marked sent once Rex took the key; a reservation alone means delivery
+ * is uncertain, so the prompt is neither answered again nor treated as answered.
+ */
 export interface HandledApprovals {
-  has(key: string): boolean;
-  add(key: string): void;
+  state(key: string): "none" | "reserved" | "sent";
+  reserve(key: string): void;
+  markSent(key: string): void;
 }
 
 /** Wait for the turn started at `since` to end, follow Rex events, and wake on each change. */
@@ -303,19 +308,32 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
         case "error":
           return { status: "error", detail: msg || "the worker reported an error" };
         case "blocked": {
-          // A prompt this job already answered (here or in another wait) is not a question for the user.
-          if (o.approveIn && rec.updated_at && (rec.updated_at === approved || isHandled(o.handled, rec))) {
-            approved = rec.updated_at;
-            break;
+          const question = `${rec.kind ?? "blocked"}: ${msg}`.trim();
+          if (o.approveIn && rec.updated_at) {
+            const seen = rec.updated_at === approved ? "sent" : approvalState(o.handled, rec);
+            // A prompt this job already answered (here or in another wait) is not a question for the user.
+            if (seen === "sent") {
+              approved = rec.updated_at;
+              break;
+            }
+            // An Enter was attempted but never confirmed: pressing again could answer the next question.
+            if (seen === "reserved") return { status: "blocked", detail: `${question}${UNCONFIRMED}` };
           }
           const answer = o.approveIn && !o.isStopped?.()
             ? await approveWrite(rex, block, rec, o.approveIn, o.isStopped, o.dispatch, o.handled).catch(() => null) : null;
+          if (answer === UNCERTAIN) return { status: "blocked", detail: `${question}${UNCONFIRMED}` };
+          // The record changed or could not be read while answering: read it again, nothing was answered.
+          if (answer === RECHECK) {
+            if (clock.now() >= deadline) return { status: "running", detail: NO_FRESH_STATUS, unreachable: true };
+            await clock.sleep(250);
+            continue;
+          }
           if (answer) {
             approved = rec.updated_at ?? "";
             if (answer !== HANDLED) o.onApproved?.(answer);
             break;
           }
-          return { status: "blocked", detail: `${rec.kind ?? "blocked"}: ${msg}`.trim() };
+          return { status: "blocked", detail: question };
         }
       }
     }
@@ -345,34 +363,60 @@ export function writePath(app: string, msg: string): string | null {
 export const approvalKey = (rec: StatusRecord): string => `${rec.updated_at ?? ""} ${rec.msg ?? ""}`;
 
 /** An unreadable record answers nothing here; approveWrite checks it again and leaves the prompt alone. */
-const isHandled = (handled: HandledApprovals | undefined, rec: StatusRecord) => {
+const approvalState = (handled: HandledApprovals | undefined, rec: StatusRecord) => {
   try {
-    return !!handled?.has(approvalKey(rec));
+    return handled?.state(approvalKey(rec)) ?? "none";
   } catch {
-    return false;
+    return "none";
   }
 };
 
-/** Another wait already answered this prompt, or it is no longer the current one: look again. */
+const UNCONFIRMED =
+  " (rex-pack pressed Enter to approve this write but could not confirm Rex delivered it; check the pane and answer the prompt there if it is still asking)";
+
+/** Another wait already answered this prompt: it is not the user's question. */
 const HANDLED = Symbol("handled");
+/** The prompt changed, or its record could not be read, before Enter: nothing was answered, read it again. */
+const RECHECK = Symbol("recheck");
+/** An Enter for this prompt was reserved but its delivery is unconfirmed: leave it to the user. */
+const UNCERTAIN = Symbol("uncertain");
 
 const sameRecord = (a: StatusRecord | null, b: StatusRecord) =>
   !!a && a.state === "blocked" && a.kind === b.kind && a.updated_at === b.updated_at && a.msg === b.msg;
 
-/** The prompt for path is on screen with its Yes selected. */
-const showsYes = (screen: string, path: string) => {
-  const tail = screen.split("\n").slice(-30).join("\n");
-  return tail.includes(path.split("/").pop()!) && /(❯|>|›) ?1\. ?Yes/.test(tail);
+const SELECTED_YES = /(❯|>|›) ?1\. ?Yes/;
+const WRITE_ASK = /\b(?:write|edit|create|overwrite|update|save)\b/i;
+
+/**
+ * The dialog for path is on screen with its Yes selected: the question nearest above the selected
+ * Yes asks to write, edit, create or overwrite that file, so the Yes belongs to that question.
+ */
+export const showsYes = (screen: string, path: string) => {
+  const name = path.split("/").pop()!;
+  const lines = screen.split("\n").slice(-30).map((l) => l.replace(/^[\s│|]+|[\s│|]+$/g, ""));
+  let yes = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (SELECTED_YES.test(lines[i]!)) {
+      yes = i;
+      break;
+    }
+  }
+  for (let i = yes - 1; i >= 0 && i >= yes - 8; i--) {
+    const line = lines[i]!;
+    if (line.endsWith("?")) return line.includes(name) && WRITE_ASK.test(line);
+  }
+  return false;
 };
 
 /**
  * Answer Yes once to a prompt to write a plain file inside dir. Returns the path approved, HANDLED
- * when another wait already answered this prompt or it was replaced, and null for anything left to the user.
+ * when another wait already answered this prompt, RECHECK when its record changed or could not be read,
+ * UNCERTAIN when an earlier Enter for it was never confirmed, and null for anything left to the user.
  */
 async function approveWrite(
   rex: Rex, block: string, rec: StatusRecord, dir: string, isStopped?: () => boolean, dispatch: Dispatch = direct,
   handled?: HandledApprovals,
-): Promise<string | typeof HANDLED | null> {
+): Promise<string | typeof HANDLED | typeof RECHECK | typeof UNCERTAIN | null> {
   if (rec.kind !== "permission") return null;
   const path = writePath(rec.effective_app ?? rec.app ?? "", rec.msg ?? "");
   if (!path || !isAbsolute(path)) return null;
@@ -387,12 +431,24 @@ async function approveWrite(
       return await dispatch(async () => {
         if (isStopped?.()) return null;
         const key = approvalKey(rec);
-        if (handled?.has(key)) return HANDLED;
-        // Replaced (by another wait's answer, or the agent): the new status is read on the next pass.
-        if (!sameRecord(await rex.status(block), rec)) return HANDLED;
+        const seen = handled?.state(key) ?? "none";
+        if (seen === "sent") return HANDLED;
+        if (seen === "reserved") return UNCERTAIN;
+        // Replaced (by another wait's answer, or the agent), or unreadable: the next pass reads it again.
+        if (!sameRecord(await rex.status(block), rec)) return RECHECK;
         if (!showsYes(await rex.screen(block), path)) return null;
-        handled?.add(key);
-        await rex.key(block, "enter");
+        // The dialog may have changed while the screen was captured: the record must still be this prompt.
+        if (!sameRecord(await rex.status(block), rec)) return RECHECK;
+        handled?.reserve(key);
+        try {
+          await rex.key(block, "enter");
+        } catch {
+          // The key may or may not have reached the pane: keep the reservation so no wait presses again.
+          return UNCERTAIN;
+        }
+        try {
+          handled?.markSent(key);
+        } catch {}
         return path;
       });
     }
