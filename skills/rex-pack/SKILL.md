@@ -225,8 +225,10 @@ with a symbol.
    $RP wait "$A" "$B"
    ```
    Exit 0 all done · 10 a worker needs a person · 11 error / no report / exited / cancelled ·
-   124 still running (run `wait` again). Read `failure.class` and `detail` before deciding whether
-   to retry or ask the user to sign in.
+   12 a worker is `waiting` out a usage limit · 124 still running (run `wait` again). Read
+   `failure.class` and `detail` before deciding whether to retry or ask the user to sign in.
+   `wait` returns as soon as any job is blocked or waiting; see
+   [Usage limits and interruptions](#usage-limits-and-interruptions) for exit 12.
 
    **If Rex quits and reopens.** As long as Rex Server stays up, your workers keep running. Keep
    using the same job IDs: `wait` them again and read each report once. Don't launch a job again or
@@ -259,6 +261,45 @@ with a symbol.
 
 `run` launches one worker, reads its result, and closes its pane when it settles. Use
 `run --keep` to keep the pane for follow-up. Job files and worktrees stay on disk in either case.
+
+## Usage limits and interruptions
+
+**Usage limit (exit 12).** A Claude or Codex worker that hits a usage limit goes to status
+`waiting` with `reset_at`, and its pane counts down. `wait` and `run` return exit 12 right away
+rather than block until the reset. The worker resumes by itself at `reset_at`. Decide what fits:
+`wait` again (with a timeout past `reset_at`), do other work meanwhile, or tell the user when it
+resumes. Short transient errors (overloaded, retryable transport) back off inside the worker for
+up to 10 minutes while it stays `running`.
+
+**Interrupted worker.** If a Claude or Codex worker's host or provider dies mid-turn, `wait` on a
+job this pane launched resumes it in a new pane on the same conversation, at most 3 times in 5
+minutes. It never resumes a cancelled job and never repeats input that may already have been sent.
+- `$RP resume JOB [--timeout 540s]` resumes one interrupted job by hand, then waits like `wait`.
+  It doesn't count toward the auto-resume cap. If it can't resume, it prints `resumed: false` and
+  the `reason`.
+- `$RP recover` resumes this parent's interrupted workers (same pane, or same `REX_PACK_PARENT_ID`
+  or `REX_SESSION`) and prints what happened to each. Use it after your own session restarts.
+- `held_for_inspection: true` means rex-pack couldn't tell what the worker did (an approval or
+  `send` that may or may not have reached it, a pane that closed ambiguously, a provider that
+  wouldn't confirm exit). Its pane stays open and nothing replays or closes it by itself. Show the
+  user the job's `detail` and pane, and let them decide.
+
+**Settings.** Both default to on. Save a default at the user's request, globally or per worker:
+```sh
+$RP config set retry.usageLimits false             # every worker
+$RP config set codex.retry.afterInterruption false # one worker
+```
+For one launch, pass `--[no-]retry-usage-limits` or `--[no-]retry-after-interruption` on `launch`
+or `run`; a flag beats the saved value. Map the request to flags: "don't wait if it hits a limit"
+means `--no-retry-usage-limits` (the job ends as an error with `failure.class` `usage_limit`,
+exit 11, instead of waiting); "don't restart it if it crashes" means
+`--no-retry-after-interruption`.
+
+| Worker | Usage-limit wait and backoff | Interruption |
+|---|---|---|
+| Claude, Codex | yes | auto-resume, `resume`, `recover` |
+| agy (pane) | no | survives Rex outages; an unexpected pane exit is reported clearly (`screen.txt` when captured). rex-pack can't resume it; the user can run `agy --resume <id>` (rex-pack records no agy conversation ID) |
+| Grok (ACP), Muse (MSP), Pi | no | held for inspection |
 
 ## Rules
 
