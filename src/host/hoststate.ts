@@ -4,10 +4,10 @@ import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync,
   realpathSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { HostSpec } from "./protocol.ts";
+import type { HostSpec, LogEvent } from "./protocol.ts";
 
 /** A job ID rex-pack could have made: one plain path component. */
 export const isJobId = (id: string): boolean => /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id);
@@ -42,14 +42,213 @@ export function validateState(spec: HostSpec, additionalRoots: string[] = []): v
   }
 }
 
-export function socketFor(hostDir: string, jobId: string): string {
-  const socket = join(hostDir, "host.sock");
+/**
+ * The control socket path for one host epoch. Epoch 1 keeps the path earlier versions used, so
+ * existing hosts and readers agree on it. Later epochs get their own path, so a dying older host
+ * never unlinks its replacement's socket.
+ */
+export function socketFor(hostDir: string, jobId: string, epoch = 1): string {
+  const suffix = epoch === 1 ? "" : `-e${epoch}`;
+  const socket = join(hostDir, `host${suffix}.sock`);
   if (Buffer.byteLength(socket) <= 100) return socket;
-  const fallback = join(tmpdir(), `rex-pack-${jobId}.sock`);
+  const fallback = join(tmpdir(), `rex-pack-${jobId}${suffix}.sock`);
   // Some TMPDIR values on macOS are themselves long.
   return Buffer.byteLength(fallback) <= 100
     ? fallback
-    : join("/tmp", `rex-pack-${createHash("sha256").update(hostDir).digest("hex").slice(0, 32)}.sock`);
+    : join("/tmp", `rex-pack-${createHash("sha256").update(hostDir).digest("hex").slice(0, 32)}${suffix}.sock`);
+}
+
+/** The host that owns a job's folder for one epoch. */
+export interface HostLease {
+  epoch: number;
+  pid: number;
+  startedAt: string;
+  socketPath: string;
+  claimedAt: string;
+}
+
+export const epochLeasePath = (hostDir: string, epoch: number): string => join(hostDir, "epochs", `${epoch}.lease`);
+export const currentLeasePath = (hostDir: string): string => join(hostDir, "lease.json");
+
+/** Thrown when an older host epoch tries to act after a newer one took over. */
+export class StaleEpochError extends Error {
+  readonly epoch: number;
+  readonly current: number | null;
+  constructor(epoch: number, current: number | null) {
+    super(`host epoch ${epoch} was superseded${current !== null ? ` by epoch ${current}` : ""}`);
+    this.epoch = epoch;
+    this.current = current;
+  }
+}
+
+function parseLease(text: string): HostLease | null {
+  try {
+    const value = JSON.parse(text) as Partial<HostLease> | null;
+    if (value && Number.isInteger(value.epoch) && (value.epoch as number) > 0
+      && Number.isInteger(value.pid) && (value.pid as number) > 0
+      && typeof value.startedAt === "string" && typeof value.socketPath === "string"
+      && typeof value.claimedAt === "string") {
+      return {
+        epoch: value.epoch as number, pid: value.pid as number, startedAt: value.startedAt,
+        socketPath: value.socketPath, claimedAt: value.claimedAt,
+      };
+    }
+  } catch {}
+  return null;
+}
+
+function readLeaseFile(path: string): HostLease | null {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  const lease = parseLease(text);
+  if (!lease) throw new Error(`unreadable host lease ${path}`);
+  return lease;
+}
+
+/**
+ * Claim host epoch `epoch` for this process. The exclusive create of `epochs/<epoch>.lease` is the
+ * kernel-atomic arbiter: of two racing claimers, exactly one wins and the other gets EEXIST.
+ * A claim past epoch 1 also needs the previous epoch's host proven dead; alive or unknown throws.
+ * The caller still has to publish the lease with publishHostLease once it is ready to own the folder.
+ */
+export function claimHostEpoch(hostDir: string, epoch: number, info: Omit<HostLease, "epoch" | "claimedAt"> & { claimedAt?: string }): HostLease {
+  if (!Number.isInteger(epoch) || epoch < 1) throw new Error("invalid host epoch");
+  const dir = join(hostDir, "epochs");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (epoch > 1) {
+    // A host from before leases left only its host.started event.
+    const prev: ProcessIdentity & { epoch: number } | null =
+      readHostLease(hostDir) ?? readLeaseFile(epochLeasePath(hostDir, epoch - 1)) ?? lastLoggedHost(hostDir);
+    if (prev) {
+      if (prev.epoch >= epoch) throw new StaleEpochError(epoch, prev.epoch);
+      const liveness = hostLiveness(prev);
+      if (liveness !== "dead") throw new Error(`host epoch ${prev.epoch} is ${liveness === "alive" ? "still running" : "not proven stopped"}`);
+    }
+  }
+  const lease: HostLease = {
+    epoch, pid: info.pid, startedAt: info.startedAt, socketPath: info.socketPath,
+    claimedAt: info.claimedAt ?? new Date().toISOString(),
+  };
+  const fd = openSync(epochLeasePath(hostDir, epoch), "wx", 0o600);
+  try {
+    writeFileSync(fd, JSON.stringify(lease) + "\n");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  syncDirectory(dir);
+  return lease;
+}
+
+// The last host.started identity in the event log, read without schema checks so a torn tail can't hide it.
+function lastLoggedHost(hostDir: string): ProcessIdentity & { epoch: number } | null {
+  let text: string;
+  try {
+    text = readFileSync(join(hostDir, "events.jsonl"), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  let found: ProcessIdentity & { epoch: number } | null = null;
+  for (const line of text.split("\n")) {
+    try {
+      const event = JSON.parse(line) as { type?: unknown; pid?: unknown; startedAt?: unknown; epoch?: unknown };
+      if (event.type === "host.started" && typeof event.pid === "number" && typeof event.startedAt === "string") {
+        found = { pid: event.pid, startedAt: event.startedAt, epoch: typeof event.epoch === "number" ? event.epoch : 1 };
+      }
+    } catch {}
+  }
+  return found;
+}
+
+/** Atomically make `lease` the job's current host lease. */
+export function publishHostLease(hostDir: string, lease: HostLease): void {
+  writeFileAtomic(currentLeasePath(hostDir), JSON.stringify(lease) + "\n");
+}
+
+/** The job's current host lease, or null when none was published (an epoch-1 host from before leases). */
+export function readHostLease(hostDir: string): HostLease | null {
+  return readLeaseFile(currentLeasePath(hostDir));
+}
+
+/** Whether `epoch` still owns the host folder. A folder without a lease belongs to epoch 1. */
+export function isCurrentEpoch(hostDir: string, epoch: number): boolean {
+  const lease = readHostLease(hostDir);
+  return lease ? lease.epoch === epoch : epoch === 1;
+}
+
+/**
+ * The events of one host epoch: from that epoch's `host.started` up to the next `host.started`.
+ * Without `epoch`, the latest epoch's events; with no `host.started` at all, every event. Readers
+ * use this so they never pair one epoch's `host.started` with another's readiness or provider.
+ */
+export function eventsForEpoch(events: LogEvent[], epoch?: number): LogEvent[] {
+  const starts: number[] = [];
+  events.forEach((event, index) => { if (event.type === "host.started") starts.push(index); });
+  if (starts.length === 0) return epoch === undefined || epoch === 1 ? events : [];
+  let startIndex: number | undefined;
+  if (epoch === undefined) startIndex = starts.at(-1);
+  else {
+    for (const index of starts) {
+      const started = events[index];
+      if (started?.type === "host.started" && started.epoch === epoch) startIndex = index;
+    }
+  }
+  if (startIndex === undefined) return [];
+  const next = starts.find((index) => index > startIndex);
+  return events.slice(startIndex, next);
+}
+
+export const turnInputPath = (hostDir: string, turn: number): string => join(hostDir, "turns", String(turn), "input.txt");
+
+/** Durably save a turn's exact input before it is accepted. Never overwrites. Returns the SHA-256 hex digest. */
+export function writeTurnInput(hostDir: string, turn: number, text: string): string {
+  const dir = join(hostDir, "turns", String(turn));
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const fd = openSync(turnInputPath(hostDir, turn), "wx", 0o600);
+  try {
+    writeFileSync(fd, text);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  syncDirectory(dir);
+  syncDirectory(join(hostDir, "turns"));
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/** A turn's saved input, or null when none was saved. */
+export function readTurnInput(hostDir: string, turn: number): string | null {
+  try {
+    return readFileSync(turnInputPath(hostDir, turn), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/** Replace `path` with `data` atomically and durably: temp file, fsync, rename, folder fsync. */
+export function writeFileAtomic(path: string, data: string, mode = 0o600): void {
+  const dir = dirname(path);
+  const temporary = join(dir, `.${basename(path)}.${randomUUID()}.tmp`);
+  try {
+    const fd = openSync(temporary, "wx", mode);
+    try {
+      writeFileSync(fd, data);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+  syncDirectory(dir);
 }
 
 export function snapshotPath(hostDir: string, turn: number): string {
@@ -233,7 +432,7 @@ export function writeStopIntent(stateDir: string, jobId: string, info: StopInten
 /** Errors that mean this system can't open or fsync a folder at all, not that this sync failed. */
 const UNSUPPORTED_DIRECTORY_SYNC = ["EINVAL", "EBADF", "ENOTSUP", "EOPNOTSUPP", "EISDIR"];
 
-function syncDirectory(dir: string): void {
+export function syncDirectory(dir: string): void {
   let fd: number;
   try {
     fd = openSync(dir, constants.O_RDONLY);

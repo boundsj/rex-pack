@@ -36,6 +36,18 @@ export const HostSpec = z.strictObject({
   worker: z.string().min(1).exactOptional(),
   label: z.string().min(1).exactOptional(),
   branch: z.string().min(1).exactOptional(),
+  // Specs written before automatic retry existed get both retries on.
+  retry: z.strictObject({ usageLimits: z.boolean(), afterInterruption: z.boolean() })
+    .default({ usageLimits: true, afterInterruption: true }),
+  // The host generation. A resumed host runs as epoch 2, 3, and so on.
+  epoch: z.int().positive().default(1),
+  // Set only when this host resumes an earlier host's native session.
+  resume: z.strictObject({
+    nativeSessionId: z.string().min(1),
+    sourceTurn: turnNumber,
+    expectedAccountFingerprint: z.string().min(1).nullable().optional(),
+    expectedEffectiveModel: z.string().min(1).nullable().optional(),
+  }).exactOptional(),
 });
 export type HostSpec = z.infer<typeof HostSpec>;
 
@@ -59,12 +71,42 @@ export type SocketRequest = z.infer<typeof SocketRequest>;
 const event = z.strictObject({ seq: sequence, at: z.iso.datetime() });
 const processIdentity = { pid: z.int().positive(), startedAt: z.string() };
 export const LogEvent = z.discriminatedUnion("type", [
-  event.extend({ type: z.literal("host.started"), ...processIdentity, socketPath: absolutePath.exactOptional() }),
+  event.extend({
+    type: z.literal("host.started"), ...processIdentity, socketPath: absolutePath.exactOptional(),
+    // Logs written before protocol 2 have neither field: they are epoch 1, protocol 1.
+    protocolVersion: z.int().positive().default(1),
+    epoch: z.int().positive().default(1),
+    resumedFromTurn: turnNumber.exactOptional(),
+  }),
   event.extend({ type: z.literal("provider.spawned"), ...processIdentity, pgid: z.int().positive() }),
   event.extend({ type: z.literal("provider.spawn_unverified") }),
-  event.extend({ type: z.literal("session.ready"), model: z.string().nullable(), account: z.string().nullable(), effective, speed: z.string().nullable().exactOptional() }),
+  event.extend({ type: z.literal("session.ready"), model: z.string().nullable(), account: z.string().nullable(), effective, speed: z.string().nullable().exactOptional(),
+    nativeSessionId: z.string().min(1).nullable().exactOptional(),
+    accountFingerprint: z.string().min(1).nullable().exactOptional(),
+    effectiveModel: z.string().min(1).nullable().exactOptional(),
+  }),
+  // The provider confirmed its native session ID after readiness.
+  event.extend({
+    type: z.literal("session.identified"),
+    nativeSessionId: z.string().min(1),
+    accountFingerprint: z.string().min(1).nullable().exactOptional(),
+  }),
   event.extend({ type: z.literal("session.failed"), failure: Failure }),
-  event.extend({ type: z.literal("turn.accepted"), turn: turnNumber, commandId: z.string(), by: z.enum(["cli", "pane"]) }),
+  event.extend({
+    type: z.literal("turn.accepted"), turn: turnNumber, commandId: z.string(),
+    by: z.enum(["cli", "pane", "retry", "resume"]),
+    rootTurn: turnNumber.exactOptional(),
+    sourceTurn: turnNumber.exactOptional(),
+    continuationId: z.string().min(1).exactOptional(),
+    inputHash: z.string().min(1).exactOptional(),
+  }),
+  // Written and synced right before the provider is asked to start the turn.
+  event.extend({ type: z.literal("turn.dispatching"), turn: turnNumber, commandId: z.string().min(1), epoch: z.int().positive() }),
+  // The provider showed that it received the turn's input.
+  event.extend({
+    type: z.literal("turn.confirmed"), turn: turnNumber, commandId: z.string().min(1), nativeTurnId: z.string().min(1),
+    evidence: z.enum(["provider_turn_id", "stream_echo", "assistant_echo", "result_echo", "history_check"]),
+  }),
   event.extend({ type: z.literal("turn.steered"), turn: turnNumber, commandId: z.string(), nativeTurnId: z.string() }),
   event.extend({ type: z.literal("turn.started"), turn: turnNumber, nativeTurnId: z.string(), effective }),
   event.extend({ type: z.literal("message"), nativeTurnId: z.string(), text: z.string() }),
