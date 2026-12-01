@@ -7,12 +7,12 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { callControl, RejectedOperation, recordedSocketIdentity, socketIdentity, UnknownDelivery, type ControlOperation } from "../host/control.ts";
 import { readEvents } from "../host/eventlog.ts";
-import { hostAlive, hostDirectory, reapGroup, snapshot, snapshotPath, validateState, within } from "../host/hoststate.ts";
+import { hostAlive, hostDirectory, hostLiveness, reapGroup, snapshot, snapshotPath, validateState, within } from "../host/hoststate.ts";
 import { HostSpec, PANE_SHUTDOWN_CODE, PendingRequest, SHUTDOWN_CODE, type LogEvent } from "../host/protocol.ts";
 import { renderEvents } from "../host/render.ts";
 import { transportFailure, type Decision } from "../host/session.ts";
 import { providers } from "../providers/index.ts";
-import type { Rex } from "../rex.ts";
+import { paneState, type Rex } from "../rex.ts";
 import { saveScreen } from "../jobfiles.ts";
 import type { Job } from "../store.ts";
 import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../transport.ts";
@@ -20,6 +20,9 @@ import { hasProjectHooks, recordsFolderTrust } from "../trust.ts";
 import { resolveCommand } from "../workers.ts";
 
 type AcceptedEvent = Extract<LogEvent, { type: "turn.accepted" }>;
+/** Whether the host is running. Only "dead" is proof; "unknown" means it could not be checked. */
+export type Liveness = "alive" | "dead" | "unknown";
+const UNCONFIRMED = "host liveness could not be confirmed";
 const Acceptance = z.object({ turn: z.int().positive(), sentAt: z.number(), steered: z.literal(true).exactOptional() });
 
 /**
@@ -244,18 +247,19 @@ export class HostTransport implements Transport {
     }
   }
 
-  private async isAlive(job: Job, events: LogEvent[]): Promise<boolean> {
+  /**
+   * Whether the host is running. "dead" needs proof: the recorded PID is gone or belongs to another
+   * process. A host whose PID is alive counts as alive even when its socket or Rex does not answer,
+   * and a host that never recorded its start is "unknown", because nothing shows it died.
+   */
+  private async liveness(job: Job, events: LogEvent[]): Promise<Liveness> {
     try {
       await this.call(job, { op: "hello" }, events);
-      return true;
+      return "alive";
     } catch {
-      const host = events.find((event) => event.type === "host.started");
-      if (!host || !hostAlive(host)) return false;
-      try {
-        return job.block_id !== null && await this.rex.exists(job.block_id);
-      } catch {
-        return true; // Rex being unavailable does not establish that a live PID is dead.
-      }
+      const host = events.findLast((event) => event.type === "host.started");
+      if (!host) return "unknown";
+      return hostLiveness(host);
     }
   }
 
@@ -281,7 +285,7 @@ export class HostTransport implements Transport {
 
   private removeDeadSocket(job: Job, events: LogEvent[]): void {
     const started = events.find((event) => event.type === "host.started");
-    if (!started || hostAlive(started)) return;
+    if (!started || hostLiveness(started) !== "dead") return;
     const directory = this.directory(job);
     const path = started.socketPath ?? join(directory, "host.sock");
     const expected = recordedSocketIdentity(directory);
@@ -296,8 +300,12 @@ export class HostTransport implements Transport {
     const { failure, ...outcome } = terminal;
     // Turn settlement follows process exit. The pane can remain listed if the CLI
     // never reached its close request or if the pane received EOF.
-    if ((!started || !hostAlive(started))
-      && !providerExitUnconfirmed(events) && (!group || await reapGroup(group))) {
+    // Settle only on proof the host exited: its PID is dead, or, with no recorded start, Rex says
+    // the pane is gone. An unreachable Rex or an unreadable PID leaves the turn as it was.
+    const exited = started
+      ? hostLiveness(started) === "dead"
+      : job.block_id === null || await paneState(this.rex, job.block_id) === "gone";
+    if (exited && !providerExitUnconfirmed(events) && (!group || await reapGroup(group))) {
       this.removeDeadSocket(job, events);
       return { ...outcome, status: code === SHUTDOWN_CODE ? "cancelled" : "exited", detail: failure?.message ?? terminal.detail };
     }
@@ -310,6 +318,7 @@ export class HostTransport implements Transport {
     }
     const turn = job.turn;
     const deadline = Date.now() + timeoutMs;
+    let backoff = 100;
     for (;;) {
       let events = this.events(job);
       const terminal = this.terminal(job, events);
@@ -317,7 +326,7 @@ export class HostTransport implements Transport {
         await saveScreen(this.rex, job, job.block_id);
         return this.settleShutdown(job, terminal, events);
       }
-      const alive = await this.isAlive(job, events);
+      const liveness = await this.liveness(job, events);
       // Use the log after the liveness probe rather than a possibly stale request set.
       events = this.events(job);
       const afterProbe = this.terminal(job, events);
@@ -328,7 +337,8 @@ export class HostTransport implements Transport {
       const requests = requestsFrom(events).filter((request) => request.turn === turn);
       const seq = events.at(-1)?.seq ?? job.event_seq;
       const base = { turn, seq, requests };
-      if (!alive) {
+      const blocking = requests.some((request) => request.blocking);
+      if (liveness === "dead") {
         this.removeDeadSocket(job, events);
         const group = events.findLast((event) => event.type === "provider.spawned");
         const reaped = !providerExitUnconfirmed(events) && (!group || await reapGroup(group));
@@ -346,7 +356,19 @@ export class HostTransport implements Transport {
           detail: `host exited${report ? "; recovered report" : ""}${expired}${orphan}`,
         };
       }
-      if (requests.some((request) => request.blocking)) {
+      if (liveness === "unknown") {
+        // Not proof of death: keep the provider group, socket, and pending requests, and look again.
+        if (Date.now() >= deadline) {
+          return blocking
+            ? { ...base, status: "blocked", detail: `waiting for a response; ${UNCONFIRMED}` }
+            : { ...base, status: "running", detail: UNCONFIRMED };
+        }
+        await sleep(Math.min(backoff, Math.max(0, deadline - Date.now())));
+        backoff = Math.min(backoff * 2, 2000);
+        continue;
+      }
+      backoff = 100;
+      if (blocking) {
         await saveScreen(this.rex, job, job.block_id);
         return { ...base, status: "blocked", detail: "waiting for a response" };
       }
@@ -370,7 +392,7 @@ export class HostTransport implements Transport {
         const events = this.events(job);
         const started = events.find((event) => event.type === "host.started");
         const shutdownAt = Date.now();
-        if (started && hostAlive(started)) {
+        if (started && hostLiveness(started) !== "dead") {
           try {
             await this.call(job, { op: "shutdown" }, events);
             // Give the host time to settle requests before Rex sends SIGHUP on close.
@@ -385,20 +407,25 @@ export class HostTransport implements Transport {
           this.removeDeadSocket(job, beforeClose);
           throw new Error("provider exit is unconfirmed");
         }
-        if (job.block_id !== null && await this.rex.exists(job.block_id)) await this.rex.close(job.block_id);
+        if (job.block_id !== null) {
+          const pane = await paneState(this.rex, job.block_id);
+          // Rex could not say whether the pane is open, so closing it can't be confirmed either.
+          if (pane === "unknown") throw new Error("pane state is unknown");
+          if (pane === "open") await this.rex.close(job.block_id);
+        }
         const finalEvents = this.events(job);
         const group = finalEvents.findLast((event) => event.type === "provider.spawned");
         const finalHost = finalEvents.find((event) => event.type === "host.started");
-        if (finalHost && hostAlive(finalHost)) {
-          while (hostAlive(finalHost) && Date.now() < Math.min(deadline - 1000, shutdownAt + 12_000)) await sleep(50);
-          if (hostAlive(finalHost)) throw new Error("host is still alive");
+        if (finalHost && hostLiveness(finalHost) !== "dead") {
+          while (hostLiveness(finalHost) !== "dead" && Date.now() < Math.min(deadline - 1000, shutdownAt + 12_000)) await sleep(50);
+          if (hostLiveness(finalHost) !== "dead") throw new Error("host exit is unconfirmed");
         }
         this.removeDeadSocket(job, finalEvents);
         if (providerExitUnconfirmed(finalEvents)) throw new Error("provider exit is unconfirmed");
         if (group && !(await reapGroup(group, Math.max(0, Math.min(2000, (deadline - Date.now() - 100) / 2))))) {
           throw new Error("provider group is still alive");
         }
-        if (job.block_id !== null && await this.rex.exists(job.block_id)) throw new Error("pane is still open");
+        if (job.block_id !== null && await paneState(this.rex, job.block_id) !== "gone") throw new Error("pane closure is unconfirmed");
       }, 15_000, "host stop timed out");
       return "closed";
     } catch {
@@ -406,13 +433,21 @@ export class HostTransport implements Transport {
     }
   }
 
-  async live(job: Job): Promise<{ alive: boolean; requests: PendingRequest[]; outcome?: TurnOutcome }> {
-    const alive = await this.isAlive(job, this.events(job));
+  /**
+   * The host's state for status and follow-up checks. `alive` is null when liveness could not be
+   * confirmed; pending requests are kept then, since nothing shows they expired.
+   */
+  async live(job: Job): Promise<{ alive: boolean | null; unreachable?: true; requests: PendingRequest[]; outcome?: TurnOutcome }> {
+    const liveness = await this.liveness(job, this.events(job));
     const events = this.events(job);
-    if (!alive) this.removeDeadSocket(job, events);
+    if (liveness === "dead") this.removeDeadSocket(job, events);
     const terminal = this.terminal(job, events);
     const outcome = terminal && await this.settleShutdown(job, terminal, events);
-    return { alive, requests: alive ? requestsFrom(events) : [], ...(outcome ? { outcome } : {}) };
+    const alive = liveness === "unknown" ? null : liveness === "alive";
+    return {
+      alive, ...(alive === null ? { unreachable: true as const } : {}),
+      requests: liveness === "dead" ? [] : requestsFrom(events), ...(outcome ? { outcome } : {}),
+    };
   }
 }
 
