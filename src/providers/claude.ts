@@ -211,8 +211,9 @@ export class ClaudeSession implements ProviderSession {
   private fast = false;
   // A known speed refusal. Later turns are refused without sending a prompt.
   private speedRefused?: Failure;
-  // The session ID system/init last reported.
+  // The session ID and model system/init last reported.
   private identified?: string;
+  private initModel?: string;
 
   constructor(spec: HostSpec, hooks: SessionHooks, deps: ClaudeSessionOptions = {}) {
     this.spec = spec;
@@ -297,7 +298,9 @@ export class ClaudeSession implements ProviderSession {
         ...(this.fast ? { speed: "fast" } : {}),
         nativeSessionId: this.identified ?? sessionId,
         accountFingerprint: claudeAccountFingerprint(account),
-        effectiveModel: resolvedModel ?? model,
+        // Only Claude's own system/init says which model runs. The requested alias and the
+        // advisory model list are not proof, so without system/init the model stays unknown.
+        effectiveModel: this.initModel ?? null,
       };
     } catch (error) {
       await this.close().catch(() => {});
@@ -679,9 +682,16 @@ export class ClaudeSession implements ProviderSession {
   private receive(frame: SDKMessage): void {
     // system/init carries the session ID Claude actually uses. Before readiness open() reports it;
     // after, it is announced.
-    if (frame.type === "system" && frame.subtype === "init" && frame.session_id && frame.session_id !== this.identified) {
+    if (frame.type === "system" && frame.subtype === "init" && frame.session_id) {
+      const model = typeof frame.model === "string" && frame.model ? frame.model : undefined;
+      const changed = frame.session_id !== this.identified || (model !== undefined && model !== this.initModel);
       this.identified = frame.session_id;
-      if (this.ready) this.hooks.emit({ type: "session.identified", nativeSessionId: frame.session_id });
+      if (model !== undefined) this.initModel = model;
+      if (changed && this.ready) {
+        this.hooks.emit({
+          type: "session.identified", nativeSessionId: frame.session_id, ...(model !== undefined ? { effectiveModel: model } : {}),
+        });
+      }
     }
     if (frame.type === "result") {
       this.receiveResult(frame);

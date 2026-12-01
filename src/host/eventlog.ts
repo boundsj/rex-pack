@@ -34,6 +34,9 @@ export class EventLog {
   private requests = 0;
   private readonly commandIds = new Set<string>();
   private readonly continuationIds = new Set<string>();
+  // Set once a write or fsync failed. The log may then end in a partial or unsynced frame, so
+  // nothing more may be appended: a later epoch repairs the tail and continues from there.
+  private broken: Error | undefined;
 
   /** `new EventLog(hostDir)` is `EventLog.open(hostDir, { epoch: 1 })`. */
   constructor(hostDir: string, opts: OpenOptions = {}) {
@@ -86,15 +89,31 @@ export class EventLog {
   append(event: EventData, atOrOpts?: string | AppendOptions, maybeOpts?: AppendOptions): LogEvent {
     const at = typeof atOrOpts === "string" ? atOrOpts : new Date().toISOString();
     const opts = (typeof atOrOpts === "object" ? atOrOpts : maybeOpts) ?? {};
+    if (this.broken) throw new Error(`host event log is unwritable after an I/O error: ${this.broken.message}`, { cause: this.broken });
     if (!isCurrentEpoch(this.hostDir, this.epoch)) throw new StaleEpochError(this.epoch, readHostLease(this.hostDir)?.epoch ?? null);
     const record = LogEvent.parse({ ...event, seq: this.nextSeq, at });
+    const frame = Buffer.from(JSON.stringify(record) + "\n", "utf8");
     const fd = openSync(this.path, "a", 0o600);
     try {
-      writeSync(fd, JSON.stringify(record) + "\n");
+      // writeSync may write fewer bytes than asked; the frame only counts once all of it is written.
+      let written = 0;
+      while (written < frame.length) {
+        const n = writeSync(fd, frame, written, frame.length - written);
+        if (n <= 0) throw new Error("short write to the host event log");
+        written += n;
+      }
       if (opts.sync) fsyncSync(fd);
+    } catch (error) {
+      this.broken = error instanceof Error ? error : new Error(String(error));
+      throw error;
     } finally {
-      closeSync(fd);
+      try {
+        closeSync(fd);
+      } catch (error) {
+        this.broken ??= error instanceof Error ? error : new Error(String(error));
+      }
     }
+    if (this.broken) throw this.broken;
     this.seq = record.seq;
     this.track(record);
     return record;
@@ -127,12 +146,10 @@ export class EventLog {
         if (n === 0) break;
         read += n;
       }
-      const { events, validBytes, completeTail } = scan(data.subarray(0, read));
-      if (completeTail) {
-        // The frame parsed but its newline was lost. Keep the event and finish the frame.
-        writeSync(fd, "\n", validBytes);
-        fsyncSync(fd);
-      } else if (validBytes < read) {
+      const { events, validBytes } = scan(data.subarray(0, read));
+      // Cut back to the last whole, LF-terminated frame. A tail without its LF was never fully
+      // written, so its append never returned and nothing acted on it, even if it parses.
+      if (validBytes < read) {
         ftruncateSync(fd, validBytes);
         fsyncSync(fd);
       }
@@ -169,25 +186,18 @@ const requestNumber = (id: string): number => Number(id.slice(1));
 
 /**
  * Read the complete frames of a log. A bad frame is allowed only at the very end, where a crash
- * can leave a torn write; a bad frame followed by good ones means the log is corrupt.
+ * can leave a torn write; a bad frame followed by good ones means the log is corrupt. A final
+ * frame without its LF is torn, whether or not it parses.
  */
-function scan(data: Buffer): { events: LogEvent[]; validBytes: number; completeTail: boolean } {
+function scan(data: Buffer): { events: LogEvent[]; validBytes: number } {
   const events: LogEvent[] = [];
   let offset = 0;
   let validBytes = 0;
   let broken = false;
   while (offset < data.length) {
     const lf = data.indexOf(10, offset);
-    const end = lf < 0 ? data.length : lf;
-    const event = parseFrame(data.subarray(offset, end));
-    if (lf < 0) {
-      // An unterminated final frame: keep it only if it is a whole, valid event.
-      if (event && !broken && event.seq === events.length + 1) {
-        events.push(event);
-        return { events, validBytes: data.length, completeTail: true };
-      }
-      break;
-    }
+    if (lf < 0) break;
+    const event = parseFrame(data.subarray(offset, lf));
     if (!event) broken = true;
     else if (broken || event.seq !== events.length + 1) throw new Error("host event log is corrupt before its final frame");
     else {
@@ -196,7 +206,7 @@ function scan(data: Buffer): { events: LogEvent[]; validBytes: number; completeT
     }
     offset = lf + 1;
   }
-  return { events, validBytes, completeTail: false };
+  return { events, validBytes };
 }
 
 function parseFrame(frame: Buffer): LogEvent | null {

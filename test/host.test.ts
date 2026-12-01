@@ -3,7 +3,7 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:chil
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -12,15 +12,17 @@ import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  claimHostEpoch, epochLeasePath, eventsForEpoch, gitBranch, hostDirectory, hostLiveness, isCurrentEpoch, paneLockDirectory, processInfo,
+  claimHostEpoch, dispatchLockDirectory, epochLeasePath, eventsForEpoch, gitBranch, hostDirectory, hostLiveness, isCurrentEpoch, paneLockDirectory, processInfo,
   publishHostLease, readHostLease, readStopIntent, socketFor, stopRecordPath, turnInputPath, writeFileAtomic, writeStopIntent, writeTurnInput,
 } from "../src/host/hoststate.ts";
 import { EventLog, readEvents, StaleEpochError } from "../src/host/eventlog.ts";
 import { SHUTDOWN_CODE, type LogEvent } from "../src/host/protocol.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 import { renderTranscript, statusOsc, type HeaderInfo } from "../src/host/render.ts";
-import { followUp, result, takeLock, wait as waitJob, type Ctx } from "../src/jobs.ts";
-import { isUnknownDelivery, recordedSocketIdentity, removeLiveFiles, socketIdentity, writeHostToken } from "../src/host/control.ts";
+import { closeSettledPane, followUp, result, takeLock, wait as waitJob, type Ctx } from "../src/jobs.ts";
+import {
+  isUnknownDelivery, recordedSocketIdentity, removeLiveFiles, socketIdentity, UnknownDelivery, writeHostToken,
+} from "../src/host/control.ts";
 import { Store, type Job } from "../src/store.ts";
 import type { OpenPane, Rex } from "../src/rex.ts";
 import { HostTransport } from "../src/transports/host.ts";
@@ -1794,6 +1796,8 @@ for (const why of ["no recorded host start", "an unverifiable host PID"] as cons
     if (why === "no recorded host start") {
       const events = f.transport.events.bind(f.transport);
       t.mock.method(f.transport, "events", (job: Job) => events(job).filter((event) => event.type !== "host.started"));
+      // Nor does a published lease: nothing at all identifies the host.
+      t.mock.method(f.transport, "hostIdentity", () => undefined);
     } else {
       // signal 0 answers EPERM: the PID exists but can't be checked, so it is not proof of death.
       t.mock.method(process, "kill", (pid: number, sig?: NodeJS.Signals | number) => {
@@ -2030,16 +2034,31 @@ function orphanCleanup(t: TestContext) {
   return (pgid: number | undefined) => { if (pgid) pgids.add(pgid); };
 }
 
+/** SIGKILL a provider group a killed host left behind, and wait until it is gone. */
+async function killGroup(pgid: number) {
+  try {
+    process.kill(-pgid, "SIGKILL");
+  } catch {}
+  await until(() => {
+    try {
+      process.kill(-pgid, 0);
+      return undefined;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ESRCH" ? true : undefined;
+    }
+  });
+}
+
 /**
  * Start host epoch `epoch` on a fixture's host folder, as a resume would: the same spec with the
- * next epoch and, unless `rotate` is false, a fresh token. Resolves once the process is spawned.
+ * next epoch (plus `extra` spec fields). The host makes its own token once it wins the claim.
+ * Resolves once the process is spawned.
  */
-function startEpoch(t: TestContext, f: ReturnType<typeof fixture>, epoch: number, options: { rotate?: boolean } = {}) {
+function startEpoch(t: TestContext, f: ReturnType<typeof fixture>, epoch: number, extra: Record<string, unknown> = {}) {
   const spec = JSON.parse(readFileSync(join(f.hostDir, "spec.json"), "utf8"));
   const file = join(f.hostDir, `spec-e${epoch}.json`);
-  writeFileSync(file, JSON.stringify({ ...spec, epoch }) + "\n", { mode: 0o600 });
-  const token = randomBytes(32).toString("hex");
-  if (options.rotate !== false) writeHostToken(f.hostDir, token);
+  writeFileSync(file, JSON.stringify({ ...spec, ...extra, epoch }) + "\n", { mode: 0o600 });
+  const token = () => readFileSync(join(f.hostDir, "token"), "utf8").trim();
   let output = "";
   const child = spawn(process.execPath, ["--experimental-strip-types", hostMain, "--spec", file], {
     cwd: spec.workdir, env: { PATH: process.env.PATH ?? "", REX_PACK_FAKE_PROVIDER: join(f.root, "fake.json") },
@@ -2059,7 +2078,13 @@ function startEpoch(t: TestContext, f: ReturnType<typeof fixture>, epoch: number
     if (child.exitCode !== null) throw new Error(`epoch ${epoch} host exited: ${output}`);
     return scoped.find((event) => event.type === "session.ready") ? scoped : undefined;
   });
-  return { child, token, exited, ready, output: () => output };
+  // Ready, and past the point where it decides whether to take input (a held host logs a notice).
+  const settled = async () => {
+    const scoped = await ready();
+    await sleep(50);
+    return scoped;
+  };
+  return { child, token, exited, ready, settled, output: () => output };
 }
 
 test("protocol 2: input is saved before acceptance, and accepted, dispatching, started and confirmed are logged in order", async (t) => {
@@ -2167,12 +2192,19 @@ test("epoch claims: exclusive per epoch, refused while the previous host lives, 
   await once(doomed, "exit");
   assert.equal(hostLiveness(dead), "dead");
 
-  const one = claimHostEpoch(hostDir, 1, me);
+  // Epoch 1's host: a live process the test kills later, as a host that crashes.
+  const holderProcess = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+  await once(holderProcess, "spawn");
+  t.after(() => { holderProcess.kill("SIGKILL"); });
+  const holder = { pid: holderProcess.pid!, startedAt: processInfo(holderProcess.pid!)!.startedAt, socketPath: me.socketPath };
+  const one = claimHostEpoch(hostDir, 1, holder);
   assert.throws(() => claimHostEpoch(hostDir, 1, me), { code: "EEXIST" });
   assert.equal(statSync(epochLeasePath(hostDir, 1)).mode & 0o777, 0o600);
   publishHostLease(hostDir, one);
+  // The lease never moves back or sideways: republishing epoch 1 is refused.
+  assert.throws(() => publishHostLease(hostDir, { ...one, ...dead }), StaleEpochError);
   const log1 = EventLog.open(hostDir, { epoch: 1 });
-  log1.append({ type: "host.started", pid: me.pid, startedAt: me.startedAt, protocolVersion: 2, epoch: 1 });
+  log1.append({ type: "host.started", pid: holder.pid, startedAt: holder.startedAt, protocolVersion: 2, epoch: 1 });
   log1.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" });
   log1.append({ type: "request.opened", request: {
     id: "r1", seq: 1, turn: 1, nativeTurnId: "n1", nativeId: "native", method: "fake/command", kind: "command",
@@ -2184,8 +2216,9 @@ test("epoch claims: exclusive per epoch, refused while the previous host lives, 
   assert.ok(!existsSync(epochLeasePath(hostDir, 2)));
   assert.throws(() => EventLog.open(hostDir, { epoch: 2 }), /host epoch 2 is not claimed/);
 
-  // Epoch 1's host dies (the lease now names a dead process). Two claimers race for epoch 2: one wins.
-  publishHostLease(hostDir, { ...one, ...dead });
+  // Epoch 1's host dies. Two claimers race for epoch 2: one wins.
+  holderProcess.kill("SIGKILL");
+  await once(holderProcess, "exit");
   const two = claimHostEpoch(hostDir, 2, { ...me, socketPath: join(hostDir, "host-e2.sock") });
   assert.throws(() => claimHostEpoch(hostDir, 2, me), { code: "EEXIST" });
   // Until epoch 2 publishes its lease, epoch 1 still owns the log.
@@ -2196,8 +2229,9 @@ test("epoch claims: exclusive per epoch, refused while the previous host lives, 
   assert.equal(isCurrentEpoch(hostDir, 1), false);
   assert.throws(() => log1.append({ type: "message", nativeTurnId: "n1", text: "stale" }), (error: unknown) =>
     error instanceof StaleEpochError && error.epoch === 1 && error.current === 2);
-  // A claim at or below the current epoch is stale too.
-  assert.throws(() => claimHostEpoch(hostDir, 2, me), StaleEpochError);
+  // A claim below the newest claim is stale; one of a claimed epoch is taken.
+  assert.throws(() => claimHostEpoch(hostDir, 1, me), StaleEpochError);
+  assert.throws(() => claimHostEpoch(hostDir, 2, me), { code: "EEXIST" });
 
   const log2 = EventLog.open(hostDir, { epoch: 2 });
   assert.deepEqual([log2.nextSeq, log2.lastTurn, log2.lastRequest, [...log2.seenCommandIds]], [5, 1, 1, ["c1"]]);
@@ -2214,7 +2248,7 @@ test("epoch claims: exclusive per epoch, refused while the previous host lives, 
   assert.equal(readFileSync(join(hostDir, "socket-identity"), "utf8"), "e2-identity");
 });
 
-test("torn-tail repair: a whole final frame missing its newline is kept, a broken one is cut, earlier damage is refused", async (t) => {
+test("torn-tail repair: any final frame missing its newline is cut, even a valid one, and earlier damage is refused (D01)", async (t) => {
   const me = { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt };
   const doomed = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
   await once(doomed, "spawn");
@@ -2226,16 +2260,17 @@ test("torn-tail repair: a whole final frame missing its newline is kept, a broke
   function folder(log: string) {
     const hostDir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-torn-")));
     t.after(() => rmSync(hostDir, { recursive: true, force: true }));
-    writeFileSync(join(hostDir, "events.jsonl"), log, { mode: 0o600 });
     publishHostLease(hostDir, claimHostEpoch(hostDir, 1, { ...dead, socketPath: join(hostDir, "host.sock") }));
+    writeFileSync(join(hostDir, "events.jsonl"), log, { mode: 0o600 });
     publishHostLease(hostDir, claimHostEpoch(hostDir, 2, { ...me, socketPath: join(hostDir, "host-e2.sock") }));
     return hostDir;
   }
 
-  // The final frame is whole but lost its newline: kept, and the newline added.
-  const kept = folder(`${frame(1)}\n${frame(2)}`);
-  assert.equal(EventLog.open(kept, { epoch: 2 }).nextSeq, 3);
-  assert.equal(readFileSync(join(kept, "events.jsonl"), "utf8"), `${frame(1)}\n${frame(2)}\n`);
+  // The final frame parses but lost its newline: its write never finished, so its append never
+  // returned and nothing acted on it. It is cut, not promoted.
+  const unterminated = folder(`${frame(1)}\n${frame(2)}`);
+  assert.equal(EventLog.open(unterminated, { epoch: 2 }).nextSeq, 2);
+  assert.equal(readFileSync(join(unterminated, "events.jsonl"), "utf8"), `${frame(1)}\n`);
 
   // Half a frame, or a terminated frame that isn't valid: cut back to the last good one.
   for (const tail of [frame(3).slice(0, 20), "not json\n", JSON.stringify({ seq: 3, at, type: "message" }) + "\n"]) {
@@ -2268,19 +2303,25 @@ test("epoch takeover: a second host continues the log, turn and request numbers,
   const orphan = orphanCleanup(t);
   const f = fixture(t, {
     child: "normal", confirmTurn: "immediate",
-    turns: [{ requests: [commandRequest], ending: "hold" }, { requests: [commandRequest], ending: "hold" }],
+    turns: [{ requests: [commandRequest], report: "first {decisions}" }, { requests: [commandRequest], ending: "hold" }],
   }, { shortPath: true, cliDecisions: true });
   assert.equal((await f.launch()).ok, true, f.screen());
   const first = await f.send("first");
   const blocked = await f.wait(first);
   assert.equal(blocked.status, "blocked");
   assert.equal(blocked.requests?.[0]?.id, "r1");
+  const r1 = blocked.requests![0]!;
+  await f.transport.respond(first, r1.id, { kind: "approve" }, r1.seq);
+  // Turn 1 ends before epoch 1 dies, so the replacement has nothing to reconcile and takes input.
+  assert.equal((await f.wait(first)).status, "done");
   const group1 = f.events().find((event) => event.type === "provider.spawned");
   assert(group1?.type === "provider.spawned");
   orphan(group1.pgid);
   const oldToken = readFileSync(join(f.hostDir, "token"), "utf8").trim();
   const oldIdentity = recordedSocketIdentity(f.hostDir);
   await f.killHost();
+  // The dead host's provider group must be gone before any replacement may claim the job.
+  await killGroup(group1.pgid);
 
   // The dead host's last write was torn.
   const before = f.events();
@@ -2290,7 +2331,7 @@ test("epoch takeover: a second host continues the log, turn and request numbers,
   assert.ok(readFileSync(join(f.hostDir, "events.jsonl"), "utf8").endsWith(torn));
 
   const e2 = startEpoch(t, f, 2);
-  const scoped = await e2.ready();
+  const scoped = await e2.settled();
   const after = readEvents(f.hostDir);
   // The torn frame is gone and the sequence carries on without a gap.
   assert.ok(!readFileSync(join(f.hostDir, "events.jsonl"), "utf8").includes('"te'));
@@ -2308,12 +2349,13 @@ test("epoch takeover: a second host continues the log, turn and request numbers,
   // The lease, token and socket identity now belong to epoch 2; the old token no longer opens anything.
   assert.deepEqual([readHostLease(f.hostDir)?.epoch, readHostLease(f.hostDir)?.pid], [2, started2.pid]);
   assert.ok(existsSync(epochLeasePath(f.hostDir, 1)) && existsSync(epochLeasePath(f.hostDir, 2)));
-  assert.equal(readFileSync(join(f.hostDir, "token"), "utf8").trim(), e2.token);
-  assert.notEqual(e2.token, oldToken);
+  // The new host rotated the token itself, once it held the claim.
+  assert.match(e2.token(), /^[0-9a-f]{64}$/);
+  assert.notEqual(e2.token(), oldToken);
   assert.equal(recordedSocketIdentity(f.hostDir), socketIdentity(join(f.hostDir, "host-e2.sock")));
   assert.notEqual(recordedSocketIdentity(f.hostDir), oldIdentity);
   assert.deepEqual(await rawRpc(join(f.hostDir, "host-e2.sock"), oldToken, { op: "hello" }), { ok: false, error: "invalid host token" });
-  assert.deepEqual(await rawRpc(join(f.hostDir, "host-e2.sock"), e2.token, { op: "hello" }), { ok: true, value: { ready: true } });
+  assert.deepEqual(await rawRpc(join(f.hostDir, "host-e2.sock"), e2.token(), { op: "hello" }), { ok: true, value: { ready: true } });
 
   // The next turn is 2 and its request r2: numbers continue across epochs.
   const second = await f.send("second");
@@ -2347,7 +2389,7 @@ test("fencing: a second epoch can't start beside a live host, and a superseded h
   const socket1 = join(f.hostDir, "host.sock");
 
   // A concurrent takeover while epoch 1 runs fails before it touches anything.
-  const rival = startEpoch(t, f, 2, { rotate: false });
+  const rival = startEpoch(t, f, 2);
   const [code] = await rival.exited;
   assert.notEqual(code, 0);
   assert.match(rival.output(), /host epoch 1 is still running/);
@@ -2410,9 +2452,11 @@ test("barrier race: a waiter that saw epoch 1 die never reaps or overwrites the 
     const seen = await probe.call(this, job, view);
     if (!raced && view.epoch === 1 && seen === "dead") {
       raced = true;
+      // A real takeover: epoch 1's provider group is gone first, then epoch 2 claims and starts.
+      // Nothing touches the SQLite row by hand; the waiter must fence itself.
+      await killGroup(group1.pgid);
       e2 = startEpoch(t, f, 2);
       await e2.ready();
-      store.updateIf(row.id, { turn: 1, maxSeq: Number.MAX_SAFE_INTEGER, hostEpoch: 2 }, { host_epoch: 2, detail: "epoch 2 took over" });
     }
     return seen;
   };
@@ -2434,7 +2478,7 @@ test("barrier race: a waiter that saw epoch 1 die never reaps or overwrites the 
   assert.equal(hostLiveness(started2), "alive");
   assert.ok(processInfo(group2.pid), "epoch 2's provider group was not reaped");
   assert.equal(socketIdentity(join(f.hostDir, "host-e2.sock")), recordedSocketIdentity(f.hostDir));
-  assert.equal(readFileSync(join(f.hostDir, "token"), "utf8").trim(), e2.token);
+  assert.equal(readFileSync(join(f.hostDir, "token"), "utf8").trim(), e2.token());
   // A judged epoch 2, not the dead epoch 1: the row is not marked exited or moved back to epoch 1.
   assert.notEqual(outcome.status, "exited");
   const stored = store.get(row.id);
@@ -2443,4 +2487,429 @@ test("barrier race: a waiter that saw epoch 1 die never reaps or overwrites the 
   // And a write still carrying epoch 1's observation is refused outright.
   assert.deepEqual(store.updateIf(row.id, { turn: 1, maxSeq: Number.MAX_SAFE_INTEGER, hostEpoch: 1 },
     { status: "exited", detail: "host exited", host_epoch: 1 }), stored);
+});
+
+// ---- PR 2 review fixes (D01-D11) ----
+
+/** A real process that is dead now: its identity, proven dead, stands in for a crashed host. */
+async function deadIdentity() {
+  const doomed = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+  await once(doomed, "spawn");
+  const identity = { pid: doomed.pid!, startedAt: processInfo(doomed.pid!)!.startedAt };
+  doomed.kill("SIGKILL");
+  await once(doomed, "exit");
+  assert.equal(hostLiveness(identity), "dead");
+  return identity;
+}
+
+/** A detached live process that leads its own group, as a provider group a host spawned. */
+async function liveGroup(t: TestContext) {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  await once(child, "spawn");
+  const info = processInfo(child.pid!)!;
+  t.after(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch {} });
+  return { pid: child.pid!, pgid: info.pgid, startedAt: info.startedAt };
+}
+
+function tempHostDir(t: TestContext, prefix = "rex-pack-pr2-") {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** A state folder with one host job whose log the test writes by hand. */
+function handJob(t: TestContext, id = `hand-${randomUUID()}`) {
+  const root = tempHostDir(t, "rex-pack-hand-");
+  const stateDir = join(root, "state");
+  const jobDir = join(stateDir, "jobs", id);
+  mkdirSync(jobDir, { recursive: true });
+  const hostDir = hostDirectory(stateDir, id);
+  mkdirSync(hostDir, { recursive: true, mode: 0o700 });
+  const rex = new FakeRex(new FakeClock());
+  const store = new Store(join(stateDir, "jobs.sqlite"));
+  t.after(() => store.close());
+  const ctx: Ctx = { store, rex, stateDir, parentBlock: "parent", config: {} };
+  const row = (fields: Partial<Job> = {}): Job => ({
+    id, job_dir: jobDir, workdir: root, label: id, provider: "codex", parent_block: "parent", block_id: null,
+    model: "cli-default", status: "running", detail: null, created_at: new Date(Date.now() - 60_000).toISOString(),
+    sent_at: new Date(Date.now() - 60_000).toISOString(), finished_at: null, transport: "host", turn: 1, command_id: "c1",
+    event_seq: 1, failure: null, origin_dir: null, branch: null, base_commit: null, pending_command_id: null,
+    effort: null, requested_speed: null, speed: null, speed_note: null, cancel_requested_at: null, host_epoch: 1, ...fields,
+  });
+  return { root, stateDir, jobDir, hostDir, rex, store, ctx, row, transport: new HostTransport(rex, stateDir) };
+}
+
+/** Claim, publish and open epoch `epoch` for `identity`, as a host would at startup. */
+function openEpoch(hostDir: string, epoch: number, identity: { pid: number; startedAt: string }, at?: string) {
+  const socketPath = join(hostDir, epoch === 1 ? "host.sock" : `host-e${epoch}.sock`);
+  publishHostLease(hostDir, claimHostEpoch(hostDir, epoch, { ...identity, socketPath }));
+  const log = EventLog.open(hostDir, { epoch });
+  log.append({ type: "host.started", ...identity, protocolVersion: 2, epoch, ...(epoch === 1 ? {} : { socketPath }) }, at);
+  return log;
+}
+
+test("D01: a short write still lands the whole frame before append returns", async (t) => {
+  const hostDir = tempHostDir(t);
+  const log = openEpoch(hostDir, 1, await deadIdentity());
+  const real = fs.writeSync;
+  // At most 13 bytes per call, as the review's fixture wrote.
+  const short = t.mock.method(fs, "writeSync", (fd: number, buffer: Buffer, offset: number, length: number, ...rest: unknown[]) =>
+    (real as (...args: unknown[]) => number)(fd, buffer, offset, Math.min(length, 13), ...rest));
+  syncBuiltinESMExports();
+  try {
+    log.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" });
+    log.append({ type: "turn.dispatching", turn: 1, commandId: "c1", epoch: 1 }, { sync: true });
+  } finally {
+    short.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.ok(short.mock.callCount() > 4, "the frame took several writes");
+  assert.deepEqual(readEvents(hostDir).map((event) => [event.seq, event.type]),
+    [[1, "host.started"], [2, "turn.accepted"], [3, "turn.dispatching"]]);
+});
+
+test("D01: a failed write or fsync stops the log, so no sequence number is ever written twice", async (t) => {
+  for (const which of ["fsyncSync", "writeSync"] as const) {
+    const hostDir = tempHostDir(t);
+    const log = openEpoch(hostDir, 1, await deadIdentity());
+    const failure = Object.assign(new Error(`${which} EIO`), { code: "EIO" });
+    const real = fs[which] as (...args: unknown[]) => unknown;
+    let calls = 0;
+    const broken = t.mock.method(fs, which, (...args: unknown[]) => {
+      // A write fails after part of the frame went out; an fsync fails outright.
+      if (which === "writeSync" && calls++ === 0) {
+        const [fd, buffer, offset] = args as [number, Buffer, number];
+        (real as (...a: unknown[]) => number)(fd, buffer, offset, 10);
+      }
+      throw failure;
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => log.append({ type: "turn.dispatching", turn: 1, commandId: "c1", epoch: 1 }, { sync: true }),
+        (error) => error === failure, which);
+    } finally {
+      broken.mock.restore();
+      syncBuiltinESMExports();
+    }
+    // The writer is poisoned: an end event after the failure is refused, not written as a second seq 2.
+    assert.throws(() => log.append({ type: "turn.ended", turn: 1, status: "failed", report: null }), /unwritable after an I\/O error/, which);
+    assert.equal(log.nextSeq, 2, which);
+    const text = readFileSync(join(hostDir, "events.jsonl"), "utf8");
+    const seqs = text.split("\n").flatMap((line) => { try { return [JSON.parse(line).seq as number]; } catch { return []; } });
+    assert.deepEqual(seqs, which === "fsyncSync" ? [1, 2] : [1], which);
+  }
+});
+
+test("D02: saving the first turn's input also syncs the host folder that gained `turns`", async (t) => {
+  const hostDir = tempHostDir(t);
+  const real = fs.openSync;
+  const opened: string[] = [];
+  const spy = t.mock.method(fs, "openSync", (path: fs.PathLike, ...rest: unknown[]) => {
+    opened.push(String(path));
+    return (real as (...args: unknown[]) => number)(path, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    writeTurnInput(hostDir, 1, "the brief");
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+  // input.txt, then turns/1, turns, and the host folder itself, each opened for fsync.
+  assert.deepEqual(opened, [turnInputPath(hostDir, 1), join(hostDir, "turns", "1"), join(hostDir, "turns"), hostDir]);
+});
+
+test("D03: a stop recorded while the host waits to dispatch wins; the provider is never asked", async (t) => {
+  const f = fixture(t, { turns: [{ report: "must not run" }] }, { shortPath: true });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const stateDir = join(f.root, "state");
+  // A CLI stop holds the dispatch critical section while it records the stop.
+  const release = await takeLock(dispatchLockDirectory(stateDir, f.job.id));
+  let released = false;
+  t.after(() => { if (!released) release(); });
+  const row = await f.send("the brief");
+  assert.equal(row.turn, 1);
+  await sleep(300);
+  assert.ok(!f.events().some((event) => event.type === "turn.dispatching"), "dispatch waits for the critical section");
+  writeStopIntent(stateDir, f.job.id, { requestedAt: new Date().toISOString(), by: "cli_cancel" });
+  release();
+  released = true;
+  const ended = await until(() => f.events().find((event) => event.type === "turn.ended"));
+  assert.equal(ended.type === "turn.ended" && ended.status, "interrupted");
+  for (const type of ["turn.dispatching", "turn.started"]) assert.ok(!f.events().some((event) => event.type === type), type);
+  assert.ok(!existsSync(join(f.jobDir, "result.md")), "the provider ran the turn");
+});
+
+test("D04: claims are ordered by the newest immutable claim, and the lease never moves backward", async (t) => {
+  const hostDir = tempHostDir(t);
+  const dead = await deadIdentity();
+  const me = { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt };
+  publishHostLease(hostDir, claimHostEpoch(hostDir, 1, { ...dead, socketPath: join(hostDir, "host.sock") }));
+  // Epoch 2 is claimed by a live process that has not published yet (paused).
+  const paused = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+  await once(paused, "spawn");
+  t.after(() => { paused.kill("SIGKILL"); });
+  const pausedId = { pid: paused.pid!, startedAt: processInfo(paused.pid!)!.startedAt };
+  const two = claimHostEpoch(hostDir, 2, { ...pausedId, socketPath: join(hostDir, "host-e2.sock") });
+  // Epoch 3 can't skip past the live epoch 2 claim, even though the published lease (epoch 1) is dead.
+  assert.throws(() => claimHostEpoch(hostDir, 3, { ...me, socketPath: join(hostDir, "host-e3.sock") }), /host epoch 2 is still running/);
+  assert.ok(!existsSync(epochLeasePath(hostDir, 3)));
+  // Once epoch 2's claimant dies, epoch 3 claims and publishes.
+  paused.kill("SIGKILL");
+  await once(paused, "exit");
+  const three = claimHostEpoch(hostDir, 3, { ...me, socketPath: join(hostDir, "host-e3.sock") });
+  // A late epoch 2 publication would move the lease backward: refused, before and after epoch 3 publishes.
+  assert.throws(() => publishHostLease(hostDir, two), (error: unknown) => error instanceof StaleEpochError && error.current === 3);
+  publishHostLease(hostDir, three);
+  assert.throws(() => publishHostLease(hostDir, two), StaleEpochError);
+  assert.equal(readHostLease(hostDir)?.epoch, 3);
+  // A retry of epoch 2 is stale, not EEXIST.
+  assert.throws(() => claimHostEpoch(hostDir, 2, { ...me, socketPath: join(hostDir, "host-e2.sock") }), StaleEpochError);
+});
+
+test("D04: before host.started is logged, the published lease identifies the host for liveness", async (t) => {
+  const h = handJob(t);
+  const dead = await deadIdentity();
+  publishHostLease(h.hostDir, claimHostEpoch(h.hostDir, 1, { ...dead, socketPath: join(h.hostDir, "host.sock") }));
+  // The host died after publishing its lease and before creating its log.
+  assert.equal(h.transport.events(h.row()).length, 0);
+  assert.equal(h.transport.hostIdentity(h.row())?.pid, dead.pid);
+  assert.equal(h.transport.hostExited(h.row()), true);
+  const live = await h.transport.live(h.row());
+  assert.equal(live.alive, false);
+});
+
+test("D05: epoch 1 refuses a folder an old host occupies, and touches none of its control files", async (t) => {
+  const f = fixture(t, { turns: [{ report: "first" }] }, { shortPath: true });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  await f.killHost();
+  // Make it a protocol 1 layout: no lease, no claims; log, token, socket and socket identity stay.
+  rmSync(join(f.hostDir, "lease.json"));
+  rmSync(join(f.hostDir, "epochs"), { recursive: true });
+  const token = readFileSync(join(f.hostDir, "token"), "utf8");
+  const identity = readFileSync(join(f.hostDir, "socket-identity"), "utf8");
+  const log = readFileSync(join(f.hostDir, "events.jsonl"), "utf8");
+  assert.ok(lstatSync(join(f.hostDir, "host.sock")).isSocket());
+  const child = spawn(process.execPath, [
+    "--experimental-strip-types", hostMain, "--spec", join(f.hostDir, "spec.json"), "--fake", join(f.root, "fake.json"),
+  ]);
+  child.stdin.end();
+  let error = "";
+  child.stderr.on("data", (data: Buffer) => { error += data.toString(); });
+  const [code] = await once(child, "close");
+  assert.equal(code, 1);
+  assert.match(error, /already in use/);
+  assert.ok(!existsSync(join(f.hostDir, "lease.json")), "no lease was published");
+  assert.ok(!existsSync(join(f.hostDir, "epochs")), "no epoch was claimed");
+  assert.equal(readFileSync(join(f.hostDir, "token"), "utf8"), token);
+  assert.equal(readFileSync(join(f.hostDir, "socket-identity"), "utf8"), identity);
+  assert.equal(readFileSync(join(f.hostDir, "events.jsonl"), "utf8"), log);
+  assert.ok(lstatSync(join(f.hostDir, "host.sock")).isSocket(), "the old host's socket is kept");
+});
+
+test("D06: a takeover needs the earlier provider group proven gone", async (t) => {
+  const me = { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: "/unused.sock" };
+  // An unverified spawn with no exit record.
+  const unverified = tempHostDir(t);
+  openEpoch(unverified, 1, await deadIdentity()).append({ type: "provider.spawn_unverified" });
+  assert.throws(() => claimHostEpoch(unverified, 2, me), /exit is unconfirmed/);
+  assert.ok(!existsSync(epochLeasePath(unverified, 2)));
+  // A recorded group that is still running, though its host is dead.
+  const running = tempHostDir(t);
+  const group = await liveGroup(t);
+  const log = openEpoch(running, 1, await deadIdentity());
+  log.append({ type: "provider.spawned", ...group });
+  assert.throws(() => claimHostEpoch(running, 2, me), new RegExp(`group ${group.pgid} is still running`));
+  // Even with an exit record for the leader, a group that still has members holds the claim back.
+  log.append({ type: "session.exited", code: 0, stderrTail: "" });
+  assert.throws(() => claimHostEpoch(running, 2, me), /still running/);
+  await killGroup(group.pgid);
+  assert.equal(claimHostEpoch(running, 2, me).epoch, 2);
+});
+
+test("D06: a replacement whose predecessor left an unfinished turn stays closed to input", async (t) => {
+  const orphan = orphanCleanup(t);
+  const f = fixture(t, { child: "normal", turns: [{ ending: "hold" }, { report: "second" }] }, { shortPath: true });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  await f.send("first");
+  await until(() => f.events().find((event) => event.type === "turn.started"));
+  const group1 = f.events().find((event) => event.type === "provider.spawned");
+  assert(group1?.type === "provider.spawned");
+  orphan(group1.pgid);
+  await f.killHost();
+  await killGroup(group1.pgid);
+  const e2 = startEpoch(t, f, 2);
+  const scoped = await e2.settled();
+  const group2 = scoped.find((event) => event.type === "provider.spawned");
+  if (group2?.type === "provider.spawned") orphan(group2.pgid);
+  assert.deepEqual(await rawRpc(join(f.hostDir, "host-e2.sock"), e2.token(), { op: "hello" }), { ok: true, value: { ready: false } });
+  await assert.rejects(f.send("second"), /turn 1 from an earlier host has no recorded end/);
+  assert.ok(!f.events().some((event) => event.type === "turn.accepted" && event.turn === 2));
+  assert.ok(!existsSync(turnInputPath(f.hostDir, 2)));
+});
+
+test("D06: a replacement signed in to a different account stays closed to input", async (t) => {
+  const f = fixture(t, { accountFingerprint: "a".repeat(64), effectiveModel: "model-a", turns: [{ report: "one" }, { report: "two" }] }, { shortPath: true });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  assert.equal((await f.wait(await f.send("first"))).status, "done");
+  await f.killHost();
+  writeFileSync(join(f.root, "fake.json"), JSON.stringify({ accountFingerprint: "b".repeat(64), effectiveModel: "model-a", turns: [{ report: "one" }, { report: "two" }] }));
+  const e2 = startEpoch(t, f, 2);
+  await e2.settled();
+  assert.deepEqual(await rawRpc(join(f.hostDir, "host-e2.sock"), e2.token(), { op: "hello" }), { ok: true, value: { ready: false } });
+  await assert.rejects(f.send("second"), /different provider account/);
+});
+
+test("D07: a send whose reply was lost is never resent to a newer epoch, and stays unknown", async (t) => {
+  for (const steer of [false, true]) {
+    const h = handJob(t);
+    const dead = await deadIdentity();
+    publishHostLease(h.hostDir, claimHostEpoch(h.hostDir, 1, { ...dead, socketPath: join(h.hostDir, "host.sock") }));
+    const transport = new HostTransport(h.rex, h.stateDir, { sendBudgetMs: 3000 });
+    const epochs: number[] = [];
+    (transport as unknown as { call: (job: Job, op: unknown, view: { epoch: number }) => Promise<unknown> }).call = async (_job, _op, view) => {
+      epochs.push(view.epoch);
+      if (epochs.length === 1) {
+        // Epoch 1 may have taken it, then died; epoch 2 takes over before the retry.
+        publishHostLease(h.hostDir, claimHostEpoch(h.hostDir, 2, {
+          pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: join(h.hostDir, "host-e2.sock"),
+        }));
+        throw new UnknownDelivery("host closed before replying");
+      }
+      return { turn: 1, sentAt: Date.now(), ...(steer ? { steered: true } : {}) };
+    };
+    await assert.rejects(transport.send(h.row(), "more", randomUUID(), { steer }), (error: unknown) => isUnknownDelivery(error), String(steer));
+    assert.deepEqual(epochs, [1], "the retry never went to epoch 2");
+  }
+});
+
+test("D08: a waiter whose screen capture races a takeover never marks the replacement exited", async (t) => {
+  const orphan = orphanCleanup(t);
+  const f = fixture(t, { child: "normal", turns: [{ requests: [commandRequest], ending: "hold" }] }, { shortPath: true });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  assert.equal((await f.wait(row)).status, "blocked");
+  const group1 = f.events().find((event) => event.type === "provider.spawned");
+  assert(group1?.type === "provider.spawned");
+  orphan(group1.pgid);
+  const store = new Store(join(f.root, "store.sqlite"));
+  t.after(() => store.close());
+  store.insert({ ...row, status: "blocked", block_id: f.pane, event_seq: f.events().at(-1)!.seq, host_epoch: 1 });
+  let e2: ReturnType<typeof startEpoch> | undefined;
+  let raced = false;
+  // Epoch 2 publishes its lease while the epoch 1 waiter captures the pane after judging epoch 1 dead.
+  const rex: Rex = { ...f.rex, screen: async (block: string) => {
+    if (!raced && readHostLease(f.hostDir)?.epoch === 1) {
+      raced = true;
+      e2 = startEpoch(t, f, 2);
+      await until(() => readHostLease(f.hostDir)?.epoch === 2 ? true : undefined);
+    }
+    return f.rex.screen(block);
+  } };
+  const ctx: Ctx = { store, rex, stateDir: join(f.root, "state"), parentBlock: "parent", config: {} };
+  await f.killHost();
+  const outcome = await waitJob(ctx, row.id, "3s");
+  assert.equal(raced, true);
+  assert(e2);
+  const scoped = await e2.ready();
+  const group2 = scoped.find((event) => event.type === "provider.spawned");
+  if (group2?.type === "provider.spawned") orphan(group2.pgid);
+  assert.notEqual(outcome.status, "exited");
+  let stored = store.get(row.id);
+  assert.equal(stored.host_epoch, 2);
+  assert.ok(["running", "blocked"].includes(stored.status), stored.status);
+  // A second wait still does not report the running replacement exited.
+  assert.notEqual((await waitJob(ctx, row.id, "1s")).status, "exited");
+
+  // An outcome observed under epoch 1 that reaches the final write after the takeover is dropped.
+  const proto = HostTransport.prototype as unknown as { wait: (...args: unknown[]) => Promise<unknown> };
+  const realWait = proto.wait;
+  stored = store.get(row.id);
+  proto.wait = async () => ({ turn: 1, seq: stored.event_seq, status: "exited", detail: "host exited", requests: [], epoch: 1 });
+  try {
+    const stale = await waitJob(ctx, row.id, "1s");
+    assert.notEqual(stale.status, "exited");
+  } finally {
+    proto.wait = realWait;
+  }
+  assert.notEqual(store.get(row.id).status, "exited");
+  assert.equal(store.get(row.id).host_epoch, 2);
+});
+
+test("D09: a dead host's unfinished turn never takes a newer turn's report", async (t) => {
+  const h = handJob(t);
+  const accepted1 = new Date(Date.now() - 10_000).toISOString();
+  const log1 = openEpoch(h.hostDir, 1, await deadIdentity(), accepted1);
+  log1.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" }, accepted1);
+  log1.append({ type: "turn.dispatching", turn: 1, commandId: "c1", epoch: 1 }, accepted1);
+  log1.append({ type: "turn.started", turn: 1, nativeTurnId: "n1", effective: {} }, accepted1);
+  // A later epoch ran turn 2, which wrote the shared result.md, then died too.
+  const log2 = openEpoch(h.hostDir, 2, await deadIdentity());
+  log2.append({ type: "turn.accepted", turn: 2, commandId: "c2", by: "cli" });
+  log2.append({ type: "turn.dispatching", turn: 2, commandId: "c2", epoch: 2 });
+  log2.append({ type: "turn.started", turn: 2, nativeTurnId: "n2", effective: {} });
+  writeFileSync(join(h.jobDir, "result.md"), "turn 2's report\n");
+  const outcome = await h.transport.wait(h.row({ turn: 1, sent_at: accepted1, host_epoch: 2 }), { timeoutMs: 1000 });
+  assert.equal(outcome.status, "exited");
+  assert.ok(!existsSync(h.transport.reportPath({ id: h.row().id }, 1)), "turn 2's bytes were saved as turn 1's report");
+
+  // The turn's own snapshot is still used when it exists.
+  mkdirSync(join(h.hostDir, "turns", "1"), { recursive: true });
+  writeFileSync(h.transport.reportPath({ id: h.row().id }, 1), "turn 1's own report\n");
+  assert.equal((await h.transport.wait(h.row({ turn: 1, sent_at: accepted1, host_epoch: 2 }), { timeoutMs: 1000 })).status, "done");
+});
+
+test("D09: a shutdown end event settles only against its own epoch, never reaping a later epoch's group", async (t) => {
+  const h = handJob(t);
+  const log1 = openEpoch(h.hostDir, 1, await deadIdentity());
+  log1.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" });
+  log1.append({ type: "turn.ended", turn: 1, status: "interrupted", report: null,
+    failure: { class: "transport", message: "interrupted by CLI shutdown", code: SHUTDOWN_CODE, retryable: true } });
+  const group = await liveGroup(t);
+  const log2 = openEpoch(h.hostDir, 2, await deadIdentity());
+  log2.append({ type: "provider.spawned", ...group });
+  const outcome = await h.transport.wait(h.row({ turn: 1, host_epoch: 2 }), { timeoutMs: 500 });
+  assert.notEqual(outcome.status, "cancelled");
+  assert.ok(processInfo(group.pid), "epoch 2's provider group was reaped for epoch 1's shutdown");
+});
+
+test("D10: closing a settled epoch 1 observation never stops the epoch 2 that took over", async (t) => {
+  const h = handJob(t);
+  const log1 = openEpoch(h.hostDir, 1, await deadIdentity());
+  log1.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" });
+  const ended = log1.append({ type: "turn.ended", turn: 1, status: "completed", report: null });
+  const me = { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt };
+  publishHostLease(h.hostDir, claimHostEpoch(h.hostDir, 2, { ...me, socketPath: join(h.hostDir, "host-e2.sock") }));
+  const settledRow = h.row({ status: "no_result", block_id: "block:w1", event_seq: ended.seq, finished_at: new Date().toISOString() });
+  h.store.insert(settledRow);
+  const proto = HostTransport.prototype as unknown as { stop: (...args: unknown[]) => Promise<unknown> };
+  const realStop = proto.stop;
+  let stops = 0;
+  proto.stop = async function (this: HostTransport, ...args: unknown[]) {
+    stops++;
+    return realStop.apply(this, args);
+  };
+  try {
+    const closed = await closeSettledPane(h.ctx, { ...settledRow, requests: [] });
+    assert.equal(closed.pane, "none");
+  } finally {
+    proto.stop = realStop;
+  }
+  assert.equal(stops, 0, "a stop was sent for a newer epoch's host");
+  assert.ok(!h.rex.calls.some((call) => call[0] === "close"), "the pane was closed");
+  // The transport refuses too when it is told which epoch the caller observed.
+  const transport = new HostTransport(h.rex, h.stateDir);
+  let calls = 0;
+  (transport as unknown as { call: () => Promise<unknown> }).call = async () => { calls++; return undefined; };
+  assert.equal(await transport.stop(settledRow, 1), "unconfirmed");
+  assert.equal(calls, 0);
+});
+
+test("D11: the provider's first session confirmation is logged even when it repeats the ID proposed at readiness", async (t) => {
+  const f = fixture(t, { nativeSessionId: "same-session", identifyAfterOpen: "same-session", turns: [{ report: "one" }] }, { shortPath: true });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const identified = await until(() => f.events().find((event) => event.type === "session.identified"));
+  assert.equal(identified.type === "session.identified" && identified.nativeSessionId, "same-session");
+  assert.equal((await f.wait(await f.send())).status, "done");
+  assert.equal(kinds(f, "session.identified").length, 1, "a repeat is not logged again");
 });

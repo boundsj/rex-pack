@@ -1727,17 +1727,17 @@ test("Claude reports a pre-assigned session ID, adopts system/init's before read
   assert.equal(ready.nativeSessionId, plain.options.sessionId);
   assert.equal(ready.effectiveModel, null, "no model asked for and none resolved");
 
-  // system/init that lands before readiness is the ID open() reports.
+  // system/init that lands before readiness is the ID and the model open() reports.
   const account = Promise.withResolvers<AccountInfo>();
   const f = fixture(t, account.promise, { model: "opus" });
   const opening = f.session.open();
   await setImmediate();
-  f.push({ type: "system", subtype: "init", session_id: "init-before-ready" });
+  f.push({ type: "system", subtype: "init", session_id: "init-before-ready", model: "claude-opus-4-9" });
   for (let i = 0; i < 5; i++) await setImmediate();
   account.resolve(plan);
   const early = await opening;
   assert.equal(early.nativeSessionId, "init-before-ready");
-  assert.equal(early.effectiveModel, "claude-opus");
+  assert.equal(early.effectiveModel, "claude-opus-4-9", "system/init.model, not the advisory list's resolution");
   assert.ok(!f.events.some((event) => event.type === "session.identified"), "nothing announced before readiness");
 
   // After readiness a new ID is announced once; a repeat is not.
@@ -1751,6 +1751,26 @@ test("Claude reports a pre-assigned session ID, adopts system/init's before read
   f.push({ type: "system", subtype: "init", session_id: "init-mid-turn" });
   await setImmediate();
   assert.equal(f.events.filter((event) => event.type === "session.identified").at(-1)?.nativeSessionId, "init-mid-turn");
+});
+
+test("Claude's effective model is system/init.model, also from a late init, and unknown without it (D11)", async (t) => {
+  // The CLI default: nothing was requested. Before, the effective model was null even with init.
+  const plain = fixture(t);
+  const ready = await plain.session.open();
+  assert.equal(ready.effectiveModel, null, "no system/init seen yet: unknown, not guessed");
+  plain.push({ type: "system", subtype: "init", session_id: plain.options.sessionId!, model: "claude-sonnet-5" });
+  await setImmediate();
+  // The first confirmation is announced even though it repeats the pre-assigned ID, and carries the model.
+  assert.deepEqual(plain.events.filter((event) => event.type === "session.identified"),
+    [{ type: "session.identified", nativeSessionId: plain.options.sessionId, effectiveModel: "claude-sonnet-5" }]);
+  // A repeat is not announced again.
+  plain.push({ type: "system", subtype: "init", session_id: plain.options.sessionId!, model: "claude-sonnet-5" });
+  await setImmediate();
+  assert.equal(plain.events.filter((event) => event.type === "session.identified").length, 1);
+
+  // An alias the advisory list omits is never echoed back as the effective model.
+  const unlisted = fixture(t, plan, { model: "mystery-alias" });
+  assert.equal((await unlisted.session.open()).effectiveModel, null);
 });
 
 test("Claude's account fingerprint is a private digest of the real AccountInfo fields", async (t) => {

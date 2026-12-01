@@ -4,7 +4,9 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, writeFi
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { EventLog } from "../src/host/eventlog.ts";
-import { hostDirectory, processInfo, readStopIntent, stopRecordPath, writeStopIntent } from "../src/host/hoststate.ts";
+import { claimHostEpoch, hostDirectory, processInfo, publishHostLease, readStopIntent, stopRecordPath, writeStopIntent } from "../src/host/hoststate.ts";
+import { isUnknownDelivery, RejectedOperation } from "../src/host/control.ts";
+import { HostTransport } from "../src/transports/host.ts";
 import { briefPath, cancel, cleanup, closeSettledPane, followUp, launch, result, resultPath, wait, type Ctx } from "../src/jobs.ts";
 import { prune } from "../src/prune.ts";
 import type { Job } from "../src/store.ts";
@@ -638,4 +640,54 @@ test("wait: a retained pane launch settles on a confirmed dead process even when
   const settled = await wait(ctx, job.id, "1s");
   assert.equal(settled.status, "exited");
   assert.match(settled.detail ?? "", /closed before its brief was sent/);
+});
+
+// PR 2 review fixes (D04, D07).
+
+test("wait: an unsent structured launch whose host died before logging its start settles by its lease (D04)", async (t) => {
+  const { ctx } = setup(t);
+  const job = unsentRow(ctx, "lease-only", "host");
+  const hostDir = hostDirectory(ctx.stateDir, job.id);
+  mkdirSync(hostDir, { recursive: true });
+  // The host published its lease, then died before it created its log.
+  const dead = { pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC", socketPath: join(hostDir, "host.sock") };
+  publishHostLease(hostDir, claimHostEpoch(hostDir, 1, dead));
+  const settled = await wait(ctx, job.id, "1s");
+  assert.equal(settled.status, "exited");
+  assert.match(settled.detail ?? "", /host exited before its brief was sent/);
+  // A live lease holder keeps the launch open.
+  const live = unsentRow(ctx, "lease-live", "host");
+  const liveDir = hostDirectory(ctx.stateDir, live.id);
+  mkdirSync(liveDir, { recursive: true });
+  publishHostLease(liveDir, claimHostEpoch(liveDir, 1, {
+    pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: join(liveDir, "host.sock"),
+  }));
+  assert.equal((await wait(ctx, live.id, "1s")).status, "launching");
+});
+
+test("followUp: an outcome-unknown reply keeps the pending command ID; an explicit refusal clears it (D07)", async (t) => {
+  const { ctx, rex } = setup(t);
+  const at = new Date(rex.clock.t).toISOString();
+  const id = "host-steer";
+  mkdirSync(join(ctx.stateDir, "jobs", id), { recursive: true });
+  ctx.store.insert({
+    id, status: "running", job_dir: join(ctx.stateDir, "jobs", id), workdir: ctx.stateDir, block_id: "block:w1",
+    parent_block: ctx.parentBlock, provider: "codex", model: "cli-default", label: id, created_at: at, sent_at: at,
+    detail: null, finished_at: null, transport: "host", turn: 1, command_id: "c1", pending_command_id: null,
+    event_seq: 3, failure: null, origin_dir: null, branch: null, base_commit: null, effort: null, requested_speed: null,
+    speed: null, speed_note: null, cancel_requested_at: null, host_epoch: 1,
+  });
+  const proto = HostTransport.prototype as unknown as { send: (...args: unknown[]) => Promise<unknown> };
+  const real = proto.send;
+  t.after(() => { proto.send = real; });
+  proto.send = async () => { throw new RejectedOperation("rex-pack can't tell whether turn 1 got this input", true); };
+  await assert.rejects(followUp(ctx, id, "more"), (error: unknown) => isUnknownDelivery(error));
+  const pending = ctx.store.get(id).pending_command_id;
+  assert.notEqual(pending, null, "an unresolved command must stay pending");
+
+  // An explicit refusal of the next send is final and clears its own pending ID only.
+  ctx.store.update(id, { pending_command_id: null });
+  proto.send = async () => { throw new RejectedOperation("turn 1 is being interrupted"); };
+  await assert.rejects(followUp(ctx, id, "more"), /being interrupted/);
+  assert.equal(ctx.store.get(id).pending_command_id, null);
 });

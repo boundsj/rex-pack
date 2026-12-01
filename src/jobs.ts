@@ -1,7 +1,7 @@
 // Core job operations: launch, wait, status, result, cancel. Plain functions so a later MCP
 // adapter can expose the same calls.
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { PromptNotSent, PromptStopped, type Clock } from "./driver.ts";
@@ -9,8 +9,10 @@ import { paneState, type Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
 import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
 import {
-  dispatchLockDirectory, eventsForEpoch, hostLiveness, paneLockDirectory, readStopIntent, writeStopIntent, type StopIntent,
+  dispatchLockDirectory, eventsForEpoch, hostLiveness, paneLockDirectory, readStopIntent, takeLock, writeStopIntent, type StopIntent,
 } from "./host/hoststate.ts";
+
+export { takeLock } from "./host/hoststate.ts";
 import type { LogEvent, PendingRequest } from "./host/protocol.ts";
 import { Failure, type Decision } from "./host/session.ts";
 import { briefPath, resultPath } from "./jobfiles.ts";
@@ -406,6 +408,17 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Pr
   // row a newer epoch already wrote.
   const epoch = outcomeEpoch(outcome);
   const fence = epoch === undefined ? {} : { hostEpoch: epoch };
+  if (epoch !== undefined && transport.name === "host") {
+    // Checked again right before the write: a newer epoch that took over since the observation
+    // fences the row first, so this observation (and any other one from the older epoch) is dropped.
+    const now = transport.observedEpoch(job);
+    if (now !== epoch) {
+      const current = ctx.store.get(job.id);
+      const fenced = (current.host_epoch ?? 0) >= now ? current
+        : ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: Number.MAX_SAFE_INTEGER, hostEpoch: now }, { host_epoch: now });
+      return { ...fenced, requests: [] };
+    }
+  }
   if (outcome.stale) {
     // No fresh turn status: the row as stored now stands, including a blocked state another waiter
     // recorded meanwhile. Only a row still running for the same turn takes the explanation.
@@ -442,10 +455,10 @@ async function settleUnsentLaunch(ctx: Ctx, job: Job, transport: ReturnType<type
     let gone: boolean;
     if (transport.name === "host") {
       // Only the recorded host's proven death counts. A pane can be gone while the host runs on,
-      // and without a recorded start nothing proves the host never came up.
-      const all = transport.events(current);
-      const started = eventsForEpoch(all, transport.observedEpoch(current, all)).find((event) => event.type === "host.started");
-      gone = !!started && hostLiveness(started) === "dead";
+      // and without a recorded start or a published lease nothing proves the host never came up.
+      // A host that died after publishing its lease but before logging its start is identified by the lease.
+      const host = transport.hostIdentity(current);
+      gone = !!host && hostLiveness(host) === "dead";
     } else {
       // Rex saying the pane is gone, or that its process exited. The process query is asked even
       // when inspect could not answer, as the turn wait does: a confirmed exit is still an exit.
@@ -491,8 +504,9 @@ async function submit(
       if (!accepted || accepted.turn !== turn) throw new Error("host did not record the accepted command");
       return reconcileAcceptance(ctx, ctx.store.get(job.id), transport);
     } catch (error) {
-      // An explicit refusal is final. A lost response can leave an accepted turn in the log.
-      if (error instanceof RejectedOperation) {
+      // An explicit refusal is final. A lost response, or a reply saying the outcome is unknown,
+      // can leave an accepted turn or a steer in the log: the command ID stays pending then.
+      if (error instanceof RejectedOperation && !error.unknown) {
         const current = ctx.store.get(job.id);
         ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: commandId },
           { pending_command_id: null });
@@ -625,11 +639,16 @@ export async function cancel(ctx: Ctx, id: string): Promise<Job> {
  * Closing a settled pane is not a deliberate stop and records nothing.
  */
 async function stopJob(
-  ctx: Ctx, job: Job, { deliberate }: { deliberate: Extract<StopIntent["by"], "cli_cancel" | "cli_cleanup"> | false },
+  ctx: Ctx, job: Job, { deliberate, observedEpoch }: {
+    deliberate: Extract<StopIntent["by"], "cli_cancel" | "cli_cleanup"> | false;
+    /** For a host job: shut down only this epoch's host. */
+    observedEpoch?: number;
+  },
 ): Promise<{ job: Job; stop: "closed" | "unconfirmed"; note: string | null }> {
   if (deliberate) job = await recordStop(ctx, job, deliberate);
   const transport = transportFor(job, ctx);
-  const stop = job.status === "launching" && job.block_id === null ? "unconfirmed" : await transport.stop(job);
+  const stop = job.status === "launching" && job.block_id === null ? "unconfirmed"
+    : transport.name === "host" ? await transport.stop(job, observedEpoch) : await transport.stop(job);
   // A send may have updated the row while Rex was closing this same pane.
   let current = ctx.store.get(job.id);
   if (transport.name === "host") current = reconcileAcceptance(ctx, current, transport);
@@ -702,17 +721,20 @@ async function closeSettledPaneLocked(ctx: Ctx, observed: ObservedJob) {
   }
   const existed = state === "open";
   const transport = transportFor(job, ctx);
+  // The epoch whose settled turn was observed. Closing it must never stop a newer epoch's host.
+  const observedEpoch = job.host_epoch ?? 1;
   if (transport.name === "host") {
     if (transport.events(job).some((event) => event.type === "turn.accepted" && event.turn > (job.turn ?? 0))) {
       return unchanged;
     }
+    if (transport.observedEpoch(job) !== observedEpoch) return unchanged;
   } else if (existed) {
     const live = await transport.live(job);
     if (live?.alive === null || (live?.alive && (!live.state || live.state === "working" || live.state === "blocked"
       || Date.parse(live.updated_at ?? "") > Date.parse(job.finished_at ?? "")))) return unchanged;
   }
 
-  const stopped = await stopJob(ctx, job, { deliberate: false });
+  const stopped = await stopJob(ctx, job, { deliberate: false, ...(transport.name === "host" ? { observedEpoch } : {}) });
   const withPane = (row: Job) => ({ ...observed, block_id: row.block_id, detail: row.detail });
   if (stopped.stop === "unconfirmed") {
     return { job: withPane(stopped.job), pane: "unconfirmed" as const, reason: stopped.note };
@@ -776,82 +798,4 @@ export async function cleanup(ctx: Ctx, id: string, force = false): Promise<Clea
 
 function layoutLock(ctx: Ctx): Promise<() => void> {
   return takeLock(join(ctx.stateDir, "layout.lock"));
-}
-
-/**
- * Cross-process lock. The lock directory holds an `owner` file with the owner's pid and a token.
- * A lock older than 30s is recovered only when its owner process is gone (or never wrote an owner,
- * as when a CLI died between mkdir and the write, or the host's own pane lock). A live owner keeps
- * the lock however long it takes. Release removes the directory only while the token is still ours.
- */
-export async function takeLock(dir: string): Promise<() => void> {
-  const deadline = Date.now() + 60_000;
-  const token = randomUUID();
-  for (;;) {
-    let made = false;
-    try {
-      mkdirSync(dir);
-      made = true;
-    } catch {
-      // Held by someone else, or not creatable yet. Fall through to the stale check.
-    }
-    if (made) {
-      try {
-        writeFileSync(join(dir, "owner"), `${process.pid} ${token}\n`);
-      } catch (error) {
-        // Never proceed holding an ownerless lock that release cannot match.
-        rmSync(dir, { recursive: true, force: true });
-        throw error;
-      }
-      let released = false;
-      return () => {
-        if (released) return;
-        released = true;
-        if (readOwner(dir)?.token === token) rmSync(dir, { recursive: true, force: true });
-      };
-    }
-    try {
-      if (Date.now() - statSync(dir).mtimeMs > 30_000) recoverStaleLock(dir);
-    } catch {
-      // gone already
-    }
-    if (Date.now() > deadline) throw new Error(`could not take the pane lock ${dir}`);
-    await new Promise((r) => setTimeout(r, 100));
-  }
-}
-
-function readOwner(dir: string): { pid: number; token: string } | null {
-  try {
-    const [pid, token] = readFileSync(join(dir, "owner"), "utf8").trim().split(" ");
-    return pid && token && Number.isInteger(Number(pid)) ? { pid: Number(pid), token } : null;
-  } catch {
-    return null;
-  }
-}
-
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-/** Remove an old lock whose owner is gone. Move it aside first so a new owner's lock is never removed by mistake. */
-function recoverStaleLock(dir: string): void {
-  const seen = readOwner(dir);
-  if (seen && processAlive(seen.pid)) return;
-  const aside = `${dir}.stale-${randomUUID()}`;
-  renameSync(dir, aside);
-  if (readOwner(aside)?.token !== seen?.token) {
-    // The lock changed hands between the check and the move. Put it back.
-    try {
-      renameSync(aside, dir);
-      return;
-    } catch {
-      // A newer lock exists. Drop the moved one below.
-    }
-  }
-  rmSync(aside, { recursive: true, force: true });
 }

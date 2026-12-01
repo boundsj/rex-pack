@@ -79,7 +79,8 @@ export function workerConfig(config: Config, name: string): WorkerConfig | undef
  */
 export function setField(config: Config, key: string, value: string | undefined): Config {
   const parts = key.split(".");
-  if (parts.length === 2 && parts[0] === "retry") {
+  // Only the two global retry keys are reserved: any other `retry.FIELD` still names a worker called "retry".
+  if (parts.length === 2 && parts[0] === "retry" && (RETRY_FIELDS as readonly string[]).includes(parts[1]!)) {
     const retry = setRetryField(config.retry, parts[1]!, value);
     const next: Config = { ...config };
     if (retry) next.retry = retry;

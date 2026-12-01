@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync,
-  realpathSync, renameSync, rmSync, writeFileSync,
+  closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync,
+  realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -110,26 +110,70 @@ function readLeaseFile(path: string): HostLease | null {
   return lease;
 }
 
+/** The epochs that have a claim file, lowest first. */
+export function claimedEpochs(hostDir: string): number[] {
+  let names: string[];
+  try {
+    names = readdirSync(join(hostDir, "epochs"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  return names.flatMap((name) => {
+    const match = /^([1-9]\d*)\.lease$/.exec(name);
+    return match ? [Number(match[1])] : [];
+  }).sort((a, b) => a - b);
+}
+
+/** Files a host from before leases (protocol 1) leaves in a folder it occupies. */
+const LEGACY_LIVE_FILES = ["events.jsonl", "socket-identity"];
+
 /**
  * Claim host epoch `epoch` for this process. The exclusive create of `epochs/<epoch>.lease` is the
  * kernel-atomic arbiter: of two racing claimers, exactly one wins and the other gets EEXIST.
- * A claim past epoch 1 also needs the previous epoch's host proven dead; alive or unknown throws.
+ * Claims are ordered: a claim is refused once any later epoch has a claim or the published lease,
+ * and a claim past epoch 1 needs the newest earlier claim's host, the published lease's host, and
+ * the last logged host all proven dead, and the last logged provider group proven gone. Epoch 1
+ * also refuses a folder an earlier host (of any protocol) already occupies.
  * The caller still has to publish the lease with publishHostLease once it is ready to own the folder.
  */
 export function claimHostEpoch(hostDir: string, epoch: number, info: Omit<HostLease, "epoch" | "claimedAt"> & { claimedAt?: string }): HostLease {
   if (!Number.isInteger(epoch) || epoch < 1) throw new Error("invalid host epoch");
-  const dir = join(hostDir, "epochs");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (epoch > 1) {
-    // A host from before leases left only its host.started event.
-    const prev: ProcessIdentity & { epoch: number } | null =
-      readHostLease(hostDir) ?? readLeaseFile(epochLeasePath(hostDir, epoch - 1)) ?? lastLoggedHost(hostDir);
-    if (prev) {
+  const current = readHostLease(hostDir);
+  const claimed = claimedEpochs(hostDir);
+  const newest = claimed.at(-1);
+  if (newest !== undefined && newest > epoch) throw new StaleEpochError(epoch, newest);
+  if (claimed.includes(epoch)) {
+    // Someone already claimed this epoch: the exclusive create below fails with EEXIST.
+  } else if (current && current.epoch >= epoch) {
+    throw new StaleEpochError(epoch, current.epoch);
+  } else if (epoch === 1) {
+    // A protocol 1 host never wrote a lease; its log and socket identity show it occupies the folder.
+    const occupied = LEGACY_LIVE_FILES.find((name) => existsSync(join(hostDir, name)));
+    if (occupied) throw new Error(`host folder is already in use (${occupied} exists); refusing to start epoch 1 over it`);
+  } else {
+    // Every identity that may still hold the folder must be proven dead: the newest earlier claim
+    // (immutable, so a slow claimant can't hide behind an older published lease), the published
+    // lease, and the last host.started (a host from before leases left only that).
+    const below = claimed.filter((n) => n < epoch).at(-1);
+    const candidates: (ProcessIdentity & { epoch: number })[] = [];
+    if (below !== undefined) {
+      const lease = readLeaseFile(epochLeasePath(hostDir, below));
+      if (lease) candidates.push(lease);
+    }
+    if (current) candidates.push(current);
+    const logged = lastLoggedHost(hostDir);
+    if (logged) candidates.push(logged);
+    for (const prev of candidates) {
       if (prev.epoch >= epoch) throw new StaleEpochError(epoch, prev.epoch);
       const liveness = hostLiveness(prev);
       if (liveness !== "dead") throw new Error(`host epoch ${prev.epoch} is ${liveness === "alive" ? "still running" : "not proven stopped"}`);
     }
+    const provider = lastProviderState(hostDir);
+    if (provider) throw new Error(`host epoch ${provider.epoch}'s provider ${provider.reason}; refusing to take over until it has exited`);
   }
+  const dir = join(hostDir, "epochs");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const lease: HostLease = {
     epoch, pid: info.pid, startedAt: info.startedAt, socketPath: info.socketPath,
     claimedAt: info.claimedAt ?? new Date().toISOString(),
@@ -142,32 +186,77 @@ export function claimHostEpoch(hostDir: string, epoch: number, info: Omit<HostLe
     closeSync(fd);
   }
   syncDirectory(dir);
+  syncDirectory(hostDir);
   return lease;
 }
 
-// The last host.started identity in the event log, read without schema checks so a torn tail can't hide it.
-function lastLoggedHost(hostDir: string): ProcessIdentity & { epoch: number } | null {
+// The log's frames, parsed without schema checks so a torn tail can't hide what came before it.
+function looseEvents(hostDir: string): Record<string, unknown>[] {
   let text: string;
   try {
     text = readFileSync(join(hostDir, "events.jsonl"), "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   }
-  let found: ProcessIdentity & { epoch: number } | null = null;
+  const events: Record<string, unknown>[] = [];
   for (const line of text.split("\n")) {
     try {
-      const event = JSON.parse(line) as { type?: unknown; pid?: unknown; startedAt?: unknown; epoch?: unknown };
-      if (event.type === "host.started" && typeof event.pid === "number" && typeof event.startedAt === "string") {
-        found = { pid: event.pid, startedAt: event.startedAt, epoch: typeof event.epoch === "number" ? event.epoch : 1 };
-      }
+      const event = JSON.parse(line) as unknown;
+      if (event && typeof event === "object") events.push(event as Record<string, unknown>);
     } catch {}
+  }
+  return events;
+}
+
+/**
+ * Why the last logged epoch's provider group can't be shown gone, or null when it can (or that
+ * epoch never spawned a tracked group). An unverified spawn without a later exit record, or a
+ * recorded group that still has members or can't be checked, all count as not gone.
+ */
+function lastProviderState(hostDir: string): { epoch: number; reason: string } | null {
+  const events = looseEvents(hostDir);
+  let start = -1;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i]?.type === "host.started") { start = i; break; }
+  }
+  const segment = events.slice(Math.max(0, start));
+  const startedEpoch = start >= 0 ? events[start]?.epoch : undefined;
+  const epoch = typeof startedEpoch === "number" ? startedEpoch : 1;
+  const last = segment.findLast((event) => event.type === "provider.spawn_unverified" || event.type === "session.exited");
+  if (last?.type === "provider.spawn_unverified") return { epoch, reason: "was spawned without a verified identity and its exit is unconfirmed" };
+  const spawned = segment.findLast((event) => event.type === "provider.spawned");
+  if (!spawned) return null;
+  const pgid = spawned.pgid;
+  if (typeof pgid !== "number" || !Number.isInteger(pgid) || pgid <= 1) return { epoch, reason: "group can't be identified" };
+  try {
+    if (signal(-pgid, 0)) return { epoch, reason: `group ${pgid} is still running` };
+  } catch {
+    return { epoch, reason: `group ${pgid} can't be checked` };
+  }
+  return null;
+}
+
+// The last host.started identity in the event log, read without schema checks so a torn tail can't hide it.
+function lastLoggedHost(hostDir: string): ProcessIdentity & { epoch: number } | null {
+  let found: ProcessIdentity & { epoch: number } | null = null;
+  for (const event of looseEvents(hostDir)) {
+    if (event.type === "host.started" && typeof event.pid === "number" && typeof event.startedAt === "string") {
+      found = { pid: event.pid, startedAt: event.startedAt, epoch: typeof event.epoch === "number" ? event.epoch : 1 };
+    }
   }
   return found;
 }
 
-/** Atomically make `lease` the job's current host lease. */
+/**
+ * Atomically make `lease` the job's current host lease. The lease only moves forward: publishing
+ * is refused once the published lease is at or past `lease.epoch`, or a later epoch has a claim.
+ */
 export function publishHostLease(hostDir: string, lease: HostLease): void {
+  const current = readHostLease(hostDir);
+  if (current && current.epoch >= lease.epoch) throw new StaleEpochError(lease.epoch, current.epoch);
+  const newest = claimedEpochs(hostDir).at(-1);
+  if (newest !== undefined && newest > lease.epoch) throw new StaleEpochError(lease.epoch, newest);
   writeFileAtomic(currentLeasePath(hostDir), JSON.stringify(lease) + "\n");
 }
 
@@ -219,6 +308,8 @@ export function writeTurnInput(hostDir: string, turn: number, text: string): str
   }
   syncDirectory(dir);
   syncDirectory(join(hostDir, "turns"));
+  // The first turn also created `turns` itself: its entry in the host folder must be durable too.
+  syncDirectory(hostDir);
   return createHash("sha256").update(text).digest("hex");
 }
 
@@ -549,4 +640,82 @@ export function gitBranch(workdir: string): string | null {
     // Outside git, unborn HEAD, or git unavailable.
   }
   return null;
+}
+
+/**
+ * Cross-process lock. The lock directory holds an `owner` file with the owner's pid and a token.
+ * A lock older than 30s is recovered only when its owner process is gone (or never wrote an owner,
+ * as when a CLI died between mkdir and the write, or the host's own pane lock). A live owner keeps
+ * the lock however long it takes. Release removes the directory only while the token is still ours.
+ */
+export async function takeLock(dir: string): Promise<() => void> {
+  const deadline = Date.now() + 60_000;
+  const token = randomUUID();
+  for (;;) {
+    let made = false;
+    try {
+      mkdirSync(dir);
+      made = true;
+    } catch {
+      // Held by someone else, or not creatable yet. Fall through to the stale check.
+    }
+    if (made) {
+      try {
+        writeFileSync(join(dir, "owner"), `${process.pid} ${token}\n`);
+      } catch (error) {
+        // Never proceed holding an ownerless lock that release cannot match.
+        rmSync(dir, { recursive: true, force: true });
+        throw error;
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        if (readOwner(dir)?.token === token) rmSync(dir, { recursive: true, force: true });
+      };
+    }
+    try {
+      if (Date.now() - statSync(dir).mtimeMs > 30_000) recoverStaleLock(dir);
+    } catch {
+      // gone already
+    }
+    if (Date.now() > deadline) throw new Error(`could not take the pane lock ${dir}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+function readOwner(dir: string): { pid: number; token: string } | null {
+  try {
+    const [pid, token] = readFileSync(join(dir, "owner"), "utf8").trim().split(" ");
+    return pid && token && Number.isInteger(Number(pid)) ? { pid: Number(pid), token } : null;
+  } catch {
+    return null;
+  }
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Remove an old lock whose owner is gone. Move it aside first so a new owner's lock is never removed by mistake. */
+function recoverStaleLock(dir: string): void {
+  const seen = readOwner(dir);
+  if (seen && processAlive(seen.pid)) return;
+  const aside = `${dir}.stale-${randomUUID()}`;
+  renameSync(dir, aside);
+  if (readOwner(aside)?.token !== seen?.token) {
+    // The lock changed hands between the check and the move. Put it back.
+    try {
+      renameSync(aside, dir);
+      return;
+    } catch {
+      // A newer lock exists. Drop the moved one below.
+    }
+  }
+  rmSync(aside, { recursive: true, force: true });
 }

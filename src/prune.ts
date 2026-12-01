@@ -8,7 +8,7 @@ import { join, relative, resolve, isAbsolute, sep } from "node:path";
 import { recordedSocketIdentity, socketIdentity } from "./host/control.ts";
 import { readEvents } from "./host/eventlog.ts";
 import {
-  eventsForEpoch, hostLiveness, isJobId, isPathComponent, paneLockDirectory, readHostLease, stopRecordPath, type HostLease,
+  claimedEpochs, eventsForEpoch, hostLiveness, isJobId, isPathComponent, paneLockDirectory, readHostLease, stopRecordPath, type HostLease,
 } from "./host/hoststate.ts";
 import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "./host/protocol.ts";
 import { nonTerminal, takeLock, worktreeOf, type Ctx } from "./jobs.ts";
@@ -405,6 +405,19 @@ export async function prune(ctx: Ctx, { olderThanMs, dryRun }: { olderThanMs: nu
   return report;
 }
 
+/** Why a host folder judged at `epoch` now belongs to a newer epoch, or null when it does not. */
+function newerEpoch(hostDir: string, epoch: number): string | null {
+  try {
+    const lease = readHostLease(hostDir)?.epoch ?? 1;
+    if (lease !== epoch) return `host epoch ${lease} took over during prune`;
+    const claimed = claimedEpochs(hostDir).at(-1);
+    if (claimed !== undefined && claimed > epoch) return `host epoch ${claimed} claimed the job during prune`;
+  } catch (error) {
+    return `host lease can't be read: ${message(error)}`;
+  }
+  return null;
+}
+
 /** Check the job again under its pane lock, delete the row if no column changed, then its folders. */
 async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
   deleted: boolean; freed: number; errors: string[]; kept?: string;
@@ -428,6 +441,12 @@ async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
     epoch = verdict.epoch ?? 1;
     // The stop record goes after the row, so its folder must still be a real one before the row does.
     checkRoot(ctx.stateDir, "stops");
+    // Judging awaited Rex. A newer epoch that claimed or took over the folder meanwhile owns the
+    // job now: checked last, right before the row goes, so a takeover keeps the whole job.
+    if (job.transport === "host") {
+      const takeover = newerEpoch(join(ctx.stateDir, "hosts", id), epoch);
+      if (takeover) return { ...result, kept: takeover };
+    }
     if (!ctx.store.deleteIfUnchanged(snapshot)) return { ...result, kept: "the row changed during prune" };
   } catch (error) {
     return { ...result, errors: [`${id}: the row could not be deleted, so the job is kept: ${message(error)}`] };

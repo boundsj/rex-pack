@@ -90,12 +90,26 @@ test("retry settings round-trip globally and per worker, and unset leaves no emp
   assert.deepEqual(only, { workers: {} });
 });
 
+test("a worker named retry keeps its config commands; only retry.usageLimits and retry.afterInterruption are global (N01)", () => {
+  let config = setField({}, "retry.model", "opus");
+  assert.deepEqual(config, { workers: { retry: { model: "opus" } } });
+  config = setField(config, "retry.effort", "high");
+  config = setField(config, "retry.usageLimits", "false");
+  assert.deepEqual(config, { workers: { retry: { model: "opus", effort: "high" } }, retry: { usageLimits: false } });
+  config = setField(config, "retry.retry.afterInterruption", "false");
+  assert.deepEqual(config.workers?.retry, { model: "opus", effort: "high", retry: { afterInterruption: false } });
+  config = setField(config, "retry.model", undefined);
+  assert.deepEqual(config.workers?.retry, { effort: "high", retry: { afterInterruption: false } });
+  assert.deepEqual(config.retry, { usageLimits: false });
+});
+
 test("retry settings reject non-boolean values, unknown retry fields and bad nesting", () => {
   for (const value of ["yes", "1", "0", "TRUE", ""]) {
     assert.throws(() => setField({}, "retry.usageLimits", value), /must be true or false/, value);
     assert.throws(() => setField({}, "claude.retry.afterInterruption", value), /must be true or false/, value);
   }
-  assert.throws(() => setField({}, "retry.forever", "true"), /unknown retry field "forever"/);
+  // Only the two global retry keys are reserved; any other retry.FIELD is a worker named "retry".
+  assert.throws(() => setField({}, "retry.forever", "true"), /unknown field "forever"/);
   assert.throws(() => setField({}, "claude.retry.forever", "true"), /unknown retry field "forever"/);
   assert.throws(() => setField({}, "claude.retry", "true"), /unknown field "retry"/);
   assert.throws(() => setField({}, "claude.retry.usageLimits.extra", "true"), /expected WORKER or WORKER.FIELD/);

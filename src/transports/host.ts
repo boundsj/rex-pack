@@ -9,6 +9,7 @@ import { callControl, RejectedOperation, recordedSocketIdentity, socketIdentity,
 import { readEvents } from "../host/eventlog.ts";
 import {
   eventsForEpoch, hostAlive, hostDirectory, hostLiveness, readHostLease, reapGroup, snapshot, snapshotPath, validateState, within,
+  type ProcessIdentity,
 } from "../host/hoststate.ts";
 import { HostSpec, PANE_SHUTDOWN_CODE, PendingRequest, SHUTDOWN_CODE, type LogEvent } from "../host/protocol.ts";
 import { renderEvents } from "../host/render.ts";
@@ -79,6 +80,9 @@ function segmentAt(events: LogEvent[], index: number): LogEvent[] {
   return events.slice(start, end);
 }
 
+/** A send whose earlier attempt may have reached an epoch that a newer one has since replaced. */
+class EpochChanged extends UnknownDelivery {}
+
 export class HostTransport implements Transport {
   readonly name = "host";
 
@@ -121,6 +125,23 @@ export class HostTransport implements Transport {
     return { epoch, all, scoped: eventsForEpoch(all, epoch) };
   }
 
+  /**
+   * The process that holds `view`'s epoch: its logged host.started, else the published lease when
+   * it names that epoch. A host publishes its lease before it logs its start, so a host that died
+   * in between is still identified (and can be proven dead).
+   */
+  hostIdentity(job: Pick<Job, "id">, view: EpochView = this.view(job)): ProcessIdentity | undefined {
+    const started = view.scoped.find((event) => event.type === "host.started");
+    if (started?.type === "host.started") return started;
+    try {
+      const lease = readHostLease(this.directory(job));
+      if (lease?.epoch === view.epoch) return lease;
+    } catch {
+      // An unreadable lease identifies nobody.
+    }
+    return undefined;
+  }
+
   /** Whether a newer epoch than `epoch` has claimed the job since it was observed. */
   private superseded(job: Pick<Job, "id">, epoch: number): boolean {
     try {
@@ -152,7 +173,7 @@ export class HostTransport implements Transport {
   }
 
   hostExited(job: Pick<Job, "id">): boolean {
-    const host = this.view(job).scoped.find((event) => event.type === "host.started");
+    const host = this.hostIdentity(job);
     return host !== undefined && !hostAlive(host);
   }
 
@@ -287,15 +308,27 @@ export class HostTransport implements Transport {
     const asked = steer;
     // Set once a request may have reached the host without an answer coming back.
     let ambiguous = false;
+    // Every attempt goes to the epoch the first one saw. A newer epoch has no record of what the
+    // older host may have taken before it died, so resending there could deliver the input twice.
+    const pinned = this.observedEpoch(job);
     for (let attempt = 0; ; attempt++) {
       try {
+        const view = this.view(job);
+        if (view.epoch !== pinned) {
+          const message = `a newer host epoch (${view.epoch}) took over from epoch ${pinned} during this send`;
+          if (ambiguous) {
+            throw new EpochChanged(`rex-pack can't tell whether host epoch ${pinned} got this input (${message}). Don't send it again; read the job's status.`);
+          }
+          throw new RejectedOperation(`${message}; it was not delivered, send again`);
+        }
         const op: ControlOperation = steer
           ? { op: "send", text, commandId, steer: true }
           : { op: "send", text, commandId };
-        return Acceptance.parse(await this.call(job, op, this.view(job), Math.max(1, end - Date.now())));
+        return Acceptance.parse(await this.call(job, op, view, Math.max(1, end - Date.now())));
       } catch (error) {
         const receipt = this.receipt(job, commandId);
         if (receipt) return receipt;
+        if (error instanceof EpochChanged) throw error;
         // A host started by an older rex-pack rejects the steer flag. Send once more without it.
         if (steer && error instanceof RejectedOperation && error.message === "invalid host request") {
           steer = false;
@@ -326,7 +359,7 @@ export class HostTransport implements Transport {
       await this.call(job, { op: "hello" }, view);
       return "alive";
     } catch {
-      const host = view.scoped.findLast((event) => event.type === "host.started");
+      const host = this.hostIdentity(job, view);
       if (!host) return "unknown";
       return hostLiveness(host);
     }
@@ -366,8 +399,15 @@ export class HostTransport implements Transport {
   private async settleShutdown(job: Job, terminal: TurnOutcome, view: EpochView): Promise<HostTurnOutcome> {
     const code = terminal.failure?.code;
     if (code !== SHUTDOWN_CODE && code !== PANE_SHUTDOWN_CODE) return { ...terminal, epoch: view.epoch };
-    const events = view.scoped;
-    const started = events.find((event) => event.type === "host.started");
+    // Judge the epoch that logged the turn's end, never whichever epoch holds the lease now.
+    const endIndex = view.all.findIndex((event) => event.seq === terminal.seq);
+    const events = endIndex >= 0 ? segmentAt(view.all, endIndex) : view.scoped;
+    const ownStart = events.find((event) => event.type === "host.started");
+    const endEpoch = ownStart?.type === "host.started" ? ownStart.epoch : view.epoch;
+    if (endEpoch !== view.epoch) {
+      return { ...terminal, status: job.status, detail: job.detail ?? "", seq: job.event_seq, ...(job.failure ? { failure: job.failure } : {}), epoch: view.epoch };
+    }
+    const started = ownStart;
     const group = events.findLast((event) => event.type === "provider.spawned");
     const { failure, ...outcome } = terminal;
     // Turn settlement follows process exit. The pane can remain listed if the CLI
@@ -437,14 +477,24 @@ export class HostTransport implements Transport {
         const group = events.findLast((event) => event.type === "provider.spawned");
         const reaped = !providerExitUnconfirmed(events) && (!group || await reapGroup(group));
         const accepted = view.all.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === turn);
+        // The turn's own snapshot first. The shared result.md belongs to this turn only while no
+        // later turn has been accepted: a newer turn may have written it.
         let report = existsSync(this.reportPath(job, turn));
-        if (!report && accepted) {
+        const newer = view.all.some((event) => (event.type === "turn.accepted" || event.type === "turn.started") && event.turn > turn);
+        if (!report && accepted && !newer) {
           report = snapshot(this.directory(job), job.job_dir, turn, Date.parse(accepted.at)) !== null
             || existsSync(this.reportPath(job, turn));
         }
         const expired = requests.length ? `; expired requests: ${requests.map((request) => request.id).join(", ")}` : "";
         const orphan = reaped ? "" : "; provider group termination unconfirmed";
         await saveScreen(this.rex, job, job.block_id);
+        // A replacement may have taken over during the capture: this verdict is then about a dead
+        // epoch, not the job. Look again rather than report it.
+        if (this.superseded(job, view.epoch)) {
+          const timedOut = await reobserve();
+          if (timedOut) return timedOut;
+          continue;
+        }
         return {
           ...base, requests: [], status: report ? "done" : "exited",
           detail: `host exited${report ? "; recovered report" : ""}${expired}${orphan}`,
@@ -480,11 +530,16 @@ export class HostTransport implements Transport {
     return PendingRequest.parse(await this.call(job, { op: "respond", id, seq, decision }, view));
   }
 
-  async stop(job: Job): Promise<"closed" | "unconfirmed"> {
+  /**
+   * Shut the host down and close its pane. With `expectedEpoch`, only that epoch's host: once a
+   * newer epoch holds the lease, nothing is shut down or closed and the stop is unconfirmed.
+   */
+  async stop(job: Job, expectedEpoch?: number): Promise<"closed" | "unconfirmed"> {
     const deadline = Date.now() + 15_000;
     try {
       await within(async () => {
         const view = this.view(job);
+        if (expectedEpoch !== undefined && view.epoch !== expectedEpoch) throw new Error("a newer host epoch took over");
         const started = view.scoped.find((event) => event.type === "host.started");
         const shutdownAt = Date.now();
         if (started && hostLiveness(started) !== "dead") {

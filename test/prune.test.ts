@@ -11,7 +11,7 @@ import { test, type TestContext } from "node:test";
 import { main } from "../src/cli.ts";
 import { socketIdentity } from "../src/host/control.ts";
 import { EventLog } from "../src/host/eventlog.ts";
-import { hostDirectory, processInfo, stopRecordPath, writeStopIntent } from "../src/host/hoststate.ts";
+import { claimHostEpoch, hostDirectory, processInfo, publishHostLease, stopRecordPath, writeStopIntent } from "../src/host/hoststate.ts";
 import { durationMs, type Ctx } from "../src/jobs.ts";
 import { diskUsage, prune, pruneHint } from "../src/prune.ts";
 import { Store, type Job, type JobStatus } from "../src/store.ts";
@@ -766,4 +766,30 @@ test("prune's preview counts the stop file the way removal does, so the totals m
   assert.equal(real.jobs[0]!.bytes, dry.jobs[0]!.bytes);
   assert.equal(real.bytes, dry.bytes);
   assert.equal(dry.jobs[0]!.bytes % 512, 0, "allocated blocks, not a logical length");
+});
+
+test("a host epoch that takes over during prune's final pane check keeps the whole job (D10)", async (t) => {
+  const f = fixture(t);
+  const job = f.add("takeover", { pane: true, host: "dead" });
+  f.panes.delete(job.block_id!);
+  writeStopIntent(f.stateDir, job.id, { requestedAt: new Date().toISOString(), by: "cli_cancel" });
+  const hostDir = hostDirectory(f.stateDir, job.id);
+  let calls = 0;
+  const exists = f.rex.exists;
+  f.rex.exists = async (block?: string) => {
+    // The second check is removeJob's final one, under the pane lock. A replacement claims and publishes now.
+    if (block === job.block_id && ++calls === 2) {
+      const me = { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: join(hostDir, "host-e2.sock") };
+      publishHostLease(hostDir, claimHostEpoch(hostDir, 2, me));
+    }
+    return exists(block);
+  };
+  const report = await run(f.ctx);
+  assert.equal(calls, 2);
+  assert.deepEqual(report.jobs, []);
+  assert.match(report.kept.find((entry) => entry.id === job.id)?.reason ?? "", /host epoch 2 took over during prune/);
+  assert.deepEqual(f.ids(), ["takeover"], "the row was deleted");
+  assert(existsSync(job.job_dir), "the job folder was deleted");
+  assert(existsSync(hostDir));
+  assert(existsSync(stopRecordPath(f.stateDir, job.id)), "the stop record was deleted");
 });

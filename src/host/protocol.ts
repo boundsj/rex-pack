@@ -90,6 +90,8 @@ export const LogEvent = z.discriminatedUnion("type", [
     type: z.literal("session.identified"),
     nativeSessionId: z.string().min(1),
     accountFingerprint: z.string().min(1).nullable().exactOptional(),
+    // The model the provider reported with the confirmation (Claude's system/init.model).
+    effectiveModel: z.string().min(1).nullable().exactOptional(),
   }),
   event.extend({ type: z.literal("session.failed"), failure: Failure }),
   event.extend({

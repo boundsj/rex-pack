@@ -1,15 +1,16 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, rmdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface, type Key } from "node:readline";
 import { Writable } from "node:stream";
-import { removeLiveFiles, serveControl, UnknownOutcome } from "./control.ts";
-import { EventLog } from "./eventlog.ts";
+import { removeLiveFiles, serveControl, UnknownOutcome, writeHostToken } from "./control.ts";
+import { EventLog, readEvents } from "./eventlog.ts";
 import { detectRenderOptions, type RenderOptions } from "./format.ts";
 import {
-  claimHostEpoch, gitBranch, hostDirectory, isCurrentEpoch, paneLockDirectory, processInfo, publishHostLease, readStopIntent,
-  reapGroup, snapshot, socketFor, turnInputPath, within, writeStopIntent, writeTurnInput, type GroupIdentity,
+  claimHostEpoch, dispatchLockDirectory, eventsForEpoch, gitBranch, hostDirectory, isCurrentEpoch, paneLockDirectory, processInfo,
+  publishHostLease, readStopIntent, reapGroup, snapshot, socketFor, takeLock, turnInputPath, within, writeStopIntent, writeTurnInput,
+  type GroupIdentity,
 } from "./hoststate.ts";
 import {
   createViewState,
@@ -99,8 +100,6 @@ export interface HostOptions {
 export async function runHost(input: HostSpec, factory: Factory, options: HostOptions = {}): Promise<void> {
   // Parsed again so a spec from before epochs and retry gets their defaults (epoch 1, retries on).
   const spec = HostSpec.parse(input);
-  const token = readFileSync(join(spec.hostDir, "token"), "utf8").trim();
-  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("invalid host token");
   const startedAt = processInfo(process.pid)?.startedAt;
   if (!startedAt) throw new Error("cannot identify host process");
   if (realpathSync(spec.hostDir) !== hostDirectory(realpathSync(spec.stateDir), spec.jobId)) {
@@ -108,12 +107,24 @@ export async function runHost(input: HostSpec, factory: Factory, options: HostOp
   }
   const socketPath = socketFor(spec.hostDir, spec.jobId, spec.epoch);
   // The exclusive create of this epoch's claim file claims the job: a second start of the same
-  // epoch fails here and touches nothing. A later epoch also needs the earlier host proven dead.
+  // epoch fails here and touches nothing. A later epoch also needs the earlier host and its
+  // provider proven gone, and epoch 1 refuses a folder an older host occupies. Until the claim is
+  // published and the log opened, this process reads, creates and removes none of the control files.
   const lease = claimHostEpoch(spec.hostDir, spec.epoch, { pid: process.pid, startedAt, socketPath });
+  // Publish the lease before the log: every append is fenced on it.
+  publishHostLease(spec.hostDir, lease);
+  const log = EventLog.open(spec.hostDir, { epoch: spec.epoch });
   try {
-    // Publish the lease before the log: every append is fenced on it.
-    publishHostLease(spec.hostDir, lease);
-    const log = EventLog.open(spec.hostDir, { epoch: spec.epoch });
+    // Epoch 1 uses the token its launcher made for it. A later epoch makes its own, replacing the
+    // dead predecessor's, so no client holding the old token can reach this host.
+    let token: string;
+    if (spec.epoch === 1) {
+      token = readFileSync(join(spec.hostDir, "token"), "utf8").trim();
+    } else {
+      token = randomBytes(32).toString("hex");
+      writeHostToken(spec.hostDir, token);
+    }
+    if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("invalid host token");
     await runClaimed(spec, factory, options, token, startedAt, log, socketPath);
   } catch (error) {
     // This process owns the folder now. The socket goes only if this host recorded it, and nothing
@@ -123,6 +134,47 @@ export async function runHost(input: HostSpec, factory: Factory, options: HostOp
     } catch {}
     throw error;
   }
+}
+
+/**
+ * Why a replacement host must keep refusing new input until reconciliation (a later change) has
+ * verified the earlier epoch's work, or null when it may take input now: a resume, an earlier turn
+ * with no recorded end, or a provider identity that differs from the earlier epoch's.
+ */
+function replacementHold(
+  spec: HostSpec, ready: { accountFingerprint?: string | null; effectiveModel?: string | null },
+): string | null {
+  if (spec.epoch === 1) return null;
+  if (spec.resume) return `host epoch ${spec.epoch} can't verify the resumed session yet; it takes no input until it is reconciled`;
+  const all = readEvents(spec.hostDir);
+  const ownStart = all.findIndex((event) => event.type === "host.started" && event.epoch === spec.epoch);
+  const prior = ownStart < 0 ? all : all.slice(0, ownStart);
+  const ended = new Set(prior.flatMap((event) => event.type === "turn.ended" ? [event.turn] : []));
+  const open = prior.find((event) => event.type === "turn.accepted" && !ended.has(event.turn));
+  if (open?.type === "turn.accepted") {
+    return `turn ${open.turn} from an earlier host has no recorded end; host epoch ${spec.epoch} takes no input until it is reconciled`;
+  }
+  // The earlier epoch's last reported identity, from its own events only.
+  const lastStart = prior.findLast((event) => event.type === "host.started");
+  const previous = lastStart?.type === "host.started" ? eventsForEpoch(prior, lastStart.epoch) : prior;
+  let account: string | null | undefined;
+  let model: string | null | undefined;
+  for (const event of previous) {
+    if (event.type === "session.ready") {
+      if (event.accountFingerprint !== undefined) account = event.accountFingerprint;
+      if (event.effectiveModel !== undefined) model = event.effectiveModel;
+    } else if (event.type === "session.identified") {
+      if (event.accountFingerprint !== undefined) account = event.accountFingerprint;
+      if (event.effectiveModel !== undefined) model = event.effectiveModel;
+    }
+  }
+  if (account && ready.accountFingerprint && account !== ready.accountFingerprint) {
+    return `host epoch ${spec.epoch} signed in to a different provider account than the earlier host; it takes no input until it is reconciled`;
+  }
+  if (model && ready.effectiveModel && model !== ready.effectiveModel) {
+    return `host epoch ${spec.epoch} runs ${ready.effectiveModel}, not the earlier host's ${model}; it takes no input until it is reconciled`;
+  }
+  return null;
 }
 
 async function runClaimed(
@@ -187,7 +239,10 @@ async function runClaimed(
   let nextRequest = log.lastRequest;
   // Input is refused until startup reconciliation of any earlier epoch's turn is done.
   let reconciling = true;
-  let knownSessionId: string | null = null;
+  // Set when a replacement host must stay closed: why it refuses input.
+  let held: string | null = null;
+  // The session ID (and model) last logged as session.identified. Only a repeat of it is dropped.
+  let identifiedAs: { id: string; model: string | null | undefined } | null = null;
   let active: ActiveTurn | null = null;
   let idleStatus: "idle" | "done" | "error" = "idle";
   let sessionModel: string | null = null;
@@ -544,12 +599,15 @@ async function runClaimed(
     applyEvent(log.append({ type: "turn.confirmed", turn: turn.turn, commandId: turn.commandId, nativeTurnId, evidence }));
   }
 
-  function identified(nativeSessionId: string, accountFingerprint: string | null | undefined): void {
-    if (nativeSessionId === knownSessionId) return;
-    knownSessionId = nativeSessionId;
+  // The provider's first confirmation is always logged, even when it repeats the ID proposed at
+  // readiness: only then is the ID known to be the one the provider uses.
+  function identified(nativeSessionId: string, accountFingerprint: string | null | undefined, effectiveModel: string | null | undefined): void {
+    if (identifiedAs?.id === nativeSessionId && (effectiveModel === undefined || effectiveModel === identifiedAs.model)) return;
+    identifiedAs = { id: nativeSessionId, model: effectiveModel ?? identifiedAs?.model };
     applyEvent(log.append({
       type: "session.identified", nativeSessionId,
       ...(accountFingerprint !== undefined ? { accountFingerprint } : {}),
+      ...(effectiveModel !== undefined ? { effectiveModel } : {}),
     }));
   }
 
@@ -559,7 +617,7 @@ async function runClaimed(
       queueMicrotask(() => void shutdown());
       throw new Error(SUPERSEDED);
     }
-    if (reconciling) throw new Error(RECONCILING);
+    if (reconciling) throw new Error(held ?? RECONCILING);
   }
 
   function showExit(code: number | null, signal: string | null): void {
@@ -626,7 +684,7 @@ async function runClaimed(
         applyNotice(event.text);
         break;
       case "session.identified":
-        identified(event.nativeSessionId, event.accountFingerprint);
+        identified(event.nativeSessionId, event.accountFingerprint, event.effectiveModel);
         break;
       default:
         native(event);
@@ -657,17 +715,33 @@ async function runClaimed(
     applyEvent(acceptedEvent);
     updatePane();
     syncLiveFooter();
-    void Promise.resolve().then(() => {
+    void Promise.resolve().then(async () => {
       if (active !== turn || stopping) return;
-      if (stopRequested()) {
-        endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
-        return;
+      // The final stop check, the synced dispatch record, and the provider submission happen inside
+      // the job's dispatch critical section, the one a CLI stop is recorded in. A stop is therefore
+      // wholly before them (and wins) or wholly after (and interrupts the started turn).
+      const release = await takeLock(dispatchLockDirectory(spec.stateDir, spec.jobId));
+      let starting: ReturnType<ProviderSession["startTurn"]> | undefined;
+      try {
+        if (active !== turn || stopping) return;
+        if (stopRequested()) {
+          endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
+          return;
+        }
+        // Test hook: die where a crash proves the provider was never asked to start the turn.
+        if (options.crashBeforeDispatch) process.kill(process.pid, "SIGKILL");
+        // Synced before the provider write: a later epoch must never replay input that may have been sent.
+        log.append({ type: "turn.dispatching", turn: turn.turn, commandId, epoch: spec.epoch }, { sync: true });
+        // Checked again once the fsync returned, synchronously before the submission.
+        if (stopRequested()) {
+          endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
+          return;
+        }
+        starting = provider.startTurn(turn.turn, text, commandId);
+      } finally {
+        release();
       }
-      // Test hook: die where a crash proves the provider was never asked to start the turn.
-      if (options.crashBeforeDispatch) process.kill(process.pid, "SIGKILL");
-      // Synced before the provider write: a later epoch must never replay input that may have been sent.
-      log.append({ type: "turn.dispatching", turn: turn.turn, commandId, epoch: spec.epoch }, { sync: true });
-      return provider.startTurn(turn.turn, text, commandId);
+      return starting;
     }).then((started) => {
       if (active !== turn || !started) return;
       // turn.started is strict: only the native turn ID and effective settings go in it.
@@ -1010,7 +1084,6 @@ async function runClaimed(
       if (openingExit) throw transportFailure("provider process exited before it was ready");
       open = true;
       sessionModel = ready.model;
-      if (ready.nativeSessionId) knownSessionId = ready.nativeSessionId;
       applyEvent(log.append({
         type: "session.ready", model: ready.model, account: ready.account, effective: ready.effective,
         ...(ready.speed !== undefined ? { speed: ready.speed } : {}),
@@ -1018,8 +1091,12 @@ async function runClaimed(
         ...(ready.accountFingerprint !== undefined ? { accountFingerprint: ready.accountFingerprint } : {}),
         ...(ready.effectiveModel !== undefined ? { effectiveModel: ready.effectiveModel } : {}),
       }));
-      // Startup reconciliation of an earlier epoch's turn goes here; a fresh host has none.
-      reconciling = false;
+      // Startup reconciliation of an earlier epoch's turn goes here; a fresh host has none. Until it
+      // exists, a replacement whose predecessor left unfinished work, or whose provider identity
+      // differs, stays closed to input rather than run new work in the wrong context.
+      held = replacementHold(spec, ready);
+      if (held) applyNotice(held);
+      else reconciling = false;
       updatePane();
       syncLiveFooter();
     } catch (error) {

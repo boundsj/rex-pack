@@ -135,7 +135,7 @@ export type SessionEvent =
   | { type: "spawn.unverified" }
   | { type: "exited"; code: number | null; signal: string | null; stderrTail: string }
   | { type: "notice"; text: string }
-  | { type: "session.identified"; nativeSessionId: string; accountFingerprint?: string | null }
+  | { type: "session.identified"; nativeSessionId: string; accountFingerprint?: string | null; effectiveModel?: string | null }
   | { type: "turn.confirmed"; nativeTurnId: string; evidence: TurnConfirmationEvidence };
 
 export type TurnConfirmationEvidence = "provider_turn_id" | "stream_echo" | "assistant_echo" | "result_echo" | "history_check";
