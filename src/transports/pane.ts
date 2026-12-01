@@ -13,10 +13,13 @@ export class PaneTransport implements Transport {
   readonly name = "pane";
   private readonly rex: Rex;
   private readonly clock: Clock;
+  private readonly isStopped: (jobId: string) => boolean;
 
-  constructor(rex: Rex, clock: Clock = realClock) {
+  /** `isStopped` says whether a stop was recorded for a job; it is read right before each keystroke that submits or approves. */
+  constructor(rex: Rex, clock: Clock = realClock, isStopped: (jobId: string) => boolean = () => false) {
     this.rex = rex;
     this.clock = clock;
+    this.isStopped = isStopped;
   }
 
   async launch(job: Job, spec: LaunchSpec): Promise<LaunchOutcome> {
@@ -54,7 +57,7 @@ export class PaneTransport implements Transport {
 
   async send(job: Job, text: string, _commandId: string): Promise<{ turn: null; sentAt: number }> {
     if (!job.block_id) throw new Error(`job ${job.id} has no pane`);
-    const sentAt = await send(this.rex, job.block_id, text, adapters[job.provider]?.kind, this.clock);
+    const sentAt = await send(this.rex, job.block_id, text, adapters[job.provider]?.kind, this.clock, () => this.isStopped(job.id));
     return { turn: null, sentAt };
   }
 
@@ -71,13 +74,14 @@ export class PaneTransport implements Transport {
       ...(adapters[job.provider]?.approveWritesInJobDir ? { approveIn: job.job_dir } : {}),
       finished: hasResult,
       onApproved: (path) => appendFileSync(join(job.job_dir, "approvals.log"), `${new Date().toISOString()} approved write ${path}\n`),
+      isStopped: () => this.isStopped(job.id),
     }, this.clock);
     if (outcome.status === "running" && outcome.unreachable) {
       // Rex could not answer: keep a blocked worker blocked rather than guessing it moved on.
       if (job.status === "blocked") return { ...position, status: "blocked", detail: job.detail ?? outcome.detail };
       return { ...position, status: "running", detail: outcome.detail };
     }
-    const captured = await this.captureScreen(job, job.block_id);
+    const captured = await saveScreen(this.rex, job, job.block_id);
     if (outcome.status === "done" && !hasResult()) {
       return { ...position, status: "no_result", detail: `the turn ended without writing ${report}` };
     }
@@ -85,14 +89,6 @@ export class PaneTransport implements Transport {
     const detail = captured && (outcome.status === "exited" || outcome.status === "error")
       ? `${outcome.detail}; last screen saved to ${screenPath(job)}` : outcome.detail;
     return { ...position, status: outcome.status, detail };
-  }
-
-  /** Save the pane's screen; true only when this call wrote screen.txt (a gone pane leaves none). */
-  private async captureScreen(job: Job, block: string): Promise<boolean> {
-    const before = statSync(screenPath(job), { throwIfNoEntry: false })?.ino;
-    await saveScreen(this.rex, job, block);
-    const after = statSync(screenPath(job), { throwIfNoEntry: false })?.ino;
-    return after !== undefined && after !== before;
   }
 
   async respond(_job: Job, _requestId: string, _decision: Decision, _seq: number): Promise<never> {
@@ -124,7 +120,10 @@ export class PaneTransport implements Transport {
     const state = await paneState(this.rex, job.block_id);
     if (state === "gone") return null;
     if (state === "unknown") return { alive: null, unreachable: true };
-    const rec = await this.rex.status(job.block_id);
-    return { ...(rec ?? {}), alive: await this.rex.alive(job.block_id) };
+    const rec = await this.rex.status(job.block_id).catch(() => null);
+    const alive = await this.rex.alive(job.block_id).catch(() => null);
+    // Inspect answered but neither query did: a partial outage, not fresh evidence about the turn.
+    if (rec === null && alive === null) return { alive: null, unreachable: true };
+    return { ...(rec ?? {}), alive };
   }
 }

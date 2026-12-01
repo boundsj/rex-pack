@@ -9,9 +9,12 @@ export const resultPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "resu
 export const briefPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "brief.md");
 export const screenPath = (job: Pick<Job, "job_dir">) => join(job.job_dir, "screen.txt");
 
-/** Save the last 400 lines of the pane as screen.txt. The pane may already be gone, so errors are swallowed. */
-export async function saveScreen(rex: Rex, job: Pick<Job, "job_dir">, block: string | null): Promise<void> {
-  if (!block) return;
+/**
+ * Save the last 400 lines of the pane as screen.txt. True only when this call wrote it. The pane
+ * may already be gone, so errors are swallowed and give false.
+ */
+export async function saveScreen(rex: Rex, job: Pick<Job, "job_dir">, block: string | null): Promise<boolean> {
+  if (!block) return false;
   try {
     const screen = await within(() => rex.screen(block), 1500, "screen capture timed out");
     // Stage on the same filesystem, outside the worker's writable job directory.
@@ -23,5 +26,8 @@ export async function saveScreen(rex: Rex, job: Pick<Job, "job_dir">, block: str
     } finally {
       rmSync(staging, { recursive: true, force: true });
     }
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }

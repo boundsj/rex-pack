@@ -111,6 +111,9 @@ async function runClaimed(
   const pending = new Set<RequestEntry>();
   const shownRequests = new Map<string, RequestEntry>();
   const resolved = new Map<string, Source>();
+  // The private stop record is the one authority on a deliberate stop; read it right before any provider write.
+  const stopRequested = () => readStopIntent(spec.stateDir, spec.jobId) !== null;
+  const STOPPED = "this job was stopped; it takes no more input";
   const rawOutput = (text: string) => process.stdout.write(text);
   const status = (state: Parameters<typeof statusOsc>[0]) => rawOutput(statusOsc(state));
 
@@ -421,6 +424,8 @@ async function runClaimed(
     }
     if (request.seq !== seq) throw new Error(`sequence mismatch for ${id}`);
     if (!answerMatches(request, decision)) throw new Error(`invalid decision for ${id}`);
+    // A recorded stop wins over any grant still on its way: only a refusal may reach the provider.
+    if (decision.kind !== "deny" && stopRequested()) throw new Error(STOPPED);
     settle(entry, decision, by);
     return request;
   }
@@ -558,10 +563,6 @@ async function runClaimed(
         native(event);
     }
   }
-
-  // The private stop record is the one authority on a deliberate stop; read it right before any provider write.
-  const stopRequested = () => readStopIntent(spec.stateDir, spec.jobId) !== null;
-  const STOPPED = "this job was stopped; it takes no more input";
 
   let session: ProviderSession | undefined;
   function accept(text: string, commandId: string, by: "cli" | "pane"): Acceptance {
@@ -824,8 +825,11 @@ async function runClaimed(
         if (trimmed === "/exit") {
           try {
             writeStopIntent(spec.stateDir, spec.jobId, { requestedAt: new Date().toISOString(), by: "pane_exit" });
-          } catch {
-            // Shutting down still stops the worker; the record only guards later dispatch.
+          } catch (error) {
+            // Still shut down, since the user asked to stop, but say the stop was not recorded and
+            // exit non-zero so nothing reads this as a clean, durable stop.
+            pane.commit(safeText(`could not record the stop: ${(error as Error).message}`) + "\n");
+            process.exitCode = 1;
           }
         }
         void shutdown();

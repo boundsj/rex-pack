@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { closePane, send, start, waitTurn, writePath } from "../src/driver.ts";
+import { closePane, PromptNotSent, PromptStopped, send, start, waitTurn, writePath } from "../src/driver.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 
 const base = { label: "w", command: "claude", args: [], anchor: "block:p", kind: "claude" as const };
@@ -222,4 +222,62 @@ test("closePane: Rex unreachable is unconfirmed, and only a gone pane is closed"
   assert.equal(await closePane(rex, "block:w1", clock), "unconfirmed");
   rex.closeWorks = true;
   assert.equal(await closePane(rex, "block:w1", clock), "closed");
+});
+
+// PR 1 review: R1 (stop vs submit/approval), R4 (partial outage), R5 (provably unsent prompt).
+
+test("send: a stop recorded while the prompt is typed wins, so Enter is never pressed (R1)", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  let stopped = false;
+  const type = rex.type.bind(rex);
+  rex.type = async (block, text) => {
+    await type(block, text);
+    stopped = true; // cancel lands after the paste, before Enter
+  };
+  await assert.rejects(send(rex, "b", "do it", "claude", clock, () => stopped), PromptStopped);
+  assert.equal(rex.typed, "do it");
+  assert.ok(!rex.calls.some((c) => c[0] === "key"), "Enter was never pressed");
+});
+
+test("send: a stop recorded before typing, or Rex unable to confirm the worker, is provably unsent (R1, R5)", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  await assert.rejects(send(rex, "b", "do it", "claude", clock, () => true), PromptNotSent);
+  rex.queriesFail = true;
+  await assert.rejects(send(rex, "b", "do it", "claude", clock), PromptNotSent);
+  assert.ok(!rex.calls.some((c) => c[0] === "type" || c[0] === "key"), "nothing reached the pane");
+});
+
+test("waitTurn: a stopped job's write prompt is never approved (R1)", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const since = clock.t;
+  const path = "/jobs/x/result.md";
+  rex.report("blocked", { kind: "permission", msg: `approve Write: ${path}` });
+  rex.screenText = `Do you want to create result.md?\n❯ 1. Yes\n  2. No`;
+  rex.onKey = () => rex.report("done");
+  const r = await waitTurn(rex, "b", { since, timeoutMs: 5000, approveIn: "/jobs/x", isStopped: () => true }, clock);
+  assert.equal(r.status, "blocked");
+  assert.ok(!rex.calls.some((c) => c[0] === "key"), "Yes was never pressed");
+});
+
+test("waitTurn: inspect answering while process and status fail is unreachable, not fresh evidence (R4)", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const since = clock.t;
+  rex.report("blocked", { kind: "permission", msg: "approve Bash: rm" });
+  rex.queriesFail = true;
+  assert.equal(await rex.lookup("b"), "open");
+  const r = await waitTurn(rex, "b", { since, timeoutMs: 1000 }, clock);
+  assert.equal(r.status, "running");
+  assert.equal(r.status === "running" && r.unreachable, true);
+  assert.match(r.detail, /Rex is unreachable/);
+});
+
+test("fake Rex: exists() is false while Rex is unreachable, as the real CLI's failed inspect is", async () => {
+  const rex = new FakeRex(new FakeClock());
+  rex.unreachable = true;
+  assert.equal(await rex.exists("b"), false);
+  assert.equal(await rex.lookup("b"), "unknown");
 });

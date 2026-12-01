@@ -4,11 +4,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { Clock } from "./driver.ts";
+import { PromptNotSent, PromptStopped, type Clock } from "./driver.ts";
 import { paneState, type Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
 import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
-import { paneLockDirectory, readStopIntent, writeStopIntent, type StopIntent } from "./host/hoststate.ts";
+import { hostLiveness, paneLockDirectory, readStopIntent, writeStopIntent, type StopIntent } from "./host/hoststate.ts";
 import type { LogEvent, PendingRequest } from "./host/protocol.ts";
 import { Failure, type Decision } from "./host/session.ts";
 import { briefPath, resultPath } from "./jobfiles.ts";
@@ -120,7 +120,7 @@ export interface LaunchOptions {
 export function transportFor(job: Pick<Job, "transport">, ctx: Ctx): PaneTransport | HostTransport {
   return job.transport === "host"
     ? new HostTransport(ctx.rex, ctx.stateDir, ctx.hostOptions)
-    : new PaneTransport(ctx.rex, ctx.clock);
+    : new PaneTransport(ctx.rex, ctx.clock, (id) => stopRecorded(ctx, id));
 }
 
 export const activeTurn = ["running", "blocked"] as const;
@@ -253,6 +253,14 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     } catch (e) {
       const current = ctx.store.get(id);
       if (current.pending_command_id && transport.name === "host") return reconcilePendingLaunch(ctx, current, transport);
+      // A stop recorded during the send keeps the row for cancel to settle; it never becomes an error.
+      if (e instanceof PromptStopped || stopRequested(ctx, current)) return current;
+      if (e instanceof PromptNotSent) {
+        // Nothing reached the pane: keep the launch observable rather than calling it an error.
+        return ctx.store.updateIf(id, guard, {
+          detail: [job.detail, e.message].filter(Boolean).join("; "), finished_at: null,
+        });
+      }
       const typed = Failure.safeParse(e);
       return ctx.store.updateIf(id, guard, {
         status: "error", detail: typed.success ? typed.data.message : String(e instanceof Error ? e.message : e),
@@ -346,6 +354,7 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Pr
     if (typeof target === "string") job = reconcileAcceptance(ctx, job, transport);
     if (job.turn === null && job.pending_command_id) job = reconcilePendingLaunch(ctx, job, transport);
   }
+  if (job.status === "launching") return settleUnsentLaunch(ctx, job, transport);
   if ((job.status !== "running" && job.status !== "blocked") || !job.sent_at) return job;
   const outcome = await transport.wait(job, { timeoutMs: durationMs(timeout) });
   const fields = outcomeFields(ctx, outcome);
@@ -359,6 +368,38 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Pr
     return { ...current, requests: live.requests.filter((request) => request.turn === current.turn) };
   }
   return { ...current, requests: current.status === outcome.status ? outcome.requests ?? [] : [] };
+}
+
+/**
+ * A launch whose brief was never sent stays launching while its pane may come back. Once Rex says
+ * the pane is gone, or the host is proven dead, it can never be sent, so the job ends.
+ */
+async function settleUnsentLaunch(ctx: Ctx, job: Job, transport: ReturnType<typeof transportFor>): Promise<Job> {
+  const unsent = (row: Job) => row.status === "launching" && row.sent_at === null && row.turn === null
+    && row.pending_command_id === null && row.block_id !== null;
+  if (!unsent(job)) return job;
+  const release = await takeLock(paneLockDirectory(ctx.stateDir, job.id));
+  try {
+    const current = ctx.store.get(job.id);
+    if (!unsent(current)) return current;
+    const pane = await paneState(ctx.rex, current.block_id!);
+    let gone = pane === "gone";
+    if (transport.name === "host") {
+      // With a recorded host, only its proven death counts; a pane can be gone while the host runs on.
+      const started = transport.events(current).find((event) => event.type === "host.started");
+      if (started) gone = hostLiveness(started) === "dead";
+    }
+    if (!gone) return current;
+    const stopped = stopRequested(ctx, current);
+    return ctx.store.updateIf(current.id, { turn: null, maxSeq: current.event_seq, statuses: ["launching"] }, {
+      status: stopped ? "cancelled" : "exited",
+      detail: stopped ? "stopped before its brief was sent"
+        : transport.name === "host" ? "the host exited before its brief was sent" : "the worker pane closed before its brief was sent",
+      finished_at: iso(ctx),
+    });
+  } finally {
+    release();
+  }
 }
 
 async function submit(
@@ -405,6 +446,16 @@ async function submit(
   });
 }
 
+/** Whether a deliberate stop was recorded for the job ID, read fresh. */
+function stopRecorded(ctx: Ctx, id: string): boolean {
+  if (readStopIntent(ctx.stateDir, id) !== null) return true;
+  try {
+    return ctx.store.get(id).cancel_requested_at !== null;
+  } catch {
+    return false;
+  }
+}
+
 /** Whether a deliberate stop was recorded, in the private stop record or its SQLite mirror. */
 function stopRequested(ctx: Ctx, job: Job): boolean {
   if (readStopIntent(ctx.stateDir, job.id) !== null) return true;
@@ -424,8 +475,9 @@ export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job 
     if (transport.name === "host") job = reconcileAcceptance(ctx, job, transport);
     if (job.status === "cancelled") throw new Error(`job ${id} was cancelled`);
     assertNotStopped(ctx, job);
-    // A pane whose brief was never sent is not ready for a follow-up; the first send must be the brief.
-    if (job.status === "launching" && job.transport === "pane" && job.sent_at === null) {
+    // A job whose brief was never sent is not ready for a follow-up on either transport; the first
+    // send is reserved for the brief, so a follow-up can never replace it.
+    if (job.status === "launching" && job.sent_at === null) {
       throw new Error(`job ${id} is still launching; its brief has not been sent yet`);
     }
     const closed = () => transport.name === "host"
@@ -512,12 +564,7 @@ export async function cancel(ctx: Ctx, id: string): Promise<Job> {
 async function stopJob(
   ctx: Ctx, job: Job, { deliberate }: { deliberate: Extract<StopIntent["by"], "cli_cancel" | "cli_cleanup"> | false },
 ): Promise<{ job: Job; stop: "closed" | "unconfirmed"; note: string | null }> {
-  if (deliberate) {
-    writeStopIntent(ctx.stateDir, job.id, { requestedAt: iso(ctx), by: deliberate });
-    const recorded = readStopIntent(ctx.stateDir, job.id)?.requestedAt || iso(ctx);
-    job = ctx.store.get(job.id);
-    if (job.cancel_requested_at === null) job = ctx.store.update(job.id, { cancel_requested_at: recorded });
-  }
+  if (deliberate) job = recordStop(ctx, job, deliberate);
   const transport = transportFor(job, ctx);
   const stop = job.status === "launching" && job.block_id === null ? "unconfirmed" : await transport.stop(job);
   // A send may have updated the row while Rex was closing this same pane.
@@ -539,6 +586,14 @@ async function stopJob(
     });
   }
   return { job: current, stop, note: null };
+}
+
+/** Write the private stop record, then mirror it in SQLite. Persistence errors propagate. */
+function recordStop(ctx: Ctx, job: Job, by: Extract<StopIntent["by"], "cli_cancel" | "cli_cleanup">): Job {
+  writeStopIntent(ctx.stateDir, job.id, { requestedAt: iso(ctx), by });
+  const recorded = readStopIntent(ctx.stateDir, job.id)?.requestedAt || iso(ctx);
+  const current = ctx.store.get(job.id);
+  return current.cancel_requested_at === null ? ctx.store.update(job.id, { cancel_requested_at: recorded }) : current;
 }
 
 export const worktreeOf = (job: Job): Worktree | null =>
@@ -635,6 +690,9 @@ export async function cleanup(ctx: Ctx, id: string, force = false): Promise<Clea
     }
     if (existed) pane = "closed";
     job = ctx.store.update(id, { block_id: null });
+  } else {
+    // A full cleanup is deliberate even when an earlier settled close already cleared the pane.
+    job = recordStop(ctx, job, "cli_cleanup");
   }
   const wt = worktreeOf(job);
   if (!wt) return { id, pane, worktree: "none", reason: null };

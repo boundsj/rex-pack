@@ -197,9 +197,13 @@ export class HostTransport implements Transport {
           return detail ? { ok: true, block, detail } : { ok: true, block };
         }
         const now = Date.now();
-        const gone = (await this.rex.alive(block)) === false || (host !== undefined && !hostAlive(host));
-        if (gone || (!host && now - start >= 30_000) || now >= deadline) {
-          throw new Error(gone || !host ? "host failed to start" : "host session readiness timed out");
+        const gone = (await this.rex.alive(block)) === false || (host !== undefined && hostLiveness(host) === "dead");
+        if (gone) throw new Error("host failed to start");
+        if ((!host && now - start >= 30_000) || now >= deadline) {
+          // No proof the host died, and the brief was never sent: keep the launch observable.
+          await saveScreen(this.rex, job, block);
+          const waited = host ? "host session readiness timed out" : "host did not start in time";
+          return { ok: false, block, status: "launching", detail: `${waited}; the prompt was not sent; look at the pane` };
         }
         await sleep(Math.min(100, deadline - now));
       }
@@ -300,11 +304,9 @@ export class HostTransport implements Transport {
     const { failure, ...outcome } = terminal;
     // Turn settlement follows process exit. The pane can remain listed if the CLI
     // never reached its close request or if the pane received EOF.
-    // Settle only on proof the host exited: its PID is dead, or, with no recorded start, Rex says
-    // the pane is gone. An unreachable Rex or an unreadable PID leaves the turn as it was.
-    const exited = started
-      ? hostLiveness(started) === "dead"
-      : job.block_id === null || await paneState(this.rex, job.block_id) === "gone";
+    // Settle, and reap the provider group, only on proof the host exited: its recorded PID is dead.
+    // Without a recorded start, a gone pane or an unreachable Rex proves nothing about the host.
+    const exited = started !== undefined && hostLiveness(started) === "dead";
     if (exited && !providerExitUnconfirmed(events) && (!group || await reapGroup(group))) {
       this.removeDeadSocket(job, events);
       return { ...outcome, status: code === SHUTDOWN_CODE ? "cancelled" : "exited", detail: failure?.message ?? terminal.detail };
@@ -416,6 +418,8 @@ export class HostTransport implements Transport {
         const finalEvents = this.events(job);
         const group = finalEvents.findLast((event) => event.type === "provider.spawned");
         const finalHost = finalEvents.find((event) => event.type === "host.started");
+        // Reaping the provider group needs proof the host is gone: a recorded host that is dead.
+        if (group && !finalHost) throw new Error("host exit is unconfirmed");
         if (finalHost && hostLiveness(finalHost) !== "dead") {
           while (hostLiveness(finalHost) !== "dead" && Date.now() < Math.min(deadline - 1000, shutdownAt + 12_000)) await sleep(50);
           if (hostLiveness(finalHost) !== "dead") throw new Error("host exit is unconfirmed");

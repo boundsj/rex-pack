@@ -3,7 +3,7 @@
 // Every check is read-only, so a dry run changes nothing, and anything prune can't confirm keeps
 // the job. A real run checks each job again under its pane lock, deletes the row only if no column
 // changed, and removes the job's folders after that.
-import { lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import { join, relative, resolve, isAbsolute, sep } from "node:path";
 import { recordedSocketIdentity, socketIdentity } from "./host/control.ts";
 import { readEvents } from "./host/eventlog.ts";
@@ -223,14 +223,31 @@ async function judge(ctx: Ctx, job: Job): Promise<Verdict> {
   return { status, at };
 }
 
-/** The state folder must be canonical, and its jobs and hosts folders real folders, not links elsewhere. */
+/** The state folder must be canonical, and its jobs, hosts, and stops folders real folders, not links elsewhere. */
 function checkRoots(stateDir: string): void {
   if (realpathSync(stateDir) !== stateDir) throw new Error(`state folder ${stateDir} is not a canonical path; nothing was pruned`);
-  for (const name of ["jobs", "hosts"]) {
-    const entry = lstatSync(join(stateDir, name), { throwIfNoEntry: false });
-    if (entry && (entry.isSymbolicLink() || !entry.isDirectory())) {
-      throw new Error(`${join(stateDir, name)} is not a plain folder; nothing was pruned`);
-    }
+  for (const name of ["jobs", "hosts", "stops"]) checkRoot(stateDir, name);
+}
+
+function checkRoot(stateDir: string, name: string): void {
+  const entry = lstatSync(join(stateDir, name), { throwIfNoEntry: false });
+  if (entry && (entry.isSymbolicLink() || !entry.isDirectory())) {
+    throw new Error(`${join(stateDir, name)} is not a plain folder; nothing was pruned`);
+  }
+}
+
+/** Unlink the job's one stop record. Never recursive: anything but a plain file is reported and left. */
+function removeStopRecord(stateDir: string, id: string): { freed: number; error?: string } {
+  const path = stopRecordPath(stateDir, id);
+  try {
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (!entry) return { freed: 0 };
+    if (!entry.isFile()) return { freed: 0, error: `${path} is not a plain file, so it is left; remove it by hand` };
+    unlinkSync(path);
+    return { freed: entry.size };
+  } catch (error) {
+    if (missing(error)) return { freed: 0 };
+    return { freed: 0, error: `${path} is left; remove it by hand: ${message(error)}` };
   }
 }
 
@@ -358,6 +375,8 @@ async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
     const verdict = await judge(ctx, job);
     if (verdict.keep !== undefined) return { ...result, kept: verdict.keep };
     if (verdict.at >= cutoff) return { ...result, kept: "became active during prune" };
+    // The stop record goes after the row, so its folder must still be a real one before the row does.
+    checkRoot(ctx.stateDir, "stops");
     if (!ctx.store.deleteIfUnchanged(snapshot)) return { ...result, kept: "the row changed during prune" };
   } catch (error) {
     return { ...result, errors: [`${id}: the row could not be deleted, so the job is kept: ${message(error)}`] };
@@ -383,7 +402,7 @@ async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
     if (removed.error) result.errors.push(removed.error);
   }
   // The stop record only matters while the row exists.
-  const removed = removeTree(stopRecordPath(ctx.stateDir, id));
+  const removed = removeStopRecord(ctx.stateDir, id);
   result.freed += removed.freed;
   if (removed.error) result.errors.push(removed.error);
   return result;

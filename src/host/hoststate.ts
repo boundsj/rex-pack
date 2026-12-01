@@ -110,17 +110,21 @@ function signal(target: number, sig: NodeJS.Signals | 0): boolean {
   }
 }
 
+/** Suffix that marks a start time read in UTC. Records without it come from earlier versions. */
+export const UTC_TAG = " UTC";
+
 /**
- * The process group and start time of pid, or null if no such process. `lstart` is read in UTC so
- * a change to the local time zone can't make a live process look like a different one. Throws when
- * the process exists but can't be checked (EPERM, ps failure or timeout, unparseable output).
+ * The process group and start time of pid, or null if no such process. `lstart` is read in UTC and
+ * tagged with UTC_TAG, so a change to the local time zone can't make a live process look like a
+ * different one. With utc = false it is read in the system zone, untagged, as earlier versions
+ * recorded it. Throws when the process exists but can't be checked (EPERM, ps failure or timeout,
+ * unparseable output).
  */
 export function processInfo(pid: number, utc = true): { pgid: number; startedAt: string } | null {
   if (!signal(pid, 0)) return null;
   let line: string;
   try {
     line = execFileSync("/bin/ps", ["-p", String(pid), "-o", "pgid=", "-o", "lstart="], {
-      // utc = false reads the system zone, as earlier versions recorded start times.
       encoding: "utf8", env: utc ? { LC_ALL: "C", TZ: "UTC" } : { LC_ALL: "C" }, timeout: 1000, stdio: ["ignore", "pipe", "ignore"],
     }).trim();
   } catch (error) {
@@ -129,31 +133,39 @@ export function processInfo(pid: number, utc = true): { pgid: number; startedAt:
   }
   const match = /^(\d+)\s+(.+)$/.exec(line);
   if (!match?.[1] || !match[2]) throw new Error(`cannot verify process ${pid}`);
-  return { pgid: Number(match[1]), startedAt: match[2] };
+  return { pgid: Number(match[1]), startedAt: utc ? match[2].trim() + UTC_TAG : match[2].trim() };
 }
 
-const sameStart = (a: string, b: string) => a.trim().replace(/\s+/g, " ") === b.trim().replace(/\s+/g, " ");
+const normal = (s: string) => s.trim().replace(/\s+/g, " ");
+const tagged = (s: string) => normal(s).endsWith(UTC_TAG);
 
 export type HostLiveness = "alive" | "dead" | "unknown";
 
 /**
- * Whether the recorded process is still running. "dead" needs proof: no such PID, or a live PID
- * whose start time differs. Anything that can't be checked is "unknown".
+ * Whether the recorded process is the one running now, and its group. "dead" needs proof: no such
+ * PID, or a live PID whose start time differs from a UTC-tagged record. A legacy record (local
+ * time, no tag) that matches neither the UTC nor the current local reading is "unknown": the
+ * system zone may have changed since it was written. Anything that can't be checked is "unknown".
  */
-export function hostLiveness(identity: ProcessIdentity): HostLiveness {
+export function verifyIdentity(identity: ProcessIdentity): { liveness: HostLiveness; pgid?: number } {
   try {
     const live = processInfo(identity.pid);
-    if (!live) return "dead";
-    if (sameStart(live.startedAt, identity.startedAt)) return "alive";
-    // Hosts started before start times were read in UTC recorded the system zone's time. Same PID
-    // and the same start time there is the same process.
+    if (!live) return { liveness: "dead" };
+    const recorded = normal(identity.startedAt);
+    if (tagged(recorded)) return { liveness: normal(live.startedAt) === recorded ? "alive" : "dead", pgid: live.pgid };
+    // An untagged record: try the same instant read in UTC, then in the current system zone.
+    if (normal(live.startedAt).slice(0, -UTC_TAG.length) === recorded) return { liveness: "alive", pgid: live.pgid };
     const local = processInfo(identity.pid, false);
-    if (!local) return "dead";
-    return sameStart(local.startedAt, identity.startedAt) ? "alive" : "dead";
+    if (!local) return { liveness: "dead" };
+    return normal(local.startedAt) === recorded ? { liveness: "alive", pgid: local.pgid } : { liveness: "unknown" };
   } catch {
     // EPERM, ps failure or timeout, or output that can't be read: not evidence either way.
-    return "unknown";
+    return { liveness: "unknown" };
   }
+}
+
+export function hostLiveness(identity: ProcessIdentity): HostLiveness {
+  return verifyIdentity(identity).liveness;
 }
 
 /** Kept for callers that only need "not proven dead". */
@@ -170,8 +182,16 @@ export interface StopIntent {
 
 /** The job's private stop record, outside its worker-writable folder and present before any host folder. */
 export function stopRecordPath(stateDir: string, jobId: string): string {
-  if (!isJobId(jobId)) throw new Error("invalid job ID");
-  return join(stateDir, "stops", `${jobId}.json`);
+  return join(stateDir, "stops", `${stopKey(jobId)}.json`);
+}
+
+/**
+ * The stop record's file name for a job. A plain job ID is used as is. Any other ID (a pane worker
+ * alias with a space, say) is hashed; the leading "_" can't start a plain ID, so the two never collide.
+ */
+export function stopKey(jobId: string): string {
+  if (!jobId) throw new Error("invalid job ID");
+  return isJobId(jobId) ? jobId : `_${createHash("sha256").update(jobId).digest("hex")}`;
 }
 
 /** Durably record a stop. The first stop wins: a later call leaves an existing record alone. */
@@ -179,7 +199,7 @@ export function writeStopIntent(stateDir: string, jobId: string, info: StopInten
   const target = stopRecordPath(stateDir, jobId);
   const dir = join(stateDir, "stops");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const temporary = join(dir, `.${jobId}.${randomUUID()}.tmp`);
+  const temporary = join(dir, `.${stopKey(jobId)}.${randomUUID()}.tmp`);
   try {
     const fd = openSync(temporary, "wx", 0o600);
     try {
@@ -193,9 +213,10 @@ export function writeStopIntent(stateDir: string, jobId: string, info: StopInten
       linkSync(temporary, target);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (readStopIntent(stateDir, jobId)?.requestedAt) return;
+      // A readable record wins. Still sync the folder below: an earlier writer may have failed
+      // after linking but before its own directory sync.
       // An unreadable record still stops the job; replace it with a readable one.
-      renameSync(temporary, target);
+      if (!readStopIntent(stateDir, jobId)?.requestedAt) renameSync(temporary, target);
     }
   } finally {
     rmSync(temporary, { force: true });
@@ -254,8 +275,8 @@ export async function reapGroup(
     if (!signal(-pgid, 0)) return true;
     const matches = () => {
       if (leaderExited?.()) return false;
-      const live = processInfo(pid);
-      return live?.pgid === pgid && live.startedAt === startedAt;
+      const verified = verifyIdentity({ pid, startedAt });
+      return verified.liveness === "alive" && verified.pgid === pgid;
     };
     // An original parent can wait for its orphaned group to shut down.
     // Signaling requires a live leader that matches the saved identity.

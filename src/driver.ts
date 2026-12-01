@@ -26,6 +26,7 @@ export type TurnResult =
   | { status: "running"; detail: string; unreachable?: true };
 
 const UNREACHABLE = "Rex is unreachable; worker status could not be confirmed";
+const STOPPED_NOT_SENT = "the job was stopped, so the prompt was not sent";
 
 /** Footers that mean an agent's input box is up (claude, codex, agy, grok, muse, pi). */
 const READY_RE = /for shortcuts|mode on|accept edits on|bypass permissions on|⏵⏵|⏸|^ *\? for( |$)/m;
@@ -143,24 +144,44 @@ export async function start(rex: Rex, o: StartOptions, clock: Clock = realClock)
   };
 }
 
-/** Type a prompt and submit it once the input box shows it. Returns when it was submitted (ms). */
-export async function send(rex: Rex, block: string, text: string, kind: Kind | undefined, clock: Clock = realClock): Promise<number> {
+/**
+ * Nothing reached the pane: Rex could not be asked, or a stop was recorded, before the first
+ * keystroke. Unlike other send failures, the prompt is provably unsent.
+ */
+export class PromptNotSent extends Error {}
+
+/** A stop was recorded while the prompt was being typed, so it was not submitted. */
+export class PromptStopped extends Error {}
+
+/**
+ * Type a prompt and submit it once the input box shows it. Returns when it was submitted (ms).
+ * `isStopped` is read right before typing and again right before Enter, so a recorded stop wins.
+ */
+export async function send(
+  rex: Rex, block: string, text: string, kind: Kind | undefined, clock: Clock = realClock, isStopped?: () => boolean,
+): Promise<number> {
   const flat = text.replace(/[\r\n\t]+/g, " ").trim();
   if (!flat) throw new Error("empty prompt");
   // Most agents run a prompt that starts with "!" as a shell command, without asking.
   if (flat.startsWith("!")) throw new Error("refusing a prompt that starts with '!': the agent would run it as a shell command; reword it");
   // Claude's session survey takes a leading digit as a rating.
   if (kind === "claude" && /^\d/.test(flat)) throw new Error("refusing a prompt that starts with a digit (claude would take it as a survey rating); reword it");
-  const alive = await rex.alive(block);
+  const alive = await rex.alive(block).catch(() => null);
   if (alive === false) throw new Error("the worker has exited");
-  if (alive === null) throw new Error("could not confirm that the worker is running");
-  const rec = await rex.status(block);
+  if (alive === null) throw new PromptNotSent(`${UNREACHABLE}; could not confirm that the worker is running, so the prompt was not sent`);
+  let rec: StatusRecord | null;
+  try {
+    rec = await rex.status(block);
+  } catch (error) {
+    throw new PromptNotSent(`${UNREACHABLE}; the prompt was not sent (${(error as Error).message})`);
+  }
   // codex reports working from its start until its first turn ends: only its working line means busy.
   const busy =
     rec?.state === "blocked" ||
     (rec?.state === "working" && (kind !== "codex" || /esc to interrupt/i.test(await rex.screen(block))));
   if (busy) throw new Error(`the worker is ${rec?.state}; pane workers can't take input during a turn. Wait for it to end, then send again`);
 
+  if (isStopped?.()) throw new PromptNotSent(STOPPED_NOT_SENT);
   await rex.type(block, flat);
   const probe = squeeze(flat).slice(-20);
   for (let i = 0; i < 8; i++) {
@@ -168,6 +189,8 @@ export async function send(rex: Rex, block: string, text: string, kind: Kind | u
     const screen = squeeze(await rex.screen(block));
     // codex shows a long paste as a placeholder.
     if (screen.includes(probe) || /\[Pasted (Content|text)/.test(screen)) {
+      // Checked synchronously right before Enter: a cancel recorded while typing wins.
+      if (isStopped?.()) throw new PromptStopped("the job was stopped while its prompt was typed, so it was not submitted");
       const at = clock.now();
       await rex.key(block, "enter");
       return at;
@@ -186,6 +209,8 @@ export interface WaitOptions {
   finished?: () => boolean;
   /** Told about each write rex-pack approved. */
   onApproved?: (path: string) => void;
+  /** Whether a stop was recorded: a stopped job's prompts are never approved. */
+  isStopped?: () => boolean;
 }
 
 /** Wait for the turn started at `since` to end, follow Rex events, and wake on each change. */
@@ -204,7 +229,9 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
       // A transient Rex failure proves nothing about the worker.
     }
     if (state === "gone" || alive === false) return { status: "exited", detail: "the worker's process exited" };
-    if (state === "unknown") {
+    // Inspect answered but neither the process nor the status query did: a partial outage gives
+    // no fresh turn evidence, so treat it like an unreachable Rex.
+    if (state === "unknown" || (alive === null && rec === null)) {
       // Rex could not answer: retry with a bounded backoff, and never report an exit we didn't see.
       const left = deadline - clock.now();
       if (left <= 0) return { status: "running", detail: UNREACHABLE, unreachable: true };
@@ -226,8 +253,8 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
         case "error":
           return { status: "error", detail: msg || "the worker reported an error" };
         case "blocked": {
-          const path = o.approveIn && rec.updated_at !== approved
-            ? await approveWrite(rex, block, rec, o.approveIn).catch(() => null) : null;
+          const path = o.approveIn && rec.updated_at !== approved && !o.isStopped?.()
+            ? await approveWrite(rex, block, rec, o.approveIn, o.isStopped).catch(() => null) : null;
           if (path) {
             approved = rec.updated_at ?? "";
             o.onApproved?.(path);
@@ -255,7 +282,9 @@ export function writePath(app: string, msg: string): string | null {
 }
 
 /** Answer Yes once to a prompt to write a plain file inside dir. Returns the path approved; anything else is left to the user. */
-async function approveWrite(rex: Rex, block: string, rec: StatusRecord, dir: string): Promise<string | null> {
+async function approveWrite(
+  rex: Rex, block: string, rec: StatusRecord, dir: string, isStopped?: () => boolean,
+): Promise<string | null> {
   if (rec.kind !== "permission") return null;
   const path = writePath(rec.effective_app ?? rec.app ?? "", rec.msg ?? "");
   if (!path || !isAbsolute(path)) return null;
@@ -265,6 +294,8 @@ async function approveWrite(rex: Rex, block: string, rec: StatusRecord, dir: str
   for (let i = 0; i < 8; i++) {
     const tail = (await rex.screen(block)).split("\n").slice(-30).join("\n");
     if (tail.includes(path.split("/").pop()!) && /(❯|>|›) ?1\. ?Yes/.test(tail)) {
+      // Checked synchronously right before Yes: a cancel recorded meanwhile wins.
+      if (isStopped?.()) return null;
       await rex.key(block, "enter");
       return path;
     }
