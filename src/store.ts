@@ -7,6 +7,7 @@ export const JobStatus = z.enum([
   "launching", // pane being opened
   "running", // prompt sent, turn in progress
   "blocked", // waiting on a person (permission, question, startup dialog)
+  "waiting", // the host is waiting out a usage limit and resumes the turn by itself
   "done", // turn finished and result file present
   "no_result", // turn finished but the worker wrote no result file
   "error", // agent reported an error, or the driver failed
@@ -56,6 +57,9 @@ export const Job = z.object({
   retry_after_interruption: z.boolean().nullable().default(null),
   // The host epoch whose observation produced this row state; fences writers from an older epoch.
   host_epoch: z.int().positive().nullable().default(null),
+  // While waiting: when the usage limit resets (ISO 8601), and why the job waits ("usage_limit").
+  reset_at: z.string().nullable().default(null),
+  wait_reason: z.string().nullable().default(null),
 });
 export type Job = z.infer<typeof Job>;
 
@@ -79,6 +83,8 @@ const ADDED_COLUMNS = {
   retry_usage_limits: "INTEGER",
   retry_after_interruption: "INTEGER",
   host_epoch: "INTEGER",
+  reset_at: "TEXT",
+  wait_reason: "TEXT",
 } as const;
 
 const BOOLEAN_COLUMNS = ["retry_usage_limits", "retry_after_interruption"] as const;
@@ -174,14 +180,17 @@ export class Store {
         `INSERT INTO jobs (id, parent_block, block_id, provider, model, label, workdir, job_dir, status, detail, created_at, sent_at, finished_at,
                            origin_dir, branch, base_commit, transport, turn, command_id, pending_command_id, event_seq, failure,
                            effort, requested_speed, speed, speed_note, cancel_requested_at,
-                           worker_name, native_session_id, retry_usage_limits, retry_after_interruption, host_epoch)
+                           worker_name, native_session_id, retry_usage_limits, retry_after_interruption, host_epoch,
+                           reset_at, wait_reason)
          VALUES (:id, :parent_block, :block_id, :provider, :model, :label, :workdir, :job_dir, :status, :detail, :created_at, :sent_at, :finished_at,
                  :origin_dir, :branch, :base_commit, :transport, :turn, :command_id, :pending_command_id, :event_seq, :failure,
                  :effort, :requested_speed, :speed, :speed_note, :cancel_requested_at,
-                 :worker_name, :native_session_id, :retry_usage_limits, :retry_after_interruption, :host_epoch)`,
+                 :worker_name, :native_session_id, :retry_usage_limits, :retry_after_interruption, :host_epoch,
+                 :reset_at, :wait_reason)`,
       )
       .run({
         worker_name: null, native_session_id: null, retry_usage_limits: null, retry_after_interruption: null, host_epoch: null,
+        reset_at: null, wait_reason: null,
         ...encodeFields(job), id: job.id,
       });
   }

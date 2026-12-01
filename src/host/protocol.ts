@@ -109,6 +109,21 @@ export const LogEvent = z.discriminatedUnion("type", [
     type: z.literal("turn.confirmed"), turn: turnNumber, commandId: z.string().min(1), nativeTurnId: z.string().min(1),
     evidence: z.enum(["provider_turn_id", "stream_echo", "assistant_echo", "result_echo", "history_check"]),
   }),
+  // The turn failed in a way the host retries by itself: it waits until `resetAt`, then starts the
+  // continuation `continuationId` (in `rootTurn`'s chain). Logged instead of a failed turn.ended.
+  event.extend({
+    type: z.literal("turn.waiting"), turn: turnNumber, rootTurn: turnNumber,
+    reason: z.enum(["usage_limit", "backoff"]),
+    resetAt: z.iso.datetime(),
+    attempt: z.int().positive(),
+    continuationId: z.string().min(1),
+    failure: Failure,
+  }),
+  // The host asked the provider about a turn that had been silent for `quietMs`.
+  event.extend({
+    type: z.literal("turn.probed"), turn: turnNumber, quietMs: z.int().nonnegative(),
+    state: z.enum(["active", "blocked", "failed", "unknown"]), detail: z.string(),
+  }),
   event.extend({ type: z.literal("turn.steered"), turn: turnNumber, commandId: z.string(), nativeTurnId: z.string() }),
   event.extend({ type: z.literal("turn.started"), turn: turnNumber, nativeTurnId: z.string(), effective }),
   event.extend({ type: z.literal("message"), nativeTurnId: z.string(), text: z.string() }),

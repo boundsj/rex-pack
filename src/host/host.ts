@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, rmdirSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface, type Key } from "node:readline";
@@ -9,7 +9,7 @@ import { EventLog, readEvents } from "./eventlog.ts";
 import { detectRenderOptions, type RenderOptions } from "./format.ts";
 import {
   claimHostEpoch, dispatchLockDirectory, eventsForEpoch, gitBranch, hostDirectory, isCurrentEpoch, paneLockDirectory, processInfo,
-  publishHostLease, readStopIntent, reapGroup, snapshot, socketFor, takeLock, turnInputPath, within, writeStopIntent, writeTurnInput,
+  publishHostLease, readStopIntent, readTurnInput, reapGroup, snapshot, socketFor, takeLock, turnInputPath, within, writeStopIntent, writeTurnInput,
   type GroupIdentity,
 } from "./hoststate.ts";
 import {
@@ -22,12 +22,19 @@ import {
   renderRequestCard,
   safeText,
   statusOsc,
+  waitingLine,
   type HeaderInfo,
 } from "./render.ts";
+import { validateResetWindow } from "./reset-time.ts";
+import {
+  BACKOFF_BUDGET_MS, BACKOFF_SCHEDULE_MS, deterministicContinuationId, isRetryableTransient, nextBackoffDelay, QUIET_PROBE_MS,
+  supportsAutoRetry, TRANSIENT_NUDGE, USAGE_LIMIT_NUDGE,
+} from "./retry.ts";
 import { HostSpec, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent, type PendingRequest, type SocketRequest } from "./protocol.ts";
 import {
   Failure, STEER_DEADLINE_MS, SteerRefused, transportFailure,
   type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks, type TurnConfirmationEvidence,
+  type TurnProbeResult,
 } from "./session.ts";
 import { PaneWriter } from "./tty.ts";
 
@@ -55,12 +62,44 @@ interface ActiveTurn extends Acceptance {
   nativeId?: string;
   /** Set once the provider proved it received the input; each turn confirms at most once. */
   confirmed: boolean;
+  /** Set once turn.dispatching is logged: from then on the provider may have the input. */
+  dispatched: boolean;
   model: string | null;
   early: NativeEvent[];
   interruptPending: boolean;
-  by: "cli" | "pane";
+  by: "cli" | "pane" | "retry";
+  /** The first turn of this turn's continuation chain (itself unless the host retried it). */
+  rootTurn: number;
   /** Set by ctrlC for the rest of the turn, so a steer cannot land in a turn being interrupted. */
   interrupting: boolean;
+  /** When the provider last said anything about this turn, for the silent-turn probe. */
+  lastActivityAt: number;
+}
+/** A turn that failed in a way the host retries by itself, and the continuation it will start. */
+interface WaitState {
+  turn: number;
+  rootTurn: number;
+  sentAt: number;
+  model: string | null;
+  reason: "usage_limit" | "backoff";
+  resetAt: string;
+  resetAtMs: number;
+  attempt: number;
+  continuationId: string;
+  failure: Failure;
+  /** Whether the failed turn was confirmed; if not, it was never dispatched and its own input is sent again. */
+  confirmed: boolean;
+  /** The provider identity when the wait began, which the continuation must still have. */
+  accountFingerprint: string | null | undefined;
+  effectiveModel: string | null | undefined;
+  timer?: NodeJS.Timeout;
+  tick?: NodeJS.Timeout;
+  settled: boolean;
+}
+interface Continuation {
+  rootTurn: number;
+  sourceTurn: number;
+  continuationId: string;
 }
 interface RequestEntry {
   draft: RequestDraft;
@@ -93,6 +132,10 @@ function answerMatches(request: PendingRequest, decision: Decision): boolean {
 export interface HostOptions {
   openTimeoutMs?: number;
   steerDeadlineMs?: number;
+  /** Test only, fake provider only: the transient backoff delays. */
+  backoffScheduleMs?: readonly number[];
+  /** Test only, fake provider only: how long a turn may stay silent before the host probes it. */
+  quietProbeMs?: number;
   /** Test only, fake provider only: die right after a turn is accepted, before its dispatch is logged. */
   crashBeforeDispatch?: boolean;
 }
@@ -249,6 +292,12 @@ async function runClaimed(
   // This epoch's latest reported provider identity, from session.ready and session.identified.
   const identity: { accountFingerprint?: string | null; effectiveModel?: string | null } = {};
   let active: ActiveTurn | null = null;
+  // Set while a failed turn waits to be continued by the host (usage-limit reset or backoff).
+  let waiting: WaitState | null = null;
+  // Per root turn: when its first retried failure happened, and how many retries it has used.
+  const retryRoots = new Map<number, { firstFailureAt: number; backoffs: number; usageWaits: number }>();
+  const backoffSchedule = options.backoffScheduleMs ?? BACKOFF_SCHEDULE_MS;
+  const quietProbeMs = options.quietProbeMs ?? QUIET_PROBE_MS;
   let idleStatus: "idle" | "done" | "error" = "idle";
   let sessionModel: string | null = null;
   let group: GroupIdentity | undefined;
@@ -302,7 +351,7 @@ async function runClaimed(
   }
 
   function syncLiveFooter(): void {
-    const shouldRun = (viewState.phase === "starting" || viewState.phase === "working")
+    const shouldRun = (viewState.phase === "starting" || viewState.phase === "working" || viewState.phase === "waiting")
       && !stopping && !exited && !inputOwned();
     if (!shouldRun) {
       stopSpinner();
@@ -366,7 +415,7 @@ async function runClaimed(
   function applyEvent(event: LogEvent): void {
     const res = reduceEvent(viewState, event);
     viewState = res.state;
-    if (viewState.phase !== "starting" && viewState.phase !== "working") {
+    if (viewState.phase !== "starting" && viewState.phase !== "working" && viewState.phase !== "waiting") {
       stopSpinner();
       pane.clearLive();
     }
@@ -439,7 +488,9 @@ async function runClaimed(
   function updatePane(): void {
     if (!stopping && !exited) {
       const blocked = [...shownRequests.values()].some((entry) => entry.visible?.blocking);
-      status(blocked ? "blocked" : active || !open ? "working" : idleStatus);
+      // A wait is still work in progress: "working", with the countdown as Rex's status message.
+      if (!blocked && !active && waiting) rawOutput(statusOsc("working", waitingLine(waiting, Date.now(), renderOpts)));
+      else status(blocked ? "blocked" : active || !open ? "working" : idleStatus);
     }
     if (editingInput()) return;
     if (secretDirty) resetReadline();
@@ -532,6 +583,15 @@ async function runClaimed(
   function endTurn(turn: ActiveTurn, ended: Pick<Terminal, "status" | "failure" | "speed" | "speedNote">, by: "turn_end" | "stop" | "death"): void {
     if (active !== turn) return;
     for (const entry of pending) if (entry.turn === turn.turn) settle(entry, { kind: "cancel" }, by);
+    // A failure the host retries by itself is settled by one durable turn.waiting, never a failed turn.ended.
+    if (by === "turn_end" && ended.status === "failed" && ended.failure) {
+      const decision = retryDecision(turn, ended.failure);
+      if (decision.wait) {
+        enterWait(turn, ended.failure, decision.wait);
+        return;
+      }
+      if (decision.failure) ended = { ...ended, failure: decision.failure };
+    }
     let report = null;
     try {
       report = snapshot(spec.hostDir, spec.jobDir, turn.turn, turn.sentAt);
@@ -552,6 +612,218 @@ async function runClaimed(
     syncLiveFooter();
   }
 
+  /** Whether the worker wrote result.md after `sentAt`: the turn's work may be done. */
+  function freshReport(sentAt: number): boolean {
+    try {
+      const stat = statSync(join(spec.jobDir, "result.md"));
+      return stat.isFile() && stat.mtimeMs > sentAt;
+    } catch {
+      return false;
+    }
+  }
+
+  type WaitPlan = Pick<WaitState, "reason" | "resetAtMs" | "attempt" | "continuationId">;
+  /**
+   * Whether the host continues a failed turn by itself, and how. Only on a provider that supports
+   * it, on a runtime that is still usable, with no stop, and only when delivery is known: the
+   * provider confirmed the input, or the turn was never dispatched. `failure` replaces the turn's
+   * failure when retries ran out.
+   */
+  function retryDecision(turn: ActiveTurn, failure: Failure): { wait?: WaitPlan; failure?: Failure } {
+    if (!failure.retryable) return {};
+    const usage = failure.class === "usage_limit";
+    if (!usage && !isRetryableTransient(failure)) return {};
+    if (!supportsAutoRetry(spec.provider) || session?.isUsable?.() === false) return {};
+    if (stopping || exited || stopRequested() || superseded()) return {};
+    if (turn.dispatched && !turn.confirmed) return {};
+    if (freshReport(turn.sentAt)) return {};
+    const now = Date.now();
+    const root = retryRoots.get(turn.rootTurn) ?? { firstFailureAt: now, backoffs: 0, usageWaits: 0 };
+    if (usage) {
+      if (!spec.retry.usageLimits || !failure.resetAt) return {};
+      const window = validateResetWindow(failure.resetAt, now);
+      if (!window.ok) return {};
+      const continuationId = deterministicContinuationId(spec.jobId, turn.turn, "usage_limit", failure.resetAt);
+      if (log.seenContinuationIds.has(continuationId)) return {};
+      const attempt = root.usageWaits + 1;
+      retryRoots.set(turn.rootTurn, { ...root, usageWaits: attempt });
+      return { wait: { reason: "usage_limit", resetAtMs: window.resetAtMs, attempt, continuationId } };
+    }
+    const attempt = root.backoffs + 1;
+    const delay = nextBackoffDelay(attempt, now - root.firstFailureAt, backoffSchedule, BACKOFF_BUDGET_MS);
+    if (delay === null) {
+      if (root.backoffs === 0) return {};
+      const retries = root.backoffs === 1 ? "1 automatic retry" : `${root.backoffs} automatic retries`;
+      return { failure: { ...failure, message: `${failure.message} (gave up after ${retries})` } };
+    }
+    const continuationId = deterministicContinuationId(spec.jobId, turn.turn, "backoff", String(attempt));
+    if (log.seenContinuationIds.has(continuationId)) return {};
+    retryRoots.set(turn.rootTurn, { ...root, backoffs: attempt });
+    return { wait: { reason: "backoff", resetAtMs: now + delay, attempt, continuationId } };
+  }
+
+  /** Settle the failed turn with one synced turn.waiting and keep the host alive until it can continue. */
+  function enterWait(turn: ActiveTurn, failure: Failure, plan: WaitPlan): void {
+    const resetAt = new Date(plan.resetAtMs).toISOString();
+    const event = log.append({
+      type: "turn.waiting", turn: turn.turn, rootTurn: turn.rootTurn, reason: plan.reason, resetAt,
+      attempt: plan.attempt, continuationId: plan.continuationId, failure,
+    }, { sync: true });
+    active = null;
+    const w: WaitState = {
+      ...plan, turn: turn.turn, rootTurn: turn.rootTurn, sentAt: turn.sentAt, model: turn.model, resetAt, failure,
+      confirmed: turn.confirmed, accountFingerprint: identity.accountFingerprint, effectiveModel: identity.effectiveModel,
+      settled: false,
+    };
+    waiting = w;
+    applyEvent(event);
+    // The pane countdown and Rex's status message, once a second.
+    w.tick = setInterval(() => {
+      if (waiting !== w) return;
+      updatePane();
+      syncLiveFooter();
+    }, 1000);
+    w.tick.unref();
+    updatePane();
+    syncLiveFooter();
+    armWake(w);
+  }
+
+  // Short steps, so a machine that slept past the reset wakes promptly once it is awake again.
+  function armWake(w: WaitState): void {
+    if (w.settled || waiting !== w) return;
+    const remaining = w.resetAtMs - Date.now();
+    if (remaining <= 0) {
+      void wake(w);
+      return;
+    }
+    w.timer = setTimeout(() => armWake(w), Math.min(remaining, 30_000));
+  }
+
+  function clearWait(w: WaitState): void {
+    w.settled = true;
+    clearTimeout(w.timer);
+    clearInterval(w.tick);
+    if (waiting === w) waiting = null;
+  }
+
+  /** End a waiting turn for good, without continuing it. */
+  function endWaiting(w: WaitState, status: "failed" | "interrupted", failure?: Failure): void {
+    if (w.settled) return;
+    clearWait(w);
+    let report = null;
+    try {
+      report = snapshot(spec.hostDir, spec.jobDir, w.turn, w.sentAt);
+    } catch {}
+    const ended = log.append({
+      type: "turn.ended", turn: w.turn, status, report,
+      ...(failure ? { failure } : {}),
+      ...(w.model ? { model: w.model } : {}),
+    });
+    idleStatus = "error";
+    applyEvent(ended);
+    updatePane();
+    syncLiveFooter();
+  }
+
+  /** At the reset (or after the backoff delay): check again that continuing is still right, then start the continuation. */
+  async function wake(w: WaitState): Promise<void> {
+    if (w.settled || waiting !== w || stopping) return;
+    const refuse = (why: string) => endWaiting(w, "failed", { ...w.failure, message: `${w.failure.message}; not continued: ${why}` });
+    try {
+      if (superseded()) {
+        clearWait(w);
+        void shutdown();
+        return;
+      }
+      if (stopRequested()) return endWaiting(w, "interrupted", transportFailure(STOPPED));
+      if (w.reason === "usage_limit" && !validateResetWindow(w.resetAt, Date.now()).ok) {
+        return refuse("the usage limit reset is more than 24 hours overdue");
+      }
+      // A request still waiting on a person goes first; look again shortly.
+      if ([...pending].some((entry) => entry.visible?.blocking)) {
+        w.timer = setTimeout(() => void wake(w), 1000);
+        return;
+      }
+      if (nextTurn > w.turn) return refuse("a newer turn started");
+      if (freshReport(w.sentAt)) return refuse("the worker already wrote a fresh report");
+      if (log.seenContinuationIds.has(w.continuationId)) return refuse("this continuation was already sent");
+      const provider = session;
+      if (!provider || exited || provider.isUsable?.() === false) return refuse("the provider session is no longer usable");
+      if (w.reason === "usage_limit" && provider.verifyIdentity) {
+        // Never continue as a different account or on a different model than the turn started with.
+        let current: { accountFingerprint: string | null; effectiveModel: string | null };
+        try {
+          current = await within(() => provider.verifyIdentity!(), 15_000, "provider identity check timed out");
+        } catch (error) {
+          if (w.settled || waiting !== w || stopping) return;
+          return refuse(`could not confirm the provider account and model (${error instanceof Error ? error.message : String(error)})`);
+        }
+        if (w.settled || waiting !== w || stopping) return;
+        if (w.accountFingerprint && current.accountFingerprint !== w.accountFingerprint) {
+          return refuse("the provider is no longer signed in to the same account");
+        }
+        if (w.effectiveModel && current.effectiveModel !== w.effectiveModel) {
+          return refuse(`the provider no longer runs ${w.effectiveModel}`);
+        }
+        if (stopRequested()) return endWaiting(w, "interrupted", transportFailure(STOPPED));
+      }
+      // A confirmed turn gets a fixed nudge; a turn never dispatched gets its own saved input.
+      const text = w.confirmed ? (w.reason === "usage_limit" ? USAGE_LIMIT_NUDGE : TRANSIENT_NUDGE) : readTurnInput(spec.hostDir, w.turn);
+      if (text === null) return refuse("its input was not saved");
+      accept(text, w.continuationId, "retry", { rootTurn: w.rootTurn, sourceTurn: w.turn, continuationId: w.continuationId });
+      clearWait(w);
+    } catch (error) {
+      try {
+        refuse(error instanceof Error ? error.message : String(error));
+      } catch {
+        // The log refused the end, so a newer epoch owns the job: stop this host.
+        clearWait(w);
+        void shutdown();
+      }
+    }
+  }
+
+  /** Ask the provider about a turn that has said nothing for quietProbeMs. Never sends input. */
+  let probing = false;
+  async function probeQuiet(): Promise<void> {
+    const turn = active;
+    const provider = session;
+    if (probing || !turn || !provider?.probeTurn || turn.nativeId === undefined || stopping || exited) return;
+    const asked = () => [...pending].some((entry) => entry.turn === turn.turn);
+    if (asked()) return;
+    const quietMs = Date.now() - turn.lastActivityAt;
+    if (quietMs < quietProbeMs) return;
+    const nativeTurnId = turn.nativeId;
+    probing = true;
+    let result: TurnProbeResult;
+    try {
+      result = await within(() => provider.probeTurn!(nativeTurnId), 30_000, "provider probe timed out");
+    } catch (error) {
+      result = { state: "unknown", detail: error instanceof Error ? error.message : String(error) };
+    } finally {
+      probing = false;
+    }
+    // Act only on the turn that was probed, and only if nobody is being asked anything now.
+    if (active !== turn || stopping || exited || asked()) return;
+    turn.lastActivityAt = Date.now();
+    try {
+      applyEvent(log.append({ type: "turn.probed", turn: turn.turn, quietMs: Math.round(quietMs), state: result.state, detail: result.detail }));
+      const failure = result.state === "failed" ? result.failure : undefined;
+      if (!failure) return;
+      // Only a confirmed retryable failure on a usable runtime is acted on; anything else keeps waiting.
+      const decision = retryDecision(turn, failure);
+      if (decision.wait) {
+        for (const entry of pending) if (entry.turn === turn.turn) settle(entry, { kind: "cancel" }, "turn_end");
+        enterWait(turn, failure, decision.wait);
+      }
+    } catch {
+      void shutdown();
+    }
+  }
+  const probeTimer = setInterval(() => void probeQuiet(), Math.max(25, Math.min(30_000, Math.floor(quietProbeMs / 4))));
+  probeTimer.unref();
+
   function shutdownFailure(): Failure {
     return shutdownOrigin === "cli"
       ? { ...transportFailure("interrupted by CLI shutdown"), code: SHUTDOWN_CODE }
@@ -566,6 +838,7 @@ async function runClaimed(
       return;
     }
     if (event.nativeTurnId !== turn.nativeId) return;
+    turn.lastActivityAt = Date.now();
     switch (event.type) {
       case "turn.ended":
         endTurn(turn, stopping && event.status === "interrupted" ? {
@@ -690,6 +963,7 @@ async function runClaimed(
             endTurn(active, { status: "failed", failure }, "death");
           }
         }
+        if (waiting) endWaiting(waiting, stopping ? "interrupted" : "failed", stopping ? shutdownFailure() : failure);
         for (const entry of pending) settle(entry, { kind: "cancel" }, stopping ? "stop" : "death");
         logProviderExit(event);
         if (!stopping) {
@@ -715,11 +989,17 @@ async function runClaimed(
   }
 
   let session: ProviderSession | undefined;
-  function accept(text: string, commandId: string, by: "cli" | "pane"): Acceptance {
+  function accept(text: string, commandId: string, by: "cli" | "pane" | "retry", continuation?: Continuation): Acceptance {
     if (stopping || exited || !open || !session) throw new Error("host session is not ready");
     fence();
     if (stopRequested()) throw new Error(STOPPED);
     if (active) throw new Error(`turn ${active.turn} is already running`);
+    // Only the continuation itself may follow a waiting turn.
+    if (waiting && !continuation) {
+      throw new Error(waiting.reason === "usage_limit"
+        ? `turn ${waiting.turn} is waiting for the usage limit to reset at ${waiting.resetAt} and then continues by itself; cancel the job to stop it`
+        : `turn ${waiting.turn} is retrying after a transient failure; send again once it ends`);
+    }
     // Turn 1 belongs to the brief rex-pack sends: text typed in the pane before it can't take its place.
     if (by === "pane" && nextTurn === 0) throw new Error(WAITING_FOR_BRIEF);
     const provider = session;
@@ -729,10 +1009,14 @@ async function runClaimed(
     const inputHash = saveTurnInput(number, text);
     nextTurn = number;
     const accepted = { turn: number, sentAt };
-    const acceptedEvent = log.append({ type: "turn.accepted", turn: accepted.turn, commandId, by, inputHash }, new Date(sentAt).toISOString());
+    const acceptedEvent = log.append({
+      type: "turn.accepted", turn: accepted.turn, commandId, by, inputHash,
+      ...(continuation ? { rootTurn: continuation.rootTurn, sourceTurn: continuation.sourceTurn, continuationId: continuation.continuationId } : {}),
+    }, new Date(sentAt).toISOString());
     outcomes.set(commandId, { value: accepted });
     const turn: ActiveTurn = {
-      ...accepted, commandId, confirmed: false, early: [], model: sessionModel, interruptPending: false, by, interrupting: false,
+      ...accepted, commandId, confirmed: false, dispatched: false, early: [], model: sessionModel, interruptPending: false, by,
+      rootTurn: continuation?.rootTurn ?? number, interrupting: false, lastActivityAt: sentAt,
     };
     active = turn;
     applyEvent(acceptedEvent);
@@ -755,6 +1039,7 @@ async function runClaimed(
         if (options.crashBeforeDispatch) process.kill(process.pid, "SIGKILL");
         // Synced before the provider write: a later epoch must never replay input that may have been sent.
         log.append({ type: "turn.dispatching", turn: turn.turn, commandId, epoch: spec.epoch }, { sync: true });
+        turn.dispatched = true;
         // Checked again once the fsync returned, synchronously before the submission.
         if (stopRequested()) {
           endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
@@ -776,6 +1061,7 @@ async function runClaimed(
       // turn.started is strict: only the native turn ID and effective settings go in it.
       const { nativeTurnId, effective, confirmed } = started;
       turn.nativeId = nativeTurnId;
+      turn.lastActivityAt = Date.now();
       applyEvent(log.append({ type: "turn.started", turn: turn.turn, nativeTurnId, effective }));
       if (confirmed === true) confirm(turn, nativeTurnId, "provider_turn_id");
       for (const entry of pending) {
@@ -947,7 +1233,11 @@ async function runClaimed(
           status: "interrupted",
           failure: shutdownFailure(),
         }, "stop");
+        // A stop during a wait ends the waiting turn; its wakeup never fires.
+        if (waiting) endWaiting(waiting, "interrupted", shutdownFailure());
       } catch {}
+      if (waiting) clearWait(waiting);
+      clearInterval(probeTimer);
       pane.stop();
       discardPendingInput();
       flushDeferred(true);
@@ -1000,7 +1290,17 @@ async function runClaimed(
     if (shown === null) flushDeferred();
     updatePane();
     syncLiveFooter();
-    if (!active) return;
+    if (!active) {
+      // Ctrl-C during a wait cancels the automatic continuation; the turn ends interrupted.
+      if (waiting) {
+        try {
+          endWaiting(waiting, "interrupted");
+        } catch (error) {
+          commitPane(safeText(String(error)) + "\n");
+        }
+      }
+      return;
+    }
     active.interrupting = true;
     if (active.nativeId === undefined) { active.interruptPending = true; return; }
     void interrupt().catch((error: unknown) => commitPane(safeText(String(error)) + "\n"));
@@ -1150,6 +1450,8 @@ async function runClaimed(
   try {
     await finished;
   } finally {
+    clearInterval(probeTimer);
+    if (waiting) clearWait(waiting);
     stopSpinner();
     pane.stop();
     if (!rlClosed) {

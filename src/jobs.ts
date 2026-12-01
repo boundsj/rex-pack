@@ -19,7 +19,7 @@ import { Failure, type Decision } from "./host/session.ts";
 import { briefPath, resultPath } from "./jobfiles.ts";
 import { CLI_DEFAULT, onPath, resolveWorker, type RetryOverrides } from "./workers.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";
-import { HostTransport, type HostTurnOutcome } from "./transports/host.ts";
+import { chainState, HostTransport, type HostTurnOutcome } from "./transports/host.ts";
 import { PaneTransport } from "./transports/pane.ts";
 import type { TurnOutcome } from "./transport.ts";
 import { createWorktree, integration, removeWorktree, type Worktree } from "./worktrees.ts";
@@ -143,7 +143,7 @@ export async function withDispatchLock<T>(ctx: Pick<Ctx, "stateDir">, id: string
   }
 }
 
-export const activeTurn = ["running", "blocked"] as const;
+export const activeTurn = ["running", "blocked", "waiting"] as const;
 export const nonTerminal = ["launching", ...activeTurn] as const;
 
 /** Milliseconds from "540s", "9m", "30d", or a plain number of seconds. */
@@ -205,6 +205,8 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     retry_after_interruption: worker.retry.afterInterruption,
     // A host job starts at epoch 1; a pane job has no host.
     host_epoch: transport.name === "host" ? 1 : null,
+    reset_at: null,
+    wait_reason: null,
   };
   writeFileSync(briefPath(job), renderBrief(opts.task, job));
   ctx.store.insert(job);
@@ -304,13 +306,17 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
 export type ObservedJob = Job & { requests?: PendingRequest[] };
 
 function outcomeFields(ctx: Ctx, outcome: TurnOutcome) {
-  const waiting = outcome.status === "running" || outcome.status === "blocked";
+  const unfinished = activeTurn.some((status) => status === outcome.status);
+  const waiting = outcome.status === "waiting";
   return {
     status: outcome.status,
     detail: outcome.detail,
     failure: outcome.failure ?? null,
-    finished_at: waiting ? null : iso(ctx),
+    finished_at: unfinished ? null : iso(ctx),
     event_seq: outcome.seq,
+    // Only a waiting job has a reset time; any other status clears it.
+    reset_at: waiting ? outcome.resetAt ?? null : null,
+    wait_reason: waiting ? outcome.waitReason ?? null : null,
     ...(outcome.model !== undefined ? { model: outcome.model } : {}),
     ...(outcome.speed !== undefined ? { speed: outcome.speed } : {}),
     ...(outcome.speedNote !== undefined ? { speed_note: outcome.speedNote } : {}),
@@ -351,8 +357,22 @@ function recordAcceptance(ctx: Ctx, job: Job, accepted: AcceptedEvent): Job {
     pending_command_id: job.pending_command_id === accepted.commandId ? null : job.pending_command_id,
     event_seq: accepted.seq, sent_at: accepted.at,
     finished_at: null, failure: null, detail: job.turn === null ? job.detail : null,
-    speed: null, speed_note: null,
+    speed: null, speed_note: null, reset_at: null, wait_reason: null,
   });
+}
+
+/**
+ * Move the row to the newest turn the host started by itself to continue the row's turn (a retry
+ * after a usage limit or transient failure, or a resume), even with no send pending. Only the row's
+ * own continuation chain counts: a follow-up sent by someone else never moves it.
+ */
+function followContinuation(ctx: Ctx, job: Job, transport: HostTransport): Job {
+  if (job.turn === null || job.status === "cancelled") return job;
+  const events = transport.events(job);
+  const { turn } = chainState(events, job.turn);
+  if (turn <= job.turn) return job;
+  const accepted = events.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === turn);
+  return accepted ? recordAcceptance(ctx, job, accepted) : job;
 }
 
 // A pending send that the log shows was added to a running turn has its answer already: nothing
@@ -368,6 +388,7 @@ function settleSteered(ctx: Ctx, job: Job, transport: HostTransport): Job {
 function reconcileAcceptance(ctx: Ctx, job: Job, transport: HostTransport, latest = false): Job {
   if (job.status === "cancelled") return job;
   job = settleSteered(ctx, job, transport);
+  job = followContinuation(ctx, job, transport);
   for (;;) {
     if (!latest && !job.pending_command_id) return job;
     const accepted = transport.events(job).findLast((event): event is AcceptedEvent =>
@@ -395,16 +416,23 @@ function reconcilePendingLaunch(ctx: Ctx, job: Job, transport: HostTransport): J
 }
 
 /** Wait for one turn. Passing the launch row lets run pin that turn before any follow-up. */
-export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Promise<ObservedJob> {
+export async function wait(ctx: Ctx, target: string | Job, timeout = "540s", signal?: AbortSignal): Promise<ObservedJob> {
   let job = typeof target === "string" ? ctx.store.get(target) : target;
   const transport = transportFor(job, ctx);
   if (transport.name === "host") {
     if (typeof target === "string") job = reconcileAcceptance(ctx, job, transport);
+    // A pinned row still follows the continuations the host started for its own turn.
+    else job = followPinned(ctx, job, transport);
     if (job.turn === null && job.pending_command_id) job = reconcilePendingLaunch(ctx, job, transport);
   }
   if (job.status === "launching") return settleUnsentLaunch(ctx, job, transport);
-  if ((job.status !== "running" && job.status !== "blocked") || !job.sent_at) return job;
-  const outcome = await transport.wait(job, { timeoutMs: durationMs(timeout) });
+  if (!activeTurn.some((status) => status === job.status) || !job.sent_at) return job;
+  const outcome = await transport.wait(job, { timeoutMs: durationMs(timeout), ...(signal ? { signal } : {}) });
+  // The host moved on to a continuation of this turn: the row follows it before taking the outcome.
+  if (outcome.continuationTurn !== undefined && transport.name === "host") {
+    const moved = followPinned(ctx, job, transport);
+    if (moved.turn === outcome.continuationTurn) job = moved;
+  }
   // A host outcome is fenced on the epoch it was observed under: an older waiter never overwrites a
   // row a newer epoch already wrote.
   const epoch = outcomeEpoch(outcome);
@@ -449,6 +477,12 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Pr
     return { ...current, requests: live.requests.filter((request) => request.turn === current.turn) };
   }
   return { ...current, requests: current.status === outcome.status ? outcome.requests ?? [] : [] };
+}
+
+/** followContinuation for a row the caller pinned: the stored row moves, and the pinned copy with it. */
+function followPinned(ctx: Ctx, job: Job, transport: HostTransport): Job {
+  const moved = followContinuation(ctx, job, transport);
+  return moved.turn === job.turn ? job : moved;
 }
 
 /**

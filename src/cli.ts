@@ -45,7 +45,7 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack ls [--all]                        Jobs launched from this pane (or all)
   rex-pack prune [--older-than 30d] [--dry-run]
                                              Delete finished jobs older than the cutoff (job folder, host
-                                             folder, database row), then VACUUM. Keeps running or blocked
+                                             folder, database row), then VACUUM. Keeps running, blocked, or waiting
                                              jobs, open panes, and worktrees cleanup kept. --dry-run lists them.
   rex-pack usage [WORKER...] [--json] [--no-color] [--ascii] [--timeout 20s]
                                              How much each worker has left (5-hour, weekly, per model).
@@ -64,7 +64,9 @@ Grok uses ACP. Muse uses its native MSP, with approval requests shown in the wor
 Fields: model, effort, speed, approvals (auto or ask), transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array),
 usage (local), retry.usageLimits and retry.afterInterruption (true or false; default true).
 Run inside a Rex pane (REX_BLOCK set).
-Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited/cancelled, 124 any still running.`;
+Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited/cancelled,
+12 any waiting (a usage limit; the worker resumes by itself at reset_at), 124 any still running.
+wait returns as soon as any job is blocked or waiting, with the others' current status.`;
 
 function ctx(): Ctx {
   const parentBlock = process.env.REX_BLOCK;
@@ -94,6 +96,7 @@ function pruneCtx(dryRun: boolean): Ctx | null {
 function exitFor(jobs: Pick<Job, "status">[]): number {
   if (jobs.some((j) => j.status === "blocked")) return 10;
   if (jobs.some((j) => ["error", "no_result", "exited", "cancelled"].includes(j.status))) return 11;
+  if (jobs.some((j) => j.status === "waiting")) return 12;
   if (jobs.some((j) => j.status === "running" || j.status === "launching")) return 124;
   return 0;
 }
@@ -367,8 +370,12 @@ async function dispatch(
       });
       if (!positionals.length) throw new Error("wait needs at least one JOB");
       const c = context();
+      // As soon as one job needs attention (blocked) or is waiting out a usage limit, stop waiting
+      // for the others and report every job as it stands now.
+      const attention = new AbortController();
       const jobs = await Promise.all(positionals.map(async (id) => {
-        const observed = await wait(c, id, v.timeout);
+        const observed = await wait(c, id, v.timeout, attention.signal);
+        if (observed.status === "blocked" || observed.status === "waiting") attention.abort();
         return v.close ? (await closeSettledPane(c, observed)).job : observed;
       }));
       print(jobs.map(withRequests));

@@ -12,6 +12,7 @@ import {
   type ProcessIdentity,
 } from "../host/hoststate.ts";
 import { HostSpec, PANE_SHUTDOWN_CODE, PendingRequest, SHUTDOWN_CODE, type LogEvent } from "../host/protocol.ts";
+import { chainForRootTurn } from "../host/retry.ts";
 import { renderEvents } from "../host/render.ts";
 import { transportFailure, type Decision } from "../host/session.ts";
 import { providers } from "../providers/index.ts";
@@ -23,6 +24,7 @@ import { hasProjectHooks, recordsFolderTrust } from "../trust.ts";
 import { resolveCommand } from "../workers.ts";
 
 type AcceptedEvent = Extract<LogEvent, { type: "turn.accepted" }>;
+type WaitingEvent = Extract<LogEvent, { type: "turn.waiting" }>;
 /** Whether the host is running. Only "dead" is proof; "unknown" means it could not be checked. */
 export type Liveness = "alive" | "dead" | "unknown";
 const UNCONFIRMED = "host liveness could not be confirmed";
@@ -78,6 +80,31 @@ function segmentAt(events: LogEvent[], index: number): LogEvent[] {
     if (events[i]?.type === "host.started") { end = i; break; }
   }
   return events.slice(start, end);
+}
+
+/**
+ * Where the pinned turn's continuation chain stands: its newest turn, and the wait that turn is in,
+ * if any. A turn the host retried or resumed by itself belongs to the chain of the turn it
+ * continues; a follow-up the caller or pane sent never does.
+ */
+export function chainState(events: LogEvent[], pinned: number): { turn: number; waiting?: WaitingEvent } {
+  const accepted = events.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === pinned);
+  const chain = chainForRootTurn(events, accepted?.rootTurn ?? pinned);
+  const turn = Math.max(pinned, ...chain);
+  // A wait settles the turn only until the turn ends (a refused wakeup or a stop) or a continuation starts.
+  let waiting: WaitingEvent | undefined;
+  for (const event of events) {
+    if (event.type === "turn.waiting" && event.turn === turn) waiting = event;
+    else if (event.type === "turn.ended" && event.turn === turn) waiting = undefined;
+  }
+  return { turn, ...(waiting ? { waiting } : {}) };
+}
+
+/** Sleep up to `ms`, waking early when `signal` aborts. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return sleep(ms);
+  if (signal.aborted) return Promise.resolve();
+  return sleep(ms, undefined, { signal }).catch(() => undefined);
 }
 
 /** A send whose earlier attempt may have reached an epoch that a newer one has since replaced. */
@@ -365,8 +392,7 @@ export class HostTransport implements Transport {
     }
   }
 
-  private terminal(job: Job, events: LogEvent[]): TurnOutcome | undefined {
-    const turn = job.turn;
+  private terminal(job: Job, events: LogEvent[], turn: number | null = job.turn): TurnOutcome | undefined {
     const ended = events.find((event) => event.type === "turn.ended" && event.turn === turn);
     if (ended?.type !== "turn.ended") return;
     const base = { turn, seq: ended.seq, ...(ended.model ? { model: ended.model } : {}),
@@ -456,19 +482,24 @@ export class HostTransport implements Transport {
     return !this.superseded(job, view.epoch);
   }
 
-  async wait(job: Job, { timeoutMs }: { timeoutMs: number }): Promise<HostTurnOutcome> {
-    if (job.turn === null || !["running", "blocked"].includes(job.status)) {
+  async wait(job: Job, { timeoutMs, signal }: { timeoutMs: number; signal?: AbortSignal }): Promise<HostTurnOutcome> {
+    if (job.turn === null || !["running", "blocked", "waiting"].includes(job.status)) {
       return { turn: job.turn, seq: job.event_seq, status: job.status, detail: job.detail ?? "" };
     }
-    const turn = job.turn;
+    const pinned = job.turn;
     const deadline = Date.now() + timeoutMs;
+    // Stop at the deadline, or as soon as the caller aborts (a sibling job needs attention).
+    const over = () => Date.now() >= deadline || signal?.aborted === true;
     let backoff = 100;
     for (;;) {
       let view = this.view(job);
-      const terminal = this.terminal(job, view.all);
+      // Follow the pinned turn's continuation chain: a retry the host started counts as this turn.
+      let turn = chainState(view.all, pinned).turn;
+      const moved = (current: number) => current === pinned ? {} : { continuationTurn: current };
+      const terminal = this.terminal(job, view.all, turn);
       if (terminal) {
         await saveScreen(this.rex, job, job.block_id);
-        return this.settleShutdown(job, terminal, view);
+        return { ...await this.settleShutdown(job, terminal, view), ...moved(turn) };
       }
       const liveness = await this.liveness(job, view);
       // Use the log after the liveness probe rather than a possibly stale request set. The probe
@@ -477,8 +508,8 @@ export class HostTransport implements Transport {
       view = this.view(job);
       // Look again (bounded by the deadline) when the epoch changed, or before cleanup under a newer lease.
       const reobserve = async (): Promise<HostTurnOutcome | undefined> => {
-        if (Date.now() >= deadline) return { turn, seq: job.event_seq, status: "running", detail: UNCONFIRMED, requests: [] };
-        await sleep(Math.min(100, Math.max(0, deadline - Date.now())));
+        if (over()) return { turn: pinned, seq: job.event_seq, status: "running", detail: UNCONFIRMED, requests: [] };
+        await pause(Math.min(100, Math.max(0, deadline - Date.now())), signal);
         return undefined;
       };
       if (view.epoch !== observed) {
@@ -486,16 +517,18 @@ export class HostTransport implements Transport {
         if (timedOut) return timedOut;
         continue;
       }
-      const afterProbe = this.terminal(job, view.all);
+      const chain = chainState(view.all, pinned);
+      turn = chain.turn;
+      const afterProbe = this.terminal(job, view.all, turn);
       if (afterProbe) {
         await saveScreen(this.rex, job, job.block_id);
-        return this.settleShutdown(job, afterProbe, view);
+        return { ...await this.settleShutdown(job, afterProbe, view), ...moved(turn) };
       }
       const events = view.scoped;
       // A dead epoch's open requests expired with it; only this epoch's can still be answered.
       const requests = requestsFrom(events).filter((request) => request.turn === turn);
       const seq = view.all.at(-1)?.seq ?? job.event_seq;
-      const base = { turn, seq, requests, epoch: view.epoch };
+      const base = { turn, seq, requests, epoch: view.epoch, ...moved(turn) };
       const blocking = requests.some((request) => request.blocking);
       if (liveness === "dead") {
         // Recheck the lease right before cleanup: a replacement epoch's group is never this waiter's to reap.
@@ -531,14 +564,25 @@ export class HostTransport implements Transport {
           detail: `host exited${report ? "; recovered report" : ""}${expired}${orphan}`,
         };
       }
+      // A usage-limit wait is the turn's settlement for now: report it at once, with when it resets,
+      // so the caller can decide what to do meanwhile. A backoff retry is short: keep waiting.
+      if (chain.waiting?.reason === "usage_limit") {
+        const { resetAt, failure } = chain.waiting;
+        return {
+          ...base, requests: [], status: "waiting", resetAt, waitReason: "usage_limit", failure,
+          detail: `usage limit; the worker resumes by itself at ${resetAt}`,
+        };
+      }
+      const retrying = chain.waiting?.reason === "backoff"
+        ? `retrying after ${chain.waiting.failure.message} (attempt ${chain.waiting.attempt})` : undefined;
       if (liveness === "unknown") {
         // Not proof of death: keep the provider group, socket, and pending requests, and look again.
-        if (Date.now() >= deadline) {
+        if (over()) {
           return blocking
             ? { ...base, status: "blocked", detail: `waiting for a response; ${UNCONFIRMED}` }
             : { ...base, status: "running", detail: UNCONFIRMED };
         }
-        await sleep(Math.min(backoff, Math.max(0, deadline - Date.now())));
+        await pause(Math.min(backoff, Math.max(0, deadline - Date.now())), signal);
         backoff = Math.min(backoff * 2, 2000);
         continue;
       }
@@ -547,8 +591,11 @@ export class HostTransport implements Transport {
         await saveScreen(this.rex, job, job.block_id);
         return { ...base, status: "blocked", detail: "waiting for a response" };
       }
-      if (Date.now() >= deadline) return { ...base, status: "running", detail: "wait timed out" };
-      await sleep(Math.min(100, Math.max(0, deadline - Date.now())));
+      if (over()) {
+        const why = Date.now() >= deadline ? "wait timed out" : "stopped waiting: another job needs attention";
+        return { ...base, status: "running", detail: retrying ? `${why}; ${retrying}` : why };
+      }
+      await pause(Math.min(100, Math.max(0, deadline - Date.now())), signal);
     }
   }
 
@@ -632,8 +679,17 @@ export class HostTransport implements Transport {
     // The probe described an epoch that has since been replaced: report it as unconfirmed.
     const state: Liveness = view.epoch === probed.epoch ? liveness : "unknown";
     if (state === "dead") this.removeDeadSocket(job, view);
-    const terminal = this.terminal(job, view.all);
-    const outcome = terminal && await this.settleShutdown(job, terminal, view);
+    const chain = job.turn === null ? undefined : chainState(view.all, job.turn);
+    const moved = chain && chain.turn !== job.turn ? { continuationTurn: chain.turn } : {};
+    const terminal = this.terminal(job, view.all, chain?.turn ?? job.turn);
+    let outcome: HostTurnOutcome | undefined = terminal ? { ...await this.settleShutdown(job, terminal, view), ...moved } : undefined;
+    if (!outcome && chain?.waiting?.reason === "usage_limit" && state !== "dead") {
+      const { resetAt, failure } = chain.waiting;
+      outcome = {
+        turn: chain.turn, seq: view.all.at(-1)?.seq ?? job.event_seq, epoch: view.epoch, requests: [], ...moved,
+        status: "waiting", resetAt, waitReason: "usage_limit", failure, detail: `usage limit; the worker resumes by itself at ${resetAt}`,
+      };
+    }
     const alive = state === "unknown" ? null : state === "alive";
     return {
       alive, ...(alive === null ? { unreachable: true as const } : {}),

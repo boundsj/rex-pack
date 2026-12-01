@@ -239,8 +239,14 @@ async function judge(ctx: Ctx, job: Job): Promise<Verdict> {
       if (turn === undefined || !endOf(turn)) return keep("a send to this job is unfinished");
       latest = Math.max(latest, turn);
     }
+    // A usage-limit or backoff wait the host logged and never followed with an end or a continuation
+    // is still waiting (a later host may restore it): never prune it.
+    const waited = events.findLast((event) => event.type === "turn.waiting");
+    if (waited?.type === "turn.waiting" && !endOf(waited.turn) && !accepted.some((event) => event.turn > waited.turn)) {
+      return keep(`turn ${waited.turn} is waiting to retry`, "waiting");
+    }
     const ended = endOf(latest);
-    if (latest > (job.turn ?? 0) || status === "running" || status === "blocked") {
+    if (latest > (job.turn ?? 0) || status === "running" || status === "blocked" || status === "waiting") {
       if (ended?.type !== "turn.ended") {
         return keep(latest > (job.turn ?? 0) ? `turn ${latest} from the worker pane has not ended` : `job is ${status}`);
       }

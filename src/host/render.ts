@@ -76,6 +76,10 @@ export function renderEvent(event: LogEvent): string {
     case "turn.dispatching": return `Turn ${event.turn} dispatching (epoch ${event.epoch})`;
     case "turn.confirmed": return `Turn ${event.turn} confirmed (${event.evidence})`;
     case "turn.started": return `Turn ${event.turn} started`;
+    case "turn.waiting": return event.reason === "usage_limit"
+      ? `Turn ${event.turn} waiting for the usage limit to reset at ${event.resetAt} · ${event.failure.message}`
+      : `Turn ${event.turn} retrying at ${event.resetAt} (attempt ${event.attempt}) · ${event.failure.message}`;
+    case "turn.probed": return `Turn ${event.turn} probed after ${Math.round(event.quietMs / 1000)} s quiet: ${event.state}${event.detail ? ` · ${event.detail}` : ""}`;
     case "turn.ended": return `Turn ${event.turn} ${event.status}${event.model ? ` · ${event.model}` : ""}${event.speed ? ` · speed ${event.speed}` : ""}${event.speed_note ? ` · ${event.speed_note}` : ""}${event.failure ? ` · ${event.failure.message}` : ""}`;
     case "message": return event.text;
     case "tool": return `[${event.status}] ${event.title}`;
@@ -89,8 +93,36 @@ export function renderEvents(events: LogEvent[]): string {
   return events.map((event) => `${event.seq} ${event.at} ${safeText(renderEvent(event))}`).join("\n");
 }
 
-export function statusOsc(state: "idle" | "working" | "blocked" | "done" | "error"): string {
-  return `\x1b]7501;state=${state}:app=rex-pack\x1b\\`;
+/** Rex's pane status. `msg` is shown with the state (sent base64 so it can hold any text). */
+export function statusOsc(state: "idle" | "working" | "blocked" | "done" | "error", msg?: string): string {
+  const note = msg === undefined ? "" : `:msg=${Buffer.from(msg, "utf8").toString("base64")}`;
+  return `\x1b]7501;state=${state}:app=rex-pack${note}\x1b\\`;
+}
+
+/** A reset time as a short wall clock ("3:37 PM"), with the date too when it is a day or more away. */
+export function formatResetClock(iso: string, nowMs: number, timeZone?: string): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso;
+  const far = ms - nowMs >= 20 * 60 * 60 * 1_000;
+  const options: Intl.DateTimeFormatOptions = {
+    hour: "numeric", minute: "2-digit", hour12: true,
+    ...(far ? { weekday: "short", month: "short", day: "numeric" } : {}),
+  };
+  try {
+    return new Intl.DateTimeFormat("en-US", { ...options, ...(timeZone ? { timeZone } : {}) }).format(ms);
+  } catch {
+    return new Intl.DateTimeFormat("en-US", { ...options, timeZone: "UTC" }).format(ms) + " UTC";
+  }
+}
+
+/** The one-line wait status: "⏳ Usage limit. Resumes at 3:37 PM (in 4m 12s)". */
+export function waitingLine(waiting: WaitingView, nowMs: number, opts: Pick<RenderOptions, "utf8" | "timeZone">): string {
+  const icon = opts.utf8 ? "⏳ " : "";
+  const left = formatDuration(Math.max(0, waiting.resetAtMs - nowMs));
+  if (waiting.reason === "usage_limit") {
+    return `${icon}Usage limit. Resumes at ${formatResetClock(new Date(waiting.resetAtMs).toISOString(), nowMs, opts.timeZone)} (in ${left})`;
+  }
+  return `${icon}Retrying in ${left} (attempt ${waiting.attempt})`;
 }
 
 // --- Structured worker pane view state and renderers ---
@@ -147,10 +179,19 @@ export type CommitItem =
   | { kind: "finish"; outcome: FinishOutcome }
   | { kind: "notice"; text: string; leadingBlank?: true };
 
+/** A turn the host will continue by itself once `resetAtMs` passes. */
+export interface WaitingView {
+  reason: "usage_limit" | "backoff";
+  resetAtMs: number;
+  attempt: number;
+}
+
 export interface ViewState {
   header: HeaderInfo;
   headerPrinted: boolean;
-  phase: "starting" | "ready" | "working" | "blocked" | "done" | "failed" | "exited";
+  phase: "starting" | "ready" | "working" | "waiting" | "blocked" | "done" | "failed" | "exited";
+  /** Set while phase is "waiting". */
+  waiting?: WaitingView | undefined;
   hostStartedAtMs: number | null;
   turn: number | null;
   turnStartedAtMs: number | null;
@@ -424,6 +465,7 @@ export function reduceEvent(
       return {
         state: {
           ...state,
+          waiting: undefined,
           turn: event.turn,
           turnStartedAtMs: Number.isNaN(atMs) ? null : atMs,
           phase: hasBlockingRequest(state.pendingRequests) ? "blocked" : "working",
@@ -601,9 +643,37 @@ export function reduceEvent(
           completedIds: new Set(),
           responding: false,
           afterNarration: false,
+          waiting: undefined,
           phase: event.status === "completed" ? "done" : "failed",
         },
         commit: [{ kind: "finish", outcome }],
+      };
+    }
+
+    case "turn.waiting": {
+      const resetAtMs = Date.parse(event.resetAt);
+      const text = event.reason === "usage_limit"
+        ? `Usage limit reached: ${event.failure.message}. The turn continues by itself once it resets.`
+        : `${event.failure.message}. Retrying (attempt ${event.attempt}).`;
+      return {
+        state: {
+          ...state,
+          inProgress: new Map(),
+          responding: false,
+          afterNarration: false,
+          phase: "waiting",
+          waiting: { reason: event.reason, resetAtMs: Number.isNaN(resetAtMs) ? 0 : resetAtMs, attempt: event.attempt },
+        },
+        commit: [state.afterNarration ? { kind: "notice", text, leadingBlank: true } : { kind: "notice", text }],
+      };
+    }
+
+    case "turn.probed": {
+      const quiet = formatDuration(event.quietMs);
+      const text = `No activity for ${quiet}; the provider reports the turn ${event.state}${event.detail ? ` (${event.detail})` : ""}.`;
+      return {
+        state: state.afterNarration ? { ...state, afterNarration: false } : state,
+        commit: [state.afterNarration ? { kind: "notice", text, leadingBlank: true } : { kind: "notice", text }],
       };
     }
 
@@ -894,10 +964,14 @@ export function renderLiveFooter(
   nowMs: number,
   opts: RenderOptions,
 ): string | null {
-  if (state.phase !== "starting" && state.phase !== "working") return null;
+  if (state.phase !== "starting" && state.phase !== "working" && state.phase !== "waiting") return null;
   if (opts.width === undefined || opts.width < MIN_LIVE_WIDTH) return null;
 
   const maxWidth = Math.floor(opts.width) - 1;
+  if (state.phase === "waiting") {
+    if (!state.waiting) return null;
+    return truncateWidth(` ${waitingLine(state.waiting, nowMs, opts)}`, maxWidth, opts.utf8);
+  }
   const spinnerFrames = opts.utf8 ? SPINNER_UTF8 : SPINNER_ASCII;
   const idx = ((Math.floor(frame) % spinnerFrames.length) + spinnerFrames.length) % spinnerFrames.length;
   const spin = spinnerFrames[idx]!;
