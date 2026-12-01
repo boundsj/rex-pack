@@ -10,9 +10,14 @@ worker's own reported status, and returns the report file the worker writes. You
 user's request and synthesize the results; rex-pack only runs jobs.
 
 ```sh
-RP=$(command -v rex-pack || echo "node <this skill's folder>/../../dist/cli.js")
+RP=$(command -v rex-pack)
+{ [ -n "$RP" ] && "$RP" --help >/dev/null 2>&1; } || RP=$(realpath "<this skill's folder>/../../dist/cli.js")
 $RP workers
 ```
+
+`RP` is always one path, so this works in zsh as well as bash. The `rex-pack` on `PATH` is used
+only if it runs (a version-manager shim for another Node version won't), and `realpath` resolves a
+symlinked skill folder so the fallback lands in the repo's `dist/`.
 
 `workers` lists built-in and saved workers, whether each CLI is installed, and its model.
 `neon` and `gemini` mean `agy`. Use `$RP workers --check` to check Claude, Codex, and Grok

@@ -28,7 +28,8 @@ Set up rex-pack (https://github.com/boundsj/rex-pack) for me.
    - At least one worker CLI installed and signed in:
      `claude auth status`, `codex login status`, `agy models`, `grok`, or `muse usage`
 2. Clone the repo to ~/Developer/rex-pack (or wherever I keep code), then run
-   `npm install && npm run build && npm test && npm link`.
+   `npm install && npm run build && npm test && npm link`. `npm link` installs into the Node version
+   that is active at the time, so run it again after switching Node versions.
 3. Install the skill for all my agents by symlinking the repo's skills/rex-pack folder into
    ~/.claude/skills/rex-pack and ~/.agents/skills/rex-pack. Don't overwrite anything already there.
 4. Run `rex-pack workers --check` and report which workers are installed and signed in.
