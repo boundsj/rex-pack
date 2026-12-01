@@ -3,8 +3,9 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { agyUsage, grokUsage, museUsage, piUsage } from "../src/usage/cli-sources.ts";
-import type { SourceContext, UsageAccount } from "../src/usage/types.ts";
+import type { SourceContext, UsageAccount, UsageReading } from "../src/usage/types.ts";
 
 const FIXTURES = join(import.meta.dirname, "fixtures", "usage");
 const agyFixture = readFileSync(join(FIXTURES, "agy-usage.json"), "utf8").trim();
@@ -271,10 +272,30 @@ test("agy: multiline version output never runs -p", async (t) => {
 
 test("agy: --version timeout never runs -p", async (t) => {
   const dir = tmp(t);
-  const agy = script(dir, "agy", "exec sleep 30");
-  const reading = await agyUsage(account("agy", agy.path), ctx(new AbortController().signal, 200));
-  assert.equal(reading.status, "unknown");
-  assert.deepEqual(argv(agy.log), ["--version"]);
+  const agy = script(dir, "agy", `case "$1" in --version) exec sleep 30;; esac`);
+  const controller = new AbortController();
+  // Hold the read timeout until the fake agy has actually started and logged --version;
+  // otherwise first-exec script startup on macOS can outlast a short fixed timeout.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let pending: Promise<UsageReading> | undefined;
+  try {
+    pending = agyUsage(account("agy", agy.path), ctx(controller.signal, 200));
+    const deadline = Date.now() + 5000;
+    while (!(existsSync(agy.log) && readFileSync(agy.log, "utf8").includes("--version\n")) && Date.now() < deadline) {
+      await sleep(20);
+    }
+    assert.deepEqual(argv(agy.log), ["--version"]);
+    t.mock.timers.tick(200);
+    t.mock.timers.reset();
+    const reading = await pending;
+    assert.equal(reading.status, "unknown");
+    assert.equal(reading.reason, "couldn't verify the agy version, so usage wasn't read.");
+    assert.deepEqual(argv(agy.log), ["--version"]);
+  } finally {
+    t.mock.timers.reset();
+    controller.abort();
+    await pending?.catch(() => {});
+  }
 });
 
 test("agy: exit 2 with generic API-key text is not an API-key account", async (t) => {
