@@ -3,7 +3,7 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:chil
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -12,11 +12,12 @@ import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  claimHostEpoch, dispatchLockDirectory, epochLeasePath, eventsForEpoch, gitBranch, hostDirectory, hostLiveness, isCurrentEpoch, paneLockDirectory, processInfo,
-  publishHostLease, readHostLease, readStopIntent, socketFor, stopRecordPath, turnInputPath, writeFileAtomic, writeStopIntent, writeTurnInput,
+  claimedEpochs, claimHostEpoch, dispatchLockDirectory, epochLeasePath, eventsForEpoch, gitBranch, hostDirectory, hostLiveness, isCurrentEpoch,
+  leaseLockDirectory, paneLockDirectory, processInfo, publishHostLease, readHostLease, readStopIntent, socketFor, stopRecordPath, turnInputPath, writeFileAtomic, writeStopIntent, writeTurnInput,
 } from "../src/host/hoststate.ts";
 import { EventLog, readEvents, StaleEpochError } from "../src/host/eventlog.ts";
-import { SHUTDOWN_CODE, type LogEvent } from "../src/host/protocol.ts";
+import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "../src/host/protocol.ts";
+import { racer } from "./racer.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 import { renderTranscript, statusOsc, type HeaderInfo } from "../src/host/render.ts";
 import { closeSettledPane, followUp, result, takeLock, wait as waitJob, type Ctx } from "../src/jobs.ts";
@@ -1622,10 +1623,14 @@ test("steer: a slow followUp keeps the pane lock past 30s and a second caller do
   assert.equal(probes, 1, "the second caller must wait for the live owner");
   assert.equal(readFileSync(join(lock, "owner"), "utf8"), owner);
   open();
-  await first;
-  await second;
+  const firstOutcome = await first;
+  const secondOutcome = await second;
   assert.equal(existsSync(lock), false, "both callers released");
-  assert(probes >= 2, "the second caller ran after the first released");
+  // The second caller ran only after the first released. The held steer's outcome is unknown, so it
+  // is refused rather than replacing that pending send (D07).
+  assert(isUnknownDelivery(firstOutcome), String(firstOutcome));
+  assert(secondOutcome instanceof Error);
+  assert.match(secondOutcome.message, /previous send has an unknown outcome/);
 });
 
 test("takeLock: a lock left by a dead owner is recovered, and the old owner's release leaves the replacement", async (t) => {
@@ -2256,7 +2261,10 @@ test("torn-tail repair: any final frame missing its newline is cut, even a valid
   doomed.kill("SIGKILL");
   await once(doomed, "exit");
   const at = "2026-12-01T00:00:00.000Z";
-  const frame = (seq: number, text = `n${seq}`) => JSON.stringify({ seq, at, type: "message", nativeTurnId: "n1", text });
+  // Frame 1 is epoch 1's (long gone) provider group, so a frame torn before its type can't be an unlogged spawn.
+  const frame = (seq: number, text = `n${seq}`) => seq === 1
+    ? JSON.stringify({ seq, at, type: "provider.spawned", ...dead, pgid: dead.pid })
+    : JSON.stringify({ seq, at, type: "message", nativeTurnId: "n1", text });
   function folder(log: string) {
     const hostDir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-torn-")));
     t.after(() => rmSync(hostDir, { recursive: true, force: true }));
@@ -2913,3 +2921,293 @@ test("D11: the provider's first session confirmation is logged even when it repe
   assert.equal((await f.wait(await f.send())).status, "done");
   assert.equal(kinds(f, "session.identified").length, 1, "a repeat is not logged again");
 });
+
+// PR 2 re-review: D03, D04, D06, D07, D08, D09, D10.
+
+test("D03 re-review: a stale-lock reclaimer never moves a live or unverifiable owner's lock", async (t) => {
+  const dir = join(tempHostDir(t, "rex-pack-lock-"), "job.dispatch.lock");
+  // A live owner: this process, with its start time recorded.
+  const first = await takeLock(dir);
+  const owner = readFileSync(join(dir, "owner"), "utf8");
+  assert.match(owner, /^\d+ \S+\n.+\n$/, "the owner records its start time");
+  const old = new Date(Date.now() - 31_000);
+  utimesSync(dir, old, old);
+  let second: Awaited<ReturnType<typeof takeLock>> | undefined;
+  const waiting = takeLock(dir).then((release) => { second = release; return release; });
+  await sleep(500);
+  assert.equal(second, undefined, "the second caller took a live owner's lock");
+  assert.equal(readFileSync(join(dir, "owner"), "utf8"), owner);
+  assert.equal(first.held(), true, "the live owner still holds its lock");
+  first();
+  (await waiting)();
+  assert.equal(existsSync(dir), false);
+
+  // An owner whose liveness can't be checked (a live PID with an untagged start time that matches
+  // neither reading) keeps the lock too.
+  mkdirSync(dir);
+  writeFileSync(join(dir, "owner"), `${process.pid} unknown-token\nMon Jan  1 00:00:00 2001\n`);
+  utimesSync(dir, old, old);
+  let taken = false;
+  const blocked = takeLock(dir).then((release) => { taken = true; return release; });
+  await sleep(500);
+  assert.equal(taken, false, "a lock whose owner is unknown was reclaimed");
+  assert.equal(readFileSync(join(dir, "owner"), "utf8"), `${process.pid} unknown-token\nMon Jan  1 00:00:00 2001\n`);
+  rmSync(dir, { recursive: true });
+  (await blocked)();
+});
+
+test("D03 re-review: reclaimers of a dead owner's lock take turns, and a moved lock is no longer held", async (t) => {
+  const dir = join(tempHostDir(t, "rex-pack-lock-"), "job.dispatch.lock");
+  const dead = await deadIdentity();
+  mkdirSync(dir);
+  writeFileSync(join(dir, "owner"), `${dead.pid} dead-token\n${dead.startedAt}\n`);
+  const old = new Date(Date.now() - 31_000);
+  utimesSync(dir, old, old);
+  // Several callers race to reclaim it. Only one may hold the lock at a time.
+  let holders = 0;
+  let overlap = false;
+  await Promise.all([1, 2, 3, 4].map(async () => {
+    const release = await takeLock(dir);
+    holders += 1;
+    if (holders > 1) overlap = true;
+    await sleep(150);
+    assert.equal(release.held(), true, "a reclaimer moved a live holder's lock");
+    holders -= 1;
+    release();
+  }));
+  assert.equal(overlap, false, "two callers held the lock at once");
+  // The dispatcher's ownership check sees a lock moved away from it.
+  const release = await takeLock(dir);
+  renameSync(dir, `${dir}.elsewhere`);
+  assert.equal(release.held(), false);
+  rmSync(`${dir}.elsewhere`, { recursive: true });
+  release();
+});
+
+test("D04 re-review: a claim can't skip an epoch, and a crash mid-claim leaves no partial claim", async (t) => {
+  const hostDir = tempHostDir(t);
+  const dead = await deadIdentity();
+  const me = { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt };
+  publishHostLease(hostDir, claimHostEpoch(hostDir, 1, { ...dead, socketPath: join(hostDir, "host.sock") }));
+  assert.throws(() => claimHostEpoch(hostDir, 3, { ...me, socketPath: join(hostDir, "host-e3.sock") }), /epoch 2 was never claimed/);
+  assert.deepEqual(claimedEpochs(hostDir), [1]);
+
+  // The claim's bytes fail to land: no `2.lease` is left, empty or partial.
+  const real = fs.writeFileSync;
+  const fail = t.mock.method(fs, "writeFileSync", (path: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (typeof path === "number") throw Object.assign(new Error("crash mid-claim"), { code: "EIO" });
+    return (real as (...args: unknown[]) => void)(path, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => claimHostEpoch(hostDir, 2, { ...me, socketPath: join(hostDir, "host-e2.sock") }), /crash mid-claim/);
+  } finally {
+    fail.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.ok(!existsSync(epochLeasePath(hostDir, 2)), "a partial claim was left");
+  assert.deepEqual(fs.readdirSync(join(hostDir, "epochs")), ["1.lease"], "the temp file was removed");
+  // A temp file a crash left behind is not a claim either.
+  writeFileSync(join(hostDir, "epochs", ".2.lease.leftover.tmp"), "");
+  const two = claimHostEpoch(hostDir, 2, { ...me, socketPath: join(hostDir, "host-e2.sock") });
+  assert.deepEqual(JSON.parse(readFileSync(epochLeasePath(hostDir, 2), "utf8")), two);
+  assert.deepEqual(claimedEpochs(hostDir), [1, 2]);
+});
+
+test("D04 re-review: a later claimant can't publish between an earlier one's checks and its rename", async (t) => {
+  const hostDir = tempHostDir(t);
+  publishHostLease(hostDir, claimHostEpoch(hostDir, 1, { ...(await deadIdentity()), socketPath: join(hostDir, "host.sock") }));
+  // Epoch 2's claimant (already dead by the time epoch 3 looks) publishes, pausing right before its rename.
+  const two = claimHostEpoch(hostDir, 2, { ...(await deadIdentity()), socketPath: join(hostDir, "host-e2.sock") });
+  const three = racer(t, hostDir, 3);
+  const realRename = fs.renameSync;
+  let paused = false;
+  const spy = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (!paused && String(to) === join(hostDir, "lease.json")) {
+      paused = true;
+      three.blocked();
+      assert.equal(three.published(), false, "epoch 3 published while epoch 2 was mid-publication");
+    }
+    return realRename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    publishHostLease(hostDir, two);
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(paused, true);
+  const { code, output } = await three.result();
+  assert.equal(code, 0, output);
+  assert.equal(readHostLease(hostDir)?.epoch, 3, "the lease moved backward");
+  assert.ok(!existsSync(leaseLockDirectory(hostDir)), "the lease lock was released");
+});
+
+test("D06 re-review: takeover counts only committed frames and holds on a torn provider record", async (t) => {
+  const me = { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: "/unused.sock" };
+  const group = await liveGroup(t);
+  const dead = await deadIdentity();
+  const at = "2026-12-01T00:00:00.000Z";
+  const spawned = JSON.stringify({ seq: 2, at, type: "provider.spawned", ...group });
+  // A torn provider.spawned, cut before its pgid: the group may be running, and nothing names it.
+  const tornSpawn = tempHostDir(t);
+  openEpoch(tornSpawn, 1, dead);
+  appendFileSync(join(tornSpawn, "events.jsonl"), spawned.slice(0, spawned.indexOf("pgid")));
+  assert.throws(() => claimHostEpoch(tornSpawn, 2, me), /torn final log frame/);
+  // The whole frame without its LF: its group is checked, and it is still running.
+  const unterminated = tempHostDir(t);
+  openEpoch(unterminated, 1, dead);
+  appendFileSync(join(unterminated, "events.jsonl"), spawned);
+  assert.throws(() => claimHostEpoch(unterminated, 2, me), new RegExp(`group ${group.pgid} \\(from a torn final log frame\\) is still running`));
+  // A frame torn before its type, with no spawn committed: it could be the spawn.
+  const untyped = tempHostDir(t);
+  openEpoch(untyped, 1, dead);
+  appendFileSync(join(untyped, "events.jsonl"), `{"seq":2,"at":"${at}"`);
+  assert.throws(() => claimHostEpoch(untyped, 2, me), /torn final log frame/);
+  // A committed spawn followed by an unterminated session.exited: repair drops the exit, so it proves nothing.
+  const tornExit = tempHostDir(t);
+  openEpoch(tornExit, 1, dead).append({ type: "provider.spawned", ...group });
+  appendFileSync(join(tornExit, "events.jsonl"), JSON.stringify({ seq: 3, at, type: "session.exited", code: 0, stderrTail: "" }));
+  assert.throws(() => claimHostEpoch(tornExit, 2, me), new RegExp(`group ${group.pgid} is still running`));
+  assert.ok(!existsSync(epochLeasePath(tornExit, 2)));
+  // Once the group is gone, the takeover goes ahead and repair cuts the torn exit.
+  await killGroup(group.pgid);
+  assert.equal(claimHostEpoch(tornExit, 2, me).epoch, 2);
+  assert.equal(claimHostEpoch(unterminated, 2, me).epoch, 2);
+});
+
+test("D06 re-review: a replacement stays closed until it confirms the earlier model, and closes again on a late mismatch", async (t) => {
+  for (const { ready, late, opens } of [
+    { ready: null, late: "model-b", opens: false },
+    { ready: null, late: "model-a", opens: true },
+    { ready: "model-a", late: "model-b", opens: false },
+  ]) {
+    const f = fixture(t, { effectiveModel: "model-a", turns: [{ report: "one" }, { report: "two" }] }, { shortPath: true });
+    assert.equal((await f.launch()).ok, true, f.screen());
+    assert.equal((await f.wait(await f.send("first"))).status, "done");
+    await f.killHost();
+    writeFileSync(join(f.root, "fake.json"), JSON.stringify({
+      effectiveModel: ready, identifyAfterOpen: "session-2", identifyEffectiveModel: late, identifyDelayMs: 400,
+      turns: [{ report: "one" }, { report: "two" }],
+    }));
+    const e2 = startEpoch(t, f, 2);
+    await e2.settled();
+    const hello = () => rawRpc(join(f.hostDir, "host-e2.sock"), e2.token(), { op: "hello" });
+    if (ready === null) {
+      // Before the late identity arrives, the earlier model is unconfirmed: no input.
+      assert.deepEqual(await hello(), { ok: true, value: { ready: false } }, JSON.stringify({ ready, late }));
+      await assert.rejects(f.send("too early"), /has not confirmed it runs the earlier host's model-a/);
+    }
+    await until(() => f.events().find((event) => event.type === "session.identified" && event.nativeSessionId === "session-2"));
+    await sleep(50);
+    assert.deepEqual(await hello(), { ok: true, value: { ready: opens } }, JSON.stringify({ ready, late }));
+    if (opens) {
+      const row = await f.send("second");
+      assert.equal(row.turn, 2);
+    } else {
+      await assert.rejects(f.send("second"), /runs model-b, not the earlier host's model-a/);
+      assert.ok(!f.events().some((event) => event.type === "turn.accepted" && event.turn === 2), "turn 2 was accepted");
+    }
+  }
+});
+
+test("D07 re-review: a follow-up is refused while an earlier send's outcome is unknown, and the pending ID is kept", async (t) => {
+  const h = handJob(t);
+  const log = openEpoch(h.hostDir, 1, { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt });
+  h.store.insert(h.row({ status: "running", block_id: "block:w1", pending_command_id: "steer-unknown" }));
+  await assert.rejects(followUp(h.ctx, h.row().id, "another message"), /previous send has an unknown outcome; wait or inspect/);
+  assert.equal(h.store.get(h.row().id).pending_command_id, "steer-unknown", "the unresolved command ID was replaced or cleared");
+  // Once the log shows the first command was taken, the field clears and sends are allowed again.
+  log.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" });
+  log.append({ type: "turn.steered", turn: 1, commandId: "steer-unknown", nativeTurnId: "n1" });
+  // (This host has no socket, so the new send itself fails, but it was attempted under its own ID.)
+  await assert.rejects(followUp(h.ctx, h.row().id, "another message"), (error: Error) => !/previous send has an unknown outcome/.test(error.message));
+  assert.notEqual(h.store.get(h.row().id).pending_command_id, "steer-unknown");
+});
+
+test("D08 re-review: a takeover can't publish between a waiter's final lease check and its row write", async (t) => {
+  const h = handJob(t);
+  const log1 = openEpoch(h.hostDir, 1, await deadIdentity());
+  log1.append({ type: "session.ready", model: "m", account: null, effective: {}, nativeSessionId: "session-1" });
+  const accepted = log1.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" });
+  h.store.insert(h.row({ event_seq: accepted.seq, native_session_id: "session-1" }));
+  const takeover = racer(t, h.hostDir, 2);
+  const realUpdate = h.store.updateIf.bind(h.store);
+  let raced = false;
+  h.store.updateIf = (...args: Parameters<Store["updateIf"]>) => {
+    if (!raced && args[2].status === "exited") {
+      raced = true;
+      // Epoch 2 tries to publish now, right after the final lease check.
+      takeover.blocked();
+      const written = realUpdate(...args);
+      assert.equal(takeover.published(), false, "epoch 2 published between the lease check and the row write");
+      return written;
+    }
+    return realUpdate(...args);
+  };
+  const outcome = await waitJob(h.ctx, h.row().id, "2s");
+  assert.equal(raced, true);
+  assert.equal(outcome.status, "exited");
+  const { code, output } = await takeover.result();
+  assert.equal(code, 0, output);
+  const stored = h.store.get(h.row().id);
+  // The observation is wholly epoch 1's: epoch 2 published only after the write.
+  assert.equal(stored.host_epoch, 1);
+  assert.equal(stored.native_session_id, "session-1");
+});
+
+test("D09 re-review: a turn ended by an earlier epoch's shutdown settles once every host is gone", async (t) => {
+  for (const [code, status] of [[PANE_SHUTDOWN_CODE, "exited"], [SHUTDOWN_CODE, "cancelled"]] as const) {
+    const h = handJob(t);
+    const log1 = openEpoch(h.hostDir, 1, await deadIdentity());
+    log1.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" });
+    const ended = log1.append({ type: "turn.ended", turn: 1, status: "interrupted", report: null,
+      failure: { class: "transport", message: "the worker pane closed", code, retryable: true } });
+    openEpoch(h.hostDir, 2, await deadIdentity());
+    h.store.insert(h.row({ turn: 1, event_seq: ended.seq, host_epoch: 1 }));
+    const first = await waitJob(h.ctx, h.row().id, "1s");
+    assert.equal(first.status, status, code);
+    const stored = h.store.get(h.row().id);
+    assert.equal(stored.status, status);
+    assert.equal(stored.host_epoch, 2, "the write is fenced to the current epoch");
+    assert.equal((await waitJob(h.ctx, h.row().id, "1s")).status, status);
+  }
+  // A live current epoch, or a newer turn, keeps the turn running as before.
+  const h = handJob(t);
+  const log1 = openEpoch(h.hostDir, 1, await deadIdentity());
+  log1.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" });
+  const ended = log1.append({ type: "turn.ended", turn: 1, status: "interrupted", report: null,
+    failure: { class: "transport", message: "the worker pane closed", code: PANE_SHUTDOWN_CODE, retryable: true } });
+  openEpoch(h.hostDir, 2, { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt });
+  const outcome = await h.transport.wait(h.row({ turn: 1, event_seq: ended.seq, host_epoch: 2 }), { timeoutMs: 300 });
+  assert.equal(outcome.status, "running");
+});
+
+test("D10 re-review: closing an epoch 1 observation never stops epoch 2, even after another waiter moved the row to it", async (t) => {
+  const h = handJob(t);
+  const log1 = openEpoch(h.hostDir, 1, await deadIdentity());
+  log1.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" });
+  const ended = log1.append({ type: "turn.ended", turn: 1, status: "completed", report: null });
+  const me = { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt };
+  openEpoch(h.hostDir, 2, me);
+  const observed = h.row({ status: "no_result", block_id: "block:w1", event_seq: ended.seq, finished_at: new Date().toISOString(), host_epoch: 1 });
+  // Another waiter already refreshed the stored row to epoch 2.
+  h.store.insert({ ...observed, host_epoch: 2 });
+  const proto = HostTransport.prototype as unknown as { stop: (...args: unknown[]) => Promise<unknown> };
+  const realStop = proto.stop;
+  let stops = 0;
+  proto.stop = async function (this: HostTransport, ...args: unknown[]) {
+    stops++;
+    return realStop.apply(this, args);
+  };
+  try {
+    const closed = await closeSettledPane(h.ctx, { ...observed, requests: [] });
+    assert.equal(closed.pane, "none");
+  } finally {
+    proto.stop = realStop;
+  }
+  assert.equal(stops, 0, "epoch 1's settled close stopped epoch 2's host");
+  assert.ok(!h.rex.calls.some((call) => call[0] === "close"), "the pane was closed");
+});
+

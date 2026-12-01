@@ -3,12 +3,13 @@
 // Every check is read-only, so a dry run changes nothing, and anything prune can't confirm keeps
 // the job. A real run checks each job again under its pane lock, deletes the row only if no column
 // changed, and removes the job's folders after that.
-import { lstatSync, readdirSync, realpathSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import { join, relative, resolve, isAbsolute, sep } from "node:path";
 import { recordedSocketIdentity, socketIdentity } from "./host/control.ts";
 import { readEvents } from "./host/eventlog.ts";
 import {
-  claimedEpochs, eventsForEpoch, hostLiveness, isJobId, isPathComponent, paneLockDirectory, readHostLease, stopRecordPath, type HostLease,
+  claimedEpochs, eventsForEpoch, hostLiveness, isJobId, isPathComponent, paneLockDirectory, readHostLease, stopRecordPath, withLeaseLock, leaseLockDirectory,
+  type HostLease,
 } from "./host/hoststate.ts";
 import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "./host/protocol.ts";
 import { nonTerminal, takeLock, worktreeOf, type Ctx } from "./jobs.ts";
@@ -441,22 +442,30 @@ async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
     epoch = verdict.epoch ?? 1;
     // The stop record goes after the row, so its folder must still be a real one before the row does.
     checkRoot(ctx.stateDir, "stops");
+    const hostDir = join(ctx.stateDir, "hosts", id);
     // Judging awaited Rex. A newer epoch that claimed or took over the folder meanwhile owns the
-    // job now: checked last, right before the row goes, so a takeover keeps the whole job.
-    if (job.transport === "host") {
-      const takeover = newerEpoch(join(ctx.stateDir, "hosts", id), epoch);
-      if (takeover) return { ...result, kept: takeover };
-    }
-    if (!ctx.store.deleteIfUnchanged(snapshot)) return { ...result, kept: "the row changed during prune" };
+    // job now: checked last, right before the row goes, so a takeover keeps the whole job. The check,
+    // the row delete, and the folder removal all happen under the host's lease lock, which a takeover
+    // holds to claim or publish, so no takeover lands between the check and the removal.
+    const remove = (): typeof result & { kept?: string } => {
+      if (job.transport === "host") {
+        const takeover = newerEpoch(hostDir, epoch);
+        if (takeover) return { ...result, kept: takeover };
+      }
+      if (!ctx.store.deleteIfUnchanged(snapshot)) return { ...result, kept: "the row changed during prune" };
+      return removeFolders(ctx, job, hostDir, epoch);
+    };
+    return job.transport === "host" && existsSync(hostDir) ? withLeaseLock(hostDir, remove) : remove();
   } catch (error) {
     return { ...result, errors: [`${id}: the row could not be deleted, so the job is kept: ${message(error)}`] };
   } finally {
     release();
   }
+}
 
-  // The row is gone. Report anything left, with its path, so it can be removed by hand.
-  result.deleted = true;
-  const hostDir = join(ctx.stateDir, "hosts", id);
+/** The row is gone: remove the job's folders and stop record. Anything left is reported with its path, so it can be removed by hand. */
+function removeFolders(ctx: Ctx, job: Job, hostDir: string, epoch: number): { deleted: boolean; freed: number; errors: string[] } {
+  const result = { deleted: true, freed: 0, errors: [] as string[] };
   let removeHost = true;
   try {
     // Fails, keeping the folder, if a newer epoch claimed it after the job was judged.
@@ -467,13 +476,16 @@ async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
       result.errors.push(`${hostDir}: its socket could not be removed, so the folder is kept for a later prune: ${message(error)}`);
     }
   }
+  // The lease lock this prune holds lives in the host folder; it is not the job's space.
+  const lock = removeHost ? diskUsage(leaseLockDirectory(hostDir)) : 0;
+  result.freed -= lock;
   for (const dir of removeHost ? [job.job_dir, hostDir] : [job.job_dir]) {
     const removed = removeTree(dir);
     result.freed += removed.freed;
     if (removed.error) result.errors.push(removed.error);
   }
   // The stop record only matters while the row exists.
-  const removed = removeStopRecord(ctx.stateDir, id);
+  const removed = removeStopRecord(ctx.stateDir, job.id);
   result.freed += removed.freed;
   if (removed.error) result.errors.push(removed.error);
   return result;

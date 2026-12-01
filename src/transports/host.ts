@@ -405,6 +405,16 @@ export class HostTransport implements Transport {
     const ownStart = events.find((event) => event.type === "host.started");
     const endEpoch = ownStart?.type === "host.started" ? ownStart.epoch : view.epoch;
     if (endEpoch !== view.epoch) {
+      // The turn ended in an earlier epoch's shutdown. It settles once that epoch and the current one
+      // are both proven gone, with no newer turn and no provider group left: nothing can run it then.
+      // Nothing is reaped here (a group still running holds the settlement), and the outcome is
+      // fenced on the current epoch, so it can't overwrite a row a newer epoch wrote.
+      if (this.abandoned(job, view, events, terminal.turn)) {
+        const { failure, ...outcome } = terminal;
+        return {
+          ...outcome, status: code === SHUTDOWN_CODE ? "cancelled" : "exited", detail: failure?.message ?? terminal.detail, epoch: view.epoch,
+        };
+      }
       return { ...terminal, status: job.status, detail: job.detail ?? "", seq: job.event_seq, ...(job.failure ? { failure: job.failure } : {}), epoch: view.epoch };
     }
     const started = ownStart;
@@ -423,6 +433,27 @@ export class HostTransport implements Transport {
       };
     }
     return { ...outcome, seq: job.event_seq, ...(job.failure ? { failure: job.failure } : {}), epoch: view.epoch };
+  }
+
+  /**
+   * Whether a turn that ended in an earlier epoch's shutdown (`ending` is that epoch's events) can
+   * no longer be continued: its epoch's host and the current epoch's host are both proven dead, both
+   * provider groups are proven gone, no turn after it was accepted, and the lease still names the
+   * current epoch.
+   */
+  private abandoned(job: Job, view: EpochView, ending: LogEvent[], turn: number | null): boolean {
+    if (turn === null) return false;
+    if (view.all.some((event) => (event.type === "turn.accepted" || event.type === "turn.started") && event.turn > turn)) return false;
+    const endHost = ending.find((event) => event.type === "host.started");
+    const current = this.hostIdentity(job, view);
+    if (endHost?.type !== "host.started" || !current) return false;
+    if (hostLiveness(endHost) !== "dead" || hostLiveness(current) !== "dead") return false;
+    for (const events of [ending, view.scoped]) {
+      if (providerExitUnconfirmed(events)) return false;
+      const group = events.findLast((event) => event.type === "provider.spawned");
+      if (group?.type === "provider.spawned" && !groupGone(group.pgid)) return false;
+    }
+    return !this.superseded(job, view.epoch);
   }
 
   async wait(job: Job, { timeoutMs }: { timeoutMs: number }): Promise<HostTurnOutcome> {
@@ -614,4 +645,15 @@ export class HostTransport implements Transport {
 export function providerExitUnconfirmed(events: LogEvent[]): boolean {
   return events.findLast((event) => event.type === "provider.spawn_unverified" || event.type === "session.exited")
     ?.type === "provider.spawn_unverified";
+}
+
+/** Whether no process is left in group `pgid`. Only ESRCH is proof; EPERM (zombies, another user) is not. */
+function groupGone(pgid: number): boolean {
+  if (!Number.isInteger(pgid) || pgid <= 1) return false;
+  try {
+    process.kill(-pgid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
 }

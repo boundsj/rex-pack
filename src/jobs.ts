@@ -9,7 +9,8 @@ import { paneState, type Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
 import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
 import {
-  dispatchLockDirectory, eventsForEpoch, hostLiveness, paneLockDirectory, readStopIntent, takeLock, writeStopIntent, type StopIntent,
+  dispatchLockDirectory, eventsForEpoch, hostDirectory, hostLiveness, paneLockDirectory, readStopIntent, takeLock, withLeaseLock,
+  writeStopIntent, type StopIntent,
 } from "./host/hoststate.ts";
 
 export { takeLock } from "./host/hoststate.ts";
@@ -408,28 +409,38 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Pr
   // row a newer epoch already wrote.
   const epoch = outcomeEpoch(outcome);
   const fence = epoch === undefined ? {} : { hostEpoch: epoch };
-  if (epoch !== undefined && transport.name === "host") {
-    // Checked again right before the write: a newer epoch that took over since the observation
-    // fences the row first, so this observation (and any other one from the older epoch) is dropped.
-    const now = transport.observedEpoch(job);
-    if (now !== epoch) {
-      const current = ctx.store.get(job.id);
-      const fenced = (current.host_epoch ?? 0) >= now ? current
-        : ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: Number.MAX_SAFE_INTEGER, hostEpoch: now }, { host_epoch: now });
-      return { ...fenced, requests: [] };
+  // A host outcome's final lease check and row write happen under the host's lease lock, which a
+  // takeover also holds to publish its lease: no newer epoch can take over between the two.
+  const hostDir = epoch !== undefined && transport.name === "host" ? hostDirectory(ctx.stateDir, job.id) : null;
+  const write = (): { done: ObservedJob } | { current: Job } => {
+    if (hostDir && transport.name === "host") {
+      // A newer epoch that took over since the observation fences the row first, so this
+      // observation (and any other one from the older epoch) is dropped.
+      const now = transport.observedEpoch(job);
+      if (now !== epoch) {
+        const current = ctx.store.get(job.id);
+        const fenced = (current.host_epoch ?? 0) >= now ? current
+          : ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: Number.MAX_SAFE_INTEGER, hostEpoch: now }, { host_epoch: now });
+        return { done: { ...fenced, requests: [] } };
+      }
     }
-  }
-  if (outcome.stale) {
-    // No fresh turn status: the row as stored now stands, including a blocked state another waiter
-    // recorded meanwhile. Only a row still running for the same turn takes the explanation.
-    const current = ctx.store.get(job.id);
-    if (current.status !== "running" || current.turn !== outcome.turn) return current;
-    return ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: ["running"], ...fence }, { detail: outcome.detail });
-  }
+    if (outcome.stale) {
+      // No fresh turn status: the row as stored now stands, including a blocked state another waiter
+      // recorded meanwhile. Only a row still running for the same turn takes the explanation.
+      const current = ctx.store.get(job.id);
+      if (current.status !== "running" || current.turn !== outcome.turn) return { done: current };
+      return { done: ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: ["running"], ...fence }, { detail: outcome.detail }) };
+    }
+    const current = ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn, ...fence }, fields);
+    // The native session is read for the same epoch, under the same lock: a replacement's session
+    // never lands on a row whose status this older observation just wrote.
+    return { current: transport.name === "host" ? recordNativeSession(ctx, current, transport) : current };
+  };
   const fields = { ...outcomeFields(ctx, outcome), ...(epoch === undefined ? {} : { host_epoch: epoch }) };
-  let current = ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn, ...fence }, fields);
+  const written = hostDir ? withLeaseLock(hostDir, write) : write();
+  if ("done" in written) return written.done;
+  let current = written.current;
   if (transport.name === "pane") return current;
-  current = recordNativeSession(ctx, current, transport);
   if (current.turn !== outcome.turn) {
     return { ...job, ...fields, requests: outcome.requests ?? [] };
   }
@@ -485,6 +496,9 @@ async function submit(
   assertNotStopped(ctx, job);
   const commandId = randomUUID();
   if (transport.name === "host") {
+    // An earlier send whose outcome is unknown keeps its command ID until the log settles it.
+    // Another send now would replace that record, and with it the only trace of the first input.
+    if (job.pending_command_id !== null) throw unresolvedSend(job);
     const pending = ctx.store.updateIf(job.id, {
       turn: job.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: job.pending_command_id,
     }, { pending_command_id: commandId });
@@ -523,6 +537,9 @@ async function submit(
   });
 }
 
+const unresolvedSend = (job: Job) =>
+  new Error(`job ${job.id}: the previous send has an unknown outcome; wait or inspect the job before sending another message`);
+
 /** Whether a deliberate stop was recorded for the job ID, read fresh. */
 function stopRecorded(ctx: Ctx, id: string): boolean {
   if (readStopIntent(ctx.stateDir, id) !== null) return true;
@@ -557,6 +574,8 @@ export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job 
     if (job.status === "launching" && job.sent_at === null) {
       throw new Error(`job ${id} is still launching; its brief has not been sent yet`);
     }
+    // The log has not settled an earlier send: another one would erase the only record of it.
+    if (transport.name === "host" && job.pending_command_id !== null) throw unresolvedSend(job);
     const closed = () => transport.name === "host"
       ? `job ${id} cannot resume because its worker pane is closed`
       : `job ${id} has a closed worker pane`;
@@ -721,9 +740,12 @@ async function closeSettledPaneLocked(ctx: Ctx, observed: ObservedJob) {
   }
   const existed = state === "open";
   const transport = transportFor(job, ctx);
-  // The epoch whose settled turn was observed. Closing it must never stop a newer epoch's host.
-  const observedEpoch = job.host_epoch ?? 1;
+  // The epoch whose settled turn the caller observed, from the caller's row, never the stored one:
+  // another waiter may have moved the stored row to a newer epoch since. Closing it must never stop
+  // a newer epoch's host.
+  const observedEpoch = observed.host_epoch ?? 1;
   if (transport.name === "host") {
+    if ((job.host_epoch ?? 1) !== observedEpoch) return unchanged;
     if (transport.events(job).some((event) => event.type === "turn.accepted" && event.turn > (job.turn ?? 0))) {
       return unchanged;
     }

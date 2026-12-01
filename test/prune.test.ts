@@ -17,6 +17,7 @@ import { diskUsage, prune, pruneHint } from "../src/prune.ts";
 import { Store, type Job, type JobStatus } from "../src/store.ts";
 import { createWorktree } from "../src/worktrees.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
+import { racer } from "./racer.ts";
 
 const DAY = 86_400_000;
 
@@ -793,3 +794,31 @@ test("a host epoch that takes over during prune's final pane check keeps the who
   assert(existsSync(hostDir));
   assert(existsSync(stopRecordPath(f.stateDir, job.id)), "the stop record was deleted");
 });
+
+test("D10 re-review: a takeover can't publish between prune's final lease check and the job's removal", async (t) => {
+  const f = fixture(t);
+  const job = f.add("racing", { host: "dead" });
+  writeStopIntent(f.stateDir, job.id, { requestedAt: new Date().toISOString(), by: "cli_cancel" });
+  const hostDir = hostDirectory(f.stateDir, job.id);
+  const takeover = racer(t, hostDir, 2);
+  const realDelete = f.store.deleteIfUnchanged.bind(f.store);
+  let raced = false;
+  f.store.deleteIfUnchanged = (snapshot) => {
+    if (!raced) {
+      raced = true;
+      // Epoch 2 tries to claim and publish now, after prune's final lease check.
+      takeover.blocked();
+      assert.equal(takeover.published(), false, "epoch 2 published between prune's lease check and its delete");
+    }
+    return realDelete(snapshot);
+  };
+  const report = await run(f.ctx);
+  assert.equal(raced, true);
+  assert.deepEqual(report.jobs.map((entry) => entry.id), [job.id]);
+  // Prune finished the whole removal first: the takeover found no folder to claim, and left no live lease behind.
+  const { code } = await takeover.result();
+  assert.notEqual(code, 0, "epoch 2 took over a job prune had deleted");
+  assert.deepEqual(f.ids(), []);
+  assert.ok(!existsSync(job.job_dir) && !existsSync(hostDir) && !existsSync(stopRecordPath(f.stateDir, job.id)));
+});
+

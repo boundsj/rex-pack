@@ -139,10 +139,12 @@ export async function runHost(input: HostSpec, factory: Factory, options: HostOp
 /**
  * Why a replacement host must keep refusing new input until reconciliation (a later change) has
  * verified the earlier epoch's work, or null when it may take input now: a resume, an earlier turn
- * with no recorded end, or a provider identity that differs from the earlier epoch's.
+ * with no recorded end, a provider identity that differs from the earlier epoch's, or an earlier
+ * epoch's model this one has not confirmed yet. `current` is this epoch's latest reported identity,
+ * from session.ready and any later session.identified.
  */
 function replacementHold(
-  spec: HostSpec, ready: { accountFingerprint?: string | null; effectiveModel?: string | null },
+  spec: HostSpec, current: { accountFingerprint?: string | null; effectiveModel?: string | null },
 ): string | null {
   if (spec.epoch === 1) return null;
   if (spec.resume) return `host epoch ${spec.epoch} can't verify the resumed session yet; it takes no input until it is reconciled`;
@@ -160,19 +162,20 @@ function replacementHold(
   let account: string | null | undefined;
   let model: string | null | undefined;
   for (const event of previous) {
-    if (event.type === "session.ready") {
-      if (event.accountFingerprint !== undefined) account = event.accountFingerprint;
-      if (event.effectiveModel !== undefined) model = event.effectiveModel;
-    } else if (event.type === "session.identified") {
+    if (event.type === "session.ready" || event.type === "session.identified") {
       if (event.accountFingerprint !== undefined) account = event.accountFingerprint;
       if (event.effectiveModel !== undefined) model = event.effectiveModel;
     }
   }
-  if (account && ready.accountFingerprint && account !== ready.accountFingerprint) {
+  if (account && current.accountFingerprint && account !== current.accountFingerprint) {
     return `host epoch ${spec.epoch} signed in to a different provider account than the earlier host; it takes no input until it is reconciled`;
   }
-  if (model && ready.effectiveModel && model !== ready.effectiveModel) {
-    return `host epoch ${spec.epoch} runs ${ready.effectiveModel}, not the earlier host's ${model}; it takes no input until it is reconciled`;
+  if (model && current.effectiveModel && model !== current.effectiveModel) {
+    return `host epoch ${spec.epoch} runs ${current.effectiveModel}, not the earlier host's ${model}; it takes no input until it is reconciled`;
+  }
+  // The earlier host ran a known model: input waits until this one confirms the same model.
+  if (model && !current.effectiveModel) {
+    return `host epoch ${spec.epoch} has not confirmed it runs the earlier host's ${model}; it takes no input until it does`;
   }
   return null;
 }
@@ -243,6 +246,8 @@ async function runClaimed(
   let held: string | null = null;
   // The session ID (and model) last logged as session.identified. Only a repeat of it is dropped.
   let identifiedAs: { id: string; model: string | null | undefined } | null = null;
+  // This epoch's latest reported provider identity, from session.ready and session.identified.
+  const identity: { accountFingerprint?: string | null; effectiveModel?: string | null } = {};
   let active: ActiveTurn | null = null;
   let idleStatus: "idle" | "done" | "error" = "idle";
   let sessionModel: string | null = null;
@@ -602,6 +607,10 @@ async function runClaimed(
   // The provider's first confirmation is always logged, even when it repeats the ID proposed at
   // readiness: only then is the ID known to be the one the provider uses.
   function identified(nativeSessionId: string, accountFingerprint: string | null | undefined, effectiveModel: string | null | undefined): void {
+    if (accountFingerprint !== undefined) identity.accountFingerprint = accountFingerprint;
+    if (effectiveModel !== undefined) identity.effectiveModel = effectiveModel;
+    // A late identity can open a replacement waiting for its model, or close one it contradicts.
+    if (open && spec.epoch > 1) judgeReplacement();
     if (identifiedAs?.id === nativeSessionId && (effectiveModel === undefined || effectiveModel === identifiedAs.model)) return;
     identifiedAs = { id: nativeSessionId, model: effectiveModel ?? identifiedAs?.model };
     applyEvent(log.append({
@@ -609,6 +618,20 @@ async function runClaimed(
       ...(accountFingerprint !== undefined ? { accountFingerprint } : {}),
       ...(effectiveModel !== undefined ? { effectiveModel } : {}),
     }));
+  }
+
+  /**
+   * Decide whether a replacement epoch may take input, from its latest reported identity. Called at
+   * readiness and again on every later identification: a mismatch closes input again at once.
+   */
+  function judgeReplacement(): void {
+    const reason = replacementHold(spec, identity);
+    const changed = reason !== held;
+    held = reason;
+    reconciling = reason !== null;
+    if (reason && changed) applyNotice(reason);
+    updatePane();
+    syncLiveFooter();
   }
 
   /** Refuse input once a newer epoch owns the job (and stop this host), or while reconciling. */
@@ -735,6 +758,12 @@ async function runClaimed(
         // Checked again once the fsync returned, synchronously before the submission.
         if (stopRequested()) {
           endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
+          return;
+        }
+        // The critical section must still be ours: if the lock was moved aside, a stop may have
+        // been recorded under someone else's copy of it, so the turn is never submitted.
+        if (!release.held()) {
+          endTurn(turn, { status: "interrupted", failure: transportFailure("lost the dispatch lock before submitting the turn; it was not sent") }, "stop");
           return;
         }
         starting = provider.startTurn(turn.turn, text, commandId);
@@ -1094,11 +1123,9 @@ async function runClaimed(
       // Startup reconciliation of an earlier epoch's turn goes here; a fresh host has none. Until it
       // exists, a replacement whose predecessor left unfinished work, or whose provider identity
       // differs, stays closed to input rather than run new work in the wrong context.
-      held = replacementHold(spec, ready);
-      if (held) applyNotice(held);
-      else reconciling = false;
-      updatePane();
-      syncLiveFooter();
+      if (ready.accountFingerprint !== undefined) identity.accountFingerprint ??= ready.accountFingerprint;
+      if (ready.effectiveModel !== undefined) identity.effectiveModel ??= ready.effectiveModel;
+      judgeReplacement();
     } catch (error) {
       if (stopping || exited) return;
       exited = true;

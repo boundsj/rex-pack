@@ -29,6 +29,10 @@ const Script = z.strictObject({
   effectiveModel: z.string().min(1).nullable().optional(),
   // Emitted as session.identified once open() returns, as Claude's late system/init would be.
   identifyAfterOpen: z.string().min(1).optional(),
+  // The account and model that late session.identified reports, and how long after open it comes.
+  identifyAccountFingerprint: z.string().min(1).nullable().optional(),
+  identifyEffectiveModel: z.string().min(1).nullable().optional(),
+  identifyDelayMs: z.int().nonnegative().default(0),
   // How a turn's receipt is confirmed: by startTurn's reply, by a stream event, or not at all.
   confirmTurn: Confirm.default("never"),
   readySpeed: z.string().nullable().optional(),
@@ -120,7 +124,14 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       if (script.openFailure) throw script.openFailure;
       if (script.identifyAfterOpen) {
         const nativeSessionId = script.identifyAfterOpen;
-        setTimeout(() => { if (!closed) hooks.emit({ type: "session.identified", nativeSessionId }); }, 0);
+        setTimeout(() => {
+          if (closed) return;
+          hooks.emit({
+            type: "session.identified", nativeSessionId,
+            ...(script.identifyAccountFingerprint !== undefined ? { accountFingerprint: script.identifyAccountFingerprint } : {}),
+            ...(script.identifyEffectiveModel !== undefined ? { effectiveModel: script.identifyEffectiveModel } : {}),
+          });
+        }, script.identifyDelayMs);
       }
       return {
         model: script.model, account: null, effective: { fake: true },
