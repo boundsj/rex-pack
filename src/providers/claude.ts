@@ -9,10 +9,12 @@ import type {
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
 import { safeText } from "../host/render.ts";
+import { parseResetTime } from "../host/reset-time.ts";
 import {
   sanitizeToolOptionalFields,
   type Capabilities, type Failure, type ProviderSession, type RequestDraft,
   SteerRefused, type SessionHooks, type ToolKind, type ToolLines, type ToolTests, type TurnConfirmationEvidence,
+  type TurnProbeResult,
 } from "../host/session.ts";
 import {
   countPatchLines, parseTestCounts, redactedUrlOrigin, safePath, summarizeSafeCommand,
@@ -90,6 +92,8 @@ type ActiveTurn = {
   // True from the start of an interrupt that found steers to settle until its cancellations finish.
   settling: boolean;
   error?: string;
+  // Text of the top-level assistant frame that carried `error`. Read for a reset time or a size refusal.
+  errorText?: string;
   rejectedResetAt?: number;
   model?: string;
   // Why fast mode degraded during this turn, when a notification said so.
@@ -214,6 +218,8 @@ export class ClaudeSession implements ProviderSession {
   // The session ID and model system/init last reported.
   private identified?: string;
   private initModel?: string;
+  // Approval or question requests waiting on the host.
+  private pendingRequests = 0;
 
   constructor(spec: HostSpec, hooks: SessionHooks, deps: ClaudeSessionOptions = {}) {
     this.spec = spec;
@@ -528,6 +534,43 @@ export class ClaudeSession implements ProviderSession {
     return this.closing ??= this.shutdown();
   }
 
+  // False before open() succeeds and for good once the stream failed or close began.
+  isUsable(): boolean {
+    return this.ready && !this.closed && !this.failure;
+  }
+
+  // Reports what this session knows about a silent turn. Never sends input.
+  async probeTurn(nativeTurnId: string): Promise<TurnProbeResult> {
+    if (!this.isUsable() || this.exit.code !== null || this.exit.signal !== null) {
+      return {
+        state: "failed", detail: "Claude SDK process or stream is no longer running",
+        failure: this.failure ?? classifyClaudeFailure({ transport: true }),
+      };
+    }
+    const turn = this.active;
+    if (!turn || turn.id !== nativeTurnId) {
+      return { state: "unknown", detail: "Claude has no running turn with this ID" };
+    }
+    if (this.pendingRequests > 0) {
+      return { state: "blocked", detail: "Claude is waiting for an approval or an answer" };
+    }
+    if (this.tools.size > 0) {
+      return { state: "active", detail: `Claude is running ${this.tools.size === 1 ? "a tool" : `${this.tools.size} tools`}` };
+    }
+    // A live process with no tool running may be thinking or may be stuck. The SDK cannot tell which.
+    return { state: "unknown", detail: "Claude process is running, but no tool is in progress" };
+  }
+
+  // Re-reads the signed-in account and the model system/init last reported.
+  async verifyIdentity(): Promise<{ accountFingerprint: string | null; effectiveModel: string | null }> {
+    if (!this.query || !this.isUsable()) {
+      throw new ClaudeFailure(this.failure ?? classifyClaudeFailure({ transport: true }));
+    }
+    const failed = this.streamFailure.promise.then((failure) => { throw new ClaudeFailure(failure); });
+    const account = await Promise.race([this.query.accountInfo(), failed]);
+    return { accountFingerprint: claudeAccountFingerprint(account), effectiveModel: this.initModel ?? null };
+  }
+
   private async shutdown(): Promise<void> {
     this.closed = true;
     if (this.active?.drain) clearTimeout(this.active.drain);
@@ -634,6 +677,7 @@ export class ClaudeSession implements ProviderSession {
     };
     const withdraw = () => this.hooks.emit({ type: "request.withdrawn", nativeId });
     options.signal.addEventListener("abort", withdraw, { once: true });
+    this.pendingRequests++;
     try {
       const decision = await this.hooks.request(draft, options.signal);
       if (options.signal.aborted || decision.kind === "cancel") return cancelled;
@@ -651,6 +695,7 @@ export class ClaudeSession implements ProviderSession {
     } catch {
       return cancelled;
     } finally {
+      this.pendingRequests--;
       options.signal.removeEventListener("abort", withdraw);
     }
   };
@@ -735,7 +780,11 @@ export class ClaudeSession implements ProviderSession {
     }
     if (frame.type === "assistant") {
       if (frame.parent_tool_use_id === null) {
-        if (frame.error) turn.error = frame.error;
+        if (frame.error) {
+          turn.error = frame.error;
+          const text = frame.message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
+          if (text) turn.errorText = text;
+        }
         this.emitModel(turn, frame.message.model);
         if (this.fast) {
           const speed = asRecord(frame.message.usage)?.speed;
@@ -827,11 +876,22 @@ export class ClaudeSession implements ProviderSession {
     } else if (hasEcho && interrupted) {
       this.endTurn(turn, "interrupted");
     } else if (!hasEcho || frame.is_error || frame.subtype !== "success") {
+      // Older or partial frames can omit these fields.
+      const resultText: unknown[] = frame.subtype === "success" ? [frame.result]
+        : Array.isArray(frame.errors) ? frame.errors : [];
+      const text = [turn.errorText, ...resultText]
+        .filter((part): part is string => typeof part === "string" && part !== "").join("\n");
       const failure = classifyClaudeFailure({
         ...(code !== undefined ? { code } : {}),
         ...(status !== undefined ? { status } : {}),
         ...(rateReset !== undefined ? { rejectedResetAt: rateReset } : {}),
+        ...(text ? { text } : {}),
       });
+      // Without a structured reset, use one Claude's message names. Never guess.
+      if (failure.class === "usage_limit" && failure.resetAt === undefined && text) {
+        const resetAt = parseResetTime(text);
+        if (resetAt !== null) failure.resetAt = resetAt;
+      }
       this.endTurn(turn, "failed", failure);
     } else if (this.fast || this.outstanding(turn).length > 0) {
       const resultSpeed = asRecord(frame.usage)?.speed;

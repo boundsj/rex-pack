@@ -17,6 +17,10 @@ export class RpcError extends Error {
 
 export class RpcTransportError extends Error {}
 
+// A request got no reply in time. The peer may still have acted on it, so the outcome is unknown.
+// It stays a transport error for callers that only care that the connection misbehaved.
+export class RpcTimeoutError extends RpcTransportError {}
+
 const idSchema = z.union([z.string(), z.number()]);
 const errorSchema = z.object({ code: z.number(), message: z.string(), data: z.unknown().optional() });
 const frameSchema = z.looseObject({
@@ -43,7 +47,7 @@ export class JsonRpc {
   private readonly label: string;
   private nextId = 0;
   private partial = "";
-  private stopped: Error | undefined;
+  private stoppedError: Error | undefined;
   private readonly pending = new Map<RpcId, {
     resolve: (result: unknown) => void;
     reject: (error: Error) => void;
@@ -70,16 +74,21 @@ export class JsonRpc {
   }
 
   call(method: string, params?: unknown, timeoutMs: number | null = 15_000): Promise<unknown> {
-    if (this.stopped) return Promise.reject(this.stopped);
+    if (this.stoppedError) return Promise.reject(this.stoppedError);
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
       const timer = timeoutMs === null ? undefined : setTimeout(() => {
         this.pending.delete(id);
-        reject(new RpcTransportError(`${this.label} request timed out (${method})`));
+        reject(new RpcTimeoutError(`${this.label} request timed out (${method})`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, ...(timer ? { timer } : {}) });
       this.write({ id, method, params });
     });
+  }
+
+  // True once the connection failed or was stopped. Every later call rejects.
+  get stopped(): boolean {
+    return this.stoppedError !== undefined;
   }
 
   notify(method: string, params?: unknown): void {
@@ -95,8 +104,8 @@ export class JsonRpc {
   }
 
   stop(error: Error): void {
-    if (this.stopped) return;
-    this.stopped = error;
+    if (this.stoppedError) return;
+    this.stoppedError = error;
     for (const { reject, timer } of this.pending.values()) {
       clearTimeout(timer);
       reject(error);
@@ -108,20 +117,20 @@ export class JsonRpc {
   }
 
   private fail(message: string): void {
-    if (this.stopped) return;
+    if (this.stoppedError) return;
     const error = new RpcTransportError(message);
     this.stop(error);
     this.handlers.fault(error);
   }
 
   private write(frame: Record<string, unknown>): void {
-    if (this.stopped) return;
+    if (this.stoppedError) return;
     this.writable.write(JSON.stringify(this.versioned ? { jsonrpc: "2.0", ...frame } : frame) + "\n");
   }
 
   private read(chunk: string): void {
     let offset = 0;
-    while (!this.stopped) {
+    while (!this.stoppedError) {
       const lf = chunk.indexOf("\n", offset);
       this.partial += chunk.slice(offset, lf === -1 ? undefined : lf);
       if (this.partial.length > maxFrameLength) {

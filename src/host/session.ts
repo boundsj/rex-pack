@@ -21,7 +21,23 @@ export interface ProviderSession {
   steer?(nativeTurnId: string, text: string, commandId: string): Promise<void>;
   interrupt(): Promise<void>;
   close(): Promise<void>;
+  // Optional. False once the provider runtime (SDK stream, app-server) is dead, so the host never
+  // schedules an in-host retry or wakeup on it.
+  isUsable?(): boolean;
+  // Optional. Asks the provider what became of a turn that has been silent for a long time. Never
+  // sends input. Resolves "unknown" rather than guessing.
+  probeTurn?(nativeTurnId: string): Promise<TurnProbeResult>;
+  // Optional. Re-reads the signed-in account and the effective model, so a usage-limit wakeup can
+  // refuse to continue as a different account or model. Null fields mean the provider cannot tell.
+  verifyIdentity?(): Promise<{ accountFingerprint: string | null; effectiveModel: string | null }>;
 }
+
+// What probeTurn() learned. `failure` is set only for "failed" when the provider said why.
+export type TurnProbeResult = {
+  state: "active" | "blocked" | "failed" | "unknown";
+  detail: string;
+  failure?: Failure;
+};
 
 // Thrown by steer() when the provider knows the input was not taken.
 export class SteerRefused extends Error {}

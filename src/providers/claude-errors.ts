@@ -33,12 +33,17 @@ export interface ClaudeFailureInput {
   status?: number;
   transport?: boolean;
   rejectedResetAt?: number;
+  // Error text from the result or assistant frame. Used only to recognize an oversized request.
+  text?: string;
 }
+
+const tooLargeCodes = new Set(["request_too_large", "prompt_too_long", "context_length_exceeded"]);
+const tooLargeText = /request_too_large|prompt_too_long|context_length_exceeded|prompt is too long|request too large/i;
 
 const signInCodes = new Set(["authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required"]);
 
 export function classifyClaudeFailure(input: ClaudeFailureInput = {}): Failure {
-  const { code, status, transport, rejectedResetAt } = input;
+  const { code, status, transport, rejectedResetAt, text } = input;
   const nativeCode = code ?? status?.toString() ?? null;
   if (transport) {
     return { class: "transport", message: "Claude SDK process or stream ended unexpectedly.", code: nativeCode, retryable: true };
@@ -56,6 +61,13 @@ export function classifyClaudeFailure(input: ClaudeFailureInput = {}): Failure {
       if (Number.isFinite(reset.getTime())) failure.resetAt = reset.toISOString();
     }
     return failure;
+  }
+  if ((code && tooLargeCodes.has(code)) || status === 413 || (text !== undefined && tooLargeText.test(text))) {
+    return {
+      class: "provider", code: nativeCode ?? "request_too_large", retryable: false,
+      message: "Claude refused the request as too large for the model's context window. Retrying will not help; "
+        + "start a smaller task or a fresh session.",
+    };
   }
   if (code === "model_not_found") {
     return { class: "model_unavailable", message: "Claude could not use the requested model.", code, retryable: false };

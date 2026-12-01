@@ -6,10 +6,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
+import { parseResetTime } from "../host/reset-time.ts";
 import {
   Failure, sanitizeToolOptionalFields, STEER_DEADLINE_MS, SteerRefused, ToolLines,
   type Capabilities, type ProviderSession, type SessionHooks,
-  type ToolKind, type ToolTests,
+  type ToolKind, type ToolTests, type TurnProbeResult,
 } from "../host/session.ts";
 import {
   collectSafePaths, countDiffLines, isNoMatchSearchCommand, parseTestCounts, summarizeSafeCommand,
@@ -73,6 +74,14 @@ const completedSchema = z.object({
   threadId: id,
   turn: z.object({ id, status: z.enum(["completed", "interrupted", "failed"]), error: object.nullish() }),
 });
+// thread/read, used only to probe a silent turn and to re-read the thread's model.
+const threadReadSchema = z.object({
+  thread: z.looseObject({
+    model: optionalText,
+    turns: z.array(z.looseObject({ id, status: text, error: object.nullish() })).nullish(),
+  }),
+});
+const PROBE_TIMEOUT_MS = 10_000;
 const toolItem = z.looseObject({ id, type: id, status: optionalText });
 const patches = z.array(z.object({ path: text, kind: z.object({ move_path: optionalText }).optional() }));
 
@@ -329,6 +338,66 @@ export class CodexSession implements ProviderSession {
     return this.closing;
   }
 
+  // False once the app-server exited, the connection failed, or close began.
+  isUsable(): boolean {
+    return this.rpc !== undefined && this.threadId !== undefined && !this.rpc.stopped && !this.exited && !this.closing;
+  }
+
+  // Reads thread history to learn what became of a silent turn. Never sends input.
+  async probeTurn(nativeTurnId: string): Promise<TurnProbeResult> {
+    const rpc = this.rpc;
+    if (!rpc || !this.threadId || !this.isUsable()) {
+      return {
+        state: "failed", detail: "Codex app-server is not running",
+        failure: classifyCodexError(new RpcTransportError("Codex app-server is not running")),
+      };
+    }
+    let read: z.infer<typeof threadReadSchema>;
+    try {
+      read = checked(threadReadSchema, await rpc.call("thread/read", {
+        threadId: this.threadId, includeTurns: true,
+      }, PROBE_TIMEOUT_MS), "thread/read");
+    } catch (error) {
+      return { state: "unknown", detail: `Could not read Codex thread history: ${classifyCodexError(error).message}` };
+    }
+    const turn = read.thread.turns?.find((entry) => entry.id === nativeTurnId);
+    if (!turn) return { state: "unknown", detail: "Codex thread history does not list this turn" };
+    switch (turn.status) {
+      case "inProgress":
+        return { state: "active", detail: "Codex reports the turn is still in progress" };
+      case "failed": {
+        const failure = turn.error ? await this.failure(turn.error) : undefined;
+        return { state: "failed", detail: "Codex reports the turn failed", ...(failure ? { failure } : {}) };
+      }
+      case "interrupted":
+        return { state: "failed", detail: "Codex reports the turn was interrupted" };
+      case "completed":
+        return { state: "unknown", detail: "Codex reports the turn completed, but its completion never arrived" };
+      default:
+        return { state: "unknown", detail: `Codex reports turn status ${turn.status}` };
+    }
+  }
+
+  // Re-reads the signed-in account and the thread's model. Throws a Failure when Codex cannot answer.
+  async verifyIdentity(): Promise<{ accountFingerprint: string | null; effectiveModel: string | null }> {
+    const rpc = this.rpc;
+    if (!rpc || !this.threadId || !this.isUsable()) {
+      throw classifyCodexError(new RpcTransportError("Codex app-server is not running"));
+    }
+    try {
+      const accountRead = checked(accountSchema, await rpc.call("account/read", { refreshToken: false }), "account/read");
+      const read = checked(threadReadSchema, await rpc.call("thread/read", {
+        threadId: this.threadId, includeTurns: false,
+      }), "thread/read");
+      return {
+        accountFingerprint: codexAccountFingerprint(accountRead),
+        effectiveModel: read.thread.model || null,
+      };
+    } catch (error) {
+      throw classifyCodexError(error);
+    }
+  }
+
   private closeAfterFault(): void {
     void this.close().catch(() => {
       this.hooks.emit({ type: "notice", text: "Could not confirm that the Codex app-server group stopped" });
@@ -487,23 +556,32 @@ export class CodexSession implements ProviderSession {
 
   private async failure(error: unknown): Promise<Failure> {
     const failure = classifyCodexError(error);
-    if (failure.class !== "usage_limit" || !this.rpc) return failure;
+    if (failure.class !== "usage_limit") return failure;
+    // Codex's error text may name the reset time when the quota snapshot does not. Never guess.
+    const resetAt = await this.quotaResetAt() ?? parseResetTime(failure.message);
+    if (resetAt !== null) failure.resetAt = resetAt;
+    return failure;
+  }
+
+  // The latest reset among exhausted windows, or null. A reset already past is kept: the host
+  // decides whether it is too far overdue to trust.
+  private async quotaResetAt(): Promise<string | null> {
+    if (!this.rpc) return null;
     try {
       const response = await this.rpc.call("account/rateLimits/read", { excludeResetCreditDetails: true }, 1_500);
       const { rateLimits } = usageSchema.parse(response);
-      const now = Date.now();
       const windows = [rateLimits.primary, rateLimits.secondary]
         .flatMap((window) => window && window.usedPercent >= 100 ? [window.resetsAt] : []);
       const resetTimes = [...windows, rateLimits.individualLimit?.remainingPercent === 0
         ? rateLimits.individualLimit.resetsAt : null];
       const exhausted = resetTimes.filter((time): time is number =>
-        typeof time === "number" && time * 1_000 > now && time * 1_000 < 8.64e15);
+        typeof time === "number" && time > 0 && time * 1_000 < 8.64e15);
       // An exhausted short window cannot recover usage while a longer one is still exhausted.
-      if (exhausted.length > 0) failure.resetAt = new Date(Math.max(...exhausted) * 1_000).toISOString();
+      return exhausted.length > 0 ? new Date(Math.max(...exhausted) * 1_000).toISOString() : null;
     } catch {
       // A missing quota snapshot does not change the original failure.
+      return null;
     }
-    return failure;
   }
 
   private enqueue(frame: () => void): void {
