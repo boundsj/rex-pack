@@ -37,9 +37,25 @@ export interface Rex {
   close(block: string): Promise<void>;
   exists(block: string): Promise<boolean>;
   /** Whether Rex lists the block, says it is gone, or could not answer. Prune needs the difference. */
-  lookup?(block: string): Promise<"open" | "gone" | "unknown">;
+  lookup?(block: string): Promise<PaneLookup>;
   /** Resolve on the next status or exit event for block, or after ms, whichever is first. */
   changed(block: string, ms: number): Promise<void>;
+}
+
+export type PaneLookup = "open" | "gone" | "unknown";
+
+/**
+ * Whether Rex lists the pane, says it is gone, or could not answer. Only "gone" proves the pane
+ * closed; a Rex without a three-way lookup, or one that fails, gives "unknown".
+ */
+export async function paneState(rex: Rex, block: string): Promise<PaneLookup> {
+  try {
+    // Without a three-way lookup, "not listed" can't be told apart from "Rex failed".
+    if (!rex.lookup) return (await rex.exists(block)) ? "open" : "unknown";
+    return await rex.lookup(block);
+  } catch {
+    return "unknown";
+  }
 }
 
 function run(args: string[], input?: string): Promise<{ code: number; stdout: string; stderr: string }> {
@@ -127,10 +143,18 @@ export function cliRex(session: string): Rex {
             if (line.includes(block) && /program_status_(changed|removed)|child_exited|block_closed/.test(line)) done();
           }
         });
-        child.on("error", done);
-        child.on("exit", () => {
+        child.on("error", () => {
+          // Spawn failed (no rex on PATH): same floor as a quick non-zero exit.
           clearTimeout(timer);
-          resolve();
+          setTimeout(resolve, Math.min(ms, 500));
+        });
+        const started = Date.now();
+        // A `rex events` that fails at once (Rex down) would make callers spin; wait out a short floor.
+        child.on("exit", (code) => {
+          clearTimeout(timer);
+          const floor = Math.min(ms, 500) - (Date.now() - started);
+          if (code !== 0 && floor > 0) setTimeout(resolve, floor);
+          else resolve();
         });
       });
     },

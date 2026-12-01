@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, linkSync, mkdirSync, openSync, readFileSync,
-  realpathSync, rmSync, writeFileSync,
+  closeSync, constants, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync,
+  realpathSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -110,12 +110,18 @@ function signal(target: number, sig: NodeJS.Signals | 0): boolean {
   }
 }
 
-export function processInfo(pid: number): { pgid: number; startedAt: string } | null {
+/**
+ * The process group and start time of pid, or null if no such process. `lstart` is read in UTC so
+ * a change to the local time zone can't make a live process look like a different one. Throws when
+ * the process exists but can't be checked (EPERM, ps failure or timeout, unparseable output).
+ */
+export function processInfo(pid: number, utc = true): { pgid: number; startedAt: string } | null {
   if (!signal(pid, 0)) return null;
   let line: string;
   try {
     line = execFileSync("/bin/ps", ["-p", String(pid), "-o", "pgid=", "-o", "lstart="], {
-      encoding: "utf8", env: { LC_ALL: "C" }, timeout: 1000, stdio: ["ignore", "pipe", "ignore"],
+      // utc = false reads the system zone, as earlier versions recorded start times.
+      encoding: "utf8", env: utc ? { LC_ALL: "C", TZ: "UTC" } : { LC_ALL: "C" }, timeout: 1000, stdio: ["ignore", "pipe", "ignore"],
     }).trim();
   } catch (error) {
     if (!signal(pid, 0)) return null;
@@ -126,14 +132,117 @@ export function processInfo(pid: number): { pgid: number; startedAt: string } | 
   return { pgid: Number(match[1]), startedAt: match[2] };
 }
 
-export function hostAlive(identity: ProcessIdentity): boolean {
-  if (!signal(identity.pid, 0)) return false;
+const sameStart = (a: string, b: string) => a.trim().replace(/\s+/g, " ") === b.trim().replace(/\s+/g, " ");
+
+export type HostLiveness = "alive" | "dead" | "unknown";
+
+/**
+ * Whether the recorded process is still running. "dead" needs proof: no such PID, or a live PID
+ * whose start time differs. Anything that can't be checked is "unknown".
+ */
+export function hostLiveness(identity: ProcessIdentity): HostLiveness {
   try {
-    return processInfo(identity.pid)?.startedAt === identity.startedAt;
+    const live = processInfo(identity.pid);
+    if (!live) return "dead";
+    if (sameStart(live.startedAt, identity.startedAt)) return "alive";
+    // Hosts started before start times were read in UTC recorded the system zone's time. Same PID
+    // and the same start time there is the same process.
+    const local = processInfo(identity.pid, false);
+    if (!local) return "dead";
+    return sameStart(local.startedAt, identity.startedAt) ? "alive" : "dead";
   } catch {
-    // Without start-time evidence, a live PID is inconclusive.
-    return true;
+    // EPERM, ps failure or timeout, or output that can't be read: not evidence either way.
+    return "unknown";
   }
+}
+
+/** Kept for callers that only need "not proven dead". */
+export function hostAlive(identity: ProcessIdentity): boolean {
+  return hostLiveness(identity) !== "dead";
+}
+
+/** A user's request to stop a job. Once written, nothing may dispatch new work to the job. */
+export interface StopIntent {
+  requestedAt: string;
+  by: "cli_cancel" | "cli_cleanup" | "pane_exit";
+  reason?: string;
+}
+
+/** The job's private stop record, outside its worker-writable folder and present before any host folder. */
+export function stopRecordPath(stateDir: string, jobId: string): string {
+  if (!isJobId(jobId)) throw new Error("invalid job ID");
+  return join(stateDir, "stops", `${jobId}.json`);
+}
+
+/** Durably record a stop. The first stop wins: a later call leaves an existing record alone. */
+export function writeStopIntent(stateDir: string, jobId: string, info: StopIntent): void {
+  const target = stopRecordPath(stateDir, jobId);
+  const dir = join(stateDir, "stops");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const temporary = join(dir, `.${jobId}.${randomUUID()}.tmp`);
+  try {
+    const fd = openSync(temporary, "wx", 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify(info) + "\n");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    // link fails with EEXIST if a stop is already recorded, so the first one is kept.
+    try {
+      linkSync(temporary, target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (readStopIntent(stateDir, jobId)?.requestedAt) return;
+      // An unreadable record still stops the job; replace it with a readable one.
+      renameSync(temporary, target);
+    }
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+  syncDirectory(dir);
+}
+
+function syncDirectory(dir: string): void {
+  let fd: number;
+  try {
+    fd = openSync(dir, constants.O_RDONLY);
+  } catch {
+    return;
+  }
+  try {
+    fsyncSync(fd);
+  } catch (error) {
+    // Some systems can't fsync a directory; the rename is still atomic.
+    if (!["EINVAL", "EBADF", "ENOTSUP", "EISDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * The job's stop record, or null only when there is none. A record that exists but can't be read
+ * still counts as a stop, so a damaged file never lets work through.
+ */
+export function readStopIntent(stateDir: string, jobId: string): StopIntent | null {
+  let text: string;
+  try {
+    text = readFileSync(stopRecordPath(stateDir, jobId), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    return { requestedAt: "", by: "cli_cancel", reason: "unreadable stop record" };
+  }
+  try {
+    const parsed = JSON.parse(text) as Partial<StopIntent> | null;
+    if (parsed && typeof parsed.requestedAt === "string"
+      && (parsed.by === "cli_cancel" || parsed.by === "cli_cleanup" || parsed.by === "pane_exit")) {
+      return {
+        requestedAt: parsed.requestedAt, by: parsed.by,
+        ...(typeof parsed.reason === "string" ? { reason: parsed.reason } : {}),
+      };
+    }
+  } catch {}
+  return { requestedAt: "", by: "cli_cancel", reason: "unreadable stop record" };
 }
 
 export async function reapGroup(

@@ -7,10 +7,10 @@ import { lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { join, relative, resolve, isAbsolute, sep } from "node:path";
 import { recordedSocketIdentity, socketIdentity } from "./host/control.ts";
 import { readEvents } from "./host/eventlog.ts";
-import { hostAlive, isJobId, paneLockDirectory } from "./host/hoststate.ts";
+import { hostLiveness, isJobId, paneLockDirectory, stopRecordPath } from "./host/hoststate.ts";
 import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "./host/protocol.ts";
 import { nonTerminal, takeLock, worktreeOf, type Ctx } from "./jobs.ts";
-import type { Rex } from "./rex.ts";
+import { paneState } from "./rex.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";
 import { providerExitUnconfirmed } from "./transports/host.ts";
 
@@ -104,22 +104,12 @@ const inside = (parent: string, path: string) => {
   return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep));
 };
 
-async function paneState(rex: Rex, block: string): Promise<"open" | "gone" | "unknown"> {
-  try {
-    // Without a three-way lookup, "not listed" can't be told apart from "Rex failed".
-    if (!rex.lookup) return (await rex.exists(block)) ? "open" : "unknown";
-    return await rex.lookup(block);
-  } catch {
-    return "unknown";
-  }
-}
-
 type Spawned = Extract<LogEvent, { type: "provider.spawned" }>;
 
 /**
  * Whether the provider's process group may still be running: any group that answers signal 0
- * (or EPERM) counts. Recorded start times are local wall-clock strings, so they can't prove the
- * number was reused. A reused number keeps an old job until that group exits.
+ * (or EPERM) counts. Start times recorded by earlier versions are local wall-clock strings, so
+ * they can't prove the number was reused. A reused number keeps an old job until that group exits.
  */
 function groupLive(group: Spawned): boolean {
   try {
@@ -139,7 +129,9 @@ function hostEvidence(hostDir: string): { events: LogEvent[]; live: string | nul
     return { events: [], live: `host log can't be read: ${message(error)}` };
   }
   const started = events.find((event) => event.type === "host.started");
-  if (started && hostAlive(started)) return { events, live: "host process is still running" };
+  const liveness = started ? hostLiveness(started) : "dead";
+  if (liveness === "alive") return { events, live: "host process is still running" };
+  if (liveness === "unknown") return { events, live: "host process could not be confirmed stopped" };
   if (providerExitUnconfirmed(events)) return { events, live: "provider exit is unconfirmed" };
   const group = events.findLast((event) => event.type === "provider.spawned");
   if (group && groupLive(group)) return { events, live: `provider process group ${group.pgid} is still running` };
@@ -390,5 +382,9 @@ async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
     result.freed += removed.freed;
     if (removed.error) result.errors.push(removed.error);
   }
+  // The stop record only matters while the row exists.
+  const removed = removeTree(stopRecordPath(ctx.stateDir, id));
+  result.freed += removed.freed;
+  if (removed.error) result.errors.push(removed.error);
   return result;
 }
