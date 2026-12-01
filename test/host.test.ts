@@ -11,7 +11,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { gitBranch, hostDirectory, paneLockDirectory, processInfo, socketFor } from "../src/host/hoststate.ts";
-import { renderTranscript, type HeaderInfo } from "../src/host/render.ts";
+import { renderTranscript, statusOsc, type HeaderInfo } from "../src/host/render.ts";
 import { followUp, result, takeLock, wait as waitJob, type Ctx } from "../src/jobs.ts";
 import { isUnknownDelivery } from "../src/host/control.ts";
 import { Store, type Job } from "../src/store.ts";
@@ -711,6 +711,7 @@ test("header card, finish card, single action line per tool across two turns, an
   assert.equal((await f.launch()).ok, true, f.screen());
   const first = await f.send("first");
   assert.equal((await f.wait(first)).status, "done");
+  await until(() => f.screen().includes(statusOsc("done")) ? true : undefined);
 
   const turn1Screen = f.screen();
   assert(turn1Screen.includes("Turn 1"), turn1Screen);
@@ -729,6 +730,7 @@ test("header card, finish card, single action line per tool across two turns, an
     await until(() => f.screen().slice(beforeTurn2).includes("working") ? true : undefined);
   }
   assert.equal((await f.wait(second)).status, "done");
+  await until(() => f.screen().slice(beforeTurn2).includes(statusOsc("done")) ? true : undefined);
   const turn2Screen = f.screen().slice(beforeTurn2);
   assert(turn2Screen.includes("Turn 2"), turn2Screen);
   assert(turn2Screen.includes("Done"), turn2Screen);
@@ -739,6 +741,7 @@ test("header card, finish card, single action line per tool across two turns, an
   assert.equal((await crashed.launch()).ok, true, crashed.screen());
   const row = await crashed.send();
   assert.equal((await crashed.wait(row)).status, "error");
+  await until(() => crashed.screen().includes("Press Enter to close") ? true : undefined);
   const crashScreen = crashed.screen();
   const finishIdx = crashScreen.indexOf("FAILED");
   const exitIdx = crashScreen.indexOf("Provider exited");
