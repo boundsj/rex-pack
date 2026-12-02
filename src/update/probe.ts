@@ -181,7 +181,8 @@ frame() {
 }
 # redact: stdin to stdout with common credential shapes masked, on this host, before anything is
 # framed into Rex scrollback (bearer and basic auth, Cookie and Set-Cookie headers, sk-/gh*_/JWT
-# tokens, URL userinfo, the query and fragment of http, https, and ssh URLs (signed download links),
+# tokens, URL userinfo, the query and fragment of http, https, and ssh URLs in any letter case
+# (signed download links),
 # and token=, secret=, password=, api_key= style assignments or flags). Lines
 # inside a nested rex-pack frame are base64 of output that was already sanitized on this host, so
 # they pass as is.
@@ -196,9 +197,9 @@ redact() {
     -e 's#github_pat_[A-Za-z0-9_]{8,}#github_pat_***#g' \
     -e 's#eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{2,}(\.[A-Za-z0-9_-]*)?#eyJ***#g' \
     -e 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]:"]+:[^/@[:space:]"]+@#\1***:***@#g' \
-    -e 's#(https?://)[^/@[:space:]]+@#\1#g' \
-    -e 's|(https?://[^[:space:]'\''"<>?#]*)[?#][^[:space:]'\''"<>]*|\1|g' \
-    -e 's|(ssh://[^[:space:]'\''"<>?#]*)[?#][^[:space:]'\''"<>]*|\1|g' \
+    -e 's#([Hh][Tt][Tt][Pp][Ss]?://)[^/@[:space:]]+@#\1#g' \
+    -e 's|([Hh][Tt][Tt][Pp][Ss]?://[^[:space:]'\''"<>?#]*)[?#][^[:space:]'\''"<>]*|\1|g' \
+    -e 's|([Ss][Ss][Hh]://[^[:space:]'\''"<>?#]*)[?#][^[:space:]'\''"<>]*|\1|g' \
     -e 's#(--?[A-Za-z0-9-]*([Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo]?[Rr]?[Dd]|[Aa][Pp][Ii]-?[Kk][Ee][Yy])[[:space:]]+)[^-[:space:]][^[:space:]]*#\1***#g' \
     -e 's#([A-Za-z0-9_.-]*([Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo]?[Rr]?[Dd]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy])[A-Za-z0-9_.-]*["]?[[:space:]]*[=:][[:space:]]*["]?)[^[:space:]"&,;*][^[:space:]"&,;]*#\1***#g'
 }
@@ -255,6 +256,23 @@ for p, n in rows:
     print(str(p or "") + "\t" + str(n or ""))
 `;
 
+/**
+ * Read-only Node fallback for the jobs database (node:sqlite), used only when the coordinator names
+ * its own Node (RP_NODE_EXE) and the host has neither sqlite3 nor python3: PROVIDER<TAB>WORKER rows.
+ */
+const JOBS_JS = sh`
+const { DatabaseSync } = require("node:sqlite");
+const db = new DatabaseSync(process.argv[1], { readOnly: true, timeout: 3000 });
+const cols = new Set(db.prepare("PRAGMA table_info(jobs)").all().map((c) => String(c.name)));
+if (!cols.has("status") || !cols.has("provider")) process.exit(3);
+const w = cols.has("worker_name") ? "worker_name" : "NULL";
+const rows = db.prepare("SELECT provider AS p, " + w + " AS n FROM jobs WHERE status IN (?, ?, ?, ?)").all("launching", "running", "blocked", "waiting");
+let out = "";
+for (const r of rows) out += String(r.p ?? "") + "\t" + String(r.n ?? "") + "\n";
+process.stdout.write(out);
+db.close();
+`;
+
 const PROBE_SCRIPT = SH_COMMON + sh`
 # rex-pack update probe. Arguments: NONCE FLAGS, then groups of five: ID KIND CLI COMMAND CUSTOM.
 # FLAGS: 0 or 1 (legacy: 1 = check the jobs database), or letters: d = check the jobs database,
@@ -264,7 +282,8 @@ const PROBE_SCRIPT = SH_COMMON + sh`
 # resolves the target, its npm package, and its settings (the potentially slow lookups), then takes
 # the process and job snapshots, then makes only short file, prefix, and executable checks, and
 # only if all of it still holds execs the command in this same process, so no slow command runs
-# between the last process and job check and the update. RP_JOBS_DB, when set, names the jobs database.
+# between the last process and job check and the update. RP_JOBS_DB, when set, names the jobs database;
+# RP_NODE_EXE, when set, names a Node with node:sqlite to read it when sqlite3 and python3 are missing.
 # Read-only otherwise: never runs a mise shim, never runs a custom wrapper, never prints raw ps lines.
 nonce=$1
 flags=$2
@@ -285,6 +304,8 @@ esac
 unset REX_SERVER
 jobs_db_override=$\{RP_JOBS_DB:-}
 unset RP_JOBS_DB
+node_reader=$\{RP_NODE_EXE:-}
+unset RP_NODE_EXE
 g_real=""; g_exe=""; g_npm=""; g_names=""; g_cli=""; g_custom=""; g_updater=""
 if [ "$guard" = 1 ]; then
   if [ $# -lt 10 ]; then echo "rex-pack update guard: missing arguments" >&2; exit 2; fi
@@ -305,6 +326,7 @@ esc_char=$(printf '\033')
 pi_py='${PI_SETTINGS_PY}'
 pi_js='${PI_SETTINGS_JS}'
 jobs_py='${JOBS_PY}'
+jobs_js='${JOBS_JS}'
 
 js() {
   if [ -z "$1" ]; then printf 'null'; return 0; fi
@@ -745,16 +767,16 @@ if [ "$ps_ok" = true ]; then
         }
         # The script path can contain spaces: extend it token by token (up to a flag) until it names
         # a known CLI or a custom wrapper; otherwise keep the first token. A rex-pack match counts
-        # only where the path ends: at the end of the line, before a flag, or before an argument that
-        # is not another path segment. A directory such as "rex-pack tools/..." keeps extending, and
-        # is only treated as rex-pack when no longer reading names a CLI.
+        # at once only where the path certainly ends (the end of the line or a flag). Anywhere else,
+        # such as "rex-pack tools/..." or "rex-pack CLI tools/...", the rest of the argument tail is
+        # still read, and the process is only treated as rex-pack when no longer reading names a CLI.
         if (!inline && j <= n) {
           script = tok[j]; acc = tok[j]; selfacc = ""
           for (m = j; m <= n && m < j + 12; m++) {
             if (m > j) { if (tok[m] ~ /^-/) break; acc = acc " " tok[m] }
             if (cls("", acc) != "" || customhit(acc)) { script = acc; selfacc = ""; break }
             if (selfcli(acc)) {
-              if (m == n || tok[m + 1] ~ /^-/ || tok[m + 1] !~ /\//) { script = acc; selfacc = ""; break }
+              if (m == n || tok[m + 1] ~ /^-/) { script = acc; selfacc = ""; break }
               if (selfacc == "") selfacc = acc
             }
           }
@@ -795,6 +817,14 @@ if [ "$dbcheck" = 1 ]; then
     fi
     if [ "$jobs_state" = no_sqlite ] && p_exe=$(resolve_exe python3); then
       if bounded 15 "$work/jobs" "$p_exe" -I -c "$jobs_py" "$jobs_db"; then jobs_state=ok; else jobs_state=unreadable; fi
+    fi
+    # The coordinator's own Node (local runs only): its built-in node:sqlite reads the database.
+    if [ "$jobs_state" = no_sqlite ] && [ -n "$node_reader" ]; then
+      case "$node_reader" in
+        /*) if [ -f "$node_reader" ] && [ -x "$node_reader" ]; then
+              if bounded 15 "$work/jobs" "$node_reader" --no-warnings -e "$jobs_js" "$jobs_db"; then jobs_state=ok; else jobs_state=unreadable; fi
+            fi ;;
+      esac
     fi
     # Optional check (the caller read the database itself just before): no reader here is not a failure.
     if [ "$jobs_state" = no_sqlite ] && [ "$dbopt" = 1 ]; then jobs_state=skipped; fi
@@ -857,6 +887,9 @@ if [ "$guard" = 1 ]; then
   elif [ -n "$c_npmpkg" ] && [ ! -d "$c_npmprefix/lib/node_modules/$c_npmpkg" ]; then g_reason="it is no longer installed (its npm package is gone)"
   elif [ -n "$c_exe" ] && { [ ! -f "$c_exe" ] || [ ! -x "$c_exe" ]; }; then g_reason="it is no longer installed"
   elif [ "$(command -v "$g_cmd" 2>/dev/null)" != "$c_resolved" ]; then g_reason="it now resolves to a different executable"
+  # The same launcher name can be relinked to another installation during the scan: resolve it again.
+  elif [ -n "$c_exe" ] && [ -n "$c_real" ] && [ "$(rp "$c_exe")" != "$c_real" ]; then g_reason="it now resolves to a different installation"
+  elif [ -n "$g_real" ] && [ -n "$c_exe" ] && [ "$(rp "$c_exe")" != "$g_real" ]; then g_reason="it now resolves to a different installation"
   elif ! updater_ok; then g_reason="its update command is no longer available"
   fi
   g_file=$\{RP_GUARD_FILE:-}
@@ -1319,10 +1352,38 @@ function providerMatchesTarget(provider: string, target: TargetSpec): boolean {
   return !target.customWrapper && target.cli !== null && provider.toLowerCase() === target.cli;
 }
 
-/** A job's worker name counts only against the target's own ID and worker names. */
+/**
+ * A target with the worker names whose jobs count against it, fixed against the full target list.
+ * A target's own ID is one of its worker names unless another target claims that name as a worker
+ * alias (`workers.codex.use = "pi"`: a job for worker `codex` runs Pi, so it marks only Pi busy).
+ */
+export type ScopedTargetSpec = TargetSpec & { workerNames?: readonly string[] };
+
+/**
+ * Attach `workerNames` to every target, using the whole list to find retargeted IDs. Targets that
+ * already carry worker names (scoped against a fuller list) keep them.
+ */
+export function withWorkerNames<T extends TargetSpec>(targets: T[]): Array<T & { workerNames: readonly string[] }> {
+  const claimed = new Map<string, string>();
+  for (const t of targets) for (const a of t.aliases) claimed.set(a.toLowerCase(), t.id);
+  return targets.map((t) => {
+    const existing = (t as ScopedTargetSpec).workerNames;
+    if (existing) return { ...t, workerNames: [...existing] };
+    const owner = claimed.get(t.id.toLowerCase());
+    const own = owner === undefined || owner === t.id ? [t.id] : [];
+    return { ...t, workerNames: [...own, ...t.aliases] };
+  });
+}
+
+/** Lowercase worker names that count against a target. */
+function workerNamesOf(target: TargetSpec): string[] {
+  const scoped = (target as ScopedTargetSpec).workerNames;
+  return (scoped ?? [target.id, ...target.aliases]).map((n) => n.toLowerCase());
+}
+
+/** A job's worker name counts only against the target's own worker names. */
 function workerMatchesTarget(worker: string, target: TargetSpec): boolean {
-  const key = worker.toLowerCase();
-  return key === target.id.toLowerCase() || target.aliases.some((a) => a.toLowerCase() === key);
+  return workerNamesOf(target).includes(worker.toLowerCase());
 }
 
 /** Legacy rows carry one name that can be either a worker name or a provider. */
@@ -1396,7 +1457,7 @@ export function inventoryFromProbe(
   }
 
   const clis: Record<string, CliProbeInfo> = {};
-  for (const target of targets) {
+  for (const target of withWorkerNames(targets)) {
     if (target.kind !== "cli") continue;
     const c = raw.clis[target.id];
     if (!isObj(c)) {
@@ -1681,6 +1742,13 @@ export interface RestartDeps {
   readBoundStopResult?(token: string, opts: { timeoutMs: number; signal?: AbortSignal }): Promise<BoundStopOutcome | null>;
   /** Wait this long after scheduling an idle stop before polling, so status polls do not race it. */
   boundStopQuietMs?: number;
+  /**
+   * Local path: check again, live and right before stopping, that the loaded service still owns the
+   * running instance and will start it again after a clean stop (the plan's `serviceVerified` was
+   * read before the update and can be stale). Anything but true leaves the server running. Without
+   * it the local path never stops the server.
+   */
+  verifyService?(req: { previousInstanceId: string; serviceManager: RexServiceManager; timeoutMs: number; signal?: AbortSignal }): Promise<boolean>;
 }
 
 export interface BoundRestartRequest {
@@ -1695,6 +1763,12 @@ export interface BoundRestartRequest {
    * host), so it never acts after the target's deadline.
    */
   stopWithinMs?: number;
+  /**
+   * idle-stop: the same limit as an absolute time on the restart's own clock (`RestartDeps.now`).
+   * The runner anchors it to a reading of the host's clock taken before anything is scheduled, so
+   * time spent setting up the scheduling session can never move the host's expiry later.
+   */
+  stopByMs?: number;
   signal?: AbortSignal;
 }
 
@@ -1704,8 +1778,9 @@ export interface BoundRestartStart {
    * was started (or the connection dropped as it was). busy: another session is open. mismatch: the
    * host or instance is not the verified one. unsupported: no verified supervisor tool on the host.
    * too_late: too little time is left before the target's deadline to schedule the stop.
+   * clock_unknown: the host's clock could not be read before scheduling, so no safe expiry exists.
    */
-  status: "scheduled" | "handed_off" | "busy" | "mismatch" | "unsupported" | "too_late" | "failed" | "aborted";
+  status: "scheduled" | "handed_off" | "busy" | "mismatch" | "unsupported" | "too_late" | "clock_unknown" | "failed" | "aborted";
   note: string | null;
   /** Identifies a scheduled idle stop's outcome on the host. */
   token: string | null;
@@ -1828,7 +1903,7 @@ export async function restartRexServer(deps: RestartDeps, opts: RestartOptions):
     const b = await deps.boundRestart!({
       mode, expectedHostId: opts.expectedHostId, previousInstanceId: opts.previousInstanceId!,
       serviceManager: opts.serviceManager, timeoutMs: budget(60_000),
-      ...(stopWithinMs !== undefined ? { stopWithinMs } : {}), ...sig,
+      ...(stopWithinMs !== undefined ? { stopWithinMs, stopByMs: now() + stopWithinMs } : {}), ...sig,
     });
     const why = b.note ? `: ${firstLine(b.note)}` : "";
     switch (b.status) {
@@ -1840,6 +1915,9 @@ export async function restartRexServer(deps: RestartDeps, opts: RestartOptions):
       case "too_late":
         return result("restart_pending",
           "insufficient time remaining before target timeout to schedule stop, so the server was left running; restart it to finish");
+      case "clock_unknown":
+        return result("restart_pending",
+          `could not read the host's clock to give the scheduled stop a safe deadline, so the server was left running; restart it to finish${why}`);
       case "failed": return result("failed", `the restart could not be started on the host${why}`);
       default:
         boundToken = b.token;
@@ -1863,6 +1941,24 @@ export async function restartRexServer(deps: RestartDeps, opts: RestartOptions):
     }
     if (live.instanceId !== opts.previousInstanceId) {
       return result("failed", "local server instance changed before stop; nothing was stopped", live);
+    }
+    if (remaining() <= 0) return result("failed", "timed out before the restart; nothing was stopped");
+    // The supervisor evidence must be live too: a unit or agent changed since the plan (for example
+    // Restart=always to on-failure) would leave the server down after a clean stop.
+    let serviceOk = false;
+    if (deps.verifyService) {
+      try {
+        serviceOk = await deps.verifyService({
+          previousInstanceId: opts.previousInstanceId, serviceManager: opts.serviceManager, timeoutMs: budget(30_000), ...sig,
+        });
+      } catch {
+        serviceOk = false;
+      }
+    }
+    if (opts.signal?.aborted) return result("failed", "cancelled before the server stopped");
+    if (!serviceOk) {
+      return result("restart_pending",
+        "the loaded service could not be verified again, right before stopping, to own the running server and restart it, so it was left running; restart it to finish", live);
     }
     if (remaining() <= 0) return result("failed", "timed out before the restart; nothing was stopped");
   }
@@ -2071,15 +2167,17 @@ finish error
 
 /**
  * Restart this host's Rex server, bound to the server that was verified. Arguments: MODE
- * EXPECT_HOST PREV_INSTANCE MANAGER TOKEN DELAY_SECS JOB_SCRIPT STOP_WITHIN_SECS. The scheduled job
- * gets an absolute expiry (this host's clock plus STOP_WITHIN_SECS). With REX_SERVER unset, it checks the
+ * EXPECT_HOST PREV_INSTANCE MANAGER TOKEN DELAY_SECS JOB_SCRIPT EXPIRY_EPOCH. The scheduled job
+ * gets EXPIRY_EPOCH as its absolute expiry (this host's clock, seconds), which the coordinator
+ * derived from a reading of this host's clock taken before this script was dispatched, so the time
+ * this script took to start never extends it. With REX_SERVER unset, it checks the
  * host ID and the instance ID of the machine-local server, then either execs the supervisor restart
  * (MODE restart) or, when only this session is open, schedules JOB_SCRIPT through the supervisor
  * (MODE idle-stop). Exits 81 host mismatch, 82 instance mismatch, 83 busy, 84 no verified
  * supervisor tool, 85 status unreadable, 86 too little time left to schedule the stop.
  */
 const BOUND_RESTART_SCRIPT = SH_TOOLS + sh`
-mode=$1; expect_host=$2; prev=$3; manager=$4; token=$5; delay=$6; job=$7; within=$\{8:-}
+mode=$1; expect_host=$2; prev=$3; manager=$4; token=$5; delay=$6; job=$7; expiry=$\{8:-}
 unset REX_SERVER
 case "$token" in ''|*[!A-Za-z0-9]*) echo "rex-pack update: bad token" >&2; exit 2 ;; esac
 case "$mode" in idle-stop|restart) ;; *) echo "rex-pack update: bad mode" >&2; exit 2 ;; esac
@@ -2112,14 +2210,13 @@ fi
 # idle-stop: this session must be the only one open.
 case "$sess" in ''|*[!0-9]*) echo "rex-pack update: could not read the session count" >&2; exit 85 ;; esac
 if [ "$sess" -gt 1 ]; then echo "rex-pack update: $((sess - 1)) other Rex session(s) open" >&2; exit 83; fi
-case "$within" in ''|*[!0-9]*) echo "rex-pack update: no stop deadline" >&2; exit 2 ;; esac
+case "$expiry" in ''|*[!0-9]*) echo "rex-pack update: no stop deadline" >&2; exit 2 ;; esac
 case "$delay" in ''|*[!0-9]*) delay=2 ;; esac
-if [ "$within" -lt $((delay + 3)) ]; then
-  echo "rex-pack update: insufficient time remaining before target timeout to schedule stop" >&2; exit 86
-fi
 now_s=$(date +%s 2>/dev/null)
 case "$now_s" in ''|*[!0-9]*) echo "rex-pack update: could not read this host's clock" >&2; exit 85 ;; esac
-expiry=$((now_s + within))
+if [ $((now_s + delay + 3)) -gt "$expiry" ]; then
+  echo "rex-pack update: insufficient time remaining before target timeout to schedule stop" >&2; exit 86
+fi
 state="$\{XDG_STATE_HOME:-$HOME/.local/state}/rex-pack"
 mkdir -p "$state" 2>/dev/null || { echo "rex-pack update: could not create $state" >&2; exit 85; }
 result="$state/idle-stop-$token"
@@ -2154,7 +2251,7 @@ function envArgv(env: Record<string, string | null>, file: string, args: string[
 
 /** Lowercase job names that count against a target, for the on-host guard. */
 function guardNames(target: TargetSpec): string {
-  return [target.id, ...target.aliases].map((n) => n.toLowerCase().replace(/[,\t\n]/g, "")).filter(Boolean).join(",");
+  return workerNamesOf(target).map((n) => n.toLowerCase().replace(/[,\t\n]/g, "")).filter(Boolean).join(",");
 }
 
 /**
@@ -2354,6 +2451,11 @@ export interface LocalRunnerOptions {
  * REX_SERVER removed, so an inherited REX_SERVER that names another machine can never make a local
  * probe, version read, or restart reach that machine's server.
  */
+/** The Rex server target, for the live service check right before a local stop. */
+const LIVE_REX_SERVER_SPEC: TargetSpec = {
+  id: REX_SERVER_TARGET, kind: "rex-server", cli: null, label: "Rex Server", command: "rex", aliases: [], customWrapper: false,
+};
+
 export class LocalRunner extends BaseRunner {
   protected readonly hostLabel: string;
   protected readonly manifestUrl: (channel: string) => string;
@@ -2376,6 +2478,26 @@ export class LocalRunner extends BaseRunner {
 
   protected override restartTuning(): Partial<RestartDeps> {
     return this.restartOpts;
+  }
+
+  protected override restartDeps(): RestartDeps {
+    return {
+      ...super.restartDeps(),
+      verifyService: (req) => this.verifyServiceLive(req),
+      ...this.restartTuning(),
+    };
+  }
+
+  /**
+   * Run the probe's own service check again, now: the loaded unit or agent owns the running PID of
+   * the exact instance, is the same supervisor, and starts the server again after a clean stop.
+   */
+  private async verifyServiceLive(req: { previousInstanceId: string; serviceManager: RexServiceManager; timeoutMs: number; signal?: AbortSignal }): Promise<boolean> {
+    const timer = AbortSignal.timeout(Math.max(1, req.timeoutMs));
+    const signal = req.signal ? AbortSignal.any([req.signal, timer]) : timer;
+    const info = await this.preflightTarget(LIVE_REX_SERVER_SPEC, signal);
+    return "serviceVerified" in info && info.probeError === undefined && info.serviceVerified === true
+      && info.serviceManager === req.serviceManager && info.instanceId === req.previousInstanceId;
   }
 
   protected rex(args: string[], opts: { timeoutMs: number; signal?: AbortSignal }): Promise<ExecResult> {
@@ -2416,8 +2538,8 @@ export class LocalRunner extends BaseRunner {
   /**
    * The jobs database is read here (it needs no sqlite3 on this machine) right before the guard
    * starts, and again by the guard itself, after its process check and immediately before exec,
-   * whenever this machine has a sqlite3 or python3 reader. One `/bin/sh` then re-checks the target and
-   * execs the update in the same process.
+   * with sqlite3, python3, or else this Node's own node:sqlite; with no reader at all the guard
+   * refuses. One `/bin/sh` then re-checks the target and execs the update in the same process.
    */
   async execTargetGuarded(
     target: TargetSpec, action: ExecAction, guard: TargetGuard, opts: { timeoutMs: number; signal?: AbortSignal },
@@ -2429,13 +2551,15 @@ export class LocalRunner extends BaseRunner {
     const dir = mkdtempSync(join(tmpdir(), "rp-guard-"));
     const verdictFile = join(dir, "verdict");
     try {
-      const argv = guardArgv(target, guard, "lgo", newNonce(), cmd.file, envArgv({ REX_SERVER: null, ...cmd.env }, cmd.file, cmd.args));
+      const argv = guardArgv(target, guard, "lgd", newNonce(), cmd.file, envArgv({ REX_SERVER: null, ...cmd.env }, cmd.file, cmd.args));
       // Read the jobs database fresh, as the last step before the guard runs.
       const jobs = localActiveJobs(this.jobsDb());
       if (jobs.state !== "ok" && jobs.state !== "absent") return refused("could not read the rex-pack jobs database", started);
       if (jobsUseTarget(jobs, target)) return refused("it is in use by an active rex-pack job", started);
       const r = await runSupervisedCommand(argv[0]!, argv.slice(1), {
-        env: childEnv(this.env, { REX_SERVER: null, RP_GUARD_FILE: verdictFile, RP_JOBS_DB: this.jobsDb() }),
+        // RP_NODE_EXE: this Node's node:sqlite reads the jobs database in the guard's final check
+        // when the host has no sqlite3 or python3, so that check is never skipped here.
+        env: childEnv(this.env, { REX_SERVER: null, RP_GUARD_FILE: verdictFile, RP_JOBS_DB: this.jobsDb(), RP_NODE_EXE: process.execPath }),
         cwd: cmd.cwd ?? this.env.HOME ?? homedir(),
         timeoutMs: opts.timeoutMs,
         ...(opts.signal ? { signal: opts.signal } : {}),
@@ -2629,18 +2753,57 @@ export class RexRemoteRunner extends BaseRunner {
     };
   }
 
+  /**
+   * Read the host's clock (seconds) in its own short session, or null. Returns the restart clock's
+   * time when the reply arrived too: the host reading was taken no later than that, so an expiry
+   * derived from it errs early, never late.
+   */
+  private async observeHostClock(
+    timeoutMs: number, signal?: AbortSignal,
+  ): Promise<{ hostSecs: number | null; observedAt: number; aborted: boolean; mismatch: boolean }> {
+    const clock = this.restartOpts.now ?? Date.now; // the same clock restartRexServer uses
+    const r = await this.execAction(
+      { kind: "argv", file: "/bin/sh", args: ["-c", "exec date +%s"] },
+      { timeoutMs: Math.max(1, timeoutMs), ...(signal ? { signal } : {}) },
+    );
+    const observedAt = clock();
+    const text = r.stdout.trim();
+    const ok = r.exitCode === 0 && !r.transportError && /^[0-9]{1,12}$/.test(text);
+    const mismatch = r.transportError !== undefined && /^host identity check failed/.test(r.transportError);
+    return { hostSecs: ok ? Number(text) : null, observedAt, aborted: r.aborted, mismatch };
+  }
+
   private async boundRestart(req: BoundRestartRequest): Promise<BoundRestartStart> {
     const token = newNonce();
+    const clock = this.restartOpts.now ?? Date.now; // the same clock restartRexServer uses
+    const started = clock();
+    const sig = req.signal ? { signal: req.signal } : {};
+    let note: string | null = null;
+    const out = (status: BoundRestartStart["status"]): BoundRestartStart => ({ status, note: note === null ? null : redactSecrets(note), token });
+    let expiryArg = "";
+    if (req.mode === "idle-stop") {
+      // Anchor the stop's expiry to the host's clock, read before anything is scheduled, never to a
+      // duration that would only start once the scheduling session is up.
+      const stopBy = req.stopByMs ?? (req.stopWithinMs !== undefined ? started + req.stopWithinMs : undefined);
+      if (stopBy === undefined) return out("too_late");
+      const obs = await this.observeHostClock(Math.min(req.timeoutMs, stopBy - started), req.signal);
+      if (obs.aborted) return out("aborted");
+      // The wrapper's own host check failed: this is not the verified host, and nothing ran.
+      if (obs.mismatch) return out("mismatch");
+      if (obs.hostSecs === null) return out("clock_unknown");
+      // One second of margin for the host clock's whole-second resolution.
+      const expiry = obs.hostSecs + Math.floor((stopBy - obs.observedAt) / 1000) - 1;
+      if (expiry - obs.hostSecs < this.idleStopDelaySecs + 3) return out("too_late");
+      expiryArg = String(expiry);
+    }
     const r = await this.execAction({
       kind: "argv", file: "/bin/sh",
       args: [
         "-c", BOUND_RESTART_SCRIPT, "rex-pack-restart", req.mode, req.expectedHostId ?? "", req.previousInstanceId,
-        req.serviceManager, token, String(this.idleStopDelaySecs), IDLE_STOP_JOB,
-        String(Math.floor((req.stopWithinMs ?? 0) / 1000)),
+        req.serviceManager, token, String(this.idleStopDelaySecs), IDLE_STOP_JOB, expiryArg,
       ],
-    }, { timeoutMs: req.timeoutMs, ...(req.signal ? { signal: req.signal } : {}) });
-    const note = r.transportError ?? (firstLine(r.stderr) || null);
-    const out = (status: BoundRestartStart["status"]): BoundRestartStart => ({ status, note: note === null ? null : redactSecrets(note), token });
+    }, { timeoutMs: Math.max(1, req.timeoutMs - (clock() - started)), ...sig });
+    note = r.transportError ?? (firstLine(r.stderr) || null);
     if (r.aborted) return out("aborted");
     // The wrapper's own host check failed: nothing ran.
     if (r.transportError && /^host identity check failed/.test(r.transportError)) return out("mismatch");
@@ -2805,7 +2968,8 @@ export class RexRemoteRunner extends BaseRunner {
    *
    * Listings only count when they come from the pinned host (its host ID is checked before and after),
    * so a route change cannot make a session look gone. After an ambiguous create the verified listing
-   * is polled through the whole cleanup budget before the nonce is cleared. After a failed kill (a
+   * is polled to the end of the cleanup budget, and the nonce is cleared only when the closing
+   * verified listing shows no such session. After a failed kill (a
    * restart can end the session's own pane) the session's absence on the verified host is confirmed
    * instead of reporting a false orphan.
    */
@@ -2858,27 +3022,26 @@ export class RexRemoteRunner extends BaseRunner {
       warning = await kill(created.sessionId);
     } else {
       // A create that is still in flight may not be listed yet: keep looking, on the verified host
-      // only, through the cleanup budget (keeping a little time to kill a late find). Only listings
-      // confirmed to come from the pinned host count, so empty answers from another host never
-      // clear the nonce.
-      const killReserve = Math.min(500, Math.floor(this.cleanupBudgetMs / 10));
+      // only, right up to the end of the cleanup budget. Only listings confirmed to come from the
+      // pinned host count, and only the closing one can clear the nonce: an earlier empty listing
+      // followed by lost contact (or another host's answers) proves nothing about the end state.
+      const tail = Math.min(50, Math.floor(this.cleanupBudgetMs / 100));
       let found: Array<{ id: string; label: string }> | null = null;
-      let verifiedOnce = false;
-      for (let i = 0; ; i++) {
-        if (i > 0) {
-          if (!hasTime(step + killReserve)) break;
-          await this.sleep(step, signal);
-        }
+      let closingVerified = false;
+      for (;;) {
         const sessions = await verifiedList();
+        closingVerified = sessions !== null;
         if (sessions !== null) {
-          verifiedOnce = true;
           found = sessions.filter((x) => x.label === label);
           if (found.length > 0) break;
         }
-        if (!hasTime(step + killReserve)) break;
+        const remaining = deadline - this.now();
+        if (remaining <= tail) break;
+        // The last poll lands at the end of the budget, not a whole interval before it.
+        await this.sleep(Math.min(step, remaining - tail), signal);
       }
-      if (!verifiedOnce || found === null) {
-        warning = `could not confirm cleanup on ${this.hostLabel}: rex new gave no clear answer and no listing from the verified host showed whether ${label} exists`;
+      if (found === null || (found.length === 0 && !closingVerified)) {
+        warning = `could not confirm cleanup on ${this.hostLabel}: rex new gave no clear answer and no listing from the verified host confirmed, at the end of the cleanup budget, whether ${label} exists`;
       } else if (found.length === 0) {
         warning = null;
       } else {

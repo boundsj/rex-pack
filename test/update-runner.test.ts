@@ -1105,3 +1105,20 @@ test("R3-32: an unlinked Homebrew keg is skipped, never replaced from a release 
   assert.equal(r.method, "homebrew");
   assert.equal(h.runners.get("alpha")!.execCalls.length, 0, "nothing was downloaded or replaced");
 });
+
+test("R4 R1-25: specs carry worker names fixed against every configured target, so a retargeted ID is not Codex's", async () => {
+  const seen = new Map<string, readonly string[] | undefined>();
+  const h = harness({
+    alpha: {
+      clis: { codex: CODEX },
+      guard: (target) => {
+        seen.set(target.id, (target as TargetSpec & { workerNames?: readonly string[] }).workerNames);
+        return { passed: true, reason: null };
+      },
+    },
+  }, { config: { workers: { codex: { use: "pi" } } } as never });
+  // Only codex is selected: the scope still comes from the full list, where Pi owns the `codex` worker.
+  const { report } = await planAndRun(h, { hosts: ["alpha"], only: ["codex"] }, { yes: true });
+  assert.equal(result(report, "alpha", "codex").status, "updated");
+  assert.deepEqual(seen.get("codex"), [], "a job for worker `codex` runs Pi and never marks Codex busy");
+});

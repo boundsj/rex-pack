@@ -11,7 +11,7 @@ import { loadConfig, type Config } from "../config.ts";
 import { stateRoot } from "../jobs.ts";
 import { createDefaultRexExec, discoverFleet, type FleetHost } from "./fleet.ts";
 import {
-  LocalRunner, RexRemoteRunner, type GuardedExecResult, type HostRunner, type RexRestartResult,
+  LocalRunner, RexRemoteRunner, withWorkerNames, type GuardedExecResult, type HostRunner, type RexRestartResult,
 } from "./probe.ts";
 import {
   classifyCliInstall, classifyRexServerInstall, orderTargets, parseOnlyFilter, resolveConfiguredTargets,
@@ -310,7 +310,8 @@ export async function planUpdates(opts: PlanOptions, deps: RunnerDeps = {}): Pro
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TARGET_TIMEOUT_MS;
   const signal = opts.signal;
 
-  const configured = resolveConfiguredTargets(config);
+  // Worker names are fixed against every configured target before any selection.
+  const configured = withWorkerNames(resolveConfiguredTargets(config));
   const selectedIds = new Set(parseOnlyFilter(opts.only ?? [], configured));
   const specs = configured.filter((t) => selectedIds.has(t.id));
 
@@ -1121,7 +1122,7 @@ export async function executeUpdates(
 
   const context = planContexts.get(plan);
   const config = context ? null : (deps.config ?? loadConfig());
-  const specList = context?.specs ?? resolveConfiguredTargets(config!);
+  const specList = withWorkerNames(context?.specs ?? resolveConfiguredTargets(config!));
   const specs = new Map(specList.map((s) => [s.id, s]));
   const rexExec = deps.rexExec ?? createDefaultRexExec();
   const createRunner = deps.createRunner ?? defaultCreateRunner;

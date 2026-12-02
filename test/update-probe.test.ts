@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import {
   buildProbeScript, buildRemoteWrapperScript, buildRexArchiveUpdateScript, extractFramedJson, extractFramedText, inventoryFromProbe,
-  localActiveJobs, LocalRunner, localRexExec, restartRexServer, RexRemoteRunner, UPDATE_SESSION_PREFIX,
+  localActiveJobs, LocalRunner, localRexExec, restartRexServer, RexRemoteRunner, UPDATE_SESSION_PREFIX, withWorkerNames,
   type RestartDeps, type RestartOptions,
 } from "../src/update/probe.ts";
 import { classifyCliInstall, classifyRexServerInstall, resolveConfiguredTargets } from "../src/update/targets.ts";
@@ -872,13 +872,21 @@ test("the remote wrapper's watchdog kills a hanging child even with nobody waiti
 // ---------------------------------------------------------------------------------------------------
 // restartRexServer
 
-function restartHarness(statuses: Array<Partial<ExecResult> | null>, handlers: { stop?: Partial<ExecResult>; exec?: Partial<ExecResult> } = {}) {
+function restartHarness(
+  statuses: Array<Partial<ExecResult> | null>,
+  handlers: { stop?: Partial<ExecResult>; exec?: Partial<ExecResult>; serviceLive?: boolean } = {},
+) {
   let t = 0;
   const calls: string[] = [];
   const execs: ExecAction[] = [];
+  const verifies: string[] = [];
   let i = 0;
   const deps: RestartDeps = {
     now: () => t,
+    async verifyService(req) {
+      verifies.push(`${req.serviceManager} ${req.previousInstanceId}`);
+      return handlers.serviceLive ?? true;
+    },
     sleep: async (ms) => { t += ms; },
     pollIntervalMs: 1000,
     async rex(args) {
@@ -894,7 +902,7 @@ function restartHarness(statuses: Array<Partial<ExecResult> | null>, handlers: {
       return { exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: false, durationMs: 1, ...handlers.exec };
     },
   };
-  return { deps, calls, execs };
+  return { deps, calls, execs, verifies };
 }
 
 const status = (instance: string, version = "0.1.0-preview.27", host = "host-1"): Partial<ExecResult> => ({
@@ -993,7 +1001,8 @@ test("RexRemoteRunner restart and session queries are scoped to the selector", a
     }),
   });
   const runner = new RexRemoteRunner({ rex, selector: "afk", restart: { sleep: async () => {}, pollIntervalMs: 1 } });
-  const r = await runner.restartRexServer(RESTART);
+  // Forced: a supervisor handoff needs no host clock reading (this fake host never runs anything).
+  const r = await runner.restartRexServer({ ...RESTART, forceActiveSessions: true });
   assert.equal(r.status, "restarted");
   // Only the exact IDs of this run are excluded: another update run's session still counts.
   assert.deepEqual(await runner.queryActiveRexSessions(["session:c"]), { count: 2, unknown: false, sessionIds: ["session:a", "session:b"] });
@@ -2415,10 +2424,12 @@ test("R1-19 an idle stop with too little time left is never scheduled", async ()
 test("R1-19 the detached stop checks its expiry right before stopping and never acts after the deadline", async () => {
   const h = boundHost();
   try {
-    // The host clock: the first reading schedules the job; every later one is past its expiry.
+    // The host clock: the coordinator's reading and the scheduling check see 1000; every later
+    // reading (the job's own) is past its expiry.
     exe(join(h.fake, "date"), [
       "#!/bin/sh",
-      'if [ -e "$MARKS/date-read" ]; then echo 99999999; else touch "$MARKS/date-read"; echo 1000; fi',
+      'n=$(cat "$MARKS/date-reads" 2>/dev/null || echo 0); echo $((n + 1)) > "$MARKS/date-reads"',
+      'if [ "$n" -ge 2 ]; then echo 99999999; else echo 1000; fi',
     ].join("\n"));
     let t = 0;
     const { runner } = h.runner({ now: () => t, sleep: async (ms) => { t += ms; }, pollIntervalMs: 500 });
@@ -2427,7 +2438,8 @@ test("R1-19 the detached stop checks its expiry right before stopping and never 
     assert.equal(r.status, "restart_pending", r.note ?? "");
     assert.match(r.note ?? "", /deadline/);
     const args = readFileSync(join(h.marks, "systemd-run-args"), "utf8").split("\n");
-    assert.ok(args.includes(String(1000 + Math.floor((20_000 - 5_000 - 1_000) / 1000))), `the job got an absolute expiry: ${args.join(" ")}`);
+    // Anchored to the coordinator's host-clock reading, less one second of margin.
+    assert.ok(args.includes(String(1000 + Math.floor((20_000 - 5_000 - 1_000) / 1000) - 1)), `the job got an absolute expiry: ${args.join(" ")}`);
   } finally {
     h.cleanup();
   }
@@ -2586,5 +2598,292 @@ test("R2-30 a destination made read-only during the download is never replaced",
     assert.match(entry.stderr, /not an installed rex binary/);
   } finally {
     f.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Round 4 review regressions
+
+test("R4 R1-13 a launcher relinked to another installation during the scan is refused at handoff", async () => {
+  const h = host(["sqlite3", "ln"]);
+  try {
+    const c = npmCodex(h);
+    // A second installed file in the same package and prefix: only the launcher's target changes.
+    const alt = exe(join(c.pkg, "bin/codex-alt.js"), '#!/bin/sh\necho "codex-cli 9.9.9"\n');
+    const link = join(c.prefix, "bin/codex");
+    exe(join(h.fake, "ps"), `#!/bin/sh\ncase "$*" in *args=*) ln -sfn '${alt}' '${link}' ;; esac\nexit 0\n`);
+    const [codex] = builtins("codex");
+    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
+    const r = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
+    assert.equal(r.guardPassed, false, r.stderr);
+    assert.equal(r.exitCode, 87);
+    assert.match(r.guardReason ?? "", /different installation/);
+    assert.equal(existsSync(join(h.marks, "npm-ran")), false, "the updater never ran");
+
+    // Without the relink the same guard runs the updater.
+    rmSync(link);
+    symlinkSync("../lib/node_modules/@openai/codex/bin/codex.js", link);
+    exe(join(h.fake, "ps"), "#!/bin/sh\nexit 0\n");
+    const ok = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
+    assert.equal(ok.guardPassed, true, ok.stderr);
+    assert.equal(existsSync(join(h.marks, "npm-ran")), true);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R4 R1-13 without sqlite3 or python3 the local guard's final job check uses Node's own SQLite", async () => {
+  const h = host();
+  try {
+    assert.equal(spawnSync("/bin/sh", ["-c", "command -v sqlite3 || command -v python3"], { env: h.env }).status, 1, "no reader on PATH");
+    const c = npmCodex(h);
+    const state = join(h.root, "state");
+    mkdirSync(state, { recursive: true });
+    const db = join(state, "jobs.sqlite");
+    makeJobsDb(db, false, []);
+    const insert = join(h.root, "insert.mjs");
+    writeFileSync(insert, [
+      'import { DatabaseSync } from "node:sqlite";',
+      "const d = new DatabaseSync(process.argv[2]);",
+      `d.prepare("INSERT OR IGNORE INTO jobs VALUES ('late', 'codex', 'codex', 'waiting')").run();`,
+      "d.close();",
+    ].join("\n"));
+    // The job appears during `npm prefix -g`, after the coordinator's own read.
+    exe(c.npm, [
+      "#!/bin/sh",
+      'if [ "$1 $2" = "prefix -g" ]; then',
+      `  '${process.execPath}' '${insert}' '${db}'`,
+      `  echo '${c.prefix}'; exit 0`,
+      "fi",
+      'touch "$MARKS/npm-ran"',
+    ].join("\n"));
+    const [codex] = builtins("codex");
+    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
+    const r = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
+    assert.equal(r.guardPassed, false, r.stderr);
+    assert.match(r.guardReason ?? "", /rex-pack job/);
+    assert.equal(existsSync(join(h.marks, "npm-ran")), false, "the updater never ran");
+
+    // With no job, the Node reader lets the update run.
+    exe(c.npm, `#!/bin/sh\nif [ "$1 $2" = "prefix -g" ]; then echo '${c.prefix}'; exit 0; fi\ntouch "$MARKS/npm-ran"\n`);
+    rmSync(db);
+    makeJobsDb(db, false, []);
+    const ok = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
+    assert.equal(ok.guardPassed, true, `${ok.guardReason} ${ok.stderr}`);
+    assert.equal(existsSync(join(h.marks, "npm-ran")), true);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R4 R1-19 the stop's host expiry is anchored before scheduling, so setup delay never extends it", async () => {
+  // The coordinator reads the host clock at 1000; the scheduling session only runs 10 s later.
+  const late = boundHost();
+  try {
+    exe(join(late.fake, "date"), [
+      "#!/bin/sh",
+      'n=$(cat "$MARKS/date-reads" 2>/dev/null || echo 0); echo $((n + 1)) > "$MARKS/date-reads"',
+      'if [ "$n" -ge 1 ]; then echo 1010; else echo 1000; fi',
+    ].join("\n"));
+    let t = 0;
+    const { runner } = late.runner({ now: () => t, sleep: async (ms) => { t += ms; }, pollIntervalMs: 500 });
+    const r = await runner.restartRexServer({ ...RESTART, timeoutMs: 20_000 });
+    assert.equal(r.status, "restarted", r.note ?? "");
+    const args = readFileSync(join(late.marks, "systemd-run-args"), "utf8").split("\n");
+    // 14 s from the coordinator's reading (less a second), never 14 s from when the script ran (1024).
+    assert.equal(args.at(-2), "1013", args.join(" "));
+  } finally {
+    late.cleanup();
+  }
+
+  // A longer setup delay leaves too little time: nothing is scheduled and nothing is stopped.
+  const later = boundHost();
+  try {
+    exe(join(later.fake, "date"), [
+      "#!/bin/sh",
+      'n=$(cat "$MARKS/date-reads" 2>/dev/null || echo 0); echo $((n + 1)) > "$MARKS/date-reads"',
+      'if [ "$n" -ge 1 ]; then echo 1012; else echo 1000; fi',
+    ].join("\n"));
+    let t = 0;
+    const { runner } = later.runner({ now: () => t, sleep: async (ms) => { t += ms; }, pollIntervalMs: 500 });
+    const r = await runner.restartRexServer({ ...RESTART, timeoutMs: 20_000 });
+    assert.equal(r.status, "restart_pending", r.note ?? "");
+    assert.equal(existsSync(join(later.marks, "systemd-run-args")), false, "nothing was scheduled");
+    assert.equal(existsSync(join(later.marks, "stop-called")), false);
+  } finally {
+    later.cleanup();
+  }
+});
+
+test("R4 R1-19 without a host clock reading before scheduling, the stop is deferred", async () => {
+  const h = boundHost();
+  try {
+    exe(join(h.fake, "date"), "#!/bin/sh\nexit 1\n");
+    const r = await h.runner().runner.restartRexServer(RESTART);
+    assert.equal(r.status, "restart_pending", r.note ?? "");
+    assert.match(r.note ?? "", /clock/);
+    assert.equal(existsSync(join(h.marks, "systemd-run-args")), false, "nothing was scheduled");
+    assert.equal(existsSync(join(h.marks, "stop-called")), false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R4 R1-1 the local stop re-verifies the supervisor live and defers when it no longer holds", async () => {
+  for (const forceActiveSessions of [false, true]) {
+    const h = restartHarness([status("old"), status("new-1")], { serviceLive: false, exec: { exitCode: 0 } });
+    const r = await restartRexServer(h.deps, { ...RESTART, forceActiveSessions });
+    assert.equal(r.status, "restart_pending", r.note ?? "");
+    assert.match(r.note ?? "", /verified again/);
+    assert.deepEqual(h.calls, ["server status --json --autostart=false"], "no stop was sent");
+    assert.equal(h.execs.length, 0, "no supervisor handoff");
+    assert.deepEqual(h.verifies, ["systemd-user old"]);
+  }
+  // A local path with no live check at all never stops the server either.
+  const none = restartHarness([status("old")]);
+  delete none.deps.verifyService;
+  const n = await restartRexServer(none.deps, RESTART);
+  assert.equal(n.status, "restart_pending");
+  assert.deepEqual(none.calls, ["server status --json --autostart=false"]);
+});
+
+test("R4 R1-1 LocalRunner reads the systemd restart policy again before `server stop --if-idle`", async () => {
+  const h = serviceHost("Linux");
+  try {
+    // Same host, instance and PID as the plan saw; `server stop` is recorded.
+    exe(h.rex, [
+      "#!/bin/sh",
+      'case "$1 $2" in',
+      `  "server status") echo '{"pid": 4242, "instance_id": "inst-1", "host_id": "host-1", "rex_version": "0.1.0-preview.25", "session_count": 0}' ;;`,
+      '  "server stop") touch "$MARKS/stop-called" ;;',
+      '  "version ") echo "rex 0.1.0-preview.25" ;;',
+      "  *) exit 2 ;;",
+      "esac",
+    ].join("\n"));
+    const opts: RestartOptions = { ...RESTART, previousInstanceId: "inst-1", serviceVerified: true, timeoutMs: 5_000 };
+    const runnerFor = (env: Record<string, string>) => {
+      let t = 0;
+      return new LocalRunner({
+        env: { ...h.env, PATH: `${join(h.home, ".local/bin")}:${h.env.PATH}`, ...env },
+        restart: { now: () => t, sleep: async (ms) => { t += ms; }, pollIntervalMs: 1000 },
+      });
+    };
+    // The unit changed from Restart=always to on-failure after the plan: nothing is stopped.
+    const stale = await runnerFor({ SD_RESTART: "on-failure" }).restartRexServer(opts);
+    assert.equal(stale.status, "restart_pending", stale.note ?? "");
+    assert.equal(existsSync(join(h.marks, "stop-called")), false, "the server was not stopped");
+
+    // With the policy still in place the stop goes ahead.
+    await runnerFor({}).restartRexServer(opts);
+    assert.equal(existsSync(join(h.marks, "stop-called")), true);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R4 R1-14 an empty listing followed by lost contact never clears the nonce", async () => {
+  let label = "";
+  let lists = 0;
+  let statuses = 0;
+  const rex = new FakeRex({
+    new: (args) => { label = args[1]!; return { exitCode: null, transportError: "connection reset" }; },
+    // The verified host answers once (empty), then every status and listing fails.
+    "server status": () => (statuses++ < 2 ? status("x") : { exitCode: null, transportError: "connection refused" }),
+    ls: () => (lists++ === 0 ? { exitCode: 0, stdout: JSON.stringify({ sessions: [] }) } : { exitCode: null, transportError: "connection refused" }),
+    kill: () => ({ exitCode: 0 }),
+  });
+  let t = 0;
+  const runner = new RexRemoteRunner({
+    rex, selector: "afk", expectedHostId: "host-1", now: () => t, sleep: async (ms) => { t += ms; }, cleanupBudgetMs: 5_000,
+  });
+  const r = await runner.execAction({ kind: "argv", file: "true", args: [] }, { timeoutMs: 1_000 });
+  assert.ok(label, "a session label was used");
+  assert.match(r.cleanupWarning ?? "", /could not confirm cleanup on afk/);
+  assert.equal(runner.registeredNonces.size, 1, "the nonce is kept");
+  assert.equal(runner.unresolvedCleanupWarnings().length, 1);
+  assert.equal(rex.sub("kill").length, 0);
+});
+
+test("R4 R1-14 the cleanup budget is polled to its end: a session visible at 4.5 of 5 s is killed", async () => {
+  let t = 0;
+  let label = "";
+  const rex = new FakeRex({
+    new: (args) => { label = args[1]!; return { exitCode: null, transportError: "connection reset" }; },
+    ls: () => ({ exitCode: 0, stdout: JSON.stringify({ sessions: t >= 4_500 ? [{ session_id: "session:late", label }] : [] }) }),
+    kill: () => ({ exitCode: 0 }),
+  });
+  const runner = new RexRemoteRunner({
+    rex, selector: "afk", now: () => t, sleep: async (ms) => { t += ms; }, cleanupBudgetMs: 5_000,
+  });
+  const r = await runner.execAction({ kind: "argv", file: "true", args: [] }, { timeoutMs: 1_000 });
+  assert.equal(r.cleanupWarning, undefined);
+  assert.deepEqual(rex.sub("kill").map((c) => c.args), [["kill", "session:late"]]);
+  assert.equal(runner.registeredNonces.size, 0);
+});
+
+test("R4 R1-10 a slash-free middle word after `rex-pack` never hides an active CLI", () => {
+  const h = host();
+  try {
+    fakePs(h.fake, [
+      ["  300     1 node /Users/me/rex-pack CLI tools/vendor/pi-coding-agent/dist/bundle/cli.js --mode rpc", "/opt/homebrew/bin/node"],
+      // rex-pack itself with plain arguments still never counts.
+      ["  301     1 node /Users/me/rex-pack launch pi now", "/opt/homebrew/bin/node"],
+    ]);
+    const r = runProbe(h.env, builtins("pi"));
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, { pi: 1 });
+    assert.equal(r.inv.clis.pi!.inUse, true);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R4 R1-4 signed URLs with a mixed-case scheme are stripped on the host before framing", async () => {
+  const rex = executingRex({ PATH: "/usr/bin:/bin", HOME: tmpdir() });
+  const runner = new RexRemoteRunner({ rex, selector: "afk" });
+  const r = await runner.execAction({
+    kind: "argv", file: "/bin/sh", args: ["-c", [
+      'echo "curl: (22) HTTPS://dl.example.com/rex.tar.gz?sig=secret-value returned 403" >&2',
+      'echo "fetch Http://bob@cdn.example.com/a.zip#frag-secret-value"',
+      'echo "SSH://git@host.example/x?sig=secret-value" >&2',
+    ].join("\n")],
+  }, { timeoutMs: 20_000 });
+  assert.equal(r.exitCode, 0, r.stderr);
+  const raw = (await rex.runRex(["-S", "afk", "capture"])).stdout;
+  for (const text of [raw, ...decodeAllFrames(raw), r.stdout, r.stderr]) {
+    assert.ok(!text.includes("secret-value"), `a signed query or fragment reached scrollback: ${text}`);
+    assert.ok(!text.includes("bob@"), "URL userinfo reached scrollback");
+  }
+  assert.match(r.stderr, /HTTPS:\/\/dl\.example\.com\/rex\.tar\.gz returned 403/);
+});
+
+test("R4 R1-25 a Pi job for a retargeted `codex` worker marks only Pi busy", async () => {
+  const all = withWorkerNames(resolveConfiguredTargets({ workers: { codex: { use: "pi" } } } as never));
+  const pi = all.find((t) => t.id === "pi")!;
+  const codex = all.find((t) => t.id === "codex")!;
+  assert.ok(pi.aliases.includes("codex"));
+  assert.deepEqual(codex.workerNames, [], "codex's own ID is Pi's worker name here");
+  const jobs = { state: "ok" as const, names: { codex: 1 }, pairs: [["pi", "codex", 1]] as Array<[string, string, number]> };
+  const raw = { v: 1, os: "linux", arch: "amd64", clis: { pi: { installed: true }, codex: { installed: true } }, ps: { ok: true, counts: {} }, rex: null };
+  const inv = inventoryFromProbe(raw, [pi, codex], "t", { jobs });
+  assert.equal(inv.clis.pi!.inUse, true);
+  assert.equal(inv.clis.codex!.inUse, false, "an idle Codex is not skipped");
+  // Unscoped targets are scoped against the list given, and a single scoped target (preflight) keeps its scope.
+  assert.equal(inventoryFromProbe(raw, resolveConfiguredTargets({ workers: { codex: { use: "pi" } } } as never), "t", { jobs }).clis.codex!.inUse, false);
+  assert.equal(inventoryFromProbe(raw, [codex], "t", { jobs }).clis.codex!.inUse, false);
+
+  // The on-host guard applies the same names.
+  const h = host(["sqlite3"]);
+  try {
+    const c = npmCodex(h);
+    const state = join(h.root, "state");
+    mkdirSync(state, { recursive: true });
+    makeJobsDb(join(state, "jobs.sqlite"), false, [["pi", "codex", "running"]]);
+    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
+    const ok = await runner.execTargetGuarded(codex, c.action, c.guard, { timeoutMs: 30_000 });
+    assert.equal(ok.guardPassed, true, `${ok.guardReason} ${ok.stderr}`);
+    assert.equal(existsSync(join(h.marks, "npm-ran")), true);
+  } finally {
+    h.cleanup();
   }
 });
