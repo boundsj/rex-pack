@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { main, type UpdateCliDeps } from "../src/cli.ts";
+import { fileURLToPath } from "node:url";
+import { main, type PromptOptions, type UpdateCliDeps } from "../src/cli.ts";
 import type { Config } from "../src/config.ts";
 import {
   summarizeReport, type ExecuteOptions, type ExecutedUpdateReport, type PlanOptions, type RunnerDeps,
@@ -52,6 +54,7 @@ interface Harness {
   planCalls: PlanOptions[];
   execCalls: Array<{ opts: ExecuteOptions; deps: RunnerDeps }>;
   prompts: string[];
+  promptOpts: Array<PromptOptions | undefined>;
 }
 
 interface RunOptions {
@@ -59,6 +62,8 @@ interface RunOptions {
   report?: (plan: UpdatePlan, opts: ExecuteOptions, deps: RunnerDeps) => Promise<ExecutedUpdateReport>;
   planError?: Error;
   answers?: string[];
+  /** Replaces the scripted prompt. */
+  prompt?: UpdateCliDeps["prompt"];
   stdinIsTTY?: boolean;
   isTTY?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -66,13 +71,15 @@ interface RunOptions {
 }
 
 async function run(argv: string[], o: RunOptions = {}): Promise<Harness> {
-  const h: Harness = { code: -1, stdout: "", stderr: "", planCalls: [], execCalls: [], prompts: [] };
+  const h: Harness = { code: -1, stdout: "", stderr: "", planCalls: [], execCalls: [], prompts: [], promptOpts: [] };
   const answers = [...(o.answers ?? [])];
   const update: UpdateCliDeps = {
     stdinIsTTY: o.stdinIsTTY ?? true,
     now: () => 0,
-    prompt: async (question) => {
+    prompt: async (question, signal, opts) => {
       h.prompts.push(question);
+      h.promptOpts.push(opts);
+      if (o.prompt) return o.prompt(question, signal, opts);
       return answers.shift() ?? "";
     },
     planUpdates: async (opts) => {
@@ -315,4 +322,152 @@ test("help lists the update command", async () => {
   assert.equal(await main(["help"], { stdout: { write: (c) => { out += String(c); return true; } } }), 0);
   assert.match(out, /rex-pack update \[--local \| --hosts LIST\]/);
   assert.match(out, /--force-rex-restart/);
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Round 1 review regressions
+
+test("#23: dry run text and JSON both exit 1 for a failed target, a discovery error, or cleanup leftovers", async () => {
+  const failedTarget = makePlan([host("local", {
+    targets: [target("claude", { status: "failed", reason: "probe_error", note: "probe failed: boom", displayCommand: null })],
+  })]);
+  const discovery: UpdatePlan = { ...makePlan(), discoveryError: "Could not list Rex hosts (exit 1); the fleet is incomplete" };
+  const leftovers: UpdatePlan = { ...makePlan(), cleanupWarnings: ["could not confirm cleanup on afk"] };
+  for (const [name, plan] of [["failed target", failedTarget], ["discovery error", discovery], ["cleanup", leftovers]] as const) {
+    for (const argv of [["--dry-run"], ["--dry-run", "--json"]]) {
+      const h = await run(argv, { plan, stdinIsTTY: false });
+      assert.equal(h.code, 1, `${name} ${argv.join(" ")}`);
+    }
+  }
+  const text = await run(["--dry-run"], { plan: discovery, stdinIsTTY: false });
+  assert.match(text.stdout, /Fleet incomplete: Could not list Rex hosts/);
+  const json = await run(["--dry-run", "--json"], { plan: discovery, stdinIsTTY: false });
+  assert.equal(JSON.parse(json.stdout).discoveryError, discovery.discoveryError);
+  const clean = await run(["--dry-run", "--json"], { stdinIsTTY: false });
+  assert.equal(clean.code, 0);
+});
+
+test("#12: CLI errors and the restart prompt never echo endpoint credentials or query secrets", async () => {
+  const leaky = "https://jesse:hunter2@afk.example.ts.net/?token=qwerty123456";
+  const unknown = await run(["--hosts", "afk", "--yes"], { planError: new UpdateError(`unknown host "${leaky}"`, 2) });
+  assert.equal(unknown.code, 2);
+  assert.ok(!unknown.stderr.includes("hunter2"), unknown.stderr);
+  assert.ok(!unknown.stderr.includes("qwerty123456"), unknown.stderr);
+  assert.match(unknown.stderr, /afk\.example\.ts\.net/);
+
+  const broken = await run(["--yes"], { planError: new Error(`dial ${leaky} failed\x1b[31m`) });
+  assert.equal(broken.code, 1);
+  assert.ok(!broken.stderr.includes("hunter2") && !broken.stderr.includes("qwerty123456") && !broken.stderr.includes("\x1b"));
+
+  const prompted = await run([], {
+    answers: ["y", "n"],
+    report: async (plan, _opts, deps) => {
+      await deps.confirmPlan!(plan);
+      await deps.confirmRexRestart!({
+        hostLabel: leaky, hostId: "id-afk", activeSessions: 1, sessionStateUnknown: false, currentVersion: "0.1.0",
+      });
+      return makeReport(plan);
+    },
+  });
+  const question = prompted.prompts[1]!;
+  assert.ok(!question.includes("hunter2") && !question.includes("qwerty123456"), question);
+  assert.match(question, /Rex Server on https:\/\/afk\.example\.ts\.net has 1 active session\(s\)/);
+});
+
+test("#24: Ctrl-C at the confirmation prompt cancels the run with exit 130, not 'No changes made'", async () => {
+  const h = await run(["--no-color"], {
+    isTTY: true,
+    prompt: async (_question, signal, opts) => {
+      opts!.onInterrupt();
+      assert.equal(signal.aborted, true);
+      throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+    },
+  });
+  assert.equal(h.code, 130);
+  assert.ok(!h.stdout.includes("No changes made"), h.stdout);
+  assert.equal(h.promptOpts[0]!.plain, true, "--no-color asks for plain line I/O");
+  assert.ok(!h.stdout.includes("\x1b") && !h.stderr.includes("\x1b"));
+
+  const colored = await run([], { isTTY: true, env: { TERM: "xterm-256color" }, answers: ["n"] });
+  assert.equal(colored.promptOpts[0]!.plain, false);
+  assert.equal(colored.code, 0);
+  for (const flag of ["--ascii", "--no-color"]) {
+    const plain = await run([flag], { isTTY: true, env: { TERM: "xterm-256color" }, answers: ["n"] });
+    assert.equal(plain.promptOpts[0]!.plain, true, flag);
+  }
+});
+
+// A real pseudo-terminal: the real prompt, real executeUpdates, and keystrokes through the tty driver.
+const PTY_DRIVER = String.raw`
+import json, os, pty, select, sys, time
+argv = json.loads(sys.argv[1]); env = json.loads(sys.argv[2]); keys = sys.argv[3].encode("latin-1")
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvpe(argv[0], argv, env)
+buf = b""; sent = False; deadline = time.time() + 30
+while True:
+    r, _, _ = select.select([fd], [], [], 0.1)
+    if r:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        buf += data
+    if not sent and b"Proceed with updates?" in buf:
+        time.sleep(0.3); os.write(fd, keys); sent = True
+    if time.time() > deadline:
+        os.kill(pid, 9); break
+_, status = os.waitpid(pid, 0)
+print(json.dumps({"code": os.waitstatus_to_exitcode(status), "out": buf.decode("latin-1"), "sent": sent}))
+`;
+
+const PTY_CHILD = (cliUrl: string): string => `
+import { main } from ${JSON.stringify(cliUrl)};
+const target = { targetId: "claude", kind: "cli", label: "claude", aliases: [], customWrapper: false, status: "planned",
+  method: "native", reason: null, note: null, action: null, displayCommand: "claude update", currentVersion: "1.0.0",
+  diskVersion: null, needsRestartConfirm: false };
+const plan = { runId: "run-pty", createdAt: "2026-12-01T00:00:00.000Z", dryRun: false, hosts: [{ hostLabel: "local",
+  selector: null, hostId: "id-local", endpoint: null, isLocal: true, status: "ok", error: null, targets: [target] }] };
+process.exitCode = await main(["update", ...JSON.parse(process.env.RP_PTY_ARGS)], {
+  env: { TERM: process.env.TERM }, loadConfig: () => ({}), update: { planUpdates: async () => plan },
+});
+`;
+
+function ptyRun(args: string[], keys: string, term: string): { code: number; out: string; sent: boolean } | null {
+  const python = spawnSync("python3", ["-c", "import pty"], { encoding: "utf8" });
+  if (python.status !== 0) return null;
+  const cliUrl = new URL("../src/cli.ts", import.meta.url).href;
+  const argv = [process.execPath, "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", PTY_CHILD(cliUrl)];
+  const env = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", TERM: term, RP_PTY_ARGS: JSON.stringify(args) };
+  const r = spawnSync("python3", ["-I", "-c", PTY_DRIVER, JSON.stringify(argv), JSON.stringify(env), keys], {
+    encoding: "utf8", timeout: 60_000, cwd: fileURLToPath(new URL("..", import.meta.url)),
+  });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout) as { code: number; out: string; sent: boolean };
+}
+
+test("#24: in a real PTY, Ctrl-C at the prompt exits 130 and --no-color writes no escapes", { skip: process.platform === "win32" }, (t) => {
+  const plain = ptyRun(["--no-color"], "\x03", "xterm-256color");
+  if (plain === null) return t.skip("python3 pty is not available");
+  assert.ok(plain.sent, plain.out);
+  assert.equal(plain.code, 130, plain.out);
+  assert.ok(!plain.out.includes("No changes made"), plain.out);
+  assert.ok(!plain.out.includes("\x1b"), `no ESC under --no-color: ${JSON.stringify(plain.out)}`);
+
+  const declined = ptyRun(["--no-color"], "n\r", "xterm-256color")!;
+  assert.equal(declined.code, 0, declined.out);
+  assert.match(declined.out, /No changes made\./);
+  assert.ok(!declined.out.includes("\x1b"), `no ESC when declining under --no-color: ${JSON.stringify(declined.out)}`);
+
+  const ascii = ptyRun(["--ascii"], "\x03", "xterm-256color")!;
+  assert.equal(ascii.code, 130, ascii.out);
+  assert.ok(!ascii.out.includes("\x1b"));
+
+  // Color mode: readline owns the terminal and reads Ctrl-C itself.
+  const colored = ptyRun([], "\x03", "xterm-256color")!;
+  assert.ok(colored.sent, colored.out);
+  assert.equal(colored.code, 130, colored.out);
+  assert.ok(!colored.out.includes("No changes made"), colored.out);
 });

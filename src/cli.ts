@@ -25,6 +25,8 @@ import {
   resolveConfiguredTargets, resolveRenderOptions, toPublicUpdatePlan, toPublicUpdateReport, UpdateError,
   type ExecutedUpdateReport, type LiveDisplay, type RexRestartConfirmRequest, type UpdatePlan,
 } from "./update/index.ts";
+import { planOrReportFailed } from "./update/runner.ts";
+import { redactHostText, redactSecrets } from "./update/types.ts";
 
 const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
 
@@ -159,12 +161,22 @@ const launchOpts = {
   "retry-after-interruption": { type: "boolean" },
 } as const;
 
+export interface PromptOptions {
+  /** Plain output mode (--no-color, --ascii, NO_COLOR, TERM=dumb, or a pipe): no cursor control. */
+  plain: boolean;
+  /** Ctrl-C at the prompt: cancel the whole run (exit 130), never "declined". */
+  onInterrupt: () => void;
+}
+
 /** Injectable pieces of `rex-pack update`, for tests. */
 export interface UpdateCliDeps {
   planUpdates?: typeof planUpdates;
   executeUpdates?: typeof executeUpdates;
-  /** Ask one question and return the answer. Default: readline on stdin, prompt on stderr. */
-  prompt?: (question: string, signal: AbortSignal) => Promise<string>;
+  /**
+   * Ask one question and return the answer. Default: readline on stdin, prompt on stderr. `onInterrupt`
+   * must be called for Ctrl-C at the prompt; `plain` asks for line I/O with no terminal escapes.
+   */
+  prompt?: (question: string, signal: AbortSignal, opts?: PromptOptions) => Promise<string>;
   /** Whether stdin is interactive. Default: process.stdin.isTTY. */
   stdinIsTTY?: boolean;
   /** Forwarded to the live display. */
@@ -599,9 +611,14 @@ async function dispatch(
 const MIN_UPDATE_TIMEOUT_MS = 5_000;
 const MAX_UPDATE_TIMEOUT_MS = 30 * 60_000;
 
-async function defaultPrompt(question: string, signal: AbortSignal): Promise<string> {
+async function defaultPrompt(question: string, signal: AbortSignal, opts?: PromptOptions): Promise<string> {
   const { createInterface } = await import("node:readline/promises");
-  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  // In plain mode readline must not drive the terminal: no raw mode, no cursor or line-clearing escapes.
+  // Ctrl-C then reaches the process as SIGINT, which the CLI's own handler turns into an abort.
+  const plain = opts?.plain ?? false;
+  const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: !plain && Boolean(process.stdin.isTTY) });
+  // In terminal mode readline reads Ctrl-C itself and emits SIGINT on the interface.
+  rl.on("SIGINT", () => opts?.onInterrupt());
   try {
     return await rl.question(question, { signal });
   } finally {
@@ -609,8 +626,10 @@ async function defaultPrompt(question: string, signal: AbortSignal): Promise<str
   }
 }
 
-function hostsNotOk(plan: Pick<UpdatePlan, "hosts">): boolean {
-  return plan.hosts.some((h) => h.status !== "ok");
+/** Terminal-safe, credential-free text for errors and prompts. Endpoint-shaped words lose credentials and queries. */
+function safeText(text: string): string {
+  const words = text.replace(/[^\s"'`]+/g, (word) => (/:\/\/|^[^\s/@]+@[^\s/@]|[?#][^\s?#]/.test(word) ? redactHostText(word) : word));
+  return redactSecrets(words).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "?");
 }
 
 /** `rex-pack update`: plan, confirm, run, and report. Works with or without REX_BLOCK. */
@@ -619,7 +638,7 @@ async function runUpdate(
   readConfig: typeof loadConfig, deps: CliDeps,
 ): Promise<number> {
   const fail = (message: string, code = 2): number => {
-    stderr.write(`rex-pack: update: ${message}\n`);
+    stderr.write(`rex-pack: update: ${safeText(message)}\n`);
     return code;
   };
   let values;
@@ -709,7 +728,7 @@ async function runUpdate(
       if (controller.signal.aborted) return abortCode();
       if (dryRun) {
         stdout.write(JSON.stringify(toPublicUpdatePlan(plan), null, 2) + "\n");
-        return hostsNotOk(plan) ? 1 : 0;
+        return planOrReportFailed(plan) ? 1 : 0;
       }
       const report = await execute$(plan, { yes: true, forceRexRestart, timeoutMs, signal: controller.signal }, runnerDeps);
       stdout.write(JSON.stringify(toPublicUpdateReport(report), null, 2) + "\n");
@@ -725,14 +744,19 @@ async function runUpdate(
     if (dryRun) {
       liveDisplay.stop();
       stdout.write(renderPlan(plan, { ...renderOpts, showCommands: true }) + "\n");
-      return hostsNotOk(plan) ? 1 : 0;
+      return planOrReportFailed(plan) ? 1 : 0;
     }
     liveDisplay.print(renderPlan(plan, renderOpts) + "\n\n");
 
+    const promptOpts: PromptOptions = {
+      plain: !renderOpts.color || !renderOpts.utf8,
+      onInterrupt: () => controller.abort("SIGINT"),
+    };
     const ask = async (question: string): Promise<boolean> => {
       try {
-        return /^y(es)?$/i.test((await prompt(question, controller.signal)).trim());
+        return /^y(es)?$/i.test((await prompt(question, controller.signal, promptOpts)).trim());
       } catch {
+        // Closed input is a "no"; an interrupt is reported by the abort check after the run.
         return false;
       }
     };
@@ -746,7 +770,7 @@ async function runUpdate(
     const confirmRexRestart = async (req: RexRestartConfirmRequest): Promise<boolean> => {
       liveDisplay.pause();
       const count = req.activeSessions === null || req.sessionStateUnknown ? "unknown" : String(req.activeSessions);
-      const ok = await ask(`Rex Server on ${req.hostLabel} has ${count} active session(s). Restart Rex Server anyway? [y/N] `);
+      const ok = await ask(`Rex Server on ${safeText(redactHostText(req.hostLabel))} has ${count} active session(s). Restart Rex Server anyway? [y/N] `);
       liveDisplay.resume();
       return ok;
     };
@@ -756,6 +780,8 @@ async function runUpdate(
     }, { ...runnerDeps, confirmPlan, confirmRexRestart });
     if (declined) {
       liveDisplay.stop();
+      // Ctrl-C at the prompt cancels the run; it is not a "no".
+      if (controller.signal.aborted) return abortCode();
       stdout.write("No changes made.\n");
       return report.exitCode;
     }

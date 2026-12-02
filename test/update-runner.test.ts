@@ -8,7 +8,11 @@ import {
   type ExecutedUpdateReport, type FleetHost, type HostRunner, type RexRestartConfirmRequest, type RunnerDeps,
   type UpdateEvent, type UpdatePlan,
 } from "../src/update/index.ts";
-import type { ActiveRexSessions, RestartOptions, RexRestartResult } from "../src/update/probe.ts";
+import type {
+  ActiveRexSessions, GuardedExecResult, ReadVersionOptions, RestartOptions, RexRestartResult, TargetGuard,
+} from "../src/update/probe.ts";
+import { RexRemoteRunner, LocalRunner } from "../src/update/probe.ts";
+import { defaultCreateRunner } from "../src/update/runner.ts";
 import type {
   CliProbeInfo, ExecAction, ExecResult, HostInventory, RexExec, RexServerProbeInfo, TargetSpec,
 } from "../src/update/types.ts";
@@ -129,6 +133,16 @@ interface FakeHostOptions {
   delayMs?: number;
   /** Abort this controller while the named target runs. */
   abortDuring?: { target: string; controller: AbortController; reason: unknown };
+  /** Host ID the inventory reports. Default: the host's real ID. */
+  inventoryHostId?: string | null;
+  /** When set, the runner implements execTargetGuarded with this on-host verdict. */
+  guard?: (target: TargetSpec, guard: TargetGuard) => { passed: boolean; reason: string | null };
+  /** When set, the runner implements unresolvedCleanupWarnings() with these. */
+  unresolvedCleanup?: string[];
+  /** cleanupWarning attached to each exec result, per target ID. */
+  execCleanupWarning?: Record<string, string>;
+  /** Delay inside preflight, to spend a target's deadline. */
+  preflightDelayMs?: number;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -141,8 +155,14 @@ function targetOfAction(action: ExecAction): string {
 
 class FakeRunner implements HostRunner {
   execCalls: ExecAction[] = [];
+  execOpts: Array<{ timeoutMs: number }> = [];
   restartCalls: RestartOptions[] = [];
   preflightCalls: string[] = [];
+  preflightSignals: Array<AbortSignal | undefined> = [];
+  readCalls: ReadVersionOptions[] = [];
+  guardCalls: Array<{ target: string; guard: TargetGuard; action: ExecAction }> = [];
+  execTargetGuarded?: HostRunner["execTargetGuarded"];
+  unresolvedCleanupWarnings?: () => string[];
   readonly name: string;
   readonly opts: FakeHostOptions;
   readonly timeline: Timeline;
@@ -150,13 +170,29 @@ class FakeRunner implements HostRunner {
     this.name = name;
     this.opts = opts;
     this.timeline = timeline;
+    if (opts.unresolvedCleanup) {
+      const warnings = opts.unresolvedCleanup;
+      this.unresolvedCleanupWarnings = () => [...warnings];
+    }
+    if (opts.guard) {
+      const verdictFor = opts.guard;
+      this.execTargetGuarded = async (target, action, guard, execOpts): Promise<GuardedExecResult> => {
+        this.guardCalls.push({ target: target.id, guard, action });
+        const verdict = verdictFor(target, guard);
+        if (!verdict.passed) {
+          return { ...fail(`not updated: ${verdict.reason}`, 87), guardPassed: false, guardReason: verdict.reason };
+        }
+        const r = await this.execAction(action, execOpts);
+        return { ...r, guardPassed: true, guardReason: null };
+      };
+    }
   }
 
   inventory(targets: TargetSpec[]): HostInventory {
     const clis: Record<string, CliProbeInfo> = {};
     for (const t of targets) if (t.kind === "cli") clis[t.id] = this.opts.clis?.[t.id] ?? cli({ installed: false, resolvedPath: null, realPath: null, versionRaw: null }, t.id);
     return {
-      hostId: HOST_IDS[this.name] ?? null,
+      hostId: this.opts.inventoryHostId !== undefined ? this.opts.inventoryHostId : HOST_IDS[this.name] ?? null,
       hostLabel: this.name,
       os: "linux",
       arch: "amd64",
@@ -172,8 +208,10 @@ class FakeRunner implements HostRunner {
     return this.inventory(targets);
   }
 
-  async preflightTarget(target: TargetSpec): Promise<CliProbeInfo | RexServerProbeInfo> {
+  async preflightTarget(target: TargetSpec, signal?: AbortSignal): Promise<CliProbeInfo | RexServerProbeInfo> {
     this.preflightCalls.push(target.id);
+    this.preflightSignals.push(signal);
+    if (this.opts.preflightDelayMs) await sleep(this.opts.preflightDelayMs);
     const override = this.opts.preflight?.[target.id];
     if (override) return override();
     const inv = this.inventory([target]);
@@ -182,6 +220,7 @@ class FakeRunner implements HostRunner {
 
   async execAction(action: ExecAction, opts: { timeoutMs: number; signal?: AbortSignal }): Promise<ExecResult> {
     this.execCalls.push(action);
+    this.execOpts.push({ timeoutMs: opts.timeoutMs });
     const target = targetOfAction(action);
     const key = `${this.name}:${target}`;
     const start = performance.now();
@@ -191,10 +230,13 @@ class FakeRunner implements HostRunner {
     this.timeline.events.push(`${key}:end`);
     this.timeline.spans.set(key, { start, end: performance.now() });
     if (opts.signal?.aborted) return { ...fail("", 1), exitCode: null, aborted: true };
-    return this.opts.exec?.[target]?.() ?? ok("done\n");
+    const r = this.opts.exec?.[target]?.() ?? ok("done\n");
+    const warning = this.opts.execCleanupWarning?.[target];
+    return warning ? { ...r, cleanupWarning: warning } as ExecResult : r;
   }
 
-  async readTargetVersion(target: TargetSpec): Promise<string | null> {
+  async readTargetVersion(target: TargetSpec, opts: ReadVersionOptions = {}): Promise<string | null> {
+    this.readCalls.push(opts);
     const after = this.opts.after?.[target.id];
     return after === undefined ? "2.0.0" : after;
   }
@@ -222,6 +264,8 @@ class FakeRunner implements HostRunner {
 interface Harness {
   deps: RunnerDeps;
   runners: Map<string, FakeRunner>;
+  /** Options each createRunner call received, keyed by host name. */
+  runnerOpts: Array<{ name: string; hostId: string | null; timeoutMs: number | undefined }>;
   timeline: Timeline;
   stateDir: string;
   events: UpdateEvent[];
@@ -231,14 +275,17 @@ interface Harness {
 function harness(hosts: Record<string, FakeHostOptions>, extra: Partial<RunnerDeps> = {}, rex?: RexExec): Harness {
   const timeline: Timeline = { events: [], spans: new Map() };
   const runners = new Map<string, FakeRunner>();
+  const runnerOpts: Harness["runnerOpts"] = [];
   const remotes = Object.keys(hosts).filter((h) => h !== "local");
   const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "rp-update-runner-")));
   const deps: RunnerDeps = {
     rexExec: rex ?? fakeRex(remotes),
     config: {},
     stateDir,
-    createRunner: (host: FleetHost) => {
+    env: {},
+    createRunner: (host: FleetHost, _rex, opts) => {
       const name = host.isLocal ? "local" : host.label;
+      runnerOpts.push({ name, hostId: host.hostId, timeoutMs: opts?.timeoutMs });
       const existing = runners.get(name);
       if (existing) return existing;
       const runner = new FakeRunner(name, hosts[name] ?? {}, timeline);
@@ -247,7 +294,7 @@ function harness(hosts: Record<string, FakeHostOptions>, extra: Partial<RunnerDe
     },
     ...extra,
   };
-  return { deps, runners, timeline, stateDir, events: [] };
+  return { deps, runners, runnerOpts, timeline, stateDir, events: [] };
 }
 
 const CLAUDE = cli({}, "claude");
@@ -638,4 +685,284 @@ test("SIGINT abort exits 130", async () => {
   const plan = await planUpdates({ hosts: ["alpha"], only: ["claude"] }, h.deps);
   const report = await executeUpdates(plan, { yes: true, signal: controller.signal }, h.deps);
   assert.equal(report.exitCode, 130);
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Round 1 review regressions
+
+test("#1: inventory from a different host ID marks the host probe_failed and never attributes it", async () => {
+  const h = harness({ alpha: { clis: { claude: CLAUDE }, inventoryHostId: HOST_IDS.beta! } });
+  const plan = await planUpdates({ hosts: ["alpha"], only: ["claude"] }, h.deps);
+  const alpha = plan.hosts.find((x) => x.hostLabel === "alpha")!;
+  assert.equal(alpha.status, "probe_failed");
+  assert.equal(alpha.error, "host identity mismatch");
+  assert.equal(alpha.hostId, HOST_IDS.alpha, "the verified ID stays; the other host's ID is never adopted");
+  assert.ok(alpha.targets.every((t) => t.status !== "planned"));
+  const report = await executeUpdates(plan, { yes: true }, h.deps);
+  assert.equal(h.runners.get("alpha")!.execCalls.length, 0);
+  assert.equal(report.exitCode, 1);
+});
+
+test("#1: runners are pinned to the verified host ID and a remote host without one never runs", async () => {
+  const h = harness({ alpha: { clis: { claude: CLAUDE } } });
+  await planAndRun(h, { hosts: ["alpha"], only: ["claude"], timeoutMs: 7_000 }, { yes: true, timeoutMs: 7_000 });
+  assert.ok(h.runnerOpts.length >= 2);
+  for (const o of h.runnerOpts) {
+    assert.equal(o.hostId, HOST_IDS.alpha);
+    assert.equal(o.timeoutMs, 7_000, "probes get the configured budget, not a fixed 120s");
+  }
+
+  const remote = defaultCreateRunner({
+    id: HOST_IDS.alpha!, label: "alpha", aliases: ["alpha"], isLocal: false, selector: "alpha",
+    hostId: HOST_IDS.alpha!, endpoint: null, reachable: true, unreachableReason: null,
+  }, fakeRex(), { timeoutMs: 9_000 });
+  assert.ok(remote instanceof RexRemoteRunner);
+  const fields = remote as unknown as { expectedHostId: string | null; probeTimeoutMs: number };
+  assert.equal(fields.expectedHostId, HOST_IDS.alpha);
+  assert.equal(fields.probeTimeoutMs, 9_000);
+  const local = defaultCreateRunner({
+    id: "local", label: "me", aliases: [], isLocal: true, selector: null, hostId: LOCAL_ID, endpoint: null,
+    reachable: true, unreachableReason: null,
+  }, fakeRex(), { timeoutMs: 9_000 });
+  assert.ok(local instanceof LocalRunner);
+  assert.equal((local as unknown as { probeTimeoutMs: number }).probeTimeoutMs, 9_000);
+
+  // A hand-built plan whose remote host has no verified ID: planned targets fail, nothing is created or run.
+  const unpinned = harness({ alpha: { clis: { claude: CLAUDE } } });
+  const plan = await planUpdates({ hosts: ["alpha"], only: ["claude"] }, unpinned.deps);
+  const copy: UpdatePlan = { ...plan, hosts: plan.hosts.map((x) => ({ ...x, hostId: null })) };
+  const before = unpinned.runnerOpts.length;
+  const report = await executeUpdates(copy, { yes: true }, unpinned.deps);
+  assert.equal(unpinned.runnerOpts.length, before, "no runner for an unverified host");
+  const r = result(report, "alpha", "claude");
+  assert.equal(r.status, "failed");
+  assert.match(r.note ?? "", /host identity not verified/);
+  assert.ok(r.logPath && existsSync(r.logPath));
+  assert.equal(report.exitCode, 1);
+});
+
+test("#7 #17: restart gets serviceVerified and Homebrew verification reads the stable link", async () => {
+  const brew = rexServer({
+    brewFormula: "rex",
+    runningBinaryPath: "/opt/homebrew/Cellar/rex/0.1.0/bin/rex",
+    pathBinaryPath: "/opt/homebrew/Cellar/rex/0.1.0/bin/rex",
+    stableLinkPath: "/opt/homebrew/bin/rex",
+    serviceVerified: true,
+  });
+  const h = harness({ alpha: { rexServer: brew }, beta: { rexServer: rexServer() } });
+  const { report } = await planAndRun(h, { hosts: ["alpha,beta"], only: ["rex-server"] }, { yes: true });
+  const alpha = h.runners.get("alpha")!;
+  assert.equal(alpha.restartCalls[0]!.serviceVerified, true);
+  assert.equal(alpha.readCalls[0]!.stableLinkPath, "/opt/homebrew/bin/rex");
+  assert.equal(alpha.readCalls[0]!.binaryPath, "/opt/homebrew/bin/rex");
+  assert.equal(h.runners.get("beta")!.restartCalls[0]!.serviceVerified, false, "unverified service is never stopped");
+  assert.equal(result(report, "alpha", "rex-server").status, "updated");
+});
+
+test("#13: the guarded exec runs the update in the same on-host check, with the fresh guard values", async () => {
+  const fresh = cli({ realPath: "/home/u/.local/share/claude/versions/1.0.0", resolvedExecutable: "/home/u/.local/bin/claude" });
+  const h = harness({
+    alpha: {
+      clis: { claude: fresh, codex: CODEX },
+      guard: (target) => (target.id === "codex"
+        ? { passed: false, reason: "it is in use by a running process" }
+        : { passed: true, reason: null }),
+    },
+  });
+  const { report } = await planAndRun(h, { hosts: ["alpha"], only: ["claude,codex"] }, { yes: true });
+  const runner = h.runners.get("alpha")!;
+  assert.equal(runner.guardCalls.length, 2);
+  const claudeGuard = runner.guardCalls.find((c) => c.target === "claude")!;
+  assert.deepEqual(claudeGuard.guard, {
+    expectedRealPath: "/home/u/.local/share/claude/versions/1.0.0",
+    expectedExecutable: "/home/u/.local/bin/claude",
+    expectedNpmPrefix: null,
+  });
+  assert.equal(result(report, "alpha", "claude").status, "updated");
+  const codex = result(report, "alpha", "codex");
+  assert.equal(codex.status, "skipped");
+  assert.equal(codex.reason, "in_use");
+  assert.equal(codex.note, "not updated: it is in use by a running process");
+  assert.deepEqual(runner.execCalls.map(targetOfAction), ["claude"], "a refused guard never runs the updater");
+  assert.equal(report.exitCode, 0);
+});
+
+for (const [reason, expected] of [
+  ["it is no longer installed", "not_installed"],
+  ["it now resolves to a different installation", "unknown_install_method"],
+  ["its npm prefix changed", "unknown_install_method"],
+  ["Pi has a custom update command (or its settings could not be read)", "custom_update_override"],
+] as const) {
+  test(`#13: a guard refusal (${reason}) is a clean skip`, async () => {
+    const h = harness({ alpha: { clis: { claude: CLAUDE }, guard: () => ({ passed: false, reason }) } });
+    const { report } = await planAndRun(h, { hosts: ["alpha"], only: ["claude"] }, { yes: true });
+    const r = result(report, "alpha", "claude");
+    assert.equal(r.status, "skipped");
+    assert.equal(r.reason, expected);
+    assert.equal(r.note, `not updated: ${reason}`);
+    assert.equal(h.runners.get("alpha")!.execCalls.length, 0);
+  });
+}
+
+test("#13: the recheck compares structured actions, not their redacted display strings", async () => {
+  const h = harness({ alpha: { clis: { claude: CLAUDE } } });
+  const plan = await planUpdates({ hosts: ["alpha"], only: ["claude"] }, h.deps);
+  const t = plan.hosts[0]!.targets[0]!;
+  assert.equal(t.action?.kind, "argv");
+  // Same display string, different action (as two secrets masked to *** would be).
+  t.action = { ...(t.action as Extract<ExecAction, { kind: "argv" }>), env: { API_TOKEN: "a-different-secret" } };
+  t.displayCommand = "/home/u/.local/bin/claude update";
+  const report = await executeUpdates(plan, { yes: true }, h.deps);
+  const r = result(report, "alpha", "claude");
+  assert.equal(r.status, "skipped");
+  assert.match(r.note ?? "", /install changed since planning/);
+  assert.equal(h.runners.get("alpha")!.execCalls.length, 0);
+});
+
+test("#26: an unreadable fresh baseline never falls back to the plan's version", async () => {
+  const h = harness({ alpha: { clis: { claude: CLAUDE }, preflight: { claude: () => cli({ versionRaw: "Requires Node >= 22.0.0" }) } } });
+  const { plan, report } = await planAndRun(h, { hosts: ["alpha"], only: ["claude"] }, { yes: true });
+  assert.equal(plan.hosts[0]!.targets[0]!.currentVersion, "1.0.0");
+  const r = result(report, "alpha", "claude");
+  assert.equal(r.status, "failed");
+  assert.equal(r.beforeVersion, null);
+  assert.match(r.note ?? "", /could not read the current version/);
+  assert.equal(h.runners.get("alpha")!.execCalls.length, 0);
+  assert.ok(r.logPath && existsSync(r.logPath), "a failure log is written");
+  assert.equal(report.exitCode, 1);
+});
+
+test("#14: unresolved remote cleanup is reported, blocks the local Rex Server step, and exits 1", async () => {
+  const leftover = `could not confirm cleanup of Rex session rex-pack-update-abc on alpha: token=${SECRET}`;
+  const h = harness({
+    local: { rexServer: rexServer() },
+    alpha: { clis: { claude: CLAUDE }, unresolvedCleanup: [leftover] },
+  });
+  const plan = await planUpdates({ only: ["claude,rex-server"], hosts: ["local,alpha"] }, h.deps);
+  assert.equal(plan.cleanupWarnings?.length, 1);
+  assert.ok(!plan.cleanupWarnings![0]!.includes(SECRET));
+  assert.equal(plan.hosts.find((x) => x.hostLabel === "alpha")!.cleanupWarnings?.length, 1);
+  const dry = await executeUpdates(plan, { dryRun: true }, h.deps);
+  assert.equal(dry.exitCode, 1, "a dry run with leftovers exits 1");
+  assert.equal(dry.cleanupWarnings?.length, 1);
+
+  const report = await executeUpdates(plan, { yes: true }, h.deps);
+  assert.equal(result(report, "alpha", "claude").status, "updated");
+  const localRex = result(report, "local", "rex-server");
+  assert.equal(localRex.status, "skipped");
+  assert.match(localRex.note ?? "", /temporary sessions on other hosts may still be open/);
+  assert.equal(h.runners.get("local")!.execCalls.length, 0);
+  assert.equal(h.runners.get("local")!.restartCalls.length, 0);
+  assert.equal(report.cleanupWarnings?.length, 1);
+  assert.equal(hostReport(report, "alpha").cleanupWarnings?.length, 1);
+  assert.ok(!JSON.stringify(toPublicUpdateReport(report)).includes(SECRET));
+  assert.equal(report.exitCode, 1);
+});
+
+test("#14: a cleanupWarning on an exec result is surfaced when the runner tracks none itself", async () => {
+  const h = harness({ alpha: { clis: { claude: CLAUDE }, execCleanupWarning: { claude: "could not confirm cleanup on alpha" } } });
+  const { report } = await planAndRun(h, { hosts: ["alpha"], only: ["claude"] }, { yes: true });
+  assert.equal(result(report, "alpha", "claude").status, "updated");
+  assert.deepEqual(hostReport(report, "alpha").cleanupWarnings, ["could not confirm cleanup on alpha"]);
+  assert.deepEqual(report.cleanupWarnings, ["could not confirm cleanup on alpha"]);
+  assert.equal(report.exitCode, 1);
+});
+
+test("#16: a forced local restart is deferred when this process runs inside the local Rex server", async () => {
+  const inside = harness({ local: { rexServer: rexServer(), sessions: BUSY } }, { env: { REX_BLOCK: "block:abc" } });
+  const { report } = await planAndRun(inside, { localOnly: true, only: ["rex-server"] }, { yes: true, forceRexRestart: true });
+  const r = result(report, "local", "rex-server");
+  assert.equal(r.status, "restart_pending");
+  assert.equal(r.note, "updated on disk (2.0.0); restart deferred (coordinator is running inside this Rex server)");
+  assert.equal(inside.runners.get("local")!.execCalls.length, 1, "the disk is updated");
+  assert.equal(inside.runners.get("local")!.restartCalls.length, 0, "the coordinator's server is never stopped");
+  assert.equal(report.exitCode, 0);
+
+  const outside = harness({ local: { rexServer: rexServer(), sessions: BUSY } }, { env: {} });
+  const ran = await planAndRun(outside, { localOnly: true, only: ["rex-server"] }, { yes: true, forceRexRestart: true });
+  assert.equal(result(ran.report, "local", "rex-server").status, "updated");
+  assert.equal(outside.runners.get("local")!.restartCalls.length, 1);
+});
+
+test("#19: one deadline per target covers preflight, exec, and restart", async () => {
+  const slow = harness({ alpha: { clis: { claude: CLAUDE }, preflightDelayMs: 120 } });
+  const { report } = await planAndRun(slow, { hosts: ["alpha"], only: ["claude"] }, { yes: true, timeoutMs: 60 });
+  const r = result(report, "alpha", "claude");
+  assert.equal(r.status, "failed");
+  assert.equal(r.note, "timed out");
+  assert.ok(r.logPath && existsSync(r.logPath));
+  assert.equal(slow.runners.get("alpha")!.execCalls.length, 0);
+  assert.ok(slow.runners.get("alpha")!.preflightSignals[0] instanceof AbortSignal, "preflight gets a deadline signal");
+  assert.equal(report.exitCode, 1);
+
+  const h = harness({ alpha: { clis: { claude: CLAUDE }, rexServer: rexServer(), preflightDelayMs: 30 } });
+  await planAndRun(h, { hosts: ["alpha"], only: ["claude,rex-server"] }, { yes: true, timeoutMs: 1_000 });
+  const runner = h.runners.get("alpha")!;
+  for (const o of runner.execOpts) assert.ok(o.timeoutMs <= 975, `exec budget ${o.timeoutMs} is what is left`);
+  assert.ok(runner.restartCalls[0]!.timeoutMs <= 975, `restart budget ${runner.restartCalls[0]!.timeoutMs} is what is left`);
+});
+
+test("#22: a failed fleet listing is kept on the plan and report and exits 1; --local is unaffected", async () => {
+  const base = fakeRex(["alpha"]);
+  const broken: RexExec = {
+    async runRex(args, opts) {
+      if (args.join(" ") === "hosts --json") return fail("rex hosts: connection refused", 1);
+      return base.runRex(args, opts);
+    },
+  };
+  const h = harness({ local: { clis: { claude: CLAUDE } } }, {}, broken);
+  const plan = await planUpdates({ only: ["claude"] }, h.deps);
+  assert.match(plan.discoveryError ?? "", /Could not list Rex hosts/);
+  assert.ok((plan.warnings ?? []).length > 0);
+  assert.equal(toPublicUpdatePlan(plan).discoveryError, plan.discoveryError);
+  const dry = await executeUpdates(plan, { dryRun: true }, h.deps);
+  assert.equal(dry.discoveryError, plan.discoveryError);
+  assert.equal(dry.exitCode, 1);
+  const run = await executeUpdates(plan, { yes: true }, h.deps);
+  assert.equal(result(run, "local", "claude").status, "updated");
+  assert.equal(run.exitCode, 1, "an incomplete fleet is not a success");
+
+  const local = await planUpdates({ localOnly: true, only: ["claude"] }, h.deps);
+  assert.equal(local.discoveryError, null);
+  assert.equal((await executeUpdates(local, { dryRun: true }, h.deps)).exitCode, 0);
+});
+
+test("#23: a target that fails at preflight gets a redacted 0600 failure log", async () => {
+  const h = harness({ alpha: { clis: { claude: CLAUDE }, preflight: { claude: () => cli({ probeError: `probe died token=${SECRET}` }) } } });
+  const { report } = await planAndRun(h, { hosts: ["alpha"], only: ["claude"] }, { yes: true });
+  const r = result(report, "alpha", "claude");
+  assert.equal(r.status, "failed");
+  assert.ok(r.logPath);
+  assert.ok(r.logPath.endsWith("-claude.log"));
+  assert.equal(mode(r.logPath), 0o600);
+  const log = readFileSync(r.logPath, "utf8");
+  assert.match(log, /status: failed/);
+  assert.ok(!log.includes(SECRET));
+  assert.equal(report.exitCode, 1);
+});
+
+test("#28: a busy skip or a decline keeps an existing disk != running restart visible", async () => {
+  const pending = rexServer({ runningVersion: "rex 0.1.0", diskVersion: "rex 0.2.0" });
+  const yes = harness({ alpha: { rexServer: pending, sessions: BUSY } });
+  const skipped = await planAndRun(yes, { hosts: ["alpha"], only: ["rex-server"] }, { yes: true });
+  const r = result(skipped.report, "alpha", "rex-server");
+  assert.equal(r.status, "restart_pending");
+  assert.equal(r.reason, "active_sessions");
+  assert.equal(r.beforeVersion, "0.1.0");
+  assert.equal(r.afterVersion, "0.2.0");
+  assert.equal(r.diskVersion, "0.2.0");
+  assert.equal(r.note, "disk already at 0.2.0, running 0.1.0; restart skipped (active sessions)");
+  assert.equal(yes.runners.get("alpha")!.execCalls.length, 0, "the disk is left untouched");
+  assert.equal(skipped.report.summary.restartPending, 1);
+
+  const ask = harness({ alpha: { rexServer: pending, sessions: BUSY } }, { confirmPlan: async () => true, confirmRexRestart: async () => false });
+  const declined = await planAndRun(ask, { hosts: ["alpha"], only: ["rex-server"] }, {});
+  const d = result(declined.report, "alpha", "rex-server");
+  assert.equal(d.status, "restart_pending");
+  assert.equal(d.reason, "user_declined");
+  assert.equal(ask.runners.get("alpha")!.execCalls.length, 0);
+
+  const same = harness({ alpha: { rexServer: rexServer(), sessions: BUSY } });
+  const plain = await planAndRun(same, { hosts: ["alpha"], only: ["rex-server"] }, { yes: true });
+  assert.equal(result(plain.report, "alpha", "rex-server").status, "skipped", "no pending restart when disk == running");
 });

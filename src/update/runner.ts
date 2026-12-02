@@ -10,13 +10,13 @@ import { loadConfig, type Config } from "../config.ts";
 import { stateRoot } from "../jobs.ts";
 import { createDefaultRexExec, discoverFleet, type FleetHost } from "./fleet.ts";
 import {
-  LocalRunner, RexRemoteRunner, type HostRunner, type RexRestartResult,
+  LocalRunner, RexRemoteRunner, type GuardedExecResult, type HostRunner, type RexRestartResult,
 } from "./probe.ts";
 import {
   classifyCliInstall, classifyRexServerInstall, orderTargets, parseOnlyFilter, resolveConfiguredTargets,
 } from "./targets.ts";
 import {
-  compareUpdateVersions, formatDisplayCommand, logSlug, redactSecrets, UpdateError,
+  compareUpdateVersions, formatDisplayCommand, logSlug, redactEndpoint, redactHostText, redactSecrets, UpdateError,
   type CliProbeInfo, type ExecAction, type ExecResult, type HostPlan, type HostReport, type HostStatus,
   type InstallMethod, type RexExec, type RexServerProbeInfo, type SkipReason, type TargetPlan, type TargetResult,
   type TargetSpec, type UpdatePlan, type UpdateReport,
@@ -50,8 +50,13 @@ export interface RexRestartConfirmRequest {
 
 export interface RunnerDeps {
   rexExec?: RexExec;
-  /** Default: LocalRunner for the local host, RexRemoteRunner otherwise. */
-  createRunner?: (host: FleetHost, rexExec: RexExec) => HostRunner;
+  /**
+   * Default: LocalRunner for the local host, RexRemoteRunner (pinned to the host's verified Rex host
+   * ID) otherwise. `opts.timeoutMs` is the per-target budget, used for probes.
+   */
+  createRunner?: (host: FleetHost, rexExec: RexExec, opts?: { timeoutMs: number }) => HostRunner;
+  /** Default: process.env. Read to tell whether this process runs inside a local Rex session. */
+  env?: NodeJS.ProcessEnv;
   /** Default: loadConfig(). */
   config?: Config;
   /** Default: stateRoot(). Logs go to `<stateDir>/updates/<runId>`. */
@@ -138,9 +143,34 @@ function fleetHostFromPlan(host: HostPlan): FleetHost {
   };
 }
 
-function defaultCreateRunner(host: FleetHost, rexExec: RexExec): HostRunner {
-  if (host.isLocal) return new LocalRunner({ hostLabel: host.label, rex: rexExec });
-  return new RexRemoteRunner({ rex: rexExec, selector: host.selector ?? host.label, hostLabel: host.label });
+/** The runner the CLI uses for a host. Exported for tests. */
+export function defaultCreateRunner(host: FleetHost, rexExec: RexExec, opts?: { timeoutMs: number }): HostRunner {
+  const probe = opts ? { probeTimeoutMs: opts.timeoutMs } : {};
+  if (host.isLocal) return new LocalRunner({ hostLabel: host.label, rex: rexExec, ...probe });
+  return new RexRemoteRunner({
+    rex: rexExec, selector: host.selector ?? host.label, hostLabel: host.label, expectedHostId: host.hostId, ...probe,
+  });
+}
+
+/** Temporary sessions a runner could not confirm it removed (RexRemoteRunner only). */
+function runnerCleanupWarnings(runner: HostRunner | null): string[] | null {
+  const r = runner as (HostRunner & { unresolvedCleanupWarnings?: () => string[] }) | null;
+  if (!r || typeof r.unresolvedCleanupWarnings !== "function") return null;
+  try {
+    return r.unresolvedCleanupWarnings().map(redactSecrets);
+  } catch {
+    return null;
+  }
+}
+
+/** Unique, redacted, in order. */
+function uniqueWarnings(...lists: Array<string[] | undefined | null>): string[] {
+  const out: string[] = [];
+  for (const list of lists) for (const w of list ?? []) {
+    const safe = redactSecrets(w);
+    if (!out.includes(safe)) out.push(safe);
+  }
+  return out;
 }
 
 function emitter(onEvent: ((event: UpdateEvent) => void) | undefined): (event: UpdateEvent) => void {
@@ -241,28 +271,38 @@ export async function planUpdates(opts: PlanOptions, deps: RunnerDeps = {}): Pro
       isLocal: fleetHost.isLocal,
     };
     const unreachable = !fleetHost.reachable || Boolean(fleetHost.conflictError);
+    const probeFailed = (error: string): HostPlan => ({
+      ...base, status: "probe_failed", error, targets: hostSkippedTargets(specs, "probe_error", `host probe failed: ${error}`),
+    });
     let host: HostPlan;
     if (unreachable) {
       const error = shortError(fleetHost.conflictError ?? fleetHost.unreachableReason ?? "host unreachable") || "host unreachable";
       host = { ...base, status: "unreachable", error, targets: hostSkippedTargets(specs, "host_unreachable", "host unreachable") };
+    } else if (!fleetHost.isLocal && !fleetHost.hostId) {
+      // Without a verified host ID nothing can prove which machine answers the selector.
+      host = probeFailed("host identity not verified (no Rex host ID)");
     } else {
       emit({ type: "probe_start", hostId: hostKey(base), hostLabel: base.hostLabel });
+      let runner: HostRunner | null = null;
       try {
-        const runner = createRunner(fleetHost, rexExec);
+        runner = createRunner(fleetHost, rexExec, { timeoutMs });
         const inventory = await runner.probeHost(specs, signal);
         if (inventory.probeError !== undefined) {
-          const error = shortError(inventory.probeError) || "host probe failed";
-          host = { ...base, status: "probe_failed", error, targets: hostSkippedTargets(specs, "probe_error", `host probe failed: ${error}`) };
+          host = probeFailed(shortError(inventory.probeError) || "host probe failed");
+        } else if (!fleetHost.isLocal && inventory.hostId && inventory.hostId !== fleetHost.hostId) {
+          // Never attribute another machine's inventory to this host.
+          host = probeFailed("host identity mismatch");
         } else {
           host = {
-            ...base, hostId: base.hostId ?? inventory.hostId, status: "ok", error: null,
+            ...base, hostId: fleetHost.isLocal ? (base.hostId ?? inventory.hostId) : base.hostId, status: "ok", error: null,
             targets: classifyTargets(specs, inventory),
           };
         }
       } catch (err) {
-        const error = errorText(err);
-        host = { ...base, status: "probe_failed", error, targets: hostSkippedTargets(specs, "probe_error", `host probe failed: ${error}`) };
+        host = probeFailed(errorText(err));
       }
+      const leftovers = runnerCleanupWarnings(runner);
+      if (leftovers && leftovers.length) host.cleanupWarnings = uniqueWarnings(leftovers);
     }
     fleetByPlan.set(host, fleetHost);
     emit({ type: "probe_done", host });
@@ -283,7 +323,12 @@ export async function planUpdates(opts: PlanOptions, deps: RunnerDeps = {}): Pro
     return host;
   });
 
-  const plan: UpdatePlan = { runId: newRunId(now()), createdAt: now().toISOString(), dryRun: opts.dryRun ?? false, hosts };
+  const plan: UpdatePlan = {
+    runId: newRunId(now()), createdAt: now().toISOString(), dryRun: opts.dryRun ?? false, hosts,
+    discoveryError: discovery.discoveryError ? redactSecrets(discovery.discoveryError) : null,
+    warnings: uniqueWarnings(discovery.warnings),
+    cleanupWarnings: uniqueWarnings(...hosts.map((h) => h.cleanupWarnings)),
+  };
   planContexts.set(plan, { specs, fleet: fleetByPlan });
   emit({ type: "plan_ready", plan });
   return plan;
@@ -344,31 +389,59 @@ function abortExitCode(signal: AbortSignal): 130 | 143 {
   return 130;
 }
 
-function computeExitCode(hosts: HostReport[], signal: AbortSignal | undefined): 0 | 1 | 130 | 143 {
+/**
+ * The run failed (exit 1) when discovery could not list the whole fleet, a host could not be checked,
+ * a target failed, or a temporary session may have been left open. Shared by dry runs and real runs.
+ */
+export function planOrReportFailed(run: {
+  hosts: Array<{ status: HostStatus; targets?: Array<{ status: string }>; results?: Array<{ status: string }> }>;
+  discoveryError?: string | null;
+  cleanupWarnings?: string[];
+}): boolean {
+  if (run.discoveryError) return true;
+  if ((run.cleanupWarnings?.length ?? 0) > 0) return true;
+  return run.hosts.some((h) => hostFailed(h.status)
+    || (h.targets ?? []).some((t) => t.status === "failed")
+    || (h.results ?? []).some((r) => r.status === "failed"));
+}
+
+function computeExitCode(
+  run: Pick<UpdateReport, "hosts" | "discoveryError" | "cleanupWarnings">, signal: AbortSignal | undefined,
+): 0 | 1 | 130 | 143 {
   if (signal?.aborted) return abortExitCode(signal);
-  const bad = hosts.some((h) => hostFailed(h.status) || h.results.some((r) => r.status === "failed"));
-  return bad ? 1 : 0;
+  return planOrReportFailed(run) ? 1 : 0;
 }
 
 function finishReport(
   plan: UpdatePlan, hosts: HostReport[], startedAt: Date, finishedAt: Date, dryRun: boolean,
   logDir: string | null, signal: AbortSignal | undefined,
 ): ExecutedUpdateReport {
+  const cleanupWarnings = uniqueWarnings(plan.cleanupWarnings, ...hosts.map((h) => h.cleanupWarnings));
+  const base = {
+    hosts,
+    discoveryError: plan.discoveryError ?? null,
+    warnings: uniqueWarnings(plan.warnings),
+    cleanupWarnings,
+  };
   const report: UpdateReport = {
     runId: plan.runId,
     startedAt: startedAt.toISOString(),
     finishedAt: finishedAt.toISOString(),
     dryRun,
-    exitCode: computeExitCode(hosts, signal),
-    hosts,
+    exitCode: computeExitCode(base, signal),
+    ...base,
   };
   return { ...report, logDir, summary: summarizeReport(report) };
 }
 
-function hostReportFrom(host: HostPlan, results: TargetResult[], error: string | null = host.error): HostReport {
+function hostReportFrom(
+  host: HostPlan, results: TargetResult[], error: string | null = host.error, cleanupWarnings: string[] = [],
+): HostReport {
+  const warnings = uniqueWarnings(host.cleanupWarnings, cleanupWarnings);
   return {
     hostLabel: host.hostLabel, hostId: host.hostId, endpoint: host.endpoint, isLocal: host.isLocal,
     status: host.status, error, results,
+    ...(warnings.length ? { cleanupWarnings: warnings } : {}),
   };
 }
 
@@ -391,7 +464,7 @@ function formatExecLog(
   host: HostPlan, target: TargetPlan, command: string, r: ExecResult, startedAt: Date,
 ): string {
   const lines = [
-    `host: ${redactSecrets(host.hostLabel)}`,
+    `host: ${redactHostText(host.hostLabel)}`,
     `target: ${target.targetId}`,
     `method: ${target.method}`,
     `command: ${redactSecrets(command)}`,
@@ -434,13 +507,77 @@ interface ExecContext {
   now: () => Date;
   promptMutex: Mutex;
   confirmRexRestart: ((req: RexRestartConfirmRequest) => Promise<boolean>) | undefined;
+  env: NodeJS.ProcessEnv;
+  /** Remote temporary sessions that may still be open. A local Rex server step never runs while any remain. */
+  pendingRemoteCleanup: () => string[];
 }
 
 interface HostRun {
   host: HostPlan;
   runner: HostRunner | null;
   specs: Map<string, TargetSpec>;
+  /** Why planned targets cannot run on this host at all, or null. */
+  blocked: string | null;
+  /** Cleanup warnings from results, for runners that do not track unresolved sessions themselves. */
+  cleanupWarnings: string[];
 }
+
+/**
+ * One absolute deadline per target, shared by preflight, the update, verification and restart.
+ * Time spent waiting for a person to answer a prompt is not counted. `signal` fires on the caller's
+ * abort or at the deadline; it is only given to calls that have no timeout of their own.
+ */
+class TargetClock {
+  private deadline: number;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private readonly expiry = new AbortController();
+  readonly signal: AbortSignal;
+
+  constructor(timeoutMs: number, userSignal: AbortSignal | undefined) {
+    this.deadline = Date.now() + timeoutMs;
+    this.signal = userSignal ? AbortSignal.any([userSignal, this.expiry.signal]) : this.expiry.signal;
+    this.arm();
+  }
+
+  private arm(): void {
+    this.disarm();
+    if (this.expiry.signal.aborted) return;
+    this.timer = setTimeout(() => this.expiry.abort("deadline"), Math.max(0, this.deadline - Date.now()));
+    this.timer.unref?.();
+  }
+
+  private disarm(): void {
+    if (this.timer !== null) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  /** Milliseconds left, at least 1. */
+  remaining(): number {
+    return Math.max(1, this.deadline - Date.now());
+  }
+
+  expired(): boolean {
+    return this.expiry.signal.aborted || Date.now() >= this.deadline;
+  }
+
+  /** Run fn (a prompt) without spending the target's budget. */
+  async excluding<T>(fn: () => Promise<T>): Promise<T> {
+    const started = Date.now();
+    this.disarm();
+    try {
+      return await fn();
+    } finally {
+      this.deadline += Date.now() - started;
+      this.arm();
+    }
+  }
+
+  dispose(): void {
+    this.disarm();
+  }
+}
+
+const TIMED_OUT = "timed out";
 
 function specFor(run: HostRun, target: TargetPlan): TargetSpec {
   return run.specs.get(target.targetId) ?? {
@@ -454,41 +591,111 @@ function specFor(run: HostRun, target: TargetPlan): TargetSpec {
   };
 }
 
-async function runCliTarget(run: HostRun, target: TargetPlan, ctx: ExecContext): Promise<TargetResult> {
+/** Structured identity of an action. Never the redacted display string. */
+function actionIdentity(action: ExecAction | null): string {
+  if (action === null) return "null";
+  if (action.kind === "rex-archive") {
+    return JSON.stringify(["rex-archive", action.channel, action.os, action.arch, action.destPath, action.serviceManager]);
+  }
+  const env = Object.entries(action.env ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify(["argv", action.file, action.args, env, action.cwd ?? null]);
+}
+
+function sameInstall(planned: TargetPlan, recheck: TargetPlan): boolean {
+  return recheck.method === planned.method && actionIdentity(recheck.action) === actionIdentity(planned.action);
+}
+
+function installChanged(target: TargetPlan, recheck: TargetPlan, extra: Partial<TargetResult> = {}): TargetResult {
+  return planToResult(target, {
+    ...extra,
+    status: "skipped", reason: "unknown_install_method",
+    note: `install changed since planning (${target.method} -> ${recheck.method}); run update again`,
+  });
+}
+
+/** Skip reason for an on-host guard refusal. */
+function guardSkipReason(reason: string | null): SkipReason {
+  const text = reason ?? "";
+  if (/no longer installed/i.test(text)) return "not_installed";
+  if (/in use|jobs database/i.test(text)) return "in_use";
+  if (/custom update command/i.test(text)) return "custom_update_override";
+  if (/installation|executable|npm prefix/i.test(text)) return "unknown_install_method";
+  return "probe_error";
+}
+
+function noteCleanup(run: HostRun, r: ExecResult): void {
+  const warning = (r as ExecResult & { cleanupWarning?: unknown }).cleanupWarning;
+  if (typeof warning === "string" && warning) run.cleanupWarnings.push(redactSecrets(warning));
+}
+
+/** True when the caller did not cancel but this target's deadline passed. */
+function deadlinePassed(clock: TargetClock, ctx: ExecContext): boolean {
+  return clock.expired() && !ctx.signal?.aborted;
+}
+
+async function runCliTarget(run: HostRun, target: TargetPlan, ctx: ExecContext, clock: TargetClock): Promise<TargetResult> {
   const runner = run.runner!;
   const spec = specFor(run, target);
   const sig = ctx.signal ? { signal: ctx.signal } : {};
 
-  // Recheck right before mutating: still installed, same method, still idle.
-  const pre = await runner.preflightTarget(spec, ctx.signal);
+  // Recheck right before mutating: still installed, same method and action, still idle.
+  const pre = await runner.preflightTarget(spec, clock.signal);
+  if (deadlinePassed(clock, ctx)) return planToResult(target, { status: "failed", reason: null, note: TIMED_OUT });
+  ctx.signal?.throwIfAborted();
   if (!("versionRaw" in pre)) return planToResult(target, { status: "failed", reason: "probe_error", note: "recheck returned no CLI info" });
   const recheck = classifyCliInstall(spec, pre);
   if (recheck.status !== "planned") {
     return planToResult(target, {
-      status: recheck.status, reason: recheck.reason, note: recheck.note, beforeVersion: recheck.currentVersion ?? target.currentVersion,
+      status: recheck.status, reason: recheck.reason, note: recheck.note, beforeVersion: recheck.currentVersion,
     });
   }
-  if (recheck.method !== target.method || recheck.displayCommand !== target.displayCommand) {
+  if (!sameInstall(target, recheck) || recheck.action === null) return installChanged(target, recheck);
+  // Only a fresh, parsed version is a baseline: never the earlier plan's.
+  const beforeVersion = recheck.currentVersion;
+  if (beforeVersion === null) {
     return planToResult(target, {
-      status: "skipped", reason: "unknown_install_method",
-      note: `install changed since planning (${target.method} -> ${recheck.method}); run update again`,
+      status: "failed", reason: null, beforeVersion: null,
+      note: "could not read the current version before updating; not updated",
     });
   }
-  const action = target.action!;
-  const beforeVersion = recheck.currentVersion ?? target.currentVersion;
+
+  const action = recheck.action;
   const command = formatDisplayCommand(action);
   const logPath = join(ctx.logDir, `${logSlug(hostKey(run.host))}-${logSlug(target.targetId)}.log`);
   const startedAt = ctx.now();
-  const r = await runner.execAction(action, { timeoutMs: ctx.timeoutMs, ...sig });
+  let r: ExecResult;
+  if (runner.execTargetGuarded) {
+    // The final installed/ownership/in-use/override check runs in the same on-host process as the update.
+    const guarded: GuardedExecResult = await runner.execTargetGuarded(spec, action, {
+      expectedRealPath: pre.realPath,
+      expectedExecutable: pre.resolvedExecutable ?? null,
+      expectedNpmPrefix: pre.npmPrefix,
+    }, { timeoutMs: clock.remaining(), ...sig });
+    noteCleanup(run, guarded);
+    if (guarded.guardPassed === false) {
+      const why = guarded.guardReason ? redactSecrets(guarded.guardReason) : "the on-host check refused the update";
+      return planToResult(target, {
+        status: "skipped", reason: guardSkipReason(why), note: `not updated: ${why}`, beforeVersion, displayCommand: command,
+      });
+    }
+    r = guarded;
+  } else {
+    r = await runner.execAction(action, { timeoutMs: clock.remaining(), ...sig });
+    noteCleanup(run, r);
+  }
   writeLog(logPath, formatExecLog(run.host, target, command, r, startedAt));
   const base = { beforeVersion, displayCommand: command, exitCode: r.exitCode, durationMs: r.durationMs, logPath };
   const failure = execFailure(r, ctx.timeoutMs);
   if (failure) return planToResult(target, { ...base, status: "failed", reason: null, note: failure });
+  if (deadlinePassed(clock, ctx)) {
+    appendFileSync(logPath, "version after: not read (timed out)\n");
+    return planToResult(target, { ...base, status: "failed", reason: null, note: `${TIMED_OUT} before the new version could be verified` });
+  }
 
   const after = await runner.readTargetVersion(spec, {
     miseTool: target.method === "mise" ? pre.miseTool : null,
     binaryPath: pre.resolvedPath,
-    timeoutMs: Math.min(ctx.timeoutMs, 30_000),
+    timeoutMs: Math.min(clock.remaining(), 30_000),
     ...sig,
   });
   appendFileSync(logPath, `version after: ${after === null ? "unknown" : redactSecrets(after)}\n`);
@@ -502,14 +709,34 @@ async function runCliTarget(run: HostRun, target: TargetPlan, ctx: ExecContext):
   });
 }
 
-async function runRexServerTarget(run: HostRun, target: TargetPlan, ctx: ExecContext): Promise<TargetResult> {
+/**
+ * Whether this process may itself be running in a session of the local Rex server. A restart of
+ * that server would end the process before it can verify and report, so it is deferred.
+ */
+function coordinatorInLocalRex(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(env.REX_SESSION?.trim() || env.REX_BLOCK?.trim());
+}
+
+async function runRexServerTarget(run: HostRun, target: TargetPlan, ctx: ExecContext, clock: TargetClock): Promise<TargetResult> {
   const runner = run.runner!;
   const spec = specFor(run, target);
   const sig = ctx.signal ? { signal: ctx.signal } : {};
   const { opts } = ctx;
 
+  if (run.host.isLocal) {
+    const leftovers = ctx.pendingRemoteCleanup();
+    if (leftovers.length) {
+      return planToResult(target, {
+        status: "skipped", reason: null,
+        note: "not updated: temporary sessions on other hosts may still be open (see cleanup warnings)",
+      });
+    }
+  }
+
   // Recheck the install and the session state right before acting.
-  const pre = await runner.preflightTarget(spec, ctx.signal);
+  const pre = await runner.preflightTarget(spec, clock.signal);
+  if (deadlinePassed(clock, ctx)) return planToResult(target, { status: "failed", reason: null, note: TIMED_OUT });
+  ctx.signal?.throwIfAborted();
   if (!("runningVersion" in pre)) return planToResult(target, { status: "failed", reason: "probe_error", note: "recheck returned no Rex server info" });
   const recheck = classifyRexServerInstall(pre);
   if (recheck.status !== "planned") {
@@ -518,59 +745,71 @@ async function runRexServerTarget(run: HostRun, target: TargetPlan, ctx: ExecCon
       beforeVersion: recheck.currentVersion, diskVersion: recheck.diskVersion,
     });
   }
-  if (recheck.method !== target.method || recheck.displayCommand !== target.displayCommand) {
-    return planToResult(target, {
-      status: "skipped", reason: "unknown_install_method",
-      note: `install changed since planning (${target.method} -> ${recheck.method}); run update again`,
-    });
-  }
+  if (!sameInstall(target, recheck) || recheck.action === null) return installChanged(target, recheck);
   const runningVersion = recheck.currentVersion;
-  const sessions = await runner.queryActiveRexSessions([], ctx.signal);
+  const diskBefore = recheck.diskVersion;
+  const sessions = await runner.queryActiveRexSessions([], clock.signal);
+  if (deadlinePassed(clock, ctx)) return planToResult(target, { status: "failed", reason: null, note: TIMED_OUT, beforeVersion: runningVersion });
+  ctx.signal?.throwIfAborted();
   const activeSessions = sessions.unknown ? null : sessions.count;
   const sessionStateUnknown = sessions.unknown || sessions.count === null || pre.sessionStateUnknown;
   const busy = sessionStateUnknown || (activeSessions ?? 0) > 0;
-  const skipBase = { beforeVersion: runningVersion, diskVersion: recheck.diskVersion };
+  const skipBase = { beforeVersion: runningVersion, diskVersion: diskBefore };
   const busyNote = sessionStateUnknown ? "could not check Rex sessions" : `${activeSessions} active Rex session${activeSessions === 1 ? "" : "s"}`;
+  // A disk binary that already differs from the running server stays visible as a pending restart.
+  const notTouched = (reason: SkipReason, note: string, pendingWhy: string): TargetResult => {
+    if (diskBefore && runningVersion && diskBefore !== runningVersion) {
+      return planToResult(target, {
+        status: "restart_pending", reason, beforeVersion: runningVersion, afterVersion: diskBefore, diskVersion: diskBefore,
+        note: `disk already at ${diskBefore}, running ${runningVersion}; restart skipped (${pendingWhy})`,
+      });
+    }
+    return planToResult(target, { ...skipBase, status: "skipped", reason, note });
+  };
 
   let allowForceRestart = false;
   if (busy) {
     if (opts.yes && !opts.forceRexRestart) {
-      return planToResult(target, {
-        ...skipBase, status: "skipped", reason: "active_sessions",
-        note: `${busyNote}; not updated (use --force-rex-restart to update anyway)`,
-      });
+      return notTouched("active_sessions", `${busyNote}; not updated (use --force-rex-restart to update anyway)`, "active sessions");
     }
     if (opts.yes && opts.forceRexRestart) {
       allowForceRestart = true;
     } else {
       const confirm = ctx.confirmRexRestart;
-      const ok = confirm ? await ctx.promptMutex.run(() => confirm({
+      const ok = confirm ? await clock.excluding(() => ctx.promptMutex.run(() => confirm({
         hostLabel: run.host.hostLabel,
         hostId: hostKey(run.host),
         activeSessions,
         sessionStateUnknown,
         currentVersion: runningVersion,
-      })) : false;
-      if (!ok) {
-        return planToResult(target, { ...skipBase, status: "skipped", reason: "user_declined", note: `${busyNote}; restart not confirmed` });
-      }
+      }))) : false;
+      if (!ok) return notTouched("user_declined", `${busyNote}; restart not confirmed`, "active sessions, not confirmed");
       allowForceRestart = true;
     }
     ctx.signal?.throwIfAborted();
   }
 
-  const action: ExecAction = target.action!;
+  const action: ExecAction = recheck.action;
   const command = formatDisplayCommand(action);
   const logPath = join(ctx.logDir, `${logSlug(hostKey(run.host))}-${logSlug(target.targetId)}.log`);
   const startedAt = ctx.now();
-  const r = await runner.execAction(action, { timeoutMs: ctx.timeoutMs, ...sig });
+  const r = await runner.execAction(action, { timeoutMs: clock.remaining(), ...sig });
+  noteCleanup(run, r);
   writeLog(logPath, formatExecLog(run.host, target, command, r, startedAt));
   const base = { beforeVersion: runningVersion, displayCommand: command, exitCode: r.exitCode, durationMs: r.durationMs, logPath };
   const failure = execFailure(r, ctx.timeoutMs);
   if (failure) return planToResult(target, { ...base, status: "failed", reason: null, note: failure });
+  if (deadlinePassed(clock, ctx)) {
+    appendFileSync(logPath, "disk version after: not read (timed out)\n");
+    return planToResult(target, { ...base, status: "failed", reason: null, note: `${TIMED_OUT} before the new version could be verified` });
+  }
 
-  const binaryPath = action.kind === "rex-archive" ? action.destPath : (pre.pathBinaryPath ?? pre.runningBinaryPath);
-  const diskVersion = await runner.readTargetVersion(spec, { binaryPath, timeoutMs: Math.min(ctx.timeoutMs, 30_000), ...sig });
+  // Homebrew: the stable link points at the new keg after `brew upgrade`; the probed keg path is stale.
+  const stableLinkPath = action.kind === "rex-archive" ? null : (pre.stableLinkPath ?? null);
+  const binaryPath = action.kind === "rex-archive" ? action.destPath : (stableLinkPath ?? pre.pathBinaryPath ?? pre.runningBinaryPath);
+  const diskVersion = await runner.readTargetVersion(spec, {
+    binaryPath, stableLinkPath, timeoutMs: Math.min(clock.remaining(), 30_000), ...sig,
+  });
   appendFileSync(logPath, `disk version after: ${diskVersion === null ? "unknown" : redactSecrets(diskVersion)}\n`);
   if (diskVersion === null) {
     return planToResult(target, { ...base, diskVersion: null, status: "failed", reason: null, note: "could not verify version after update" });
@@ -578,23 +817,38 @@ async function runRexServerTarget(run: HostRun, target: TargetPlan, ctx: ExecCon
   if (runningVersion !== null && diskVersion === runningVersion) {
     return planToResult(target, { ...base, diskVersion, afterVersion: runningVersion, status: "already_latest", reason: null, note: null });
   }
+  const disk = { ...base, diskVersion };
+  if (allowForceRestart && run.host.isLocal && coordinatorInLocalRex(ctx.env)) {
+    appendFileSync(logPath, "restart: deferred (this process runs inside the local Rex server)\n");
+    return planToResult(target, {
+      ...disk, status: "restart_pending", reason: null, afterVersion: runningVersion,
+      note: `updated on disk (${diskVersion}); restart deferred (coordinator is running inside this Rex server)`,
+    });
+  }
+  if (deadlinePassed(clock, ctx)) {
+    appendFileSync(logPath, "restart: not attempted (timed out)\n");
+    return planToResult(target, {
+      ...disk, status: "failed", reason: null, afterVersion: runningVersion,
+      note: `updated on disk (${diskVersion}); ${TIMED_OUT} before the restart`,
+    });
+  }
 
   let restart: RexRestartResult;
   try {
     restart = await runner.restartRexServer({
       serviceManager: pre.serviceManager,
+      serviceVerified: pre.serviceVerified === true,
       expectedHostId: run.host.hostId ?? pre.hostId,
       expectedVersion: diskVersion,
       previousInstanceId: pre.instanceId,
       forceActiveSessions: allowForceRestart,
-      timeoutMs: ctx.timeoutMs,
+      timeoutMs: clock.remaining(),
       ...sig,
     });
   } catch (err) {
     restart = { status: "failed", note: errorText(err), instanceId: null, rexVersion: null };
   }
   appendFileSync(logPath, `restart: ${restart.status}${restart.note ? ` (${redactSecrets(restart.note)})` : ""}\n`);
-  const disk = { ...base, diskVersion };
   switch (restart.status) {
     case "restarted":
       return planToResult(target, {
@@ -609,13 +863,33 @@ async function runRexServerTarget(run: HostRun, target: TargetPlan, ctx: ExecCon
     case "restart_pending":
       return planToResult(target, {
         ...disk, status: "restart_pending", reason: null, afterVersion: runningVersion,
-        note: `updated on disk (${diskVersion}); restart pending`,
+        note: `updated on disk (${diskVersion}); restart pending${restart.note ? ` (${shortError(restart.note)})` : ""}`,
       });
     default:
       return planToResult(target, {
         ...disk, status: "failed", reason: null,
         note: `updated on disk (${diskVersion}); restart failed: ${shortError(restart.note ?? "unknown error") || "unknown error"}`,
       });
+  }
+}
+
+/** A small redacted log for a target that failed before (or without) running its update. */
+function writeFailureLog(run: HostRun, result: TargetResult, ctx: ExecContext): string | null {
+  const logPath = join(ctx.logDir, `${logSlug(hostKey(run.host))}-${logSlug(result.targetId)}.log`);
+  try {
+    writeLog(logPath, [
+      `host: ${redactHostText(run.host.hostLabel)}`,
+      `target: ${result.targetId}`,
+      `method: ${result.method}`,
+      "status: failed",
+      `reason: ${redactSecrets(result.note ?? result.reason ?? "unknown error")}`,
+      `before version: ${result.beforeVersion === null ? "unknown" : redactSecrets(result.beforeVersion)}`,
+      `logged: ${ctx.now().toISOString()}`,
+      "",
+    ].join("\n"));
+    return logPath;
+  } catch {
+    return null;
   }
 }
 
@@ -626,20 +900,32 @@ async function runTargets(run: HostRun, targets: TargetPlan[], ctx: ExecContext)
   const label = run.host.hostLabel;
   for (const target of targets) {
     let result: TargetResult;
-    if (target.status !== "planned" || run.runner === null) {
+    if (target.status !== "planned") {
       result = planToResult(target);
+    } else if (run.runner === null) {
+      result = planToResult(target, { status: "failed", reason: "probe_error", note: run.blocked ?? "no runner for this host" });
     } else if (ctx.signal?.aborted) {
       result = planToResult(target, { status: "skipped", reason: null, note: "cancelled before it ran" });
     } else {
       ctx.emit({ type: "target_start", hostId: key, hostLabel: label, targetId: target.targetId, label: target.label, method: target.method });
+      const clock = new TargetClock(ctx.timeoutMs, ctx.signal);
       try {
-        result = target.kind === "rex-server" ? await runRexServerTarget(run, target, ctx) : await runCliTarget(run, target, ctx);
+        result = target.kind === "rex-server"
+          ? await runRexServerTarget(run, target, ctx, clock)
+          : await runCliTarget(run, target, ctx, clock);
       } catch (err) {
         result = ctx.signal?.aborted
           ? planToResult(target, { status: "failed", reason: null, note: "cancelled" })
-          : planToResult(target, { status: "failed", reason: null, note: errorText(err) });
+          : deadlinePassed(clock, ctx)
+            ? planToResult(target, { status: "failed", reason: null, note: TIMED_OUT })
+            : planToResult(target, { status: "failed", reason: null, note: errorText(err) });
+      } finally {
+        clock.dispose();
       }
       result = { ...result, note: result.note === null ? null : redactSecrets(result.note) };
+    }
+    if (result.status === "failed" && result.logPath === null && target.status === "planned") {
+      result = { ...result, logPath: writeFailureLog(run, result, ctx) };
     }
     ctx.emit({ type: "target_done", hostId: key, hostLabel: label, result });
     results.push(result);
@@ -655,9 +941,14 @@ function settledResults(
   return targets.map((t) => (t.status === "planned" ? planToResult(t, { status: "failed", reason: null, note }) : planToResult(t)));
 }
 
+function hostCleanupWarnings(run: HostRun): string[] {
+  return uniqueWarnings(runnerCleanupWarnings(run.runner) ?? run.cleanupWarnings);
+}
+
 /**
  * Run a plan. Dry runs and declined runs never create logs or run anything. Remote hosts run in
- * parallel with the local host's CLIs; a local Rex server step waits for every remote host.
+ * parallel with the local host's CLIs; a local Rex server step waits for every remote host, and does
+ * not run while a remote temporary session may still be open.
  */
 export async function executeUpdates(
   plan: UpdatePlan, opts: ExecuteOptions, deps: RunnerDeps = {},
@@ -704,12 +995,6 @@ export async function executeUpdates(
   const rexExec = deps.rexExec ?? createDefaultRexExec();
   const createRunner = deps.createRunner ?? defaultCreateRunner;
 
-  const ctx: ExecContext = {
-    opts, timeoutMs, signal, emit, logDir, now,
-    promptMutex: new Mutex(),
-    confirmRexRestart: deps.confirmRexRestart,
-  };
-
   // Hosts that never got planned: one failure log each, so every failure has a log path.
   const failedHostError = new Map<HostPlan, { error: string; logPath: string }>();
   for (const host of plan.hosts) {
@@ -717,9 +1002,9 @@ export async function executeUpdates(
     const logPath = join(logDir, `${logSlug(hostKey(host))}-probe.log`);
     const error = redactSecrets(host.error ?? (host.status === "unreachable" ? "host unreachable" : "host probe failed"));
     writeLog(logPath, [
-      `host: ${redactSecrets(host.hostLabel)}`,
+      `host: ${redactHostText(host.hostLabel)}`,
       `status: ${host.status}`,
-      `endpoint: ${host.endpoint === null ? "none" : redactSecrets(host.endpoint)}`,
+      `endpoint: ${host.endpoint === null ? "none" : redactEndpoint(host.endpoint)}`,
       `error: ${error}`,
       "",
     ].join("\n"));
@@ -728,24 +1013,41 @@ export async function executeUpdates(
 
   const runs = plan.hosts.map((host): HostRun => {
     let runner: HostRunner | null = null;
+    let blocked: string | null = null;
     if (!hostFailed(host.status) && host.targets.some((t) => t.status === "planned")) {
-      const fleetHost = context?.fleet.get(host) ?? fleetHostFromPlan(host);
-      runner = createRunner(fleetHost, rexExec);
+      if (!host.isLocal && !host.hostId) {
+        blocked = "host identity not verified (no Rex host ID); nothing was run";
+      } else {
+        const fleetHost = context?.fleet.get(host) ?? fleetHostFromPlan(host);
+        runner = createRunner({ ...fleetHost, hostId: host.hostId }, rexExec, { timeoutMs });
+      }
     }
-    return { host, runner, specs };
+    return { host, runner, specs, blocked, cleanupWarnings: [] };
   });
+
+  const remoteRuns = runs.filter((r) => !r.host.isLocal);
+  const localRuns = runs.filter((r) => r.host.isLocal);
+  const pendingRemoteCleanup = (): string[] => uniqueWarnings(
+    ...plan.hosts.filter((h) => !h.isLocal).map((h) => h.cleanupWarnings),
+    ...remoteRuns.map(hostCleanupWarnings),
+  );
+
+  const ctx: ExecContext = {
+    opts, timeoutMs, signal, emit, logDir, now,
+    promptMutex: new Mutex(),
+    confirmRexRestart: deps.confirmRexRestart,
+    env: deps.env ?? process.env,
+    pendingRemoteCleanup,
+  };
 
   const reports = new Map<HostPlan, HostReport>();
   const finishHost = (run: HostRun, results: TargetResult[]): void => {
     const failed = failedHostError.get(run.host);
     const finalResults = failed ? results.map((r) => ({ ...r, logPath: r.logPath ?? failed.logPath })) : results;
-    const report = hostReportFrom(run.host, finalResults, failed ? failed.error : run.host.error);
+    const report = hostReportFrom(run.host, finalResults, failed ? failed.error : run.host.error, hostCleanupWarnings(run));
     reports.set(run.host, report);
     emit({ type: "host_done", host: report });
   };
-
-  const remoteRuns = runs.filter((r) => !r.host.isLocal);
-  const localRuns = runs.filter((r) => r.host.isLocal);
 
   const remoteDone = Promise.allSettled(remoteRuns.map(async (run) => {
     const outcome = await Promise.allSettled([runTargets(run, run.host.targets, ctx)]);

@@ -425,3 +425,84 @@ for (const [name, input] of [
     assert.equal(claudeLines.length, 1, "each settled line is written once");
   });
 }
+
+// ---------------------------------------------------------------------------------------------------
+// Round 1 review regressions
+
+test("#29: a 50-character host label at 40 columns stays strictly ASCII in plain mode", () => {
+  const label = "a-very-long-host-label-for-the-plain-ascii-fixture"; // 50 chars
+  assert.equal(label.length, 50);
+  const p = plan(false);
+  p.hosts[1]!.hostLabel = label;
+  const r = report();
+  r.hosts[1]!.hostLabel = label;
+  const outputs = [
+    renderPlan(p, { ...PLAIN(40), showCommands: true }),
+    renderSummary(r, PLAIN(40)),
+    renderSettledLine(label, r.hosts[1]!.results[0]!, PLAIN(40)),
+    renderLiveFrame(liveStateFromPlan(p, 0), PLAIN(40)),
+  ];
+  for (const text of outputs) {
+    assertPlain(text, "plain output");
+    assert.ok(!text.includes("…"));
+    assertFits(text, 40, "plain 40-col output");
+  }
+  assert.match(outputs[0]!, /\.\.\./, "ASCII truncation uses ...");
+});
+
+test("#12: host labels and errors never show endpoint credentials or query secrets", () => {
+  const label = "https://jesse:hunter2@rex-afk.example.ts.net/?token=qwerty123456&sig=abcdef";
+  const p = plan(false);
+  p.hosts[1]!.hostLabel = label;
+  p.hosts[2]!.error = `dial https://jesse:hunter2@old-box.example.ts.net failed with api_key=${"z".repeat(20)}`;
+  const r = report();
+  r.hosts[1]!.hostLabel = label;
+  r.hosts[2]!.error = p.hosts[2]!.error;
+  const state = liveStateFromPlan(p, 0);
+  for (const opts of [UTF8(120), PLAIN(80)]) {
+    const outputs = [
+      renderPlan(p, opts), renderSummary(r, opts), renderLiveFrame(state, opts),
+      renderSettledLine(label, r.hosts[1]!.results[0]!, opts),
+    ];
+    for (const text of outputs) {
+      assert.ok(!text.includes("hunter2"), "no password");
+      assert.ok(!text.includes("qwerty123456"), "no query token");
+      assert.ok(!text.includes("abcdef&") && !text.includes("sig="), "no query string");
+      assert.ok(!text.includes("z".repeat(20)), "no api key");
+    }
+    assert.match(flat(renderPlan(p, opts)), /rex-afk\.example\.ts\.net/);
+  }
+});
+
+test("#22 #14: discovery failure and cleanup warnings are shown prominently in plan and summary", () => {
+  const p = { ...plan(true), discoveryError: "Could not list Rex hosts (exit 1); the fleet is incomplete",
+    warnings: ["Could not list Rex hosts (exit 1); only this machine is available", "mini is the same machine as mini.local; updating it once"],
+    cleanupWarnings: ["could not confirm cleanup of Rex session rex-pack-update-x on afk: no reply"] };
+  const r = { ...report(), discoveryError: p.discoveryError, warnings: p.warnings, cleanupWarnings: p.cleanupWarnings };
+  for (const opts of [UTF8(80), PLAIN(80), PLAIN(40)]) {
+    for (const text of [renderPlan(p, opts), renderSummary(r, opts)]) {
+      const f = flat(text);
+      assert.match(f, /Fleet incomplete: Could not list Rex hosts/);
+      assert.match(f, /Cleanup warnings/);
+      assert.match(f, /rex-pack-update-x on afk/);
+      assert.match(f, /same machine as mini\.local/);
+      assert.ok(!f.includes("only this machine is available"), "the discovery error is not repeated as a warning");
+      assertFits(text, opts.width, "notice output");
+      if (!opts.utf8) assertPlain(text, "plain notices");
+    }
+    const lines = renderPlan(p, opts).split("\n");
+    const fleetLine = lines.findIndex((l) => l.includes("Fleet incomplete"));
+    const firstHost = lines.findIndex((l) => l.includes("Mercury.local"));
+    assert.ok(fleetLine > 0 && fleetLine < firstHost, "the discovery error sits above the hosts");
+  }
+});
+
+test("#28: a pending restart names the running version, not the disk version, as running", () => {
+  const r = report();
+  r.hosts[1]!.results[0] = result("rex-server", {
+    status: "restart_pending", reason: "active_sessions", beforeVersion: "0.1.0", afterVersion: "0.2.0", diskVersion: "0.2.0",
+    note: "disk already at 0.2.0, running 0.1.0; restart skipped (active sessions)",
+  });
+  const text = flat(renderSummary(r, PLAIN(120)));
+  assert.match(text, /afk: Rex Server 0\.2\.0 is on disk but 0\.1\.0 is still running/);
+});

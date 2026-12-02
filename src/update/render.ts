@@ -11,8 +11,10 @@ import {
 } from "../host/format.ts";
 import { PaneWriter } from "../host/tty.ts";
 import { hostKey, type ExecutedUpdateReport, type UpdateEvent } from "./runner.ts";
-import type {
-  HostPlan, HostReport, HostStatus, InstallMethod, SkipReason, TargetPlan, TargetResult, TargetStatus, UpdatePlan,
+import {
+  redactHostText, redactSecrets,
+  type HostPlan, type HostReport, type HostStatus, type InstallMethod, type SkipReason, type TargetPlan, type TargetResult,
+  type TargetStatus, type UpdatePlan,
 } from "./types.ts";
 
 // ---------------------------------------------------------------------------------------------------
@@ -113,10 +115,15 @@ function cleanExact(text: string, opts: RenderOptions): string {
   return opts.utf8 ? line : line.replace(/[^\x20-\x7e]/g, "?");
 }
 
-/** Strip control characters and, in ASCII mode, anything outside printable ASCII. */
+/** Mask secrets, strip control characters and, in ASCII mode, anything outside printable ASCII. */
 function clean(text: string, opts: RenderOptions): string {
-  const line = singleLine(text);
+  const line = singleLine(redactSecrets(text));
   return opts.utf8 ? line : line.replace(/[^\x20-\x7e]/g, "?");
+}
+
+/** A host label for display: an endpoint-shaped label loses credentials, query and fragment. */
+function hostName(label: string, opts: RenderOptions): string {
+  return clean(redactHostText(label), opts);
 }
 
 const REASON_TEXT: Record<SkipReason, string> = {
@@ -244,12 +251,12 @@ function trimEndSpaces(line: string): string {
  * `prefix` followed by `body`, wrapped so continuation lines start at column `indent`. Every line fits
  * `width`. The prefix may carry color; the body is wrapped as plain text.
  */
-function wrapHanging(prefix: string, body: string, width: number, indent: number): string[] {
+function wrapHanging(prefix: string, body: string, width: number, indent: number, utf8: boolean): string[] {
   const pw = displayWidth(prefix);
   const safeIndent = Math.min(indent, Math.max(0, width - 10));
   const pad = " ".repeat(safeIndent);
   if (pw > width - 10) {
-    const head = truncateWidth(prefix, width);
+    const head = truncateWidth(prefix, width, utf8);
     if (!body) return [head];
     return [head, ...wrapWidthWithFirstLine(body, width - safeIndent, width - safeIndent).map((l) => trimEndSpaces(pad + l))];
   }
@@ -306,14 +313,50 @@ function hostHeaderLines(
   os: HostOs, width: number, opts: RenderOptions,
 ): string[] {
   const symbol = hostSymbol(host.isLocal, host.status, os, opts);
-  const label = `${clean(host.hostLabel, opts)}${host.isLocal && opts.utf8 ? " (local)" : ""}`;
+  const label = `${hostName(host.hostLabel, opts)}${host.isLocal && opts.utf8 ? " (local)" : ""}`;
   const state = clean(hostStateText(host.status, host.error === null ? null : clean(host.error, opts), opts), opts);
   const prefix = `${symbol} ${bold(label, opts.color)}${glyphs(opts).sep}`;
-  const lines = wrapHanging(prefix, state, width, displayWidth(symbol) + 1);
+  const lines = wrapHanging(prefix, state, width, displayWidth(symbol) + 1, opts.utf8);
   if (host.status === "unreachable" || host.status === "probe_failed") {
     return lines.map((l, i) => (i === 0 ? l : red(l, opts.color)));
   }
   return lines;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Run-level notices
+
+interface RunNotices {
+  discoveryError?: string | null | undefined;
+  warnings?: string[] | undefined;
+  cleanupWarnings?: string[] | undefined;
+}
+
+/** A failed fleet discovery, shown right under the header: the host list is incomplete. */
+function discoveryLines(run: RunNotices, width: number, opts: RenderOptions): string[] {
+  if (!run.discoveryError) return [];
+  const prefix = `${glyphs(opts).fail} `;
+  const text = clean(`Fleet incomplete: ${run.discoveryError}`, opts);
+  return ["", ...wrapHanging(prefix, text, width, displayWidth(prefix), opts.utf8).map((l) => red(l, opts.color))];
+}
+
+/** Discovery warnings and temporary sessions that may still be open. */
+function noticeLines(run: RunNotices, width: number, opts: RenderOptions): string[] {
+  const out: string[] = [];
+  const prefix = opts.utf8 ? "  ⚠️ " : "  [!] ";
+  const section = (title: string, items: string[], color: boolean): void => {
+    if (!items.length) return;
+    out.push("");
+    out.push(bold(title, opts.color));
+    for (const item of items) {
+      const lines = wrapHanging(prefix, clean(item, opts), width, displayWidth(prefix), opts.utf8);
+      out.push(...(color ? lines.map((l) => red(l, opts.color)) : lines));
+    }
+  };
+  const warnings = (run.warnings ?? []).filter((w) => !run.discoveryError || !w.startsWith("Could not list Rex hosts"));
+  section("Warnings:", warnings, false);
+  section("Cleanup warnings (temporary Rex sessions may still be open):", run.cleanupWarnings ?? [], true);
+  return out;
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -340,7 +383,8 @@ export function renderPlan(plan: UpdatePlan, opts: RenderOptions & { showCommand
   const skipped = targets.filter((t) => t.status === "skipped").length;
   const failed = targets.filter((t) => t.status === "failed").length;
   const head = `${plural(plan.hosts.length, "host")}${g.sep}${plural(planned, "update")} planned${plan.dryRun ? `${g.sep}dry run` : ""}`;
-  const out: string[] = [...wrapHanging(header("", opts) + g.sep.trimEnd() + " ", head, width, 2)];
+  const out: string[] = [...wrapHanging(header("", opts) + g.sep.trimEnd() + " ", head, width, 2, opts.utf8)];
+  out.push(...discoveryLines(plan, width, opts));
 
   const labels = targets.map((t) => clean(t.targetId, opts));
   const versions = targets.map((t) => clean(t.currentVersion ?? "-", opts));
@@ -354,7 +398,7 @@ export function renderPlan(plan: UpdatePlan, opts: RenderOptions & { showCommand
       const prefix = `  ${cell(clean(t.targetId, opts), cols.label, opts)}${cols.gap}`
         + `${cell(clean(t.currentVersion ?? "-", opts), cols.version, opts)}${cols.gap}`;
       const detail = clean(planDetail(t, opts), opts);
-      const lines = wrapHanging(prefix, detail, width, displayWidth(prefix));
+      const lines = wrapHanging(prefix, detail, width, displayWidth(prefix), opts.utf8);
       out.push(...(t.status === "planned" ? lines : lines.map((l) => dim(l, opts.color))));
       if (opts.showCommands && t.displayCommand) {
         out.push(...wrapExact("    $ ", cleanExact(t.displayCommand, opts), width).map((l) => cyanIf(l, opts)));
@@ -362,13 +406,14 @@ export function renderPlan(plan: UpdatePlan, opts: RenderOptions & { showCommand
     }
   }
 
+  out.push(...noticeLines(plan, width, opts));
   out.push("");
   const counts = [plural(planned, "update") + " planned", `${skipped} skipped`];
   if (failed) counts.push(`${failed} failed`);
   const bad = plan.hosts.filter((h) => h.status !== "ok").length;
   if (bad) counts.push(`${plural(bad, "host")} not checked`);
-  out.push(...wrapHanging("", counts.join(g.sep), width, 0));
-  if (plan.dryRun) out.push(...wrapHanging("", "Dry run: nothing was changed.", width, 0));
+  out.push(...wrapHanging("", counts.join(g.sep), width, 0, opts.utf8));
+  if (plan.dryRun) out.push(...wrapHanging("", "Dry run: nothing was changed.", width, 0, opts.utf8));
   return out.map((l) => fit(l, width, opts)).join("\n");
 }
 
@@ -594,7 +639,7 @@ export function renderLiveFrame(state: LiveUpdateState, opts: RenderOptions): st
   for (const host of state.hosts) {
     const symbol = hostSymbol(host.isLocal, host.status, host.os, opts);
     const stateText = host.status === "ok" ? (host.done ? "done" : "") : hostStateText(host.status, host.error, opts);
-    const label = `${clean(host.label, opts)}${host.isLocal && opts.utf8 ? " (local)" : ""}`;
+    const label = `${hostName(host.label, opts)}${host.isLocal && opts.utf8 ? " (local)" : ""}`;
     const line = `${symbol} ${bold(label, opts.color)}${stateText ? g.sep + clean(stateText, opts) : ""}`;
     out.push(fit(line, width, opts));
     if (host.status !== "ok") continue;
@@ -618,11 +663,11 @@ export function renderLiveFrame(state: LiveUpdateState, opts: RenderOptions): st
 export function renderSettledLine(hostLabel: string, r: TargetResult, opts: RenderOptions): string {
   const width = contentWidth(opts);
   const symbol = statusSymbol(r.status, opts);
-  const name = `${clean(hostLabel, opts)} / ${clean(r.targetId, opts)}`;
+  const name = `${hostName(hostLabel, opts)} / ${clean(r.targetId, opts)}`;
   const duration = r.durationMs === null ? "" : ` (${formatDuration(r.durationMs)})`;
   const body = clean(`${name}: ${resultText(r, opts)}${duration}`, opts);
   const prefix = `${symbol} `;
-  return wrapHanging(prefix, body, width, displayWidth(prefix)).join("\n");
+  return wrapHanging(prefix, body, width, displayWidth(prefix), opts.utf8).join("\n");
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -644,7 +689,8 @@ export function renderSummary(
   const took = Number.isFinite(started) && Number.isFinite(finished) ? formatDuration(finished - started) : "";
   const interrupted = report.exitCode === 130 || report.exitCode === 143;
   const status = interrupted ? "interrupted" : report.dryRun ? "dry run" : "finished";
-  out.push(...wrapHanging(header("", opts) + g.sep.trimEnd() + " ", `${status}${took ? ` in ${took}` : ""}`, width, 2));
+  out.push(...wrapHanging(header("", opts) + g.sep.trimEnd() + " ", `${status}${took ? ` in ${took}` : ""}`, width, 2, opts.utf8));
+  out.push(...discoveryLines(report, width, opts));
 
   if (opts.includeRows !== false) {
     const results = report.hosts.flatMap((h) => h.results);
@@ -657,7 +703,7 @@ export function renderSummary(
         const symbol = statusSymbol(r.status, opts);
         const prefix = `  ${symbol} ${cell(clean(r.targetId, opts), labelWidth, opts)} `;
         const duration = r.durationMs === null ? "" : ` (${formatDuration(r.durationMs)})`;
-        const lines = wrapHanging(prefix, clean(resultText(r, opts) + duration, opts), width, displayWidth(prefix));
+        const lines = wrapHanging(prefix, clean(resultText(r, opts) + duration, opts), width, displayWidth(prefix), opts.utf8);
         out.push(...(r.status === "failed" ? lines.map((l) => red(l, opts.color)) : lines));
       }
     }
@@ -671,14 +717,14 @@ export function renderSummary(
   ];
   if (s.hostsReachable < s.hostsTotal) counts.push(`${s.hostsTotal - s.hostsReachable} of ${plural(s.hostsTotal, "host")} unreachable`);
   out.push("");
-  out.push(...wrapHanging("", counts.join(g.sep), width, 0));
+  out.push(...wrapHanging("", counts.join(g.sep), width, 0, opts.utf8));
 
   const failures: Array<{ title: string; reason: string; logPath: string | null }> = [];
   for (const host of report.hosts) {
     if (hostFailed(host)) {
       const error = (host.error ?? host.status).replace(/\s*\(log: [^)]*\)\s*$/, "");
       failures.push({
-        title: clean(host.hostLabel, opts),
+        title: hostName(host.hostLabel, opts),
         reason: host.status === "unreachable" ? `not reachable: ${error}` : `probe failed: ${error}`,
         logPath: host.results.find((r) => r.logPath)?.logPath ?? null,
       });
@@ -687,7 +733,7 @@ export function renderSummary(
     for (const r of host.results) {
       if (r.status !== "failed") continue;
       failures.push({
-        title: `${clean(host.hostLabel, opts)} / ${clean(r.targetId, opts)}`,
+        title: `${hostName(host.hostLabel, opts)} / ${clean(r.targetId, opts)}`,
         reason: r.note || reasonText(r.reason) || "unknown error",
         logPath: r.logPath,
       });
@@ -698,7 +744,7 @@ export function renderSummary(
     out.push(bold("Failures:", opts.color));
     for (const f of failures) {
       const prefix = `  ${g.fail} `;
-      out.push(...wrapHanging(prefix, clean(`${f.title}: ${f.reason}`, opts), width, displayWidth(prefix)).map((l) => red(l, opts.color)));
+      out.push(...wrapHanging(prefix, clean(`${f.title}: ${f.reason}`, opts), width, displayWidth(prefix), opts.utf8).map((l) => red(l, opts.color)));
       if (f.logPath) out.push(...wrapExact(" ".repeat(displayWidth(prefix)) + "log: ", cleanExact(f.logPath, opts), width));
     }
   }
@@ -709,13 +755,15 @@ export function renderSummary(
     out.push(bold("Restart pending:", opts.color));
     for (const { host, r } of pending) {
       const prefix = `  ${g.restart} `;
-      const running = r.afterVersion ?? r.beforeVersion ?? "?";
-      const disk = r.diskVersion ?? "?";
-      const text = `${clean(host.hostLabel, opts)}: Rex Server ${disk} is on disk but ${running} is still running. `
+      const running = r.beforeVersion ?? r.afterVersion ?? "?";
+      const disk = r.diskVersion ?? r.afterVersion ?? "?";
+      const text = `${hostName(host.hostLabel, opts)}: Rex Server ${disk} is on disk but ${running} is still running. `
         + `It takes effect the next time Rex Server restarts${r.note ? ` (${r.note})` : ""}.`;
-      out.push(...wrapHanging(prefix, clean(text, opts), width, displayWidth(prefix)));
+      out.push(...wrapHanging(prefix, clean(text, opts), width, displayWidth(prefix), opts.utf8));
     }
   }
+
+  out.push(...noticeLines(report, width, opts));
 
   if (report.logDir && (failures.length || s.updated || s.restartPending)) {
     out.push("");
