@@ -382,8 +382,21 @@ function matchesName(host: FleetHost, name: string): boolean {
   return host.label.toLowerCase() === key || host.aliases.some((a) => a.toLowerCase() === key);
 }
 
+/**
+ * A `--hosts` value that names this exact private route, SSH user included (`ssh://bob@host`,
+ * `bob@host`). Compared on routing keys only; the raw values are never shown.
+ */
+function routeMatchesName(candidate: string, name: string): boolean {
+  const key = routingKey(candidate);
+  if (key === routingKey(name)) return true;
+  // A bare `user@host` names the same SSH route as `ssh://user@host`.
+  const trimmed = name.trim();
+  return !trimmed.includes("://") && trimmed.includes("@") && key === routingKey(`ssh://${trimmed}`);
+}
+
 /** A raw `rex -S` candidate that the user named explicitly with `--hosts`. */
 function candidateMatchesName(candidate: string, name: string): boolean {
+  if (routeMatchesName(candidate, name)) return true;
   const key = name.trim().toLowerCase();
   if (candidate.toLowerCase() === key || redactHostText(candidate).toLowerCase() === key) return true;
   if (endpointHostname(candidate) === key) return true;
@@ -471,20 +484,31 @@ export async function discoverFleet(
   const localDns = localStatus?.tailscaleDnsName ?? null;
   const usedIds = new Set<string>(["local"]);
   const remotes: RemoteCandidate[] = [];
+  /** Remotes reached at this machine's own Rex URL; once verified they must be this machine. */
+  const atLocalUrl = new Set<RemoteCandidate>();
+  const addConflict = (remote: RemoteCandidate, message: string): void => {
+    remote.host.conflictError = remote.host.conflictError ? `${remote.host.conflictError}; ${message}` : message;
+    remote.host.unreachableReason = "host identity conflict";
+  };
   for (const group of groupEntries(listed?.entries ?? [])) {
     const remote = toRemote(group, usedIds);
-    const sameId = local.hostId !== null && group.hostId === local.hostId;
-    const sameUrl = (localCanonical !== null && remote.canonicalEndpoints.includes(localCanonical))
-      || (localDns !== null && remote.host.aliases.some((a) => a.toLowerCase() === localDns));
-    if (sameId || (sameUrl && (group.hostId === null || local.hostId === null))) {
+    // Only a recorded host_id that equals this machine's live one folds here before probing. A shared
+    // hostname or URL alone never does: another SSH account on this machine is another Rex server.
+    if (local.hostId !== null && group.hostId === local.hostId) {
       mergeAliases(local, remote.host);
       continue;
     }
-    if (sameUrl) {
-      const message = `Rex host "${remote.host.label}" uses this machine's address but reports host ID ${group.hostId}, `
-        + `not ${local.hostId}`;
-      remote.host.conflictError = remote.host.conflictError ? `${remote.host.conflictError}; ${message}` : message;
-      remote.host.unreachableReason = "host identity conflict";
+    const sameCanonical = localCanonical !== null && remote.canonicalEndpoints.includes(localCanonical);
+    const sameDns = localDns !== null && remote.host.aliases.some((a) => a.toLowerCase() === localDns);
+    if (sameCanonical && group.hostId !== null && local.hostId !== null) {
+      addConflict(remote, `Rex host "${remote.host.label}" uses this machine's address but reports host ID ${group.hostId}, `
+        + `not ${local.hostId}`);
+    } else if ((sameCanonical || sameDns) && local.hostId === null) {
+      // Without this machine's own host ID, a verified route here cannot be told apart from this machine.
+      addConflict(remote, `Rex host "${remote.host.label}" uses this machine's address, but this machine's Rex host ID `
+        + "is unknown, so it cannot be verified as a different machine");
+    } else if (sameCanonical) {
+      atLocalUrl.add(remote);
     }
     remotes.push(remote);
   }
@@ -492,11 +516,16 @@ export async function discoverFleet(
 
   // Select before probing, so unselected hosts are never contacted.
   const hostOf = (x: FleetHost | RemoteCandidate): FleetHost => ("candidates" in x ? x.host : x);
+  // Public names (redacted labels and aliases), plus a qualified route (`ssh://bob@host`) matched
+  // privately against the raw endpoints, so naming one SSH account never selects another.
+  const privateMatch = (x: FleetHost | RemoteCandidate, name: string): boolean =>
+    "candidates" in x && x.candidates.some((c) => routeMatchesName(c, name));
+  const matches = (x: FleetHost | RemoteCandidate, name: string): boolean => matchesName(hostOf(x), name) || privateMatch(x, name);
   const explicitNames = new Map<RemoteCandidate, string[]>();
   let selected: Array<FleetHost | RemoteCandidate>;
   if (requested) {
     const all: Array<FleetHost | RemoteCandidate> = [local, ...remotes];
-    const unknown = requested.filter((name) => !all.some((x) => matchesName(hostOf(x), name)));
+    const unknown = requested.filter((name) => !all.some((x) => matches(x, name)));
     if (unknown.length) {
       const available = all.map((x) => hostOf(x).label).join(", ");
       const detail = listError ? ` (Rex hosts unavailable: ${listError})` : "";
@@ -505,17 +534,18 @@ export async function discoverFleet(
     }
     selected = [];
     for (const name of requested) {
-      let matches = all.filter((x) => matchesName(hostOf(x), name));
-      if (matches.length > 1) {
-        // An exact label wins; otherwise a name shared by separate, unverified machines is ambiguous.
-        const exact = matches.filter((x) => hostOf(x).label.toLowerCase() === name.toLowerCase());
+      let found = all.filter((x) => matches(x, name));
+      if (found.length > 1) {
+        // An exact route or label wins; otherwise a name shared by separate, unverified machines is ambiguous.
+        const route = found.filter((x) => privateMatch(x, name));
+        const exact = route.length === 1 ? route : found.filter((x) => hostOf(x).label.toLowerCase() === name.toLowerCase());
         if (exact.length !== 1) {
           throw new UpdateError(`Host name "${redactHostText(name)}" is ambiguous: it matches `
-            + `${matches.map((x) => hostOf(x).label).join(", ")}. Use a more specific label or endpoint`, 2);
+            + `${found.map((x) => hostOf(x).label).join(", ")}. Use a more specific label or endpoint`, 2);
         }
-        matches = exact;
+        found = exact;
       }
-      const x = matches[0]!;
+      const x = found[0]!;
       if ("candidates" in x) explicitNames.set(x, [...(explicitNames.get(x) ?? []), name]);
       if (!selected.includes(x)) selected.push(x);
     }
@@ -631,6 +661,16 @@ export async function discoverFleet(
   };
   await Promise.all(selected.filter((x): x is RemoteCandidate => "candidates" in x).map(probe));
   signal?.throwIfAborted();
+  // This machine's own Rex URL answering as some other host is a conflict, not a separate machine.
+  for (const remote of atLocalUrl) {
+    if (!remote.host.reachable || remote.host.hostId === local.hostId) continue;
+    const message = `Rex host "${remote.host.label}" uses this machine's address but answered as host ${remote.host.hostId}, `
+      + `not ${local.hostId}`;
+    remote.host.reachable = false;
+    remote.host.selector = null;
+    addConflict(remote, message);
+    warnings.push(message);
+  }
 
   // Hosts that only proved their identity live: fold onto this machine or onto an earlier remote.
   const out: FleetHost[] = [];
@@ -664,13 +704,26 @@ const DRAIN_GRACE_MS = 150;
 /** PATH directories that hold version-manager shims, which can install or switch versions when run. */
 const SHIM_DIR = /(?:^|\/)(?:mise|rtx|asdf|\.asdf)\/shims\/?$/;
 const SHIM_TARGET = /\/(?:mise|rtx)$/;
+/** A path inside a version-manager shim or mise command-wrapper directory. */
+const SHIM_PATH = /\/(?:mise|rtx|asdf|\.asdf)\/(?:shims)\/|\/mise\/command-wrappers\//;
+
+function realPathOf(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+const isShimLike = (path: string, real: string): boolean =>
+  SHIM_PATH.test(path) || SHIM_PATH.test(real) || SHIM_TARGET.test(real);
 
 /**
  * Resolve a bare command on PATH without running anything, skipping version-manager shims so a
  * lazy shim never runs (even on a dry run). A command with a slash is used as given.
  */
 export function resolveGuardedCommand(bin: string, pathEnv: string | undefined): { path: string | null; shimOnly: boolean } {
-  if (bin.includes("/")) return { path: bin, shimOnly: false };
+  if (bin.includes("/")) return isShimLike(bin, realPathOf(bin)) ? { path: null, shimOnly: true } : { path: bin, shimOnly: false };
   let shimOnly = false;
   for (const dir of (pathEnv ?? "").split(delimiter)) {
     if (dir === "") continue;
@@ -681,11 +734,9 @@ export function resolveGuardedCommand(bin: string, pathEnv: string | undefined):
     } catch {
       continue;
     }
-    let real = candidate;
-    try {
-      real = realpathSync(candidate);
-    } catch { /* keep the PATH entry */ }
-    if (SHIM_DIR.test(dir) || SHIM_TARGET.test(real)) {
+    // Check both the PATH spelling and the file it resolves to.
+    const real = realPathOf(candidate);
+    if (SHIM_DIR.test(dir) || isShimLike(candidate, real)) {
       shimOnly = true;
       continue;
     }

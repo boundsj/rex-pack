@@ -3,7 +3,7 @@
 
 import { basename } from "node:path";
 import { workerConfig, type Config } from "../config.ts";
-import { adapters, CLAUDE_WORKER } from "../workers.ts";
+import { adapters, CLAUDE_WORKER, resolveWorker } from "../workers.ts";
 import {
   BUILTIN_CLI_TARGETS, formatDisplayCommand, isBuiltinCliTarget, parseVersion, redactSecrets,
   REX_SERVER_TARGET, UpdateError,
@@ -55,9 +55,33 @@ function commandKind(command: string, cli: BuiltinCliTarget): "builtin" | "expli
 }
 
 /**
- * Every target to consider: the six built-in CLIs, configured variants folded into the CLI they run
- * (as `aliases`), each configured wrapper script as its own custom-wrapper target, and the Rex server
- * last. Does not touch the filesystem or spawn anything.
+ * The adapter and command `rex-pack launch` would run for one worker name, using the worker
+ * registry's own rules (`use` retargets even a built-in key, `command` falls back to the adapter's).
+ * A worker whose launch settings do not validate still resolves its adapter and command the same way,
+ * so its jobs keep protecting the CLI it ran.
+ */
+function effectiveWorker(name: string, config: Config): { cli: BuiltinCliTarget; command: string } | undefined {
+  let adapterName: string;
+  let command: string;
+  try {
+    const worker = resolveWorker(name, config);
+    adapterName = worker.adapter.name;
+    command = worker.command;
+  } catch {
+    const own = workerConfig(config, name) ?? {};
+    const fallback = baseCli(own.use ?? name);
+    if (!fallback) return undefined;
+    adapterName = fallback;
+    command = own.command ?? adapters[fallback]?.command ?? CLI_COMMANDS[fallback];
+  }
+  const cli = baseCli(adapterName);
+  return cli ? { cli, command } : undefined;
+}
+
+/**
+ * Every target to consider: the six built-in CLIs, configured workers folded onto the target that
+ * runs the exact same adapter and command (as `aliases`), every other explicit path or wrapper script
+ * as its own target, and the Rex server last. Does not touch the filesystem or spawn anything.
  */
 export function resolveConfiguredTargets(config: Config): TargetSpec[] {
   const builtins = new Map<BuiltinCliTarget, TargetSpec>();
@@ -73,39 +97,53 @@ export function resolveConfiguredTargets(config: Config): TargetSpec[] {
     });
   }
   const custom: TargetSpec[] = [];
-  const takenIds = new Set<string>([...BUILTIN_CLI_TARGETS, REX_SERVER_TARGET]);
-  for (const name of Object.keys(config.workers ?? {})) takenIds.add(name.toLowerCase());
-  for (const rawName of Object.keys(config.workers ?? {})) {
-    const name = rawName.toLowerCase();
-    if (name === REX_SERVER_TARGET) continue;
-    const own = workerConfig(config, rawName) ?? {};
-    const builtinKey = isBuiltinCliTarget(name);
-    // A built-in key (`workers.claude`) always runs that CLI; `use` cannot retarget it.
-    const cli = builtinKey ? name : baseCli(own.use ?? name);
-    if (!cli) continue; // Not something rex-pack can drive, so not something to update either.
-    const command = own.command ?? CLI_COMMANDS[cli];
-    const kind = commandKind(command, cli);
-    if (kind === "builtin") {
-      if (builtinKey) continue;
-      const spec = builtins.get(cli)!;
-      if (!spec.aliases.includes(name)) spec.aliases.push(name);
+  const configured = [...new Set(Object.keys(config.workers ?? {}).map((n) => n.toLowerCase()))]
+    .filter((n) => n !== REX_SERVER_TARGET);
+  const takenIds = new Set<string>([...BUILTIN_CLI_TARGETS, REX_SERVER_TARGET, ...configured]);
+  const resolved = new Map<string, { cli: BuiltinCliTarget; command: string }>();
+  for (const name of [...BUILTIN_CLI_TARGETS, ...configured.filter((n) => !isBuiltinCliTarget(n))]) {
+    const eff = effectiveWorker(name, config);
+    if (eff) resolved.set(name, eff);
+  }
+
+  // Pass 1: a built-in worker key that still runs its own CLI sets that target's command.
+  const pending: string[] = [];
+  for (const [name, { cli, command }] of resolved) {
+    if (name !== cli) {
+      pending.push(name);
       continue;
     }
-    if (builtinKey && kind === "explicit") {
-      // `workers.codex.command = /opt/team/bin/codex`: the built-in target is that exact binary.
-      builtins.get(cli)!.command = command;
-      continue;
+    const kind = commandKind(command, cli);
+    if (kind === "builtin") continue;
+    // `workers.codex.command = /opt/team/bin/codex`: the built-in target is that exact binary.
+    if (kind === "explicit") builtins.get(cli)!.command = command;
+    else pending.push(name);
+  }
+
+  // Pass 2: everything else folds only onto a target with the same adapter and the same command.
+  for (const name of pending) {
+    const { cli, command } = resolved.get(name)!;
+    const kind = commandKind(command, cli);
+    const effective = kind === "builtin" ? CLI_COMMANDS[cli] : command;
+    if (kind !== "wrapper") {
+      const twin = [builtins.get(cli)!, ...custom].find((t) => t.cli === cli && !t.customWrapper && t.command === effective);
+      if (twin) {
+        if (twin.id !== name && !twin.aliases.includes(name)) twin.aliases.push(name);
+        continue;
+      }
     }
     // Its own target. A built-in key needs a distinct ID so it never shadows the CLI on PATH.
     let id = name;
-    if (builtinKey) {
+    if (isBuiltinCliTarget(name)) {
       id = `${name}-command`;
       for (let n = 2; takenIds.has(id); n++) id = `${name}-command-${n}`;
       takenIds.add(id);
     }
-    custom.push(kind === "explicit"
-      ? { id, kind: "cli", cli, label: `${name} (${cli} at ${command})`, command, aliases: [], customWrapper: false }
-      : { id, kind: "cli", cli, label: `${name} (custom wrapper for ${cli})`, command, aliases: [], customWrapper: true });
+    custom.push(kind === "wrapper"
+      ? { id, kind: "cli", cli, label: `${name} (custom wrapper for ${cli})`, command, aliases: [], customWrapper: true }
+      : kind === "explicit"
+        ? { id, kind: "cli", cli, label: `${name} (${cli} at ${command})`, command, aliases: [], customWrapper: false }
+        : { id, kind: "cli", cli, label: `${name} (${cli} on PATH)`, command: effective, aliases: [], customWrapper: false });
   }
   custom.sort((a, b) => a.id.localeCompare(b.id));
   return [
@@ -192,7 +230,8 @@ function planned(plan: TargetPlan, method: InstallMethod, action: ExecAction, no
 }
 
 /** A version-manager shim (mise, asdf, rtx), which may install or switch versions when run. */
-const isShimPath = (path: string): boolean => /\/(?:mise|rtx|asdf)\/shims\//.test(path) || /\/\.asdf\/shims\//.test(path);
+const isShimPath = (path: string): boolean =>
+  /\/(?:mise|rtx|asdf|\.asdf)\/shims\//.test(path) || /\/mise\/command-wrappers\//.test(path);
 
 const isUnderMiseNode = (path: string | null): boolean => path !== null && /\/mise\/installs\/node\//.test(path);
 
@@ -233,9 +272,14 @@ export function classifyCliInstall(spec: TargetSpec, probe: CliProbeInfo): Targe
       return skip(plan, "requires_sudo", `npm prefix ${probe.npmPrefix} is not writable without sudo`, "npm");
     }
     if (cli === "codex" && probe.npmPrefix !== probe.currentNpmGlobalPrefix) {
+      // Never bare `npm`: here the only npm on PATH can be a lazy version-manager shim.
+      const npm = probe.npmBinaryPath ?? null;
+      if (npm === null || !npm.startsWith("/") || isShimPath(npm)) {
+        return skip(plan, "unknown_install_method", "no verified non-shim npm executable found", "npm");
+      }
       return planned(plan, "npm", {
         kind: "argv",
-        file: probe.npmBinaryPath ?? "npm",
+        file: npm,
         args: ["--prefix", probe.npmPrefix, "install", "-g", `${probe.npmPackage}@latest`],
         env: { NPM_CONFIG_PREFIX: probe.npmPrefix },
       }, `installed under npm prefix ${probe.npmPrefix}, not the current global prefix`);
@@ -288,16 +332,25 @@ export function classifyRexServerInstall(probe: RexServerProbeInfo): TargetPlan 
     return skip(plan, "requires_sudo", "installed by a system package manager; update it with sudo", "system_package");
   }
   if (!probe.binaryWritable) return skip(plan, "requires_sudo", "the server binary is not writable without sudo");
+  const needsRestartConfirm = probe.activeSessions === null || probe.activeSessions > 0 || probe.sessionStateUnknown;
+  // Homebrew first: after an upgrade the stable link already names the new keg while the old keg
+  // still runs, so the paths differ by design. The probe sets `brewFormula` only when both belong to
+  // the same formula. The installed version is the stable link's, or the running one when unread.
+  if (probe.brewFormula !== null) {
+    const installed = parseVersion(REX_SERVER_TARGET, probe.diskVersion ?? probe.runningVersion);
+    return {
+      ...planned(plan, "homebrew", { kind: "argv", file: "brew", args: ["upgrade", probe.brewFormula] }),
+      diskVersion: plan.diskVersion ?? installed,
+      needsRestartConfirm,
+    };
+  }
   if (!probe.binaryMatchesRunning) {
     return skip(plan, "unknown_install_method",
       `the rex on PATH (${probe.pathBinaryPath ?? "none"}) is not the running server binary (${probe.runningBinaryPath ?? "unknown"}); not overwriting a different install`);
   }
-  const needsRestartConfirm = probe.activeSessions === null || probe.activeSessions > 0 || probe.sessionStateUnknown;
-  if (probe.brewFormula !== null) {
-    return {
-      ...planned(plan, "homebrew", { kind: "argv", file: "brew", args: ["upgrade", probe.brewFormula] }),
-      needsRestartConfirm,
-    };
+  // Replacing the binary relies on the service manager restarting it; never guess around a conflict.
+  if (probe.serviceManager !== "systemd-user" && probe.serviceManager !== "launchd" && probe.serviceManager !== "none") {
+    return skip(plan, "unknown_install_method", "conflicting or unknown Rex Server service ownership");
   }
   const { os, arch, channel, runningBinaryPath } = probe;
   if ((os === "darwin" || os === "linux") && (arch === "arm64" || arch === "amd64") && channel && runningBinaryPath) {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import {
@@ -318,12 +318,15 @@ test("a self entry matching the local Tailscale URL folds onto the local host", 
   const hostsJson = {
     hosts: [...REAL_HOSTS.hosts, { host: { label: "Mercury Studio", icon: "macbook", endpoints: ["https://REX-MERCURY.tail6bbdcb.ts.net/"] } }],
   };
-  const rex = realFleetRex({ "hosts --json": ok(JSON.stringify(hostsJson)) });
+  // With no saved host_id, the entry folds only after its live host_id matches this machine's.
+  const answers = { "hosts --json": ok(JSON.stringify(hostsJson)), [remoteKey("Mercury Studio")]: ok(LOCAL_STATUS) };
+  const rex = realFleetRex(answers);
   const all = await discoverFleet({ localLabel: "Mercury" }, rex);
   assert.deepEqual(all.hosts.map((h) => h.label), ["Mercury", "afk", "Clawd Mac Mini"]);
   assert.ok(all.hosts[0]!.aliases.includes("Mercury Studio"));
+  assert.ok(probedSelectors(rex).includes("Mercury Studio"));
 
-  const only = await discoverFleet({ hosts: ["mercury studio"], localLabel: "Mercury" }, realFleetRex({ "hosts --json": ok(JSON.stringify(hostsJson)) }));
+  const only = await discoverFleet({ hosts: ["mercury studio"], localLabel: "Mercury" }, realFleetRex(answers));
   assert.equal(only.hosts.length, 1);
   assert.equal(only.hosts[0]!.isLocal, true);
 });
@@ -671,6 +674,135 @@ test("default runner resolves rex past version-manager shims and never runs a la
     assert.equal(refused.exitCode, null);
     assert.match(refused.transportError ?? "", /shim/);
     assert.equal(existsSync(marker), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Round 2 regressions
+
+const MERCURY_DNS = "rex-mercury.tail6bbdcb.ts.net";
+/** Two SSH accounts on this machine's own hostname, neither with a saved host_id. */
+const LOCAL_ACCOUNTS = {
+  hosts: [
+    { host: { label: "alice-here", endpoints: [`ssh://alice@${MERCURY_DNS}`] } },
+    { host: { label: "bob-here", endpoints: [`ssh://bob@${MERCURY_DNS}`] } },
+  ],
+};
+
+function localAccountsRex(overrides: Record<string, Answer> = {}) {
+  return fakeRex({
+    [LOCAL_KEY]: ok(LOCAL_STATUS),
+    "hosts --json": ok(JSON.stringify(LOCAL_ACCOUNTS)),
+    [remoteKey("alice-here")]: ok(status(LOCAL_HOST_ID)),
+    [remoteKey("bob-here")]: ok(status("bob-server-id")),
+    [remoteKey(`ssh://bob@${MERCURY_DNS}`)]: ok(status("bob-server-id")),
+    ...overrides,
+  });
+}
+
+test("selecting another SSH account on this machine never selects the coordinator (R1-3)", async () => {
+  const rex = localAccountsRex();
+  const { hosts } = await discoverFleet({ hosts: ["bob-here"], localLabel: "Mercury" }, rex);
+  assert.equal(hosts.length, 1);
+  assert.equal(hosts[0]!.isLocal, false);
+  assert.equal(hosts[0]!.hostId, "bob-server-id");
+  assert.deepEqual(probedSelectors(rex), ["bob-here"], "the account was verified live, not folded by hostname");
+});
+
+test("an unverified entry on this machine's hostname folds onto local only after its live host_id agrees (R1-3)", async () => {
+  const rex = localAccountsRex();
+  const { hosts } = await discoverFleet({ localLabel: "Mercury" }, rex);
+  assert.deepEqual(hosts.map((h) => h.label), ["Mercury", "bob-here"]);
+  assert.ok(byLabel(hosts, "Mercury").aliases.includes("alice-here"));
+  assert.equal(byLabel(hosts, "bob-here").hostId, "bob-server-id");
+  assert.deepEqual(new Set(probedSelectors(rex)), new Set(["alice-here", "bob-here"]));
+});
+
+test("--hosts matches a qualified SSH URI against the private route without exposing the user (R1-3)", async () => {
+  const rex = localAccountsRex();
+  const { hosts } = await discoverFleet({ hosts: [`ssh://bob@${MERCURY_DNS}`], localLabel: "Mercury" }, rex);
+  assert.equal(hosts.length, 1);
+  assert.equal(hosts[0]!.label, "bob-here");
+  assert.equal(hosts[0]!.hostId, "bob-server-id");
+  assert.equal(probedSelectors(rex)[0], `ssh://bob@${MERCURY_DNS}`, "the named route is tried first");
+  for (const value of [hosts[0]!.label, hosts[0]!.endpoint ?? "", ...hosts[0]!.aliases]) assert.doesNotMatch(value, /bob@/);
+
+  // The bare user@host spelling selects the same account.
+  const bare = await discoverFleet({ hosts: [`bob@${MERCURY_DNS}`], localLabel: "Mercury" }, localAccountsRex());
+  assert.equal(bare.hosts[0]!.hostId, "bob-server-id");
+
+  // An unknown qualified name fails with exit 2 and never echoes its credentials.
+  await assert.rejects(discoverFleet({ hosts: [`ssh://carol:pw123@${MERCURY_DNS}`], localLabel: "Mercury" }, localAccountsRex()),
+    (e: unknown) => {
+      assert.ok(e instanceof UpdateError);
+      assert.equal(e.exitCode, 2);
+      assert.doesNotMatch(e.message, /carol|pw123|alice@|bob@/);
+      return true;
+    });
+});
+
+test("an entry on this machine's address is not folded when the local host_id is unknown (R1-3)", async () => {
+  const rex = localAccountsRex({ [LOCAL_KEY]: ok(status(null, `https://${MERCURY_DNS}`)) });
+  const { hosts, warnings } = await discoverFleet({ localLabel: "Mercury" }, rex);
+  assert.deepEqual(hosts.map((h) => h.label), ["Mercury", "alice-here", "bob-here"]);
+  for (const label of ["alice-here", "bob-here"]) {
+    assert.equal(byLabel(hosts, label).reachable, false);
+    assert.equal(byLabel(hosts, label).unreachableReason, "host identity conflict");
+  }
+  assert.ok(warnings.some((w) => /host ID is unknown/.test(w)));
+  assert.deepEqual(probedSelectors(rex), []);
+});
+
+test("this machine's own Rex URL answering as another host is a conflict, not a new machine (R1-3)", async () => {
+  const hostsJson = { hosts: [{ host: { label: "Mercury Studio", endpoints: ["https://rex-mercury.tail6bbdcb.ts.net"] } }] };
+  const rex = fakeRex({
+    [LOCAL_KEY]: ok(LOCAL_STATUS),
+    "hosts --json": ok(JSON.stringify(hostsJson)),
+    [remoteKey("Mercury Studio")]: ok(status("someone-else")),
+  });
+  const { hosts, warnings } = await discoverFleet({ localLabel: "Mercury" }, rex);
+  const studio = byLabel(hosts, "Mercury Studio");
+  assert.equal(studio.reachable, false);
+  assert.equal(studio.selector, null);
+  assert.equal(studio.unreachableReason, "host identity conflict");
+  assert.ok(warnings.some((w) => /answered as host someone-else/.test(w)));
+});
+
+test("free-text transport errors never carry URL credentials or signed queries (R1-12)", async () => {
+  const rex = fakeRex({
+    [LOCAL_KEY]: ok(LOCAL_STATUS),
+    "hosts --json": ok(JSON.stringify({ hosts: [{ host: { label: "afk", endpoints: [] } }] })),
+    [remoteKey("afk")]: {
+      exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: false, durationMs: 1,
+      transportError: "connect https://user:hunter2@rex-afk.example/x?X-Amz-Signature=SIGSECRET#frag refused",
+    },
+  });
+  const { hosts } = await discoverFleet({ hosts: ["afk"], timeoutMs: 2_000 }, rex);
+  const reason = hosts[0]!.unreachableReason ?? "";
+  assert.match(reason, /https:\/\/rex-afk\.example\/x refused/);
+  assert.doesNotMatch(reason, /hunter2|SIGSECRET|frag|user/);
+});
+
+test("the guarded lookup refuses mise command wrappers by PATH spelling and by real path (R1-6)", () => {
+  const root = mkdtempSync(join(tmpdir(), "rex-guard-"));
+  try {
+    const wrappers = join(root, "mise", "command-wrappers");
+    const linked = join(root, "linked");
+    const real = join(root, "bin");
+    for (const dir of [wrappers, linked, real]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(wrappers, "rex"), "#!/bin/sh\necho wrapper\n");
+    writeFileSync(join(real, "rex"), "#!/bin/sh\necho real\n");
+    chmodSync(join(wrappers, "rex"), 0o755);
+    chmodSync(join(real, "rex"), 0o755);
+    symlinkSync(join(wrappers, "rex"), join(linked, "rex"));
+
+    assert.deepEqual(resolveGuardedCommand("rex", [wrappers, real].join(delimiter)), { path: join(real, "rex"), shimOnly: false });
+    assert.deepEqual(resolveGuardedCommand("rex", [linked, real].join(delimiter)), { path: join(real, "rex"), shimOnly: false });
+    assert.deepEqual(resolveGuardedCommand("rex", [wrappers, linked].join(delimiter)), { path: null, shimOnly: true });
+    assert.deepEqual(resolveGuardedCommand(join(linked, "rex"), real), { path: null, shimOnly: true });
+    assert.deepEqual(resolveGuardedCommand(join(real, "rex"), ""), { path: join(real, "rex"), shimOnly: false });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -7,7 +7,7 @@ import {
 } from "../src/update/targets.ts";
 import {
   compareUpdateVersions, formatDisplayCommand, logSlug, parseVersion, redactEndpoint, redactHostText, redactSecrets, toPublicHostPlan,
-  toPublicUpdatePlan, toPublicUpdateReport, UpdateError, UpdatePlanSchema, UpdateReportSchema,
+  toPublicTargetPlan, toPublicUpdatePlan, toPublicUpdateReport, UpdateError, UpdatePlanSchema, UpdateReportSchema,
   type CliProbeInfo, type ExecAction, type HostPlan, type RexServerProbeInfo, type TargetSpec, type UpdateReport,
 } from "../src/update/types.ts";
 
@@ -160,14 +160,17 @@ test("redactSecrets masks headers, token formats, key=value pairs and URL creden
     ["access_key=zzz999", "zzz999"],
     ["auth=zzz999", "zzz999"],
     ['{"token": "abc123def"}', "abc123def"],
-    ["https://jesse:pa55word@rex-afk.example.ts.net/x", "pa55word"],
   ];
   for (const [input, secret] of cases) {
     const out = redactSecrets(input);
     assert.ok(!out.includes(secret), `${JSON.stringify(input)} leaked ${secret}: ${out}`);
     assert.ok(out.includes("***"), `${JSON.stringify(input)} not masked: ${out}`);
   }
-  assert.equal(redactSecrets("https://user:pass@host.example/path"), "https://***@host.example/path");
+  // URL credentials are dropped outright, along with any query and fragment.
+  assert.equal(redactSecrets("https://user:pass@host.example/path"), "https://host.example/path");
+  assert.equal(redactSecrets("https://jesse:pa55word@rex-afk.example.ts.net/x"), "https://rex-afk.example.ts.net/x");
+  // Other schemes keep the generic credential mask.
+  assert.equal(redactSecrets("ftp://user:pass@host.example/f"), "ftp://***@host.example/f");
 });
 
 test("redactSecrets strips ANSI escapes and leaves ordinary text alone", () => {
@@ -407,7 +410,12 @@ test("an alternate-prefix codex install runs the verified npm when the probe fou
     npmPackage: "@openai/codex",
   });
   assert.equal(argv(classifyCliInstall(spec("codex"), { ...probe, npmBinaryPath: "/opt/node-old/bin/npm" }).action).file, "/opt/node-old/bin/npm");
-  assert.equal(argv(classifyCliInstall(spec("codex"), probe).action).file, "npm");
+  // Without a verified npm, never fall back to whatever `npm` is on PATH (it can be a lazy shim).
+  const unverified = classifyCliInstall(spec("codex"), probe);
+  assert.equal(unverified.status, "skipped");
+  assert.equal(unverified.reason, "unknown_install_method");
+  assert.equal(unverified.note, "no verified non-shim npm executable found");
+  assert.equal(unverified.action, null);
 });
 
 test("codex under a different npm prefix installs into that prefix, or skips when unwritable", () => {
@@ -418,13 +426,14 @@ test("codex under a different npm prefix installs into that prefix, or skips whe
     npmPrefix: "/opt/homebrew",
     currentNpmGlobalPrefix: "/Users/jesse/.local/share/mise/installs/node/26.13.1",
     npmPackage: "@openai/codex",
+    npmBinaryPath: "/opt/homebrew/bin/npm",
   });
   const plan = classifyCliInstall(spec("codex"), probe);
   assert.equal(plan.status, "planned");
   assert.equal(plan.method, "npm");
   assert.equal(plan.currentVersion, "0.172.0");
   const action = argv(plan.action);
-  assert.equal(action.file, "npm");
+  assert.equal(action.file, "/opt/homebrew/bin/npm");
   assert.deepEqual(action.args, ["--prefix", "/opt/homebrew", "install", "-g", "@openai/codex@latest"]);
   assert.deepEqual(action.env, { NPM_CONFIG_PREFIX: "/opt/homebrew" });
 
@@ -597,7 +606,7 @@ test("formatDisplayCommand shell-quotes argv and redacts secrets", () => {
   assert.equal(formatDisplayCommand({ kind: "argv", file: "x", args: [], env: { API_TOKEN: "abc", MODE: "1" } }),
     "API_TOKEN=*** MODE=1 x");
   assert.equal(formatDisplayCommand({ kind: "argv", file: "curl", args: ["https://u:p@h.example/"] }),
-    "curl https://***@h.example/");
+    "curl https://h.example/");
 });
 
 test("public plans and reports drop ExecAction and redact endpoints and text", () => {
@@ -703,4 +712,105 @@ test("optional run fields are omitted when absent, so older callers see the same
   const report = toPublicUpdateReport({ runId: "r", startedAt: "s", finishedAt: "f", dryRun: true, exitCode: 0, hosts: [] });
   assert.equal("discoveryError" in report, false);
   assert.equal("warnings" in report, false);
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Round 2 regressions
+
+test("an alternate-prefix codex install never runs a shim or relative npm (R1-6)", () => {
+  const probe = cli({
+    resolvedPath: "/opt/node-old/bin/codex",
+    realPath: "/opt/node-old/lib/node_modules/@openai/codex/bin/codex.js",
+    npmPrefix: "/opt/node-old",
+    currentNpmGlobalPrefix: "/usr/local",
+    npmPackage: "@openai/codex",
+  });
+  for (const npmBinaryPath of [
+    null, "npm", "/Users/j/.local/share/mise/shims/npm", "/home/j/.asdf/shims/npm", "/Users/j/.local/share/mise/command-wrappers/npm",
+  ]) {
+    const plan = classifyCliInstall(spec("codex"), { ...probe, npmBinaryPath });
+    assert.equal(plan.status, "skipped", `${npmBinaryPath} was accepted`);
+    assert.equal(plan.reason, "unknown_install_method");
+    assert.equal(plan.note, "no verified non-shim npm executable found");
+    assert.equal(plan.action, null);
+  }
+});
+
+test("a conflicting or unknown Rex service manager is rejected before archive replacement (R1-7)", () => {
+  const plan = classifyRexServerInstall(rex({ serviceManager: "unknown" }));
+  assert.equal(plan.status, "skipped");
+  assert.equal(plan.reason, "unknown_install_method");
+  assert.equal(plan.note, "conflicting or unknown Rex Server service ownership");
+  assert.equal(plan.action, null);
+  for (const serviceManager of ["systemd-user", "launchd", "none"] as const) {
+    assert.equal(classifyRexServerInstall(rex({ serviceManager })).method, "release_archive", serviceManager);
+  }
+});
+
+test("redactSecrets drops credentials, signed queries and fragments from embedded URLs (R1-12)", () => {
+  assert.equal(redactSecrets("GET https://user:pass@host/path?sig=abc#frag failed"), "GET https://host/path failed");
+  assert.equal(redactSecrets("ssh://bob:pw@box.example:2222/x?k=v refused"), "ssh://box.example:2222/x refused");
+  assert.equal(redactSecrets("see 'http://h.example/a?X-Amz-Signature=deadbeef'"), "see 'http://h.example/a'");
+  assert.equal(redactSecrets("https://rex-afk.example.ts.net"), "https://rex-afk.example.ts.net");
+  // Free text that reaches public JSON is redacted too.
+  const base = classifyCliInstall(spec("claude"), cli());
+  const pub = toPublicTargetPlan({ ...base, note: "rex new failed: https://u:p@blob.example/rex?sig=SIGSECRET#f" });
+  assert.equal(pub.note, "rex new failed: https://blob.example/rex");
+});
+
+test("a retargeted built-in worker key resolves to the adapter it launches (R1-25)", () => {
+  // `codex.use = pi`: the `codex` worker launches Pi, so it protects and updates Pi, not Codex.
+  const targets = resolveConfiguredTargets({ workers: { codex: { use: "pi" } } });
+  const byId = new Map(targets.map((t) => [t.id, t]));
+  assert.deepEqual(byId.get("pi")!.aliases, ["codex"]);
+  assert.deepEqual(byId.get("codex")!.aliases, []);
+  assert.equal(byId.get("codex")!.command, "codex");
+  assert.equal(targets.filter((t) => t.cli === "codex").length, 1);
+});
+
+test("a variant folds only onto a target running the exact same command (R1-25)", () => {
+  // `team.use = codex` launches the PATH codex even though `codex.command` is overridden.
+  const targets = resolveConfiguredTargets({ workers: {
+    team: { use: "codex" },
+    codex: { command: "/opt/team/bin/codex" },
+    sol: { use: "codex", command: "/opt/team/bin/codex" },
+  } });
+  const byId = new Map(targets.map((t) => [t.id, t]));
+  assert.equal(byId.get("codex")!.command, "/opt/team/bin/codex");
+  assert.deepEqual(byId.get("codex")!.aliases, ["sol"]);
+  const team = byId.get("team")!;
+  assert.equal(team.cli, "codex");
+  assert.equal(team.command, "codex");
+  assert.equal(team.customWrapper, false);
+  assert.deepEqual(parseOnlyFilter(["team"], targets), ["team"]);
+});
+
+test("worker variants sharing one explicit executable become one target (R1-25, R2-31)", () => {
+  const targets = resolveConfiguredTargets({ workers: {
+    alpha: { use: "codex", command: "/opt/team/bin/codex" },
+    beta: { use: "codex", command: "/opt/team/bin/codex" },
+    gamma: { use: "claude", command: "/opt/team/bin/codex" },
+  } });
+  const explicit = targets.filter((t) => t.command === "/opt/team/bin/codex");
+  assert.deepEqual(explicit.map((t) => [t.id, t.cli, t.aliases]), [["alpha", "codex", ["beta"]], ["gamma", "claude", []]]);
+  assert.equal(explicit.find((t) => t.id === "gamma")!.customWrapper, true, "a different adapter never folds");
+});
+
+test("a pending Homebrew restart is recognized as Homebrew before the path check (R1-28)", () => {
+  const plan = classifyRexServerInstall(rex({
+    os: "darwin", arch: "arm64", serviceManager: "launchd", brewFormula: "rex",
+    runningVersion: "rex 1.0.0", diskVersion: "rex 1.1.0",
+    runningBinaryPath: "/opt/homebrew/Cellar/rex/1.0.0/bin/rex", pathBinaryPath: "/opt/homebrew/bin/rex",
+    stableLinkPath: "/opt/homebrew/bin/rex", binaryMatchesRunning: false, activeSessions: 1,
+  }));
+  assert.equal(plan.status, "planned");
+  assert.equal(plan.method, "homebrew");
+  assert.equal(plan.currentVersion, "1.0.0");
+  assert.equal(plan.diskVersion, "1.1.0");
+  assert.equal(plan.needsRestartConfirm, true);
+  assert.deepEqual(argv(plan.action).args, ["upgrade", "rex"]);
+
+  // With no disk read, the installed version falls back to the running one.
+  const unread = classifyRexServerInstall(rex({ brewFormula: "rex", runningVersion: "rex 1.0.0", diskVersion: null }));
+  assert.equal(unread.diskVersion, "1.0.0");
 });

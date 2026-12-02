@@ -641,9 +641,17 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   ],
 ];
 
-/** Strip terminal escapes and mask anything that looks like a credential. */
+/**
+ * An HTTP(S) or SSH URL embedded in free text: scheme, optional userinfo, host and path, then an
+ * optional query and fragment. Redaction keeps only scheme, host and path, so a transport error or
+ * log line can never carry URL credentials or a signed query
+ * (`https://user:pass@host/path?sig=abc#frag` -> `https://host/path`).
+ */
+const EMBEDDED_URL = /\b((?:https?|ssh):\/\/)(?:[^\s'"<>/?#]*@)?([^\s'"<>?#]*)(?:[?#][^\s'"<>]*)?/gi;
+
+/** Strip terminal escapes, drop URL credentials, queries and fragments, and mask anything that looks like a credential. */
 export function redactSecrets(text: string): string {
-  let out = text.replace(ANSI, "");
+  let out = text.replace(ANSI, "").replace(EMBEDDED_URL, "$1$2");
   for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement);
   return out;
 }
