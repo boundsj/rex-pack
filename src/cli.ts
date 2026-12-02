@@ -20,6 +20,11 @@ import { grokAcp, listWorkers, resolveWorker, type RetryOverrides } from "./work
 import { listPlaybooks, playbooksDir, removePlaybook } from "./playbooks.ts";
 import { Store, type Job } from "./store.ts";
 import { MAX_USAGE_TIMEOUT_MS, MIN_USAGE_TIMEOUT_MS, UsageSelectionError, chartOptions, renderUsageChart, usage } from "./usage/index.ts";
+import {
+  DEFAULT_TARGET_TIMEOUT_MS, createLiveDisplay, executeUpdates, parseHostsFilter, parseOnlyFilter, planUpdates, renderPlan,
+  resolveConfiguredTargets, resolveRenderOptions, toPublicUpdatePlan, toPublicUpdateReport, UpdateError,
+  type ExecutedUpdateReport, type LiveDisplay, type RexRestartConfirmRequest, type UpdatePlan,
+} from "./update/index.ts";
 
 const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
 
@@ -60,6 +65,17 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack usage [WORKER...] [--json] [--no-color] [--ascii] [--timeout 20s]
                                              How much each worker has left (5-hour, weekly, per model).
                                              Reads only what each CLI reports; never starts a turn.
+  rex-pack update [--local | --hosts LIST] [--only LIST] [--dry-run] [--yes] [--force-rex-restart]
+                  [--json] [--no-color] [--ascii] [--timeout 180s]
+                                             Update the agent CLIs (claude, codex, agy, pi, grok, muse) and
+                                             Rex Server on this Mac and every reachable Rex host. Shows the
+                                             plan and asks first. --local: this machine only. --hosts and
+                                             --only take comma-separated names. --dry-run: show the plan
+                                             and commands, change nothing. --yes: no prompts; a Rex Server
+                                             with active sessions is skipped unless --force-rex-restart.
+                                             --json needs --yes or --dry-run. Never uses sudo and never
+                                             installs a missing CLI. Exit 0 ok, 1 any failure or
+                                             unreachable host, 2 bad flags. Does not need REX_BLOCK.
   rex-pack config                            Show the config file and its path
   rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
                                              (retry.FIELD sets the default for every worker)
@@ -143,15 +159,32 @@ const launchOpts = {
   "retry-after-interruption": { type: "boolean" },
 } as const;
 
+/** Injectable pieces of `rex-pack update`, for tests. */
+export interface UpdateCliDeps {
+  planUpdates?: typeof planUpdates;
+  executeUpdates?: typeof executeUpdates;
+  /** Ask one question and return the answer. Default: readline on stdin, prompt on stderr. */
+  prompt?: (question: string, signal: AbortSignal) => Promise<string>;
+  /** Whether stdin is interactive. Default: process.stdin.isTTY. */
+  stdinIsTTY?: boolean;
+  /** Forwarded to the live display. */
+  now?: () => number;
+}
+
 interface CliDeps {
   ctx?: () => Ctx;
-  stdout?: Pick<NodeJS.WriteStream, "write"> & { isTTY?: boolean; columns?: number };
+  stdout?: Pick<NodeJS.WriteStream, "write"> & {
+    isTTY?: boolean; columns?: number; rows?: number;
+    on?: (event: "resize", listener: () => void) => unknown;
+    off?: (event: "resize", listener: () => void) => unknown;
+  };
   usage?: typeof usage;
   env?: NodeJS.ProcessEnv;
   stderr?: Pick<NodeJS.WriteStream, "write">;
   loadConfig?: typeof loadConfig;
   playbooksDir?: string;
   cwd?: string;
+  update?: UpdateCliDeps;
 }
 
 function sdkInstalled(): boolean {
@@ -290,6 +323,9 @@ async function dispatch(
         process.off("SIGTERM", onSigterm);
       }
     }
+
+    case "update":
+      return await runUpdate(rest, stdout, stderr, readConfig, deps);
 
     case "config": {
       const [sub, key, ...value] = rest;
@@ -557,6 +593,183 @@ async function dispatch(
     default:
       stderr.write(`rex-pack: unknown command ${cmd}\n\n${USAGE}\n`);
       return 2;
+  }
+}
+
+const MIN_UPDATE_TIMEOUT_MS = 5_000;
+const MAX_UPDATE_TIMEOUT_MS = 30 * 60_000;
+
+async function defaultPrompt(question: string, signal: AbortSignal): Promise<string> {
+  const { createInterface } = await import("node:readline/promises");
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    return await rl.question(question, { signal });
+  } finally {
+    rl.close();
+  }
+}
+
+function hostsNotOk(plan: Pick<UpdatePlan, "hosts">): boolean {
+  return plan.hosts.some((h) => h.status !== "ok");
+}
+
+/** `rex-pack update`: plan, confirm, run, and report. Works with or without REX_BLOCK. */
+async function runUpdate(
+  rest: string[], stdout: NonNullable<CliDeps["stdout"]>, stderr: NonNullable<CliDeps["stderr"]>,
+  readConfig: typeof loadConfig, deps: CliDeps,
+): Promise<number> {
+  const fail = (message: string, code = 2): number => {
+    stderr.write(`rex-pack: update: ${message}\n`);
+    return code;
+  };
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args: rest, allowPositionals: false, strict: true,
+      options: {
+        local: { type: "boolean" },
+        hosts: { type: "string", multiple: true },
+        only: { type: "string", multiple: true },
+        "dry-run": { type: "boolean" },
+        yes: { type: "boolean", short: "y" },
+        "force-rex-restart": { type: "boolean" },
+        json: { type: "boolean" },
+        "no-color": { type: "boolean" },
+        ascii: { type: "boolean" },
+        timeout: { type: "string" },
+      },
+    }));
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : "invalid arguments");
+  }
+  const dryRun = values["dry-run"] === true;
+  const yes = values.yes === true;
+  const forceRexRestart = values["force-rex-restart"] === true;
+  const json = values.json === true;
+  if (values.local && values.hosts !== undefined) return fail("--local and --hosts can't be used together");
+  if (forceRexRestart && !yes) return fail("--force-rex-restart requires --yes");
+  if (json && !yes && !dryRun) return fail("--json requires --yes or --dry-run");
+
+  let timeoutMs = DEFAULT_TARGET_TIMEOUT_MS;
+  if (values.timeout !== undefined) {
+    try {
+      timeoutMs = durationMs(values.timeout);
+    } catch {
+      timeoutMs = Number.NaN;
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs < MIN_UPDATE_TIMEOUT_MS || timeoutMs > MAX_UPDATE_TIMEOUT_MS) {
+      return fail("--timeout must be between 5s and 30m");
+    }
+  }
+
+  let config;
+  try {
+    config = readConfig();
+  } catch {
+    return fail("invalid rex-pack config");
+  }
+  try {
+    if (values.hosts !== undefined) parseHostsFilter(values.hosts);
+    if (values.only !== undefined) {
+      if (values.only.every((v) => v.trim() === "")) throw new UpdateError("--only needs at least one target name", 2);
+      parseOnlyFilter(values.only, resolveConfiguredTargets(config));
+    }
+  } catch (error) {
+    if (error instanceof UpdateError) return fail(error.message, error.exitCode);
+    throw error;
+  }
+
+  const u = deps.update ?? {};
+  const stdinIsTTY = u.stdinIsTTY ?? Boolean(process.stdin.isTTY);
+  if (!stdinIsTTY && !yes && !dryRun) return fail("non-interactive mode requires --yes or --dry-run");
+
+  const plan$ = u.planUpdates ?? planUpdates;
+  const execute$ = u.executeUpdates ?? executeUpdates;
+  const prompt = u.prompt ?? defaultPrompt;
+  const env = deps.env ?? process.env;
+
+  const controller = new AbortController();
+  const onSigint = () => controller.abort("SIGINT");
+  const onSigterm = () => controller.abort("SIGTERM");
+  process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+  const abortCode = (): number => (controller.signal.reason === "SIGTERM" ? 143 : 130);
+
+  const planOpts = {
+    ...(values.local ? { localOnly: true } : {}),
+    ...(values.hosts !== undefined ? { hosts: values.hosts } : {}),
+    ...(values.only !== undefined ? { only: values.only } : {}),
+    timeoutMs, dryRun, signal: controller.signal,
+  };
+  const runnerDeps = { config };
+  let display: LiveDisplay | null = null;
+  try {
+    if (json) {
+      const plan = await plan$(planOpts, runnerDeps);
+      if (controller.signal.aborted) return abortCode();
+      if (dryRun) {
+        stdout.write(JSON.stringify(toPublicUpdatePlan(plan), null, 2) + "\n");
+        return hostsNotOk(plan) ? 1 : 0;
+      }
+      const report = await execute$(plan, { yes: true, forceRexRestart, timeoutMs, signal: controller.signal }, runnerDeps);
+      stdout.write(JSON.stringify(toPublicUpdateReport(report), null, 2) + "\n");
+      return report.exitCode;
+    }
+
+    const renderOpts = resolveRenderOptions({ noColor: values["no-color"], ascii: values.ascii, stdout, env });
+    const liveDisplay = createLiveDisplay(stdout, renderOpts, u.now ? { now: u.now } : {});
+    display = liveDisplay;
+    const plan = await plan$({ ...planOpts, onEvent: (e) => liveDisplay.onEvent(e) }, runnerDeps);
+    if (controller.signal.aborted) return abortCode();
+    liveDisplay.pause();
+    if (dryRun) {
+      liveDisplay.stop();
+      stdout.write(renderPlan(plan, { ...renderOpts, showCommands: true }) + "\n");
+      return hostsNotOk(plan) ? 1 : 0;
+    }
+    liveDisplay.print(renderPlan(plan, renderOpts) + "\n\n");
+
+    const ask = async (question: string): Promise<boolean> => {
+      try {
+        return /^y(es)?$/i.test((await prompt(question, controller.signal)).trim());
+      } catch {
+        return false;
+      }
+    };
+    let declined = false;
+    const confirmPlan = async (): Promise<boolean> => {
+      const ok = await ask("Proceed with updates? [y/N] ");
+      if (ok) liveDisplay.resume();
+      else declined = true;
+      return ok;
+    };
+    const confirmRexRestart = async (req: RexRestartConfirmRequest): Promise<boolean> => {
+      liveDisplay.pause();
+      const count = req.activeSessions === null || req.sessionStateUnknown ? "unknown" : String(req.activeSessions);
+      const ok = await ask(`Rex Server on ${req.hostLabel} has ${count} active session(s). Restart Rex Server anyway? [y/N] `);
+      liveDisplay.resume();
+      return ok;
+    };
+    if (yes) liveDisplay.resume();
+    const report: ExecutedUpdateReport = await execute$(plan, {
+      yes, forceRexRestart, timeoutMs, signal: controller.signal, onEvent: (e) => liveDisplay.onEvent(e),
+    }, { ...runnerDeps, confirmPlan, confirmRexRestart });
+    if (declined) {
+      liveDisplay.stop();
+      stdout.write("No changes made.\n");
+      return report.exitCode;
+    }
+    liveDisplay.finish(report);
+    return report.exitCode;
+  } catch (error) {
+    display?.stop();
+    if (controller.signal.aborted) return abortCode();
+    if (error instanceof UpdateError) return fail(error.message, error.exitCode);
+    return fail(error instanceof Error ? error.message : String(error), 1);
+  } finally {
+    display?.stop();
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
   }
 }
 

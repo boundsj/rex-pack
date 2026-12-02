@@ -26,3 +26,9 @@ export {
   type TargetId, type TargetPlan, type TargetResult, type TargetSpec, type TargetStatus, type UpdatePlan,
   type UpdateReport,
 } from "./types.ts";
+export {
+  applyUpdateEvent, clampWidth, createLiveDisplay, createLiveState, LIVE_TICK_MS, liveStateFromPlan, MIN_RENDER_WIDTH,
+  reasonText, renderLiveFrame, renderPlan, renderSettledLine, renderSummary, resolveRenderOptions, resultText,
+  type LiveDisplay, type LiveDisplayHooks, type LiveDisplayStream, type LiveHost, type LiveTarget, type LiveTargetStatus,
+  type LiveUpdateState, type RenderOptions, type ResolveRenderInput,
+} from "./render.ts";
