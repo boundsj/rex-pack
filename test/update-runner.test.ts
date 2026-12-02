@@ -143,6 +143,8 @@ interface FakeHostOptions {
   execCleanupWarning?: Record<string, string>;
   /** Delay inside preflight, to spend a target's deadline. */
   preflightDelayMs?: number;
+  /** PID the server reports from `server status`. */
+  statusPid?: number;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -242,7 +244,8 @@ class FakeRunner implements HostRunner {
   }
 
   async queryRexStatus() {
-    return null;
+    if (this.opts.statusPid === undefined) return null;
+    return { pid: this.opts.statusPid, hostId: null, instanceId: "inst-1", rexVersion: "0.1.0", sessionCount: 0, endpoint: null };
   }
 
   async queryActiveRexSessions(): Promise<ActiveRexSessions> {
@@ -283,6 +286,8 @@ function harness(hosts: Record<string, FakeHostOptions>, extra: Partial<RunnerDe
     config: {},
     stateDir,
     env: {},
+    // Hermetic: a verified ancestry with no Rex process in it (these tests may run inside Rex).
+    processAncestry: () => [{ pid: 4000, ppid: 1, comm: "/bin/zsh" }],
     createRunner: (host: FleetHost, _rex, opts) => {
       const name = host.isLocal ? "local" : host.label;
       runnerOpts.push({ name, hostId: host.hostId, timeoutMs: opts?.timeoutMs });
@@ -965,4 +970,107 @@ test("#28: a busy skip or a decline keeps an existing disk != running restart vi
   const same = harness({ alpha: { rexServer: rexServer(), sessions: BUSY } });
   const plain = await planAndRun(same, { hosts: ["alpha"], only: ["rex-server"] }, { yes: true });
   assert.equal(result(plain.report, "alpha", "rex-server").status, "skipped", "no pending restart when disk == running");
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Round 2 review regressions (runner)
+
+test("R1-16: a forced local restart is deferred when the ancestry shows the local Rex server, even with a clean env", async () => {
+  const cases: Array<[string, RunnerDeps["processAncestry"], number | undefined, boolean]> = [
+    ["an ancestor is the server PID", () => [{ pid: 500, ppid: 400, comm: "/bin/zsh" }, { pid: 400, ppid: 1, comm: "/opt/x/server-launcher" }], 400, true],
+    ["an ancestor is a rex process", () => [{ pid: 500, ppid: 400, comm: "-zsh" }, { pid: 400, ppid: 1, comm: "/Users/u/.local/bin/rex" }], undefined, true],
+    ["the ancestry cannot be read", () => null, undefined, true],
+    ["a verified ancestry outside Rex", () => [{ pid: 500, ppid: 1, comm: "/usr/sbin/sshd" }], 400, false],
+  ];
+  for (const [what, processAncestry, statusPid, deferred] of cases) {
+    const h = harness({ local: { rexServer: rexServer(), sessions: BUSY, ...(statusPid ? { statusPid } : {}) } }, { env: {}, processAncestry });
+    const { report } = await planAndRun(h, { localOnly: true, only: ["rex-server"] }, { yes: true, forceRexRestart: true });
+    const r = result(report, "local", "rex-server");
+    assert.equal(r.status, deferred ? "restart_pending" : "updated", what);
+    assert.equal(h.runners.get("local")!.restartCalls.length, deferred ? 0 : 1, what);
+    if (deferred) assert.match(r.note ?? "", /restart deferred/, what);
+  }
+});
+
+test("R1-19: nested version reads and the restart get the target's deadline signal, not just the caller's", async () => {
+  const h = harness({ alpha: { clis: { claude: CLAUDE }, rexServer: rexServer() } });
+  await planAndRun(h, { hosts: ["alpha"], only: ["claude,rex-server"] }, { yes: true, timeoutMs: 5_000 });
+  const runner = h.runners.get("alpha")!;
+  assert.equal(runner.readCalls.length, 2);
+  for (const c of runner.readCalls) {
+    assert.ok(c.signal instanceof AbortSignal, "the version read gets the deadline signal");
+    assert.ok((c.timeoutMs ?? Infinity) <= 5_000);
+  }
+  assert.ok(runner.restartCalls[0]!.signal instanceof AbortSignal, "the restart gets the deadline signal");
+});
+
+test("R1-23: targets that failed during planning get failure logs, alone or next to other work", async () => {
+  const failing = cli({ probeError: `probe died token=${SECRET}` });
+  const only = harness({ alpha: { clis: { claude: failing } } });
+  const a = await planAndRun(only, { hosts: ["alpha"], only: ["claude"] }, { yes: true });
+  const r = result(a.report, "alpha", "claude");
+  assert.equal(r.status, "failed");
+  assert.ok(a.report.logDir, "a log directory is created even with nothing planned");
+  assert.ok(r.logPath && existsSync(r.logPath));
+  assert.equal(mode(r.logPath), 0o600);
+  assert.ok(!readFileSync(r.logPath, "utf8").includes(SECRET));
+  assert.equal(a.report.exitCode, 1);
+
+  const mixed = harness({ alpha: { clis: { claude: failing, codex: CODEX } } });
+  const b = await planAndRun(mixed, { hosts: ["alpha"], only: ["claude,codex"] }, { yes: true });
+  assert.equal(result(b.report, "alpha", "codex").status, "updated");
+  const failed = result(b.report, "alpha", "claude");
+  assert.ok(failed.logPath && existsSync(failed.logPath), "the initially failed target has a log in a mixed run");
+});
+
+test("R1-26: the Rex server is never updated or restarted without verified running and disk versions", async () => {
+  for (const missing of [{ runningVersion: null }, { diskVersion: null }] as const) {
+    const h = harness({ alpha: { rexServer: rexServer(missing) } });
+    const { report } = await planAndRun(h, { hosts: ["alpha"], only: ["rex-server"] }, { yes: true });
+    const r = result(report, "alpha", "rex-server");
+    assert.equal(r.status, "failed", JSON.stringify(missing));
+    assert.match(r.note ?? "", /could not read the (running|installed) Rex Server version/);
+    assert.equal(h.runners.get("alpha")!.execCalls.length, 0);
+    assert.equal(h.runners.get("alpha")!.restartCalls.length, 0);
+  }
+});
+
+test("R1-28: a busy host keeps a pending Homebrew restart visible", async () => {
+  const brew = rexServer({
+    brewFormula: "rex", runningVersion: "rex 1.0.0", diskVersion: "rex 1.1.0", binaryMatchesRunning: false,
+    runningBinaryPath: "/opt/homebrew/Cellar/rex/1.0.0/bin/rex", pathBinaryPath: "/opt/homebrew/Cellar/rex/1.1.0/bin/rex",
+    stableLinkPath: "/opt/homebrew/bin/rex", serviceManager: "launchd", os: "darwin", arch: "arm64",
+  });
+  const h = harness({ alpha: { rexServer: brew, sessions: { count: 1, unknown: false, sessionIds: ["s1"] } } });
+  const { report } = await planAndRun(h, { hosts: ["alpha"], only: ["rex-server"] }, { yes: true });
+  const r = result(report, "alpha", "rex-server");
+  assert.equal(r.status, "restart_pending");
+  assert.equal(r.diskVersion, "1.1.0");
+  assert.equal(h.runners.get("alpha")!.execCalls.length, 0);
+});
+
+test("R2-31: targets that resolve to the same installation and method are updated once, with every name kept", async () => {
+  const shared = cli({ resolvedPath: "/opt/team/bin/codex", realPath: "/opt/team/bin/codex", versionRaw: "codex-cli 0.1.0" }, "codex");
+  const config = { workers: { team: { use: "codex", command: "/opt/team/bin/codex" } } };
+  const h = harness({ alpha: { clis: { codex: shared, team: shared }, guard: () => ({ passed: true, reason: null }) } }, { config });
+  const { plan, report } = await planAndRun(h, { hosts: ["alpha"], only: ["codex,team"] }, { yes: true });
+  const targets = plan.hosts[0]!.targets.filter((t) => t.kind === "cli");
+  assert.equal(targets.length, 1, JSON.stringify(targets.map((t) => t.targetId)));
+  assert.equal(targets[0]!.targetId, "codex");
+  assert.ok(targets[0]!.aliases.includes("team"), "the folded target keeps the worker name");
+  const runner = h.runners.get("alpha")!;
+  assert.equal(runner.execCalls.length, 1, "one installer run for one installation");
+  assert.equal(runner.guardCalls.length, 1);
+  assert.ok(runner.guardCalls[0]!.target === "codex");
+  assert.equal(result(report, "alpha", "codex").status, "updated");
+
+  // When one of them is in use, the shared installation is not updated through the other.
+  const busy = harness({
+    alpha: { clis: { codex: shared, team: { ...shared, inUse: true, inUseReason: "1 active rex-pack job" } } },
+  }, { config });
+  const b = await planAndRun(busy, { hosts: ["alpha"], only: ["codex,team"] }, { yes: true });
+  const codex = result(b.report, "alpha", "codex");
+  assert.equal(codex.status, "skipped");
+  assert.equal(codex.reason, "in_use");
+  assert.equal(busy.runners.get("alpha")!.execCalls.length, 0);
 });

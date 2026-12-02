@@ -3,6 +3,7 @@
 // Terminal I/O stays out of this module: progress goes through the optional `onEvent` callback and
 // confirmations through injected hooks.
 
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -66,6 +67,18 @@ export interface RunnerDeps {
   confirmPlan?: (plan: UpdatePlan) => Promise<boolean>;
   /** Per-host Rex server restart confirmation. Calls are serialized. Missing means "declined". */
   confirmRexRestart?: (req: RexRestartConfirmRequest) => Promise<boolean>;
+  /**
+   * This process and its ancestors, nearest first, up to PID 1; null when that cannot be read.
+   * Default: `ps`. Used to tell whether the coordinator runs under the local Rex server.
+   */
+  processAncestry?: () => ProcessInfo[] | null;
+}
+
+/** One process in the coordinator's ancestry. `comm` is the executable path or name `ps` reports. */
+export interface ProcessInfo {
+  pid: number;
+  ppid: number;
+  comm: string;
 }
 
 export interface PlanOptions {
@@ -228,10 +241,60 @@ function hostSkippedTargets(specs: TargetSpec[], reason: SkipReason, note: strin
 }
 
 function classifyTargets(specs: TargetSpec[], inventory: { clis: Record<string, CliProbeInfo>; rexServer: RexServerProbeInfo }): TargetPlan[] {
-  return orderTargets(specs.map((spec) => {
+  return collapseSharedInstalls(orderTargets(specs.map((spec) => {
     if (spec.kind === "rex-server") return classifyRexServerInstall(inventory.rexServer);
     return classifyCliInstall(spec, inventory.clis[spec.id] ?? emptyCliProbe("the probe did not report this target"));
-  }));
+  })), inventory.clis);
+}
+
+/** The installation a CLI target resolved to on its host, or null when it has none. */
+function installKey(info: CliProbeInfo | undefined): string | null {
+  if (!info || !info.installed) return null;
+  return info.realPath ?? info.resolvedExecutable ?? info.resolvedPath ?? null;
+}
+
+/**
+ * Targets on one host that resolve to the same installation become one target, so it is never
+ * updated twice: planned targets with the same installation and update method fold into the first,
+ * which keeps every other target's ID and worker names as aliases (for job checks and display). When
+ * another target on that installation is skipped because it is in use, the folded target is skipped
+ * too. Custom wrappers are never folded.
+ */
+function collapseSharedInstalls(targets: TargetPlan[], clis: Record<string, CliProbeInfo>): TargetPlan[] {
+  const groups = new Map<string, TargetPlan[]>();
+  for (const t of targets) {
+    if (t.kind !== "cli" || t.customWrapper) continue;
+    const key = installKey(clis[t.targetId]);
+    if (key === null) continue;
+    groups.set(key, [...(groups.get(key) ?? []), t]);
+  }
+  const drop = new Set<TargetPlan>();
+  const replace = new Map<TargetPlan, TargetPlan>();
+  for (const members of groups.values()) {
+    if (members.length < 2) continue;
+    const busy = members.find((t) => t.status === "skipped" && t.reason === "in_use") ?? null;
+    const byMethod = new Map<string, TargetPlan[]>();
+    for (const t of members) if (t.status === "planned") byMethod.set(t.method, [...(byMethod.get(t.method) ?? []), t]);
+    for (const same of byMethod.values()) {
+      const [keep, ...rest] = same as [TargetPlan, ...TargetPlan[]];
+      if (rest.length === 0 && busy === null) continue;
+      const aliases = [...new Set([...keep.aliases, ...rest.flatMap((r) => [r.targetId, ...r.aliases])])]
+        .filter((a) => a !== keep.targetId);
+      let merged: TargetPlan = {
+        ...keep, aliases, label: rest.length ? [keep.label, ...rest.map((r) => r.label)].join(", ") : keep.label,
+      };
+      if (busy !== null) {
+        merged = {
+          ...merged, status: "skipped", reason: "in_use", action: null,
+          displayCommand: keep.action ? formatDisplayCommand(keep.action) : keep.displayCommand,
+          note: `same installation as ${busy.label}, which is in use${busy.note ? ` (${busy.note})` : ""}`,
+        };
+      }
+      replace.set(keep, merged);
+      for (const r of rest) drop.add(r);
+    }
+  }
+  return targets.filter((t) => !drop.has(t)).map((t) => replace.get(t) ?? t);
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -510,6 +573,7 @@ interface ExecContext {
   env: NodeJS.ProcessEnv;
   /** Remote temporary sessions that may still be open. A local Rex server step never runs while any remain. */
   pendingRemoteCleanup: () => string[];
+  processAncestry: () => ProcessInfo[] | null;
 }
 
 interface HostRun {
@@ -580,7 +644,13 @@ class TargetClock {
 const TIMED_OUT = "timed out";
 
 function specFor(run: HostRun, target: TargetPlan): TargetSpec {
-  return run.specs.get(target.targetId) ?? {
+  const spec = run.specs.get(target.targetId);
+  if (spec) {
+    // A folded target carries the other targets' names: they all protect the same installation.
+    const aliases = [...new Set([...spec.aliases, ...target.aliases])];
+    return aliases.length === spec.aliases.length ? spec : { ...spec, aliases };
+  }
+  return {
     id: target.targetId,
     kind: target.kind,
     cli: null,
@@ -692,13 +762,17 @@ async function runCliTarget(run: HostRun, target: TargetPlan, ctx: ExecContext, 
     return planToResult(target, { ...base, status: "failed", reason: null, note: `${TIMED_OUT} before the new version could be verified` });
   }
 
+  // The rest of the target's deadline, and its signal, bound the version read.
   const after = await runner.readTargetVersion(spec, {
     miseTool: target.method === "mise" ? pre.miseTool : null,
     binaryPath: pre.resolvedPath,
     timeoutMs: Math.min(clock.remaining(), 30_000),
-    ...sig,
+    signal: clock.signal,
   });
   appendFileSync(logPath, `version after: ${after === null ? "unknown" : redactSecrets(after)}\n`);
+  if (after === null && deadlinePassed(clock, ctx)) {
+    return planToResult(target, { ...base, status: "failed", reason: null, note: `${TIMED_OUT} before the new version could be verified` });
+  }
   const outcome = compareUpdateVersions(beforeVersion, after);
   if (outcome === "unverified") {
     return planToResult(target, { ...base, afterVersion: after, status: "failed", reason: null, note: "could not verify version after update" });
@@ -709,12 +783,53 @@ async function runCliTarget(run: HostRun, target: TargetPlan, ctx: ExecContext, 
   });
 }
 
+/** This process and its ancestors through `ps`, nearest first; null when any step cannot be read. */
+export function defaultProcessAncestry(): ProcessInfo[] | null {
+  const chain: ProcessInfo[] = [];
+  let pid = process.pid;
+  for (let i = 0; i < 256 && pid > 1; i++) {
+    const r = spawnSync("ps", ["-o", "ppid=,comm=", "-p", String(pid)], {
+      encoding: "utf8", timeout: 5000, env: { ...process.env, LC_ALL: "C" }, stdio: ["ignore", "pipe", "ignore"],
+    });
+    const m = r.status === 0 ? /^\s*(\d+)\s+(.+?)\s*$/.exec(r.stdout.split("\n")[0] ?? "") : null;
+    if (!m) return null;
+    const ppid = Number(m[1]);
+    chain.push({ pid, ppid, comm: m[2]! });
+    if (ppid === pid) return null;
+    pid = ppid;
+  }
+  return pid <= 1 ? chain : null;
+}
+
+/** A process that is a Rex server or client (by executable name), as ps reports it. */
+function isRexProcess(comm: string): boolean {
+  const name = comm.split("/").pop() ?? comm;
+  return /^rex(?:[ -]server)?$/i.test(name) || /\/Rex(?: Server)?\.app\//.test(comm);
+}
+
 /**
- * Whether this process may itself be running in a session of the local Rex server. A restart of
- * that server would end the process before it can verify and report, so it is deferred.
+ * Why this process may itself be running under the local Rex server, or null when it verifiably is
+ * not. A restart of that server would end the process before it can verify and report, so it is
+ * deferred. A wrapper can clear REX_SESSION and REX_BLOCK, so the process ancestry is checked too:
+ * any ancestor that is the server (by PID) or a Rex process, or an ancestry that cannot be read,
+ * counts as running under it.
  */
-function coordinatorInLocalRex(env: NodeJS.ProcessEnv): boolean {
-  return Boolean(env.REX_SESSION?.trim() || env.REX_BLOCK?.trim());
+function coordinatorUnderLocalRex(
+  env: NodeJS.ProcessEnv, ancestry: () => ProcessInfo[] | null, serverPid: number | null,
+): string | null {
+  if (env.REX_SESSION?.trim() || env.REX_BLOCK?.trim()) return "coordinator is running inside this Rex server";
+  let chain: ProcessInfo[] | null;
+  try {
+    chain = ancestry();
+  } catch {
+    chain = null;
+  }
+  if (chain === null) return "could not verify that the coordinator runs outside this Rex server";
+  for (const p of chain) {
+    if (serverPid !== null && (p.pid === serverPid || p.ppid === serverPid)) return "coordinator is running inside this Rex server";
+    if (isRexProcess(p.comm)) return "coordinator is running inside this Rex server";
+  }
+  return null;
 }
 
 async function runRexServerTarget(run: HostRun, target: TargetPlan, ctx: ExecContext, clock: TargetClock): Promise<TargetResult> {
@@ -748,6 +863,13 @@ async function runRexServerTarget(run: HostRun, target: TargetPlan, ctx: ExecCon
   if (!sameInstall(target, recheck) || recheck.action === null) return installChanged(target, recheck);
   const runningVersion = recheck.currentVersion;
   const diskBefore = recheck.diskVersion;
+  // Without both verified versions nothing can later tell an update from no change, or justify a restart.
+  if (runningVersion === null || diskBefore === null) {
+    return planToResult(target, {
+      status: "failed", reason: null, beforeVersion: runningVersion, diskVersion: diskBefore,
+      note: `could not read the ${runningVersion === null ? "running" : "installed"} Rex Server version before updating; not updated`,
+    });
+  }
   const sessions = await runner.queryActiveRexSessions([], clock.signal);
   if (deadlinePassed(clock, ctx)) return planToResult(target, { status: "failed", reason: null, note: TIMED_OUT, beforeVersion: runningVersion });
   ctx.signal?.throwIfAborted();
@@ -808,22 +930,27 @@ async function runRexServerTarget(run: HostRun, target: TargetPlan, ctx: ExecCon
   const stableLinkPath = action.kind === "rex-archive" ? null : (pre.stableLinkPath ?? null);
   const binaryPath = action.kind === "rex-archive" ? action.destPath : (stableLinkPath ?? pre.pathBinaryPath ?? pre.runningBinaryPath);
   const diskVersion = await runner.readTargetVersion(spec, {
-    binaryPath, stableLinkPath, timeoutMs: Math.min(clock.remaining(), 30_000), ...sig,
+    binaryPath, stableLinkPath, timeoutMs: Math.min(clock.remaining(), 30_000), signal: clock.signal,
   });
   appendFileSync(logPath, `disk version after: ${diskVersion === null ? "unknown" : redactSecrets(diskVersion)}\n`);
   if (diskVersion === null) {
-    return planToResult(target, { ...base, diskVersion: null, status: "failed", reason: null, note: "could not verify version after update" });
+    const note = deadlinePassed(clock, ctx) ? `${TIMED_OUT} before the new version could be verified` : "could not verify version after update";
+    return planToResult(target, { ...base, diskVersion: null, status: "failed", reason: null, note });
   }
-  if (runningVersion !== null && diskVersion === runningVersion) {
+  if (diskVersion === runningVersion) {
     return planToResult(target, { ...base, diskVersion, afterVersion: runningVersion, status: "already_latest", reason: null, note: null });
   }
   const disk = { ...base, diskVersion };
-  if (allowForceRestart && run.host.isLocal && coordinatorInLocalRex(ctx.env)) {
-    appendFileSync(logPath, "restart: deferred (this process runs inside the local Rex server)\n");
-    return planToResult(target, {
-      ...disk, status: "restart_pending", reason: null, afterVersion: runningVersion,
-      note: `updated on disk (${diskVersion}); restart deferred (coordinator is running inside this Rex server)`,
-    });
+  if (allowForceRestart && run.host.isLocal) {
+    const status = await runner.queryRexStatus(clock.signal, Math.min(clock.remaining(), 15_000)).catch(() => null);
+    const inside = coordinatorUnderLocalRex(ctx.env, ctx.processAncestry, status?.pid ?? null);
+    if (inside !== null) {
+      appendFileSync(logPath, `restart: deferred (${inside})\n`);
+      return planToResult(target, {
+        ...disk, status: "restart_pending", reason: null, afterVersion: runningVersion,
+        note: `updated on disk (${diskVersion}); restart deferred (${inside})`,
+      });
+    }
   }
   if (deadlinePassed(clock, ctx)) {
     appendFileSync(logPath, "restart: not attempted (timed out)\n");
@@ -842,8 +969,9 @@ async function runRexServerTarget(run: HostRun, target: TargetPlan, ctx: ExecCon
       expectedVersion: diskVersion,
       previousInstanceId: pre.instanceId,
       forceActiveSessions: allowForceRestart,
+      // What is left of this target's one deadline, and its signal (caller abort or deadline).
       timeoutMs: clock.remaining(),
-      ...sig,
+      signal: clock.signal,
     });
   } catch (err) {
     restart = { status: "failed", note: errorText(err), instanceId: null, rexVersion: null };
@@ -853,7 +981,7 @@ async function runRexServerTarget(run: HostRun, target: TargetPlan, ctx: ExecCon
     case "restarted":
       return planToResult(target, {
         ...disk, status: "updated", reason: null, afterVersion: restart.rexVersion ?? diskVersion,
-        note: `${runningVersion ?? "unknown"} -> ${restart.rexVersion ?? diskVersion}`,
+        note: `${runningVersion} -> ${restart.rexVersion ?? diskVersion}`,
       });
     case "skipped_active_sessions":
       return planToResult(target, {
@@ -924,7 +1052,8 @@ async function runTargets(run: HostRun, targets: TargetPlan[], ctx: ExecContext)
       }
       result = { ...result, note: result.note === null ? null : redactSecrets(result.note) };
     }
-    if (result.status === "failed" && result.logPath === null && target.status === "planned") {
+    // Every failure has a log, including a target that already failed while the host was planned.
+    if (result.status === "failed" && result.logPath === null && (target.status === "planned" || target.status === "failed")) {
       result = { ...result, logPath: writeFailureLog(run, result, ctx) };
     }
     ctx.emit({ type: "target_done", hostId: key, hostLabel: label, result });
@@ -978,7 +1107,9 @@ export async function executeUpdates(
   signal?.throwIfAborted();
 
   const anyHostFailed = plan.hosts.some((h) => hostFailed(h.status));
-  if (!anyPlanned && !anyHostFailed) {
+  // A target that failed during planning still needs its failure log, even when nothing else runs.
+  const anyTargetFailed = plan.hosts.some((h) => h.targets.some((t) => t.status === "failed"));
+  if (!anyPlanned && !anyHostFailed && !anyTargetFailed) {
     const hosts = plan.hosts.map((h) => hostReportFrom(h, h.targets.map((t) => planToResult(t))));
     for (const h of hosts) emit({ type: "host_done", host: h });
     return finishReport(plan, hosts, startedAt, now(), false, null, signal);
@@ -1038,6 +1169,7 @@ export async function executeUpdates(
     confirmRexRestart: deps.confirmRexRestart,
     env: deps.env ?? process.env,
     pendingRemoteCleanup,
+    processAncestry: deps.processAncestry ?? defaultProcessAncestry,
   };
 
   const reports = new Map<HostPlan, HostReport>();
