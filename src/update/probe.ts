@@ -770,17 +770,12 @@ if [ "$ps_ok" = true ]; then
     function selfcli(p) { return p ~ /(^|\/)rex-pack$/ || p ~ /\/rex-pack\/dist\/cli\.js$/ }
     function customhit(p,   i) { for (i = 0; i < nt; i++) if (tcustom[i] == "1" && base(p) == tbase[i]) return 1; return 0 }
     BEGIN { nt = 0 }
-    # pathat(s, p): p occurs in s as a whole argument run (start or blank before, end or blank after).
-    function pathat(s, p,   i, rest, off, b, a) {
+    # pathstart(s, p): s (the verbatim script-argument tail) starts with the whole path p.
+    function pathstart(s, p,   a) {
       if (p == "" || p !~ /^\//) return 0
-      rest = s; off = 0
-      while ((i = index(rest, p)) > 0) {
-        b = (off + i == 1) ? " " : substr(s, off + i - 1, 1)
-        a = substr(s, off + i + length(p), 1)
-        if ((b == " " || b == "\t") && (a == "" || a == " " || a == "\t")) return 1
-        off += i; rest = substr(s, off + 1)
-      }
-      return 0
+      if (substr(s, 1, length(p)) != p) return 0
+      a = substr(s, length(p) + 1, 1)
+      return a == "" || a == " " || a == "\t"
     }
     FILENAME == ARGV[1] {
       split($0, f, "\t"); tid[nt] = f[1]; tcli[nt] = f[2]; tbase[nt] = f[3]; tcustom[nt] = f[4]; treal[nt] = f[5]; texe[nt] = f[6]; nt++; next
@@ -795,18 +790,25 @@ if [ "$ps_ok" = true ]; then
       line = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", line); sub(/[ \t]+$/, "", line)
       n = split(line, tok, /[ \t]+/)
       if (n == 0) next
+      # Where each token sits in the original line, so a run of tokens is read back verbatim
+      # (repeated spaces inside a path survive) rather than rejoined with single spaces.
+      pos = 1; ll = length(line)
+      for (m = 1; m <= n; m++) {
+        while (pos <= ll && (substr(line, pos, 1) == " " || substr(line, pos, 1) == "\t")) pos++
+        ts[m] = pos; pos += length(tok[m]); te[m] = pos - 1
+      }
       exe = tok[1]; k = 1
       cm = comm[pid]
       if (cm != "") {
         acc = ""; found = 0
         for (j = 1; j <= n && j <= 16; j++) {
-          acc = (j == 1) ? tok[1] : acc " " tok[j]
+          acc = substr(line, 1, te[j])
           if (acc == cm) { exe = acc; k = j; found = 1; break }
         }
         if (!found) {
           acc = ""
           for (j = 1; j <= n && j <= 16; j++) {
-            acc = (j == 1) ? tok[1] : acc " " tok[j]
+            acc = substr(line, 1, te[j])
             if (samecmd(acc, cm)) { exe = acc; k = j; break }
           }
         }
@@ -823,32 +825,35 @@ if [ "$ps_ok" = true ]; then
           if (tok[j] ~ /^(-r|--require|--import|--loader|--experimental-loader|-m|-W|-X)$/) j++
           j++
         }
-        # The script path can contain spaces: extend it token by token (up to a flag) until it names
-        # a known CLI or a custom wrapper; otherwise keep the first token. A rex-pack match counts
-        # at once only where the path certainly ends (the end of the line or a flag). Anywhere else,
-        # such as "rex-pack tools/..." or "rex-pack CLI tools/...", the rest of the argument tail is
-        # still read, and the process is only treated as rex-pack when no longer reading names a CLI.
-        # An installed script is matched by its exact path first, before any option or hyphen in
-        # the argument tail is read: "node /x/rex-pack - CLI tools/.../cli.js" still names it.
-        # Then the unambiguous installed-script suffixes of the known CLIs.
+        # The script argument is read from the original text of the line, so repeated spaces in its
+        # path survive. An installed script is matched by its exact path at the start of that
+        # argument tail, before any option or hyphen in it is read: "node /x/rex-pack - CLI
+        # tools/.../cli.js" (with any run of spaces) still names it. Otherwise the script path can
+        # contain spaces: extend it token by token (up to a flag; a lone "-" may be part of a path)
+        # until it names a known CLI, ends in an installed-script suffix of one, or names a custom
+        # wrapper, and stop there. Nothing after the script (prompt text such as "--print Review
+        # .../codex.js") is ever read. A rex-pack match counts at once only where the path
+        # certainly ends (the end of the line or a flag). Anywhere else, such as "rex-pack
+        # tools/..." or "rex-pack CLI tools/...", reading continues, and the process is only
+        # treated as rex-pack when no longer reading names a CLI.
         if (!inline && j <= n) {
-          tail = tok[j]; for (m = j + 1; m <= n; m++) tail = tail " " tok[m]
+          rawtail = substr(line, ts[j])
           for (i = 0; i < nt && realhit < 0; i++) {
             if (tcustom[i] == "1") continue
-            if (pathat(tail, treal[i])) { realhit = i; script = treal[i] }
-            else if (pathat(tail, texe[i])) { realhit = i; script = texe[i] }
-          }
-          if (realhit < 0 && match(tail, /(pi-coding-agent\/dist\/bundle\/cli\.js|@openai\/codex\/bin\/codex\.js|@anthropic-ai\/claude-code\/cli\.js|\/muse-bin-[^ \t\/]*)([ \t]|$)/)) {
-            script = substr(tail, 1, RSTART + RLENGTH - 1); sub(/[ \t]$/, "", script)
+            if (pathstart(rawtail, treal[i])) { realhit = i; script = treal[i] }
+            else if (pathstart(rawtail, texe[i])) { realhit = i; script = texe[i] }
           }
         }
         if (!inline && j <= n && script == "") {
-          script = tok[j]; acc = tok[j]; selfacc = ""
+          script = tok[j]; selfacc = ""
           for (m = j; m <= n && m < j + 12; m++) {
-            if (m > j) { if (tok[m] ~ /^-/) break; acc = acc " " tok[m] }
-            if (cls("", acc) != "" || customhit(acc)) { script = acc; selfacc = ""; break }
+            if (m > j && tok[m] ~ /^-./) break
+            acc = substr(line, ts[j], te[m] - ts[j] + 1)
+            if (cls("", acc) != "" || customhit(acc) || acc ~ /(pi-coding-agent\/dist\/bundle\/cli\.js|@openai\/codex\/bin\/codex\.js|@anthropic-ai\/claude-code\/cli\.js|\/muse-bin-[^ \t\/]*)$/) {
+              script = acc; selfacc = ""; break
+            }
             if (selfcli(acc)) {
-              if (m == n || tok[m + 1] ~ /^-/) { script = acc; selfacc = ""; break }
+              if (m == n || tok[m + 1] ~ /^-./) { script = acc; selfacc = ""; break }
               if (selfacc == "") selfacc = acc
             }
           }

@@ -254,6 +254,16 @@ function installKey(info: CliProbeInfo | undefined): string | null {
 }
 
 /**
+ * Internal plan shape for a target that absorbed other targets on one installation. The member IDs
+ * never reach public JSON: `toPublicTargetPlan` copies named fields only.
+ */
+type MergedTargetPlan = TargetPlan & { mergedTargetIds?: readonly string[] };
+
+function mergedTargetIdsOf(plan: TargetPlan): readonly string[] {
+  return (plan as MergedTargetPlan).mergedTargetIds ?? [];
+}
+
+/**
  * Targets on one host that resolve to the same installation become one target, so it is never
  * updated twice: planned targets with the same installation and update method fold into the first,
  * which keeps every other target's ID and worker names as aliases (for job checks and display). When
@@ -280,8 +290,14 @@ function collapseSharedInstalls(targets: TargetPlan[], clis: Record<string, CliP
       if (rest.length === 0 && busy === null) continue;
       const aliases = [...new Set([...keep.aliases, ...rest.flatMap((r) => [r.targetId, ...r.aliases])])]
         .filter((a) => a !== keep.targetId);
-      let merged: TargetPlan = {
+      // The exact folded target IDs, kept apart from the display aliases (which mix target IDs and
+      // worker names), so the job checks take each member's own worker names and provider.
+      const mergedTargetIds = [...new Set([
+        ...mergedTargetIdsOf(keep), ...rest.flatMap((r) => [r.targetId, ...mergedTargetIdsOf(r)]),
+      ])].filter((id) => id !== keep.targetId);
+      let merged: MergedTargetPlan = {
         ...keep, aliases, label: rest.length ? [keep.label, ...rest.map((r) => r.label)].join(", ") : keep.label,
+        mergedTargetIds,
       };
       if (busy !== null) {
         merged = {
@@ -649,17 +665,16 @@ function specFor(run: HostRun, target: TargetPlan): TargetSpec {
   if (spec) {
     // A folded target carries the other targets' names: they all protect the same installation.
     const aliases = [...new Set([...spec.aliases, ...target.aliases])];
-    if (aliases.length === spec.aliases.length) return spec;
-    // The targets folded in are the added aliases that name another configured target. Each one's
-    // worker names and provider count against the surviving target, in preflight and in the guard.
+    const memberIds = mergedTargetIdsOf(target).filter((id) => id !== spec.id);
+    if (memberIds.length === 0) return aliases.length === spec.aliases.length ? spec : { ...spec, aliases };
+    // Each folded member's own worker names and provider count against the surviving target, in
+    // preflight and in the guard. Membership comes from the recorded IDs, never the display aliases.
     const own = spec as ScopedTargetSpec;
     const workerNames = new Set(own.workerNames ?? [spec.id, ...spec.aliases]);
     const providers = new Set(own.providers ?? []);
-    for (const a of target.aliases) {
-      if (spec.aliases.includes(a)) continue;
-      const member = run.specs.get(a) as ScopedTargetSpec | undefined;
-      if (!member) { workerNames.add(a); continue; }
-      if (member.id === spec.id) continue;
+    for (const id of memberIds) {
+      const member = run.specs.get(id) as ScopedTargetSpec | undefined;
+      if (!member) { workerNames.add(id); continue; }
       for (const n of member.workerNames ?? [member.id, ...member.aliases]) workerNames.add(n);
       for (const p of member.providers ?? []) providers.add(p);
       if (!member.customWrapper && member.cli !== null) providers.add(member.cli);

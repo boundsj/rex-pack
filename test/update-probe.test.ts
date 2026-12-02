@@ -3045,3 +3045,86 @@ test("R1-14 an empty listing at 10 ms with a host-status reply at 4,960 ms of 5,
   assert.deepEqual(fast.rex.sub("kill").map((c) => c.args), [["kill", "session:late"]]);
   assert.equal(fast.runner.registeredNonces.size, 0);
 });
+
+// ---------------------------------------------------------------------------------------------------
+// Round 6 regressions
+
+test("R5-33 (R6) a merged Claude target counts the folded Codex's `pi` worker and provider at preflight and in the guard", async () => {
+  // `workers.codex.use = "claude"` and `workers.pi.use = "codex"`: `codex` is both Claude's worker alias
+  // and the folded target's ID, and a job for worker `pi` has provider `codex`.
+  const config = { workers: { codex: { use: "claude" }, pi: { use: "codex" } } } as never;
+  const specs = withWorkerNames(resolveConfiguredTargets(config));
+  const claude = specs.find((s) => s.id === "claude")!;
+  const codex = specs.find((s) => s.id === "codex")!;
+  assert.deepEqual(codex.workerNames, ["pi"]);
+  // What the runner builds from the recorded member IDs: Codex's own worker names and provider.
+  const merged = {
+    ...claude, aliases: [...new Set([...claude.aliases, "codex", ...codex.aliases])],
+    workerNames: [...new Set([...claude.workerNames, ...codex.workerNames])], providers: ["codex"],
+  };
+  const raw = { v: 1, os: "linux", arch: "amd64", clis: { claude: { installed: true } }, ps: { ok: true, counts: {} }, rex: null };
+  const pre = (jobs: { names: Record<string, number>; pairs?: Array<[string | null, string | null, number]> }, t: typeof claude) =>
+    inventoryFromProbe(raw, [t], "t", { jobs: { state: "ok", ...jobs } }).clis.claude!.inUse;
+  assert.equal(pre({ names: { pi: 1 }, pairs: [["codex", "pi", 1]] }, merged), true);
+  assert.equal(pre({ names: { codex: 1 } }, merged), true, "legacy provider-only codex row");
+  assert.equal(pre({ names: { pi: 1 }, pairs: [["codex", "pi", 1]] }, claude), false, "Claude alone does not own the pi job");
+
+  const h = host(["sqlite3"]);
+  try {
+    const c = npmCodex(h);
+    // `claude` and `codex` are links to one executable.
+    symlinkSync("../lib/node_modules/@openai/codex/bin/codex.js", join(c.prefix, "bin/claude"));
+    const state = join(h.root, "state");
+    mkdirSync(state, { recursive: true });
+    const db = join(state, "jobs.sqlite");
+    for (const [legacy, row] of [[false, ["codex", "pi", "waiting"]], [true, ["codex", null, "waiting"]]] as Array<[boolean, [string, string | null, string]]>) {
+      rmSync(db, { force: true });
+      makeJobsDb(db, legacy, [row]);
+      const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
+      const r = await runner.execTargetGuarded(merged, c.action, c.guard, { timeoutMs: 30_000 });
+      assert.equal(r.guardPassed, false, `${JSON.stringify(row)}: ${r.stderr}`);
+      assert.match(r.guardReason ?? "", /rex-pack job/);
+      assert.equal(existsSync(join(h.marks, "npm-ran")), false, "the updater never ran");
+    }
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R1-10 (R6) the installed Pi script is matched verbatim: two spaces before the hyphen still count", () => {
+  const h = host();
+  try {
+    const script = exe(join(h.root, "rex-pack  - CLI tools", "pi/dist/main.js"), '#!/bin/sh\necho "0.70.0"\n');
+    symlinkSync(script, join(h.fake, "pi"));
+    fakePs(h.fake, [[`  300     1 node ${script} --mode rpc`, "/opt/homebrew/bin/node"]]);
+    const r = runProbe(h.env, builtins("pi"));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.inv.clis.pi!.realPath, script);
+    assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, { pi: 1 });
+    assert.equal(r.inv.clis.pi!.inUse, true);
+    assert.equal(r.inv.clis.pi!.inUseUnknown, false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R6-34 a CLI filename inside a Pi prompt never hides the running Pi or marks Codex busy", () => {
+  const h = host();
+  try {
+    const script = exe(join(h.root, "tools/pi/dist/main.js"), '#!/bin/sh\necho "0.70.0"\n');
+    symlinkSync(script, join(h.fake, "pi"));
+    const c = npmCodex(h);
+    for (const prompt of ["/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js", realpathSync(c.cli)]) {
+      for (const args of [`--print Review ${prompt}`, `Review ${prompt}`]) {
+        fakePs(h.fake, [[`  300     1 node ./pi ${args}`, "/opt/homebrew/bin/node"]]);
+        const r = runProbe(c.env, builtins("pi", "codex"));
+        assert.equal(r.status, 0, r.stderr);
+        assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, { pi: 1 }, args);
+        assert.equal(r.inv.clis.pi!.inUse, true, args);
+        assert.equal(r.inv.clis.codex!.inUse, false, args);
+      }
+    }
+  } finally {
+    h.cleanup();
+  }
+});

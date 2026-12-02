@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  executeUpdates, planUpdates, toPublicUpdatePlan, toPublicUpdateReport, UpdateError,
+  executeUpdates, planUpdates, toPublicTargetPlan, toPublicUpdatePlan, toPublicUpdateReport, UpdateError,
   type ExecutedUpdateReport, type FleetHost, type HostRunner, type RexRestartConfirmRequest, type RunnerDeps,
   type UpdateEvent, type UpdatePlan,
 } from "../src/update/index.ts";
@@ -1165,5 +1165,61 @@ test("R5-33 a waiting job for any CLI folded into a shared installation keeps it
     assert.equal(late.runners.get("alpha")!.guardCalls.length, 1);
     assert.equal(late.runners.get("alpha")!.execCalls.length, 0, `the guard refused ${JSON.stringify(pair)}`);
     assert.notEqual(result(g.report, "alpha", "claude").status, "updated");
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Round 6 regressions
+
+test("R5-33 (R6) folded member IDs are kept apart from worker aliases: a `pi` worker on the folded Codex still marks the shared install busy", async () => {
+  const shared = cli({ resolvedPath: "/opt/shared/bin/agent", realPath: "/opt/shared/bin/agent", versionRaw: "1.0.0" });
+  // `codex` is a worker alias of Claude AND the folded target's ID; Codex owns the `pi` worker.
+  const config = { workers: { codex: { use: "claude" }, pi: { use: "codex" } } } as never;
+  const busyFor = (target: TargetSpec, jobs: { names: Record<string, number>; pairs?: Array<[string | null, string | null, number]> }): boolean => {
+    const raw = { v: 1, os: "linux", arch: "amd64", clis: { [target.id]: { installed: true } }, ps: { ok: true, counts: {} }, rex: null };
+    return inventoryFromProbe(raw, [target], "alpha", { jobs: { state: "ok", ...jobs } }).clis[target.id]!.inUse;
+  };
+  const cases = [
+    { names: { pi: 1 }, pairs: [["codex", "pi", 1]] as Array<[string | null, string | null, number]> },
+    { names: { codex: 1 }, pairs: [["codex", null, 1]] as Array<[string | null, string | null, number]> },
+    { names: { codex: 1 } }, // legacy provider-only row, no pair data
+  ];
+  for (const jobs of cases) {
+    const label = JSON.stringify(jobs);
+    const seen: TargetSpec[] = [];
+    const pre = harness({
+      alpha: {
+        clis: { claude: shared, codex: shared },
+        preflight: { claude: (t) => { seen.push(t); return { ...shared, inUse: busyFor(t, jobs) }; } },
+        guard: () => ({ passed: true, reason: null }),
+      },
+    }, { config });
+    const p = await planAndRun(pre, { hosts: ["alpha"], only: ["claude,codex"] }, { yes: true });
+    const targets = p.plan.hosts[0]!.targets.filter((t) => t.kind === "cli");
+    assert.equal(targets.length, 1, JSON.stringify(targets.map((t) => t.targetId)));
+    assert.equal(targets[0]!.targetId, "claude");
+    assert.equal(seen.length, 1, "preflight ran on the merged target");
+    const scoped = seen[0] as TargetSpec & { workerNames?: readonly string[]; providers?: readonly string[] };
+    assert.ok(scoped.workerNames?.includes("pi"), `pi worker counts: ${JSON.stringify(scoped.workerNames)}`);
+    assert.ok(scoped.providers?.includes("codex"), `codex provider counts: ${JSON.stringify(scoped.providers)}`);
+    assert.ok(!scoped.providers?.includes("pi"), `pi is a worker name, not a folded provider: ${JSON.stringify(scoped.providers)}`);
+    assert.equal(result(p.report, "alpha", "claude").status, "skipped", label);
+    assert.equal(result(p.report, "alpha", "claude").reason, "in_use", label);
+    assert.equal(pre.runners.get("alpha")!.execCalls.length, 0, `preflight refused ${label}`);
+    // Public JSON never carries the internal member IDs.
+    assert.equal("mergedTargetIds" in toPublicTargetPlan(targets[0]!), false);
+
+    const late = harness({
+      alpha: {
+        clis: { claude: shared, codex: shared },
+        guard: (t) => (busyFor(t, jobs) ? { passed: false, reason: "it is in use by an active rex-pack job" } : { passed: true, reason: null }),
+      },
+    }, { config });
+    const g = await planAndRun(late, { hosts: ["alpha"], only: ["claude,codex"] }, { yes: true });
+    assert.equal(late.runners.get("alpha")!.guardCalls.length, 1);
+    assert.equal(late.runners.get("alpha")!.execCalls.length, 0, `the guard refused ${label}`);
+    const r = result(g.report, "alpha", "claude");
+    assert.equal(r.status, "skipped", label);
+    assert.equal(r.reason, "in_use", label);
   }
 });
