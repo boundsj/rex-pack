@@ -7,8 +7,8 @@
 // counts, so raw command lines (which can hold tokens) never reach Rex scrollback, JSON, or logs.
 
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { stateRoot } from "../jobs.ts";
@@ -17,7 +17,7 @@ import { spawnSupervised, type SupervisedChild } from "../usage/cli-sources.ts";
 import {
   isBuiltinCliTarget, parseVersion, redactSecrets, rexReleaseManifestUrl, REX_SERVER_TARGET,
   type BuiltinCliTarget, type CliProbeInfo, type ExecAction, type ExecResult, type HostInventory,
-  type RexExec, type RexServerProbeInfo, type RexServiceManager, type TargetSpec,
+  type RexExec, type RexServerProbeInfo, type RexServiceManager, type TargetId, type TargetSpec,
 } from "./types.ts";
 
 // ---------------------------------------------------------------------------------------------------
@@ -49,14 +49,21 @@ export interface RestartOptions {
   expectedHostId: string | null;
   /** Parsed version the restarted server must report, or null to accept any new instance. */
   expectedVersion: string | null;
+  /** Must be the running instance's ID: without it a "new" instance cannot be told from the old one. */
   previousInstanceId: string | null;
   forceActiveSessions: boolean;
+  /**
+   * The probe verified that the loaded service owns the running PID and will start it again
+   * (`RexServerProbeInfo.serviceVerified`). Anything but true leaves the server running and reports
+   * restart_pending, so an unmanaged server is never stopped.
+   */
+  serviceVerified?: boolean;
   timeoutMs: number;
   signal?: AbortSignal;
 }
 
 export interface ActiveRexSessions {
-  /** Sessions other than the excluded ones and rex-pack's own temporary update sessions. */
+  /** Sessions other than the exact excluded IDs (which must belong to this run). */
   count: number | null;
   unknown: boolean;
   sessionIds: string[];
@@ -76,11 +83,41 @@ export interface HostRunner {
   queryRexStatus(signal?: AbortSignal): Promise<RexStatusInfo | null>;
   queryActiveRexSessions(excludeSessionIds: string[], signal?: AbortSignal): Promise<ActiveRexSessions>;
   restartRexServer(opts: RestartOptions): Promise<RexRestartResult>;
+  /**
+   * Re-check a CLI target (installed, same executable and npm prefix, not in use, no Pi override)
+   * and run the update in the same on-host process, so nothing can change between the last check and
+   * the mutation. The action does not run when the guard refuses.
+   */
+  execTargetGuarded?(
+    target: TargetSpec, action: ExecAction, guard: TargetGuard, opts: { timeoutMs: number; signal?: AbortSignal },
+  ): Promise<GuardedExecResult>;
+}
+
+/** What the on-host guard compares against before running an update. Empty fields are not checked. */
+export interface TargetGuard {
+  /** `CliProbeInfo.realPath` from the plan. */
+  expectedRealPath?: string | null;
+  /** `CliProbeInfo.resolvedExecutable` from the plan. */
+  expectedExecutable?: string | null;
+  /** `CliProbeInfo.npmPrefix` from the plan. */
+  expectedNpmPrefix?: string | null;
+}
+
+export interface GuardedExecResult extends ExecResult {
+  /** true: the guard passed and the action ran. false: refused, nothing ran. null: no verdict came back. */
+  guardPassed: boolean | null;
+  guardReason: string | null;
+  cleanupWarning?: string;
 }
 
 export interface ReadVersionOptions {
   miseTool?: string | null;
   binaryPath?: string | null;
+  /**
+   * Rex server: the stable PATH or prefix link (`RexServerProbeInfo.stableLinkPath`). Preferred over
+   * `binaryPath`, which for Homebrew is the old version-specific keg after `brew upgrade`.
+   */
+  stableLinkPath?: string | null;
   timeoutMs?: number;
   signal?: AbortSignal;
 }
@@ -139,15 +176,94 @@ frame() {
   b64 "$2"
   printf '\n__RP_UPD_END_%s__\n' "$1"
 }
+# redact: stdin to stdout with common credential shapes masked, on this host, before anything is
+# framed into Rex scrollback (bearer and basic auth, sk-/gh*_/JWT tokens, URL userinfo, and
+# token=, secret=, password=, api_key= style assignments or flags). Lines inside a nested
+# rex-pack frame are base64 of output that was already sanitized on this host, so they pass as is.
+redact() {
+  LC_ALL=C sed -E \
+    -e '/^__RP_UPD_BEGIN_[A-Za-z0-9]+__$/,/^__RP_UPD_END_[A-Za-z0-9]+__$/b' \
+    -e 's#([Aa]uthorization["]?[[:space:]]*[:=][[:space:]]*["]?)(([Bb]earer|[Bb]asic|[Tt]oken)[[:space:]]+)?[^[:space:]"]+#\1\2***#g' \
+    -e 's#([Bb]earer[[:space:]]+)[A-Za-z0-9._~+/=-]+#\1***#g' \
+    -e 's#sk-[A-Za-z0-9_-]{6,}#sk-***#g' \
+    -e 's#(gh[pousr]_)[A-Za-z0-9]{8,}#\1***#g' \
+    -e 's#github_pat_[A-Za-z0-9_]{8,}#github_pat_***#g' \
+    -e 's#eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{2,}(\.[A-Za-z0-9_-]*)?#eyJ***#g' \
+    -e 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]:"]+:[^/@[:space:]"]+@#\1***:***@#g' \
+    -e 's#(--?[A-Za-z0-9-]*([Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo]?[Rr]?[Dd]|[Aa][Pp][Ii]-?[Kk][Ee][Yy])[[:space:]]+)[^-[:space:]][^[:space:]]*#\1***#g' \
+    -e 's#([A-Za-z0-9_.-]*([Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo]?[Rr]?[Dd]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy])[A-Za-z0-9_.-]*["]?[[:space:]]*[=:][[:space:]]*["]?)[^[:space:]"&,;*][^[:space:]"&,;]*#\1***#g'
+}
+`;
+
+/** python3 reader for Pi's settings.json: prints set, unset, or unreadable. */
+const PI_SETTINGS_PY = sh`
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        d = json.load(f)
+except Exception:
+    print("unreadable")
+    sys.exit(0)
+if not isinstance(d, dict):
+    print("unreadable")
+    sys.exit(0)
+v = d.get("selfUpdateCommand")
+print("unset" if v is None or v == "" else "set")
+`;
+
+/** node reader for Pi's settings.json (same output as the python3 one). */
+const PI_SETTINGS_JS = sh`
+let d;
+try { d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); } catch { console.log("unreadable"); process.exit(0); }
+if (d === null || typeof d !== "object" || Array.isArray(d)) { console.log("unreadable"); process.exit(0); }
+const v = d.selfUpdateCommand;
+console.log(v === undefined || v === null || v === "" ? "unset" : "set");
+`;
+
+/** Read-only python3 fallback for the jobs database when sqlite3 is missing: PROVIDER<TAB>WORKER rows. */
+const JOBS_PY = sh`
+import sqlite3, sys
+from urllib.request import pathname2url
+c = sqlite3.connect("file:" + pathname2url(sys.argv[1]) + "?mode=ro", uri=True, timeout=3)
+cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}
+if "status" not in cols or "provider" not in cols:
+    sys.exit(3)
+w = "worker_name" if "worker_name" in cols else "NULL"
+rows = c.execute("SELECT provider, " + w + " FROM jobs WHERE status IN (?, ?, ?, ?)", ("launching", "running", "blocked", "waiting"))
+for p, n in rows:
+    print(str(p or "") + "\t" + str(n or ""))
 `;
 
 const PROBE_SCRIPT = SH_COMMON + sh`
-# rex-pack update probe. Arguments: NONCE DBCHECK, then groups of five: ID KIND CLI COMMAND CUSTOM.
-# Read-only: never runs a mise shim, never runs a custom wrapper, never prints raw ps lines.
+# rex-pack update probe. Arguments: NONCE FLAGS, then groups of five: ID KIND CLI COMMAND CUSTOM.
+# FLAGS: 0 or 1 (legacy: 1 = check the jobs database), or letters: d = check the jobs database,
+# l = this is the coordinator's own machine (never follow REX_SERVER to another server),
+# g = guard mode: EXPECT_REAL EXPECT_EXE EXPECT_NPM_PREFIX JOB_NAMES, one target group, then the
+# update command. Guard mode re-checks that target and, only if it is still safe, execs the command
+# in this same process, so nothing can change between the last check and the update.
+# Read-only otherwise: never runs a mise shim, never runs a custom wrapper, never prints raw ps lines.
 nonce=$1
-dbcheck=$2
+flags=$2
 shift 2
 case "$nonce" in ''|*[!A-Za-z0-9]*) echo "rex-pack update probe: bad nonce" >&2; exit 2 ;; esac
+dbcheck=0; local_host=0; guard=0
+case "$flags" in
+  1) dbcheck=1 ;;
+  0) ;;
+  *)
+    case "$flags" in *d*) dbcheck=1 ;; esac
+    case "$flags" in *l*) local_host=1 ;; esac
+    case "$flags" in *g*) guard=1 ;; esac
+    ;;
+esac
+# A local probe must only ever see this machine's Rex server, even if REX_SERVER names a remote one.
+if [ "$local_host" = 1 ]; then unset REX_SERVER; fi
+g_real=""; g_exe=""; g_npm=""; g_names=""; g_cli=""; g_custom=""
+if [ "$guard" = 1 ]; then
+  if [ $# -lt 9 ]; then echo "rex-pack update guard: missing arguments" >&2; exit 2; fi
+  g_real=$1; g_exe=$2; g_npm=$3; g_names=$4
+  shift 4
+fi
 unset MUSE_LAUNCHER_INSTALL
 MUSE_NO_AUTO_UPDATE=1 MUSE_LOGIN=0 MISE_AUTO_INSTALL=0 CI=1 NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1
 GIT_TERMINAL_PROMPT=0 DEBIAN_FRONTEND=noninteractive
@@ -158,6 +274,10 @@ if [ -z "$work" ] || [ ! -d "$work" ]; then echo "rex-pack update probe: could n
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+esc_char=$(printf '\033')
+pi_py='${PI_SETTINGS_PY}'
+pi_js='${PI_SETTINGS_JS}'
+jobs_py='${JOBS_PY}'
 
 js() {
   if [ -z "$1" ]; then printf 'null'; return 0; fi
@@ -179,15 +299,33 @@ bounded() {
   return "$b_rc"
 }
 
+# first_version FILE: the first line of a successful --version stdout that looks like a version,
+# without escape sequences, redacted, and cut to 200 characters. Stderr is never used.
+first_version() {
+  sed "s/$esc_char\[[0-9;?]*[A-Za-z]//g" "$1" 2>/dev/null | LC_ALL=C tr -d '\000-\010\013\014\016-\037\177' \
+    | sed -n '/[0-9][0-9]*\.[0-9]/{p;q;}' | cut -c 1-200 | redact
+}
+
 rp() {
   if command -v realpath >/dev/null 2>&1 && realpath "$1" 2>/dev/null; then return 0; fi
   if readlink -f "$1" 2>/dev/null; then return 0; fi
   printf '%s\n' "$1"
 }
 
+# is_shim PATH REALPATH: either path is a version-manager shim (mise, rtx, asdf) or mise itself.
 is_shim() {
-  case "$1" in */mise/shims/*|*/mise/command-wrappers/*) return 0 ;; esac
-  case "$2" in */mise) return 0 ;; esac
+  for s_p in "$1" "$2"; do
+    case "$s_p" in */mise/shims/*|*/mise/command-wrappers/*|*/rtx/shims/*|*/asdf/shims/*|*/.asdf/shims/*) return 0 ;; esac
+  done
+  case "$2" in */mise|*/rtx) return 0 ;; esac
+  return 1
+}
+# is_mise_shim PATH REALPATH: a shim that mise (or rtx) itself can resolve with which.
+is_mise_shim() {
+  for s_p in "$1" "$2"; do
+    case "$s_p" in */mise/shims/*|*/mise/command-wrappers/*|*/rtx/shims/*) return 0 ;; esac
+  done
+  case "$2" in */mise|*/rtx) return 0 ;; esac
   return 1
 }
 
@@ -197,16 +335,32 @@ mise_which() {
   case "$m_bin" in /*) ;; *) return 1 ;; esac
   bounded 20 "$work/mw" "$m_bin" which "$1" || return 1
   m_path=$(sed -n '1p' "$work/mw")
-  case "$m_path" in /*) printf '%s\n' "$m_path" ;; *) return 1 ;; esac
+  case "$m_path" in /*) ;; *) return 1 ;; esac
+  m_real=$(rp "$m_path")
+  if is_shim "$m_path" "$m_real"; then return 1; fi
+  printf '%s\n' "$m_path"
 }
 
-# resolve_exe NAME: a runnable path for NAME that is never a mise shim.
+# resolve_exe NAME: a runnable path for NAME that is never a version-manager shim.
 resolve_exe() {
   r_p=$(command -v "$1" 2>/dev/null) || return 1
   case "$r_p" in /*) ;; *) return 1 ;; esac
   r_r=$(rp "$r_p")
   if is_shim "$r_p" "$r_r"; then mise_which "$\{1##*/}"; return $?; fi
   printf '%s\n' "$r_p"
+}
+
+# pi_settings FILE: set, unset, or unreadable, from a structural JSON parse (python3 or node).
+pi_settings() {
+  if [ ! -r "$1" ]; then echo unreadable; return 0; fi
+  if p_exe=$(resolve_exe python3) && bounded 10 "$work/pis" "$p_exe" -I -c "$pi_py" "$1"; then
+    p_res=$(sed -n '1p' "$work/pis")
+  elif p_exe=$(resolve_exe node) && bounded 10 "$work/pis" "$p_exe" -e "$pi_js" "$1"; then
+    p_res=$(sed -n '1p' "$work/pis")
+  else
+    p_res=unreadable
+  fi
+  case "$p_res" in set|unset) echo "$p_res" ;; *) echo unreadable ;; esac
 }
 
 case "$(uname -s 2>/dev/null)" in Darwin) os=darwin ;; Linux) os=linux ;; FreeBSD) os=freebsd ;; *) os=unknown ;; esac
@@ -216,7 +370,7 @@ cli_sep=""
 probe_cli() {
   c_id=$1; c_cli=$2; c_cmd=$3; c_custom=$4
   c_installed=false; c_resolved=""; c_real=""; c_ver=""; c_shim=false; c_misetool=""; c_npmprefix=""
-  c_npmpkg=""; c_npmw=false; c_curnpm=""; c_brew=""; c_piov=""; c_muse=false; c_exe=""
+  c_npmpkg=""; c_npmw=false; c_curnpm=""; c_brew=""; c_piov=""; c_muse=false; c_exe=""; c_npmbin=""
   c_resolved=$(command -v "$c_cmd" 2>/dev/null) || c_resolved=""
   case "$c_resolved" in /*) ;; *) c_resolved="" ;; esac
   if [ -n "$c_resolved" ]; then
@@ -224,7 +378,15 @@ probe_cli() {
     c_exe=$c_resolved
     if is_shim "$c_resolved" "$c_real"; then
       c_shim=true
-      if c_exe=$(mise_which "$\{c_cmd##*/}"); then c_installed=true; c_real=$(rp "$c_exe"); else c_exe=""; c_real=""; fi
+      if c_exe=$(mise_which "$\{c_cmd##*/}"); then
+        c_installed=true; c_real=$(rp "$c_exe")
+      elif is_mise_shim "$c_resolved" "$c_real"; then
+        # mise says it is not installed: the shim would only install it.
+        c_exe=""; c_real=""
+      else
+        # An asdf-style shim: installed, but its backing executable is not verified.
+        c_installed=true; c_exe=""
+      fi
     else
       c_installed=true
     fi
@@ -240,7 +402,10 @@ probe_cli() {
           *) c_npmpkg=$(printf '%s\n' "$c_rest" | cut -d/ -f1) ;;
         esac
         if [ -w "$c_npmprefix/lib/node_modules" ]; then c_npmw=true; fi
-        if n_exe=$(resolve_exe npm) && bounded 30 "$work/np" "$n_exe" prefix -g; then c_curnpm=$(sed -n '1p' "$work/np"); fi
+        if n_exe=$(resolve_exe npm); then
+          c_npmbin=$n_exe
+          if bounded 30 "$work/np" "$n_exe" prefix -g; then c_curnpm=$(sed -n '1p' "$work/np"); fi
+        fi
         ;;
     esac
     case "$c_real" in
@@ -248,8 +413,7 @@ probe_cli() {
       */Caskroom/*) c_brew=$(printf '%s\n' "$c_real" | sed -n 's|.*/Caskroom/\([^/]*\)/.*|\1|p' | sed -n '1p') ;;
     esac
     if [ "$c_custom" != 1 ] && [ -n "$c_exe" ]; then
-      bounded 20 "$work/ver" "$c_exe" --version
-      c_ver=$(cat "$work/ver" "$work/ver.err" 2>/dev/null | sed -n '1,5p' | cut -c 1-200)
+      if bounded 20 "$work/ver" "$c_exe" --version; then c_ver=$(first_version "$work/ver"); fi
     fi
     if [ "$c_cli" = muse ] && [ -f "$c_real" ]; then
       if [ "$(head -c 2 "$c_real" 2>/dev/null)" = '#!' ] && grep -q 'muse-bin' "$c_real" 2>/dev/null; then c_muse=true; fi
@@ -257,16 +421,27 @@ probe_cli() {
     if [ "$c_cli" = pi ]; then
       if [ -n "$\{PI_SELF_UPDATE_COMMAND:-}" ]; then
         c_piov="PI_SELF_UPDATE_COMMAND"
-      elif [ -f "$HOME/.pi/agent/settings.json" ] && grep -q '"selfUpdateCommand"[[:space:]]*:[[:space:]]*"[^"]' "$HOME/.pi/agent/settings.json" 2>/dev/null; then
-        c_piov="selfUpdateCommand in ~/.pi/agent/settings.json"
+      else
+        for p_file in "$HOME/.pi/agent/settings.json" "$\{PI_CODING_AGENT_DIR:+$PI_CODING_AGENT_DIR/settings.json}"; do
+          [ -n "$p_file" ] || continue
+          [ -e "$p_file" ] || continue
+          case "$(pi_settings "$p_file")" in
+            set)
+              if [ "$p_file" = "$HOME/.pi/agent/settings.json" ]; then c_piov="selfUpdateCommand in ~/.pi/agent/settings.json"
+              else c_piov="selfUpdateCommand in \$PI_CODING_AGENT_DIR/settings.json"; fi
+              break
+              ;;
+            unreadable) c_piov=unreadable ;;
+          esac
+        done
       fi
     fi
   fi
   {
-    printf '%s%s:{"installed":%s,"resolvedPath":%s,"realPath":%s,"versionRaw":%s,"isMiseShim":%s,' \
-      "$cli_sep" "$(js "$c_id")" "$c_installed" "$(js "$c_resolved")" "$(js "$c_real")" "$(js "$c_ver")" "$c_shim"
-    printf '"miseTool":%s,"npmPrefix":%s,"currentNpmGlobalPrefix":%s,"npmPackage":%s,"npmPrefixWritable":%s,' \
-      "$(js "$c_misetool")" "$(js "$c_npmprefix")" "$(js "$c_curnpm")" "$(js "$c_npmpkg")" "$c_npmw"
+    printf '%s%s:{"installed":%s,"resolvedPath":%s,"realPath":%s,"resolvedExecutable":%s,"versionRaw":%s,"isMiseShim":%s,' \
+      "$cli_sep" "$(js "$c_id")" "$c_installed" "$(js "$c_resolved")" "$(js "$c_real")" "$(js "$c_exe")" "$(js "$c_ver")" "$c_shim"
+    printf '"miseTool":%s,"npmPrefix":%s,"currentNpmGlobalPrefix":%s,"npmPackage":%s,"npmPrefixWritable":%s,"npmBinaryPath":%s,' \
+      "$(js "$c_misetool")" "$(js "$c_npmprefix")" "$(js "$c_curnpm")" "$(js "$c_npmpkg")" "$c_npmw" "$(js "$c_npmbin")"
     printf '"brewFormula":%s,"piSelfUpdateOverride":%s,"isMuseLauncher":%s,"customWrapper":%s}' \
       "$(js "$c_brew")" "$(js "$c_piov")" "$c_muse" "$([ "$c_custom" = 1 ] && echo true || echo false)"
   } >>"$work/clis"
@@ -275,6 +450,36 @@ probe_cli() {
 
 jkey() {
   tr ',{}[' '\n\n\n\n' <"$2" | sed -n 's/^[[:space:]]*"'"$1"'"[[:space:]]*:[[:space:]]*"\{0,1\}\([^",]*\)"\{0,1\}[[:space:]]*$/\1/p' | sed -n '1p'
+}
+
+# service_check: sets r_svcok=true only when the loaded service owns the running PID (or socket
+# activation is live) and something will start the server again after a stop.
+service_check() {
+  r_svcok=false
+  [ -n "$r_pid" ] || return 0
+  if [ "$r_svc" = systemd-user ]; then
+    s_ctl=$(resolve_exe systemctl) || return 0
+    bounded 10 "$work/sd" "$s_ctl" --user show rex.service -p LoadState -p ActiveState -p MainPID -p Restart || return 0
+    s_load=$(sed -n 's/^LoadState=//p' "$work/sd" | sed -n '1p')
+    s_act=$(sed -n 's/^ActiveState=//p' "$work/sd" | sed -n '1p')
+    s_pid=$(sed -n 's/^MainPID=//p' "$work/sd" | sed -n '1p')
+    s_rst=$(sed -n 's/^Restart=//p' "$work/sd" | sed -n '1p')
+    s_sock=false
+    if bounded 10 "$work/ss" "$s_ctl" --user is-active rex.socket && [ "$(sed -n '1p' "$work/ss")" = active ]; then s_sock=true; fi
+    [ "$s_load" = loaded ] || return 0
+    if [ "$s_sock" = true ]; then r_svcok=true; return 0; fi
+    if [ "$s_act" = active ] && [ "$s_pid" = "$r_pid" ] && [ -n "$s_rst" ] && [ "$s_rst" != no ]; then r_svcok=true; fi
+  elif [ "$r_svc" = launchd ]; then
+    s_ctl=$(resolve_exe launchctl) || return 0
+    s_uid=$(id -u 2>/dev/null) || return 0
+    case "$s_uid" in ''|*[!0-9]*) return 0 ;; esac
+    bounded 10 "$work/ld" "$s_ctl" print "gui/$s_uid/com.superlogical.rex.server" || return 0
+    s_pid=$(sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\).*$/\1/p' "$work/ld" | sed -n '1p')
+    s_keep=false
+    if grep -q '^[[:space:]]*properties = .*keepalive' "$work/ld" 2>/dev/null; then s_keep=true; fi
+    if [ "$s_pid" = "$r_pid" ] && [ "$s_keep" = true ]; then r_svcok=true; fi
+  fi
+  return 0
 }
 
 probe_rex() {
@@ -295,7 +500,7 @@ probe_rex() {
   r_bin=$r_runreal
   if [ -z "$r_bin" ] || [ ! -x "$r_bin" ]; then r_bin=$r_cmd; fi
   r_dver=""
-  if [ -n "$r_bin" ] && bounded 15 "$work/rv" "$r_bin" version; then r_dver=$(sed -n '1p' "$work/rv" | cut -c 1-200); fi
+  if [ -n "$r_bin" ] && bounded 15 "$work/rv" "$r_bin" version; then r_dver=$(first_version "$work/rv"); fi
   r_v=$r_rver; [ -n "$r_v" ] || r_v=$r_dver
   case "$r_v" in *-preview*) r_chan=preview ;; *-snapshot*) r_chan=snapshot ;; '') r_chan="" ;; *) r_chan=stable ;; esac
   r_app=false
@@ -312,6 +517,7 @@ probe_rex() {
     if ! grep -qF "$r_runreal" "$r_unit" 2>/dev/null && ! grep -qF "$r_running" "$r_unit" 2>/dev/null \
       && ! grep -qF "$r_hrel" "$r_unit" 2>/dev/null; then r_svc=unknown; fi
   fi
+  service_check
   r_brew=""
   case "$r_runreal" in
     */Cellar/rex/*) if b_exe=$(resolve_exe brew) && bounded 30 "$work/bl" "$b_exe" list --versions rex; then r_brew=rex; fi ;;
@@ -337,8 +543,9 @@ probe_rex() {
   if [ -n "$r_cmd" ] || [ "$r_status" = true ]; then r_inst_ok=true; fi
   printf '{"installed":%s,"statusOk":%s,"hostId":%s,"instanceId":%s,"runningVersion":%s,"diskVersion":%s,' \
     "$r_inst_ok" "$r_status" "$(js "$r_host")" "$(js "$r_inst")" "$(js "$r_rver")" "$(js "$r_dver")"
-  printf '"runningBinaryPath":%s,"pathBinaryPath":%s,"channel":%s,"isRexAppManaged":%s,"serviceManager":"%s",' \
-    "$(js "$r_runreal")" "$(js "$r_pathreal")" "$(js "$r_chan")" "$r_app" "$r_svc"
+  printf '"runningBinaryPath":%s,"pathBinaryPath":%s,"stableLinkPath":%s,"channel":%s,"isRexAppManaged":%s,' \
+    "$(js "$r_runreal")" "$(js "$r_pathreal")" "$(js "$r_cmd")" "$(js "$r_chan")" "$r_app"
+  printf '"serviceManager":"%s","serviceVerified":%s,' "$r_svc" "$r_svcok"
   printf '"brewFormula":%s,"isSystemPackage":%s,"binaryWritable":%s,"binaryMatchesRunning":%s,"sessionCount":%s}' \
     "$(js "$r_brew")" "$r_sys" "$r_w" "$r_match" "$(jn "$r_sess")"
 }
@@ -352,66 +559,165 @@ while [ $# -ge 5 ]; do
   else
     probe_cli "$1" "$3" "$4" "$5"
     printf '%s\t%s\t%s\t%s\n' "$1" "$3" "$\{4##*/}" "$5" >>"$work/targets"
+    g_cli=$3; g_custom=$5
   fi
   shift 5
+  # Guard mode checks exactly one target; what follows is the update command.
+  if [ "$guard" = 1 ]; then break; fi
 done
 
-# In-use processes, classified here so raw command lines never leave this host.
+# In-use processes, classified here so raw command lines never leave this host. The executable is
+# found first (ps comm is the full path on macOS and the short name on Linux, so paths with spaces
+# survive), then an interpreter's script argument; helper exclusions only look at those two.
 ps_ok=false
 if ps -axo pid=,ppid=,args= >"$work/ps" 2>/dev/null; then ps_ok=true
 elif ps -eo pid=,ppid=,args= >"$work/ps" 2>/dev/null; then ps_ok=true
 fi
 ps_counts='{}'
 if [ "$ps_ok" = true ]; then
+  ps -axo pid=,comm= >"$work/pscomm" 2>/dev/null || ps -eo pid=,comm= >"$work/pscomm" 2>/dev/null || : >"$work/pscomm"
   ps_counts=$(LC_ALL=C awk -v self="$self" "$esc_fn"'
     function base(p,   n) { n = p; sub(/.*\//, "", n); return n }
-    function cls(a0, a1,   b, i1) {
-      b = base(a0)
-      i1 = (b ~ /^(node|nodejs|bun|deno|python[0-9.]*)$/) ? a1 : ""
-      if (b == "claude" || a0 ~ /\/claude\/versions\// || i1 ~ /@anthropic-ai\/claude-code\//) return "claude"
-      if (b == "codex" || b ~ /^codex-(x86_64|aarch64)/ || base(i1) == "codex.js" || i1 ~ /@openai\/codex\//) return "codex"
-      if (b == "agy" || b ~ /^antigravity(-cli)?$/) return "agy"
-      if (b == "pi" || i1 ~ /\/dist\/bundle\/cli\.js$/ || i1 ~ /pi-coding-agent\//) return "pi"
-      if (b == "grok" || b ~ /^grok-[0-9]/) return "grok"
-      if (b == "muse" || b ~ /^muse-bin/) return "muse"
+    function interp(b) { return b ~ /^(node|nodejs|bun|deno|python[0-9.]*|sh|bash|zsh|dash|env)$/ }
+    function helper(p) { return p != "" && (p ~ /\.app\/Contents\// || p ~ /Crashpad|ShipIt|ChatGPT for Chrome|Grok Bot/) }
+    function samecmd(acc, cm,   ba, bc) {
+      if (acc == cm) return 1
+      ba = base(acc); bc = base(cm)
+      return ba == bc || (length(bc) >= 15 && index(ba, bc) == 1)
+    }
+    function cls(exe, script,   b, s) {
+      b = base(exe); s = base(script)
+      if (b == "claude" || s == "claude" || exe ~ /\/claude\/versions\// || script ~ /@anthropic-ai\/claude-code\//) return "claude"
+      if (b == "codex" || s == "codex" || b ~ /^codex-(x86_64|aarch64)/ || s == "codex.js" || script ~ /@openai\/codex\//) return "codex"
+      if (b == "agy" || s == "agy" || b ~ /^antigravity(-cli)?$/) return "agy"
+      if (b == "pi" || s == "pi" || script ~ /\/dist\/bundle\/cli\.js$/ || script ~ /pi-coding-agent\//) return "pi"
+      if (b == "grok" || s == "grok" || b ~ /^grok-[0-9]/) return "grok"
+      if (b == "muse" || s == "muse" || b ~ /^muse-bin/) return "muse"
       return ""
     }
     BEGIN { nt = 0 }
     FILENAME == ARGV[1] { split($0, f, "\t"); tid[nt] = f[1]; tcli[nt] = f[2]; tbase[nt] = f[3]; tcustom[nt] = f[4]; nt++; next }
+    FILENAME == ARGV[2] {
+      l = $0; sub(/^[ \t]+/, "", l); p = l; sub(/[ \t].*$/, "", p); c = l; sub(/^[0-9]+[ \t]+/, "", c); sub(/[ \t]+$/, "", c)
+      comm[p] = c; next
+    }
     {
       if ($1 == self || $2 == self) next
-      a0 = $3; a1 = $4; b0 = base(a0)
-      if (b0 == "rex-pack" || (b0 ~ /^(node|nodejs|bun|deno)$/ && a1 ~ /rex-pack/)) next
-      if ($0 ~ /--chrome-native-host/ || $0 ~ /\.app\/Contents\// || $0 ~ /Crashpad|ShipIt|ChatGPT for Chrome|Grok Bot/) next
-      c = cls(a0, a1)
+      pid = $1
+      line = $0; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", line); sub(/[ \t]+$/, "", line)
+      n = split(line, tok, /[ \t]+/)
+      if (n == 0) next
+      exe = tok[1]; k = 1
+      cm = comm[pid]
+      if (cm != "") {
+        acc = ""; found = 0
+        for (j = 1; j <= n && j <= 16; j++) {
+          acc = (j == 1) ? tok[1] : acc " " tok[j]
+          if (acc == cm) { exe = acc; k = j; found = 1; break }
+        }
+        if (!found) {
+          acc = ""
+          for (j = 1; j <= n && j <= 16; j++) {
+            acc = (j == 1) ? tok[1] : acc " " tok[j]
+            if (samecmd(acc, cm)) { exe = acc; k = j; break }
+          }
+        }
+      }
+      b0 = base(exe); script = ""; j = k + 1
+      if (b0 == "env") {
+        while (j <= n && (tok[j] ~ /^-/ || tok[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/)) { if (tok[j] == "-u" || tok[j] == "-C") j++; j++ }
+        if (j <= n) { exe = tok[j]; b0 = base(exe); j++ }
+      }
+      if (interp(b0) && b0 != "env") {
+        inline = 0
+        while (j <= n && tok[j] ~ /^-/) {
+          if (tok[j] ~ /^(-e|--eval|-p|--print|-c)$/) { inline = 1; break }
+          if (tok[j] ~ /^(-r|--require|--import|--loader|--experimental-loader|-m|-W|-X)$/) j++
+          j++
+        }
+        if (!inline && j <= n) script = tok[j]
+      }
+      if (b0 == "rex-pack" || script ~ /rex-pack/) next
+      if (line ~ /(^|[ \t])--chrome-native-host([ \t=]|$)/) next
+      if (helper(exe) || helper(script)) next
+      c = cls(exe, script)
       for (i = 0; i < nt; i++) {
-        if (tcustom[i] == "1") { if (b0 == tbase[i]) count[i]++ }
+        if (tcustom[i] == "1") { if (b0 == tbase[i] || base(script) == tbase[i]) count[i]++ }
         else if (c != "" && tcli[i] == c) count[i]++
       }
     }
     END { ORS = ""; printf "{"; sep = ""; for (i = 0; i < nt; i++) if (count[i] > 0) { printf "%s\"%s\":%d", sep, esc(tid[i]), count[i]; sep = "," } printf "}" }
-  ' "$work/targets" "$work/ps") || { ps_ok=false; ps_counts='{}'; }
+  ' "$work/targets" "$work/pscomm" "$work/ps") || { ps_ok=false; ps_counts='{}'; }
 fi
-rm -f "$work/ps"
+rm -f "$work/ps" "$work/pscomm"
 
-# Active rex-pack jobs, read-only. Current schema has worker_name; older ones only provider.
+# Active rex-pack jobs, read-only, as PROVIDER<TAB>WORKER rows so a job always counts against its
+# built-in provider as well as any worker name. Older schemas have only provider.
 jobs_state=skipped
 jobs_names='{}'
+jobs_pairs='[]'
+: >"$work/jobs"
 if [ "$dbcheck" = 1 ]; then
   jobs_db="$\{REX_PACK_STATE_DIR:-$\{XDG_STATE_HOME:-$HOME/.local/state}/rex-pack}/jobs.sqlite"
   jobs_where="WHERE status IN ('launching','running','blocked','waiting')"
   if [ ! -e "$jobs_db" ]; then jobs_state=absent
-  elif ! command -v sqlite3 >/dev/null 2>&1; then jobs_state=no_sqlite
-  elif bounded 15 "$work/jobs" sqlite3 -readonly -cmd ".timeout 3000" "$jobs_db" "SELECT COALESCE(worker_name, provider) FROM jobs $jobs_where;"; then jobs_state=ok
-  elif bounded 15 "$work/jobs" sqlite3 -readonly -cmd ".timeout 3000" "$jobs_db" "SELECT provider FROM jobs $jobs_where;"; then jobs_state=ok
-  else jobs_state=unreadable
+  else
+    jobs_state=no_sqlite
+    if s_exe=$(resolve_exe sqlite3); then
+      if bounded 15 "$work/jobs" "$s_exe" -readonly -cmd ".timeout 3000" "$jobs_db" "SELECT provider || char(9) || COALESCE(worker_name, '') FROM jobs $jobs_where;"; then jobs_state=ok
+      elif bounded 15 "$work/jobs" "$s_exe" -readonly -cmd ".timeout 3000" "$jobs_db" "SELECT provider || char(9) FROM jobs $jobs_where;"; then jobs_state=ok
+      else jobs_state=unreadable
+      fi
+    fi
+    if [ "$jobs_state" = no_sqlite ] && p_exe=$(resolve_exe python3); then
+      if bounded 15 "$work/jobs" "$p_exe" -I -c "$jobs_py" "$jobs_db"; then jobs_state=ok; else jobs_state=unreadable; fi
+    fi
   fi
   if [ "$jobs_state" = ok ]; then
-    jobs_names=$(LC_ALL=C awk "$esc_fn"'
-      NF > 0 { n[$0]++ }
+    jobs_names=$(LC_ALL=C awk -F '\t' "$esc_fn"'
+      $1 != "" || $2 != "" { k = ($2 != "") ? $2 : $1; n[k]++ }
       END { ORS = ""; printf "{"; sep = ""; for (k in n) { printf "%s\"%s\":%d", sep, esc(k), n[k]; sep = "," } printf "}" }
-    ' "$work/jobs") || { jobs_state=unreadable; jobs_names='{}'; }
+    ' "$work/jobs") || jobs_state=unreadable
+    jobs_pairs=$(LC_ALL=C awk -F '\t' "$esc_fn"'
+      $1 != "" || $2 != "" { k = $1 "\t" $2; n[k]++; p[k] = $1; w[k] = $2 }
+      END { ORS = ""; printf "["; sep = ""; for (k in n) { printf "%s[\"%s\",\"%s\",%d]", sep, esc(p[k]), esc(w[k]), n[k]; sep = "," } printf "]" }
+    ' "$work/jobs") || jobs_state=unreadable
+    if [ "$jobs_state" != ok ]; then jobs_names='{}'; jobs_pairs='[]'; fi
   fi
+fi
+
+if [ "$guard" = 1 ]; then
+  # job_match: an active job's provider or worker name belongs to the guarded target.
+  job_match() {
+    LC_ALL=C awk -F '\t' -v names=",$g_names," -v cli="$g_cli" -v custom="$g_custom" '
+      { p = tolower($1); w = tolower($2)
+        if ((custom != "1" && p != "" && p == cli) || (w != "" && index(names, "," w ",") > 0) || (p != "" && index(names, "," p ",") > 0)) found = 1 }
+      END { exit found ? 0 : 1 }' "$work/jobs"
+  }
+  g_reason=""
+  if [ -z "$g_cli" ]; then g_reason="guarded updates only cover CLI targets"
+  elif [ "$c_installed" != true ]; then g_reason="it is no longer installed"
+  elif [ -n "$g_real" ] && [ "$c_real" != "$g_real" ]; then g_reason="it now resolves to a different installation"
+  elif [ -n "$g_exe" ] && [ "$c_exe" != "$g_exe" ]; then g_reason="it now resolves to a different executable"
+  elif [ -n "$g_npm" ] && [ "$c_npmprefix" != "$g_npm" ]; then g_reason="its npm prefix changed"
+  elif [ -n "$c_piov" ]; then g_reason="Pi has a custom update command (or its settings could not be read)"
+  elif [ "$ps_ok" != true ]; then g_reason="could not check whether it is in use"
+  elif [ "$ps_counts" != '{}' ]; then g_reason="it is in use by a running process"
+  elif [ "$dbcheck" = 1 ] && [ "$jobs_state" != ok ] && [ "$jobs_state" != absent ]; then g_reason="could not read the rex-pack jobs database"
+  elif [ "$dbcheck" = 1 ] && [ "$jobs_state" = ok ] && job_match; then g_reason="it is in use by an active rex-pack job"
+  fi
+  g_file=$\{RP_GUARD_FILE:-}
+  unset RP_GUARD_FILE
+  if [ -n "$g_reason" ]; then
+    if [ -n "$g_file" ]; then printf '{"passed":false,"reason":%s}' "$(js "$g_reason")" >"$g_file"; fi
+    echo "rex-pack update: not updated: $g_reason" >&2
+    exit 87
+  fi
+  if [ $# -eq 0 ]; then echo "rex-pack update guard: no update command" >&2; exit 2; fi
+  if [ -n "$g_file" ]; then printf '{"passed":true,"reason":null}' >"$g_file"; fi
+  rm -rf "$work"
+  trap - EXIT INT TERM
+  exec "$@"
 fi
 
 if [ "$want_rex" = true ]; then probe_rex >"$work/rex.json"; else printf 'null' >"$work/rex.json"; fi
@@ -419,7 +725,7 @@ if [ "$want_rex" = true ]; then probe_rex >"$work/rex.json"; else printf 'null' 
 {
   printf '{"v":1,"os":"%s","arch":"%s","clis":{' "$os" "$arch"
   cat "$work/clis"
-  printf '},"ps":{"ok":%s,"counts":%s},"jobs":{"state":"%s","names":%s},"rex":' "$ps_ok" "$ps_counts" "$jobs_state" "$jobs_names"
+  printf '},"ps":{"ok":%s,"counts":%s},"jobs":{"state":"%s","names":%s,"pairs":%s},"rex":' "$ps_ok" "$ps_counts" "$jobs_state" "$jobs_names" "$jobs_pairs"
   cat "$work/rex.json"
   printf '}'
 } >"$work/result.json"
@@ -513,7 +819,13 @@ fi
 new=$(find "$work/x" -type f -name rex | sed -n '1p')
 [ -n "$new" ] || fail "the archive has no rex binary; $dest was not changed"
 chmod 755 "$new" || fail "could not mark the new binary executable"
-"$new" version </dev/null >/dev/null 2>&1 || fail "the downloaded rex does not run; $dest was not changed"
+"$new" version </dev/null >"$work/staged-version" 2>/dev/null || fail "the downloaded rex does not run; $dest was not changed"
+# The staged binary must be the release the manifest names, or a stale archive could pass as new.
+staged=$(sed -n '1p' "$work/staged-version" | cut -c 1-200)
+case " $staged " in
+  *" $version "*) ;;
+  *) fail "the downloaded rex reports '$staged', not $version from the release manifest; $dest was not changed" ;;
+esac
 mv -f "$new" "$dest" || fail "could not replace $dest"
 printf 'installed rex %s at %s\n' "$version" "$dest"
 printf 'version=%s\n' "$version"
@@ -529,39 +841,104 @@ export function buildRexArchiveUpdateScript(): string {
 }
 
 const REMOTE_WRAPPER = SH_COMMON + sh`
-# rex-pack update remote wrapper. Arguments: NONCE TIMEOUT_SECS CWD COMMAND [ARG]...
-# Runs COMMAND off the pane's terminal with a host-side watchdog, so the child dies on time even if
-# the Rex connection that started it is gone. Prints framed stdout, stderr, and the exit status.
-nonce=$1; secs=$2; cwd=$3
-shift 3
+# rex-pack update remote wrapper. Arguments: NONCE TIMEOUT_SECS CWD EXPECT_HOST_ID COMMAND [ARG]...
+# Runs COMMAND off the pane's terminal with a host-side watchdog, so the child (and every process in
+# its group) dies on time even if the Rex connection that started it is gone. With EXPECT_HOST_ID,
+# the command only runs after this host's Rex server reports that exact host ID. Prints framed,
+# redacted, size-bounded stdout and stderr, the guard verdict (if any), and the exit status.
+nonce=$1; secs=$2; cwd=$3; expect_host=$4
+shift 4
 case "$nonce" in ''|*[!A-Za-z0-9]*) echo "rex-pack update: bad nonce" >&2; exit 2 ;; esac
 case "$secs" in ''|*[!0-9]*) secs=180 ;; esac
 work=$(mktemp -d 2>/dev/null || mktemp -d -t rpupd 2>/dev/null) || work=""
 if [ -z "$work" ] || [ ! -d "$work" ]; then echo "rex-pack update: could not create a temp dir" >&2; exit 3; fi
-rc=0; to=false
+rc=0; to=false; host_check=ok
 : >"$work/out"; : >"$work/err"
-if [ -n "$cwd" ] && ! cd "$cwd" 2>"$work/err"; then
+
+# descendants PID: every live descendant of PID (used only when the child has no process group).
+descendants() {
+  { ps -axo pid=,ppid= 2>/dev/null || ps -eo pid=,ppid= 2>/dev/null; } | awk -v root="$1" '
+    { kids[$2] = kids[$2] " " $1 }
+    END {
+      q = root
+      while (q != "") {
+        nq = ""; m = split(q, a, " ")
+        for (i = 1; i <= m; i++) { if (a[i] == "") continue; n = split(kids[a[i]], c, " "); for (j = 1; j <= n; j++) { print c[j]; nq = nq " " c[j] } }
+        q = nq
+      }
+    }'
+}
+# sig_tree SIG: signal the child's whole process group, or its process tree without one.
+sig_tree() {
+  if [ "$grp" = true ]; then kill -"$1" -"$pid" 2>/dev/null; return 0; fi
+  for t in $(descendants "$pid") "$pid"; do kill -"$1" "$t" 2>/dev/null; done
+  return 0
+}
+alive() {
+  if [ "$grp" = true ]; then kill -0 -"$pid" 2>/dev/null; else kill -0 "$pid" 2>/dev/null; fi
+}
+
+if [ -n "$expect_host" ]; then
+  host_check=missing
+  hc_rex=$(command -v rex 2>/dev/null) || hc_rex=""
+  case "$hc_rex" in /*) ;; *) hc_rex="" ;; esac
+  case "$hc_rex" in */mise/shims/*|*/rtx/shims/*|*/asdf/shims/*|*/.asdf/shims/*) hc_rex="" ;; esac
+  if [ -n "$hc_rex" ]; then
+    "$hc_rex" server status --json --autostart=false </dev/null >"$work/hs" 2>/dev/null &
+    hc_pid=$!
+    ( sleep 15; kill -KILL "$hc_pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+    hc_dog=$!
+    if wait "$hc_pid"; then
+      hc_id=$(tr ',{}[' '\n\n\n\n' <"$work/hs" | sed -n 's/^[[:space:]]*"host_id"[[:space:]]*:[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' | sed -n '1p')
+      if [ -z "$hc_id" ]; then host_check=missing
+      elif [ "$hc_id" = "$expect_host" ]; then host_check=ok
+      else host_check=mismatch
+      fi
+    fi
+    kill "$hc_dog" 2>/dev/null
+  fi
+fi
+
+if [ "$host_check" != ok ]; then
+  rc=125
+  echo "rex-pack update: this host's Rex server did not confirm the expected host ID; nothing was run" >"$work/err"
+elif [ -n "$cwd" ] && ! cd "$cwd" 2>"$work/err"; then
   rc=126
 else
+  RP_GUARD_FILE="$work/guard"
+  export RP_GUARD_FILE
   set -m 2>/dev/null
   "$@" </dev/null >"$work/out" 2>"$work/err" &
   pid=$!
-  ( sleep "$secs"; : >"$work/timedout"; kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
-    sleep 5; kill -KILL -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+  # kill -0 on the negative PID succeeds only if the child leads its own process group.
+  grp=false
+  if kill -0 -"$pid" 2>/dev/null; then grp=true; fi
+  ( sleep "$secs"; : >"$work/timedout"; sig_tree TERM; sleep 5; sig_tree KILL ) </dev/null >/dev/null 2>&1 &
   dog=$!
   set +m 2>/dev/null
-  trap 'kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null' HUP INT TERM
+  unset RP_GUARD_FILE
+  trap 'sig_tree TERM' HUP INT TERM
   wait "$pid"; rc=$?
   while kill -0 "$pid" 2>/dev/null; do wait "$pid"; rc=$?; done
   trap - HUP INT TERM
-  kill -TERM -"$dog" 2>/dev/null || kill -TERM "$dog" 2>/dev/null
-  if [ -f "$work/timedout" ]; then to=true; rc=124; fi
+  if [ -f "$work/timedout" ]; then
+    # The watchdog fired: let it finish the KILL escalation even though the direct child is gone
+    # (a descendant may ignore TERM), then make sure nothing in the group survives.
+    wait "$dog" 2>/dev/null
+    n=0
+    while alive && [ "$n" -lt 10 ]; do sig_tree KILL; sleep 1; n=$((n + 1)); done
+    to=true; rc=124
+  else
+    kill -TERM -"$dog" 2>/dev/null || kill -TERM "$dog" 2>/dev/null
+  fi
 fi
-tail -c ${OUTPUT_TAIL_BYTES} "$work/out" >"$work/out.tail"
-tail -c ${OUTPUT_TAIL_BYTES} "$work/err" >"$work/err.tail"
-printf '{"exitCode":%s,"timedOut":%s}' "$rc" "$to" >"$work/meta"
+# Bound and redact on this host, before anything reaches Rex scrollback.
+tail -c ${OUTPUT_TAIL_BYTES} "$work/out" | redact >"$work/out.tail"
+tail -c ${OUTPUT_TAIL_BYTES} "$work/err" | redact >"$work/err.tail"
+printf '{"exitCode":%s,"timedOut":%s,"hostCheck":"%s"}' "$rc" "$to" "$host_check" >"$work/meta"
 frame "$nonce"o "$work/out.tail"
 frame "$nonce"e "$work/err.tail"
+if [ -s "$work/guard" ]; then frame "$nonce"g "$work/guard"; fi
 frame "$nonce"x "$work/meta"
 rm -rf "$work"
 exit "$rc"
@@ -623,15 +1000,22 @@ const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? 
 const bool = (v: unknown): boolean => v === true;
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
-interface JobCheck {
+/** One active-job group: its stored provider, its worker name (null when none), and how many. */
+export type JobPair = [provider: string | null, worker: string | null, count: number];
+
+export interface JobCheck {
   state: "ok" | "absent" | "no_sqlite" | "unreadable" | "skipped";
+  /** Legacy shape: count per worker name (or provider when there is none). */
   names: Record<string, number>;
+  /** Count per (provider, worker) pair. Preferred: a job always counts against its built-in provider. */
+  pairs?: JobPair[];
 }
 
 function emptyCli(probeError?: string): CliProbeInfo {
   return {
     ...(probeError === undefined ? {} : { probeError }),
-    installed: false, resolvedPath: null, realPath: null, versionRaw: null, isMiseShim: false, miseTool: null,
+    installed: false, resolvedPath: null, realPath: null, resolvedExecutable: null, npmBinaryPath: null,
+    versionRaw: null, isMiseShim: false, miseTool: null,
     npmPrefix: null, currentNpmGlobalPrefix: null, npmPackage: null, npmPrefixWritable: false, brewFormula: null,
     piSelfUpdateOverride: null, isMuseLauncher: false, inUse: false, inUseReason: null, inUseUnknown: false,
   };
@@ -641,9 +1025,9 @@ function emptyRex(os: RexServerProbeInfo["os"], arch: RexServerProbeInfo["arch"]
   return {
     ...(probeError === undefined ? {} : { probeError }),
     installed: false, runningVersion: null, diskVersion: null, runningBinaryPath: null, pathBinaryPath: null,
-    instanceId: null, hostId: null, channel: null, os, arch, isRexAppManaged: false, brewFormula: null,
-    isSystemPackage: false, binaryWritable: false, binaryMatchesRunning: false, serviceManager: "unknown",
-    activeSessions: null, sessionStateUnknown: true,
+    stableLinkPath: null, instanceId: null, hostId: null, channel: null, os, arch, isRexAppManaged: false,
+    brewFormula: null, isSystemPackage: false, binaryWritable: false, binaryMatchesRunning: false,
+    serviceManager: "unknown", serviceVerified: false, activeSessions: null, sessionStateUnknown: true,
   };
 }
 
@@ -660,6 +1044,40 @@ function jobMatchesTarget(name: string, target: TargetSpec): boolean {
   const key = name.toLowerCase();
   if (key === target.id.toLowerCase() || target.aliases.some((a) => a.toLowerCase() === key)) return true;
   return !target.customWrapper && target.cli !== null && key === target.cli;
+}
+
+/** Active jobs that count against a target: by built-in provider, worker name, or legacy name. */
+function jobCountForTarget(jobs: JobCheck, target: TargetSpec): number {
+  let count = 0;
+  if (jobs.pairs) {
+    for (const [provider, worker, n] of jobs.pairs) {
+      if ((provider && jobMatchesTarget(provider, target)) || (worker && jobMatchesTarget(worker, target))) count += n;
+    }
+    return count;
+  }
+  for (const [name, n] of Object.entries(jobs.names)) if (jobMatchesTarget(name, target)) count += n;
+  return count;
+}
+
+function parsePairs(v: unknown): JobPair[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: JobPair[] = [];
+  for (const p of v) {
+    if (!Array.isArray(p) || typeof p[2] !== "number") continue;
+    out.push([str(p[0]), str(p[1]), p[2]]);
+  }
+  return out;
+}
+
+/** Add one active job to a JobCheck under construction. */
+function addJob(names: Record<string, number>, pairs: Map<string, JobPair>, provider: string | null, worker: string | null): void {
+  const name = worker || provider;
+  if (name) names[name] = (names[name] ?? 0) + 1;
+  if (!provider && !worker) return;
+  const key = `${provider ?? ""}\t${worker ?? ""}`;
+  const pair = pairs.get(key);
+  if (pair) pair[2]++;
+  else pairs.set(key, [provider || null, worker || null, 1]);
 }
 
 function plural(n: number, word: string): string {
@@ -685,7 +1103,8 @@ export function inventoryFromProbe(
     const state = pick(["ok", "absent", "no_sqlite", "unreadable", "skipped"] as const, rj.state, "unreadable");
     const names: Record<string, number> = {};
     if (isObj(rj.names)) for (const [k, v] of Object.entries(rj.names)) if (typeof v === "number") names[k] = v;
-    jobs = { state, names };
+    const pairs = parsePairs(rj.pairs);
+    jobs = pairs ? { state, names, pairs } : { state, names };
   }
 
   const clis: Record<string, CliProbeInfo> = {};
@@ -697,8 +1116,7 @@ export function inventoryFromProbe(
       continue;
     }
     const processes = num(counts[target.id]) ?? 0;
-    let jobCount = 0;
-    for (const [name, n] of Object.entries(jobs.names)) if (jobMatchesTarget(name, target)) jobCount += n;
+    const jobCount = jobCountForTarget(jobs, target);
     const reasons: string[] = [];
     if (processes > 0) reasons.push(`${plural(processes, "running process")}`);
     if (jobCount > 0) reasons.push(`${jobCount} active rex-pack job${jobCount === 1 ? "" : "s"}`);
@@ -706,6 +1124,8 @@ export function inventoryFromProbe(
       installed: bool(c.installed),
       resolvedPath: str(c.resolvedPath),
       realPath: str(c.realPath),
+      resolvedExecutable: str(c.resolvedExecutable),
+      npmBinaryPath: str(c.npmBinaryPath),
       versionRaw: c.versionRaw === null || c.versionRaw === undefined ? null : redactSecrets(String(c.versionRaw)),
       isMiseShim: bool(c.isMiseShim),
       miseTool: str(c.miseTool),
@@ -718,7 +1138,8 @@ export function inventoryFromProbe(
       isMuseLauncher: bool(c.isMuseLauncher),
       inUse: reasons.length > 0,
       inUseReason: reasons.length > 0 ? reasons.join(", ") : null,
-      inUseUnknown: !psOk || jobs.state === "unreadable",
+      // An existing jobs database nobody could read may hold a waiting job with no process yet.
+      inUseUnknown: !psOk || jobs.state === "unreadable" || jobs.state === "no_sqlite",
       ...(bool(c.customWrapper) ? { customWrapper: true } : {}),
     };
   }
@@ -736,6 +1157,7 @@ export function inventoryFromProbe(
       diskVersion: str(r.diskVersion),
       runningBinaryPath: str(r.runningBinaryPath),
       pathBinaryPath: str(r.pathBinaryPath),
+      stableLinkPath: str(r.stableLinkPath),
       instanceId: str(r.instanceId),
       hostId,
       channel: str(r.channel),
@@ -747,6 +1169,7 @@ export function inventoryFromProbe(
       binaryWritable: bool(r.binaryWritable),
       binaryMatchesRunning: bool(r.binaryMatchesRunning),
       serviceManager: pick(SERVICE_VALUES, r.serviceManager, "unknown"),
+      serviceVerified: r.serviceVerified === true,
       activeSessions: sessions === null ? null : Math.max(0, sessions - (opts.ownSessions ?? 0)),
       sessionStateUnknown: !statusOk || sessions === null,
     };
@@ -763,28 +1186,32 @@ function failedInventory(targets: TargetSpec[], hostLabel: string, error: string
   };
 }
 
-function probeArgs(nonce: string, dbCheck: boolean, targets: TargetSpec[]): string[] {
-  const args = [nonce, dbCheck ? "1" : "0"];
+/** FLAGS: d = check the jobs database on the host, l = the coordinator's own machine. */
+function probeArgs(nonce: string, flags: string, targets: TargetSpec[]): string[] {
+  const args = [nonce, flags || "0"];
   for (const t of targets) {
     args.push(t.id, t.kind, t.cli ?? "-", t.command, t.customWrapper ? "1" : "0");
   }
   return args;
 }
 
-/** Read the local jobs database without writing to it. Legacy schemas fall back to `provider`. */
+/**
+ * Read the local jobs database without writing to it. Every active job counts under its stored
+ * provider and its worker name; legacy schemas only have `provider`.
+ */
 export function localActiveJobs(dbPath = join(stateRoot(), "jobs.sqlite")): JobCheck {
-  if (!existsSync(dbPath)) return { state: "absent", names: {} };
-  const names: Record<string, number> = {};
-  const add = (name: string | null | undefined): void => {
-    if (name) names[name] = (names[name] ?? 0) + 1;
-  };
+  if (!existsSync(dbPath)) return { state: "absent", names: {}, pairs: [] };
+  const done = (names: Record<string, number>, pairs: Map<string, JobPair>): JobCheck =>
+    ({ state: "ok", names, pairs: [...pairs.values()] });
   try {
     const store = Store.readOnly(dbPath);
     try {
+      const names: Record<string, number> = {};
+      const pairs = new Map<string, JobPair>();
       for (const job of store.list()) {
-        if ((ACTIVE_JOB_STATUSES as readonly string[]).includes(job.status)) add(job.worker_name ?? job.provider);
+        if ((ACTIVE_JOB_STATUSES as readonly string[]).includes(job.status)) addJob(names, pairs, job.provider ?? null, job.worker_name ?? null);
       }
-      return { state: "ok", names };
+      return done(names, pairs);
     } finally {
       store.close();
     }
@@ -794,17 +1221,27 @@ export function localActiveJobs(dbPath = join(stateRoot(), "jobs.sqlite")): JobC
     try {
       const cols = new Set(db.prepare("PRAGMA table_info(jobs)").all().map((c) => String(c.name)));
       if (!cols.has("status") || !cols.has("provider")) return { state: "unreadable", names: {} };
-      const nameExpr = cols.has("worker_name") ? "COALESCE(worker_name, provider)" : "provider";
+      const workerExpr = cols.has("worker_name") ? "worker_name" : "NULL";
       const placeholders = ACTIVE_JOB_STATUSES.map(() => "?").join(", ");
-      const rows = db.prepare(`SELECT ${nameExpr} AS name FROM jobs WHERE status IN (${placeholders})`).all(...ACTIVE_JOB_STATUSES);
-      for (const row of rows) add(typeof row.name === "string" ? row.name : null);
-      return { state: "ok", names };
+      const rows = db.prepare(`SELECT provider, ${workerExpr} AS worker FROM jobs WHERE status IN (${placeholders})`)
+        .all(...ACTIVE_JOB_STATUSES);
+      const names: Record<string, number> = {};
+      const pairs = new Map<string, JobPair>();
+      for (const row of rows) {
+        addJob(names, pairs, typeof row.provider === "string" ? row.provider : null, typeof row.worker === "string" ? row.worker : null);
+      }
+      return done(names, pairs);
     } finally {
       db.close();
     }
   } catch {
     return { state: "unreadable", names: {} };
   }
+}
+
+/** Whether any active job in a JobCheck counts against the target. */
+export function jobsUseTarget(jobs: JobCheck, target: TargetSpec): boolean {
+  return jobCountForTarget(jobs, target) > 0;
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -925,7 +1362,7 @@ export function localRexExec(opts: { rexPath?: string; env?: NodeJS.ProcessEnv }
   return {
     runRex(args, o = {}) {
       return runSupervisedCommand(opts.rexPath ?? "rex", args, {
-        env: childEnv(opts.env ?? process.env), cwd: homedir(), timeoutMs: o.timeoutMs ?? 30_000,
+        env: childEnv(opts.env ?? process.env, o.env ?? {}), cwd: homedir(), timeoutMs: o.timeoutMs ?? 30_000,
         ...(o.signal ? { signal: o.signal } : {}),
       });
     },
@@ -984,6 +1421,11 @@ function firstLine(text: string): string {
   return redactSecrets(line.replace(/^Error:\s*/i, "")).slice(0, 300);
 }
 
+/** A positive refusal from `server stop --if-idle` because something is using the server. */
+const IDLE_REFUSAL = /not idle|in use|active session|sessions? (?:are |is )?(?:running|open|active|attached)|refus(?:ed|ing) to stop|other clients?\b|busy/i;
+/** A lost connection, which says nothing about whether the server stopped. */
+const TRANSPORT_ERROR = /connection (?:reset|refused|closed|lost|aborted)|broken pipe|\bEOF\b|unexpected end|transport|disconnect|socket (?:closed|hang up)|ECONNRESET|EPIPE|timed? ?out/i;
+
 const defaultSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
   new Promise((resolve) => {
     if (signal?.aborted) return resolve();
@@ -1016,18 +1458,30 @@ export async function restartRexServer(deps: RestartDeps, opts: RestartOptions):
     return result("restart_pending",
       "no supervisor (launchd or systemd) would start the server again, so it was left running; restart it to finish");
   }
+  if (opts.serviceVerified !== true) {
+    return result("restart_pending",
+      "the loaded service was not verified to own the running server and restart it, so it was left running; restart it to finish");
+  }
+  if (!opts.previousInstanceId) {
+    return result("failed", "the running server's instance ID is unknown, so a restart could not be verified; nothing was stopped");
+  }
 
   if (!opts.forceActiveSessions) {
     const stop = await deps.rex(["server", "stop", "--if-idle"], { timeoutMs: Math.min(remaining(), 30_000), ...sig });
     if (stop.aborted) return result("failed", "cancelled before the server stopped");
-    if (stop.exitCode === 1 && !stop.transportError) {
+    const text = `${stop.stderr}\n${stop.stdout}`;
+    if (stop.exitCode !== 0 && IDLE_REFUSAL.test(text)) {
       return result("skipped_active_sessions",
         `server is in use, so it was not stopped${firstLine(stop.stderr || stop.stdout) ? `: ${firstLine(stop.stderr || stop.stdout)}` : ""}`);
     }
     if (stop.exitCode === 4) {
       return result("restart_pending", "this server is too old for `server stop --if-idle`; restart it to finish");
     }
-    // Exit 0, or an ambiguous transport failure (the connection can drop as the server stops): poll.
+    const ambiguous = stop.exitCode === null || stop.transportError !== undefined || TRANSPORT_ERROR.test(text) || !text.trim();
+    if (stop.exitCode !== 0 && !ambiguous) {
+      return result("failed", `server stop failed (exit ${stop.exitCode}): ${firstLine(stop.stderr || stop.stdout)}`);
+    }
+    // Exit 0, or an ambiguous disconnect (the connection can drop as the server stops): poll.
   } else {
     const ran = await deps.exec(handoff, { timeoutMs: Math.min(remaining(), 30_000), ...sig });
     if (ran.aborted) return result("failed", "cancelled during the restart handoff");
@@ -1074,7 +1528,51 @@ export async function restartRexServer(deps: RestartDeps, opts: RestartOptions):
 // ---------------------------------------------------------------------------------------------------
 // Shared runner behavior
 
-const SHIM_PATH = /\/mise\/shims\/|\/mise\/command-wrappers\/|\/mise$/;
+const SHIM_PATH = /\/(?:mise|rtx|asdf)\/shims\/|\/\.asdf\/shims\/|\/mise\/command-wrappers\/|\/mise$/;
+/** A Homebrew keg path, which `brew upgrade` replaces; read versions through the stable link instead. */
+const KEG_PATH = /\/Cellar\/[^/]+\/[^/]+\//;
+/** Exit code the on-host guard uses when it refuses to run the update. */
+const GUARD_REFUSED_EXIT = 87;
+
+/** `env -u K... K=V... /bin/sh -c 'exec "$0" "$@"' FILE ARGS...`, applying env changes right before FILE. */
+function envArgv(env: Record<string, string | null>, file: string, args: string[]): string[] {
+  const unset = Object.entries(env).filter(([, v]) => v === null).flatMap(([k]) => ["-u", k]);
+  const set = Object.entries(env).filter((e): e is [string, string] => e[1] !== null).map(([k, v]) => `${k}=${v}`);
+  // `exec "$0"` keeps a file path containing `=` from being read as another assignment by env.
+  return ["env", ...unset, ...set, "/bin/sh", "-c", 'exec "$0" "$@"', file, ...args];
+}
+
+/** Lowercase job names that count against a target, for the on-host guard. */
+function guardNames(target: TargetSpec): string {
+  return [target.id, ...target.aliases].map((n) => n.toLowerCase().replace(/[,\t\n]/g, "")).filter(Boolean).join(",");
+}
+
+function guardArgv(target: TargetSpec, guard: TargetGuard, flags: string, nonce: string, action: string[]): string[] {
+  return [
+    "/bin/sh", "-c", PROBE_SCRIPT, "rex-pack-guard", nonce, flags,
+    guard.expectedRealPath ?? "", guard.expectedExecutable ?? "", guard.expectedNpmPrefix ?? "", guardNames(target),
+    target.id, target.kind, target.cli ?? "-", target.command, target.customWrapper ? "1" : "0",
+    ...action,
+  ];
+}
+
+function parseGuardVerdict(text: string | null): { passed: boolean; reason: string | null } | null {
+  if (text === null || text.trim() === "") return null;
+  try {
+    const raw: unknown = JSON.parse(text);
+    if (isObj(raw) && typeof raw.passed === "boolean") return { passed: raw.passed, reason: str(raw.reason) };
+  } catch { /* no verdict */ }
+  return null;
+}
+
+function guardResult(r: ExecResult & { cleanupWarning?: string }, verdict: { passed: boolean; reason: string | null } | null): GuardedExecResult {
+  if (verdict === null) return { ...r, guardPassed: null, guardReason: null };
+  return { ...r, guardPassed: verdict.passed, guardReason: verdict.reason === null ? null : redactSecrets(verdict.reason) };
+}
+
+function refused(reason: string, started: number): GuardedExecResult {
+  return { ...EMPTY_RESULT(started), guardPassed: false, guardReason: reason };
+}
 
 abstract class BaseRunner implements HostRunner {
   protected abstract readonly hostLabel: string;
@@ -1082,6 +1580,9 @@ abstract class BaseRunner implements HostRunner {
   protected abstract rex(args: string[], opts: { timeoutMs: number; signal?: AbortSignal }): Promise<ExecResult>;
   abstract execAction(action: ExecAction, opts: { timeoutMs: number; signal?: AbortSignal }): Promise<ExecResult>;
   abstract probeHost(targets: TargetSpec[], signal?: AbortSignal): Promise<HostInventory>;
+  abstract execTargetGuarded(
+    target: TargetSpec, action: ExecAction, guard: TargetGuard, opts: { timeoutMs: number; signal?: AbortSignal },
+  ): Promise<GuardedExecResult>;
 
   /** Turn an action into the argv the host should run. */
   protected actionCommand(action: ExecAction): { file: string; args: string[]; env: Record<string, string | null>; cwd: string | null } {
@@ -1094,6 +1595,14 @@ abstract class BaseRunner implements HostRunner {
       };
     }
     return { file: action.file, args: [...action.args], env: { ...(action.env ?? {}) }, cwd: action.cwd ?? null };
+  }
+
+  /** Why a guarded run cannot even start, or null. */
+  protected guardPrecheck(target: TargetSpec, action: ExecAction): string | null {
+    if (target.kind !== "cli" || target.cli === null) return "guarded updates only cover CLI targets";
+    if (target.customWrapper) return "custom wrappers are never updated";
+    if (action.kind !== "argv") return "guarded updates only run argv actions";
+    return null;
   }
 
   async preflightTarget(target: TargetSpec, signal?: AbortSignal): Promise<CliProbeInfo | RexServerProbeInfo> {
@@ -1109,10 +1618,13 @@ abstract class BaseRunner implements HostRunner {
       { kind: "argv", file, args, env: { MUSE_LAUNCHER_INSTALL: null, MUSE_NO_AUTO_UPDATE: "1", MUSE_LOGIN: "0" } },
       { timeoutMs, ...sig },
     );
-    const output = (r: ExecResult): string => (r.stdout.trim() ? r.stdout : r.stderr);
+    // Only a successful read counts, and only its stdout: failure text is never a version.
+    const version = (t: TargetId, r: ExecResult): string | null => (r.exitCode === 0 ? parseVersion(t, r.stdout) : null);
     if (target.kind === "rex-server") {
-      const r = await run(opts.binaryPath ?? "rex", ["version"]);
-      return r.exitCode === 0 ? parseVersion(REX_SERVER_TARGET, output(r)) : null;
+      // After `brew upgrade` the keg the probe saw is stale or gone; the stable link (or PATH) is not.
+      const path = opts.stableLinkPath
+        ?? (opts.binaryPath && !KEG_PATH.test(opts.binaryPath) ? opts.binaryPath : "rex");
+      return version(REX_SERVER_TARGET, await run(path, ["version"]));
     }
     const cli: BuiltinCliTarget | null = target.cli ?? (isBuiltinCliTarget(target.id) ? target.id : null);
     if (cli === null || target.customWrapper) return null;
@@ -1121,7 +1633,7 @@ abstract class BaseRunner implements HostRunner {
       const name = target.command.split("/").pop() ?? target.command;
       const which = await run("mise", ["which", name]);
       const path = which.exitCode === 0 ? which.stdout.split(/\r?\n/)[0]?.trim() ?? "" : "";
-      if (!path.startsWith("/")) return null;
+      if (!path.startsWith("/") || SHIM_PATH.test(path)) return null;
       exe = path;
     } else if (opts.binaryPath && !SHIM_PATH.test(opts.binaryPath)) {
       exe = opts.binaryPath;
@@ -1130,9 +1642,7 @@ abstract class BaseRunner implements HostRunner {
       const info = await this.preflightTarget(target, opts.signal);
       return "versionRaw" in info ? parseVersion(cli, info.versionRaw) : null;
     }
-    const r = await run(exe, ["--version"]);
-    if (r.exitCode !== 0) return null;
-    return parseVersion(cli, output(r));
+    return version(cli, await run(exe, ["--version"]));
   }
 
   async queryRexStatus(signal?: AbortSignal): Promise<RexStatusInfo | null> {
@@ -1140,14 +1650,17 @@ abstract class BaseRunner implements HostRunner {
     return r.exitCode === 0 ? parseStatus(r.stdout) : null;
   }
 
+  /**
+   * Sessions on the server other than the exact IDs given (which must be this run's own). Sessions
+   * from other update runs, or with an update-like label, still count. A malformed entry makes the
+   * whole answer unknown.
+   */
   async queryActiveRexSessions(excludeSessionIds: string[], signal?: AbortSignal): Promise<ActiveRexSessions> {
     const r = await this.rex(["ls", "--json"], { timeoutMs: 15_000, ...(signal ? { signal } : {}) });
-    const sessions = r.exitCode === 0 ? parseSessions(r.stdout) : null;
+    const sessions = r.exitCode === 0 ? parseSessions(r.stdout, true) : null;
     if (sessions === null) return { count: null, unknown: true, sessionIds: [] };
     const exclude = new Set(excludeSessionIds);
-    const ids = sessions
-      .filter((s) => !exclude.has(s.id) && !s.label.startsWith(UPDATE_SESSION_PREFIX))
-      .map((s) => s.id);
+    const ids = sessions.filter((s) => !exclude.has(s.id)).map((s) => s.id);
     return { count: ids.length, unknown: false, sessionIds: ids };
   }
 
@@ -1164,7 +1677,11 @@ abstract class BaseRunner implements HostRunner {
   }
 }
 
-function parseSessions(stdout: string): Array<{ id: string; label: string }> | null {
+/**
+ * Sessions from `rex ls --json`. Lenient mode skips entries it cannot read; strict mode returns null
+ * for any malformed entry, because a session it cannot identify may be one that is in use.
+ */
+function parseSessions(stdout: string, strict = false): Array<{ id: string; label: string }> | null {
   let raw: unknown;
   try {
     raw = JSON.parse(stdout);
@@ -1175,9 +1692,12 @@ function parseSessions(stdout: string): Array<{ id: string; label: string }> | n
   if (list === null) return null;
   const out: Array<{ id: string; label: string }> = [];
   for (const s of list) {
-    if (!isObj(s)) continue;
-    const id = str(s.session_id) ?? str(s.id);
-    if (id) out.push({ id, label: str(s.label) ?? "" });
+    const id = isObj(s) ? str(s.session_id) ?? str(s.id) : null;
+    if (!isObj(s) || id === null) {
+      if (strict) return null;
+      continue;
+    }
+    out.push({ id, label: str(s.label) ?? "" });
   }
   return out;
 }
@@ -1198,7 +1718,11 @@ export interface LocalRunnerOptions {
   restart?: Partial<RestartDeps>;
 }
 
-/** Runs everything on this machine as supervised children. */
+/**
+ * Runs everything on this machine as supervised children. Every Rex call and child runs with
+ * REX_SERVER removed, so an inherited REX_SERVER that names another machine can never make a local
+ * probe, version read, or restart reach that machine's server.
+ */
 export class LocalRunner extends BaseRunner {
   protected readonly hostLabel: string;
   protected readonly manifestUrl: (channel: string) => string;
@@ -1224,23 +1748,28 @@ export class LocalRunner extends BaseRunner {
   }
 
   protected rex(args: string[], opts: { timeoutMs: number; signal?: AbortSignal }): Promise<ExecResult> {
-    return this.rexExec.runRex(args, opts);
+    return this.rexExec.runRex(args, { ...opts, env: { REX_SERVER: null } });
   }
 
   execAction(action: ExecAction, opts: { timeoutMs: number; signal?: AbortSignal }): Promise<ExecResult> {
     const cmd = this.actionCommand(action);
     return runSupervisedCommand(cmd.file, cmd.args, {
-      env: childEnv(this.env, cmd.env),
+      env: childEnv(this.env, { REX_SERVER: null, ...cmd.env }),
       cwd: cmd.cwd ?? this.env.HOME ?? homedir(),
       timeoutMs: opts.timeoutMs,
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
   }
 
+  private jobsDb(): string {
+    return this.jobsDbPath ?? join(this.env.REX_PACK_STATE_DIR
+      ?? join(this.env.XDG_STATE_HOME ?? join(this.env.HOME ?? homedir(), ".local", "state"), "rex-pack"), "jobs.sqlite");
+  }
+
   async probeHost(targets: TargetSpec[], signal?: AbortSignal): Promise<HostInventory> {
     const nonce = newNonce();
     const r = await this.execAction(
-      { kind: "argv", file: "/bin/sh", args: ["-c", PROBE_SCRIPT, "rex-pack-probe", ...probeArgs(nonce, false, targets)] },
+      { kind: "argv", file: "/bin/sh", args: ["-c", PROBE_SCRIPT, "rex-pack-probe", ...probeArgs(nonce, "l", targets)] },
       { timeoutMs: this.probeTimeoutMs, ...(signal ? { signal } : {}) },
     );
     if (r.aborted) return failedInventory(targets, this.hostLabel, "cancelled");
@@ -1250,9 +1779,41 @@ export class LocalRunner extends BaseRunner {
       return failedInventory(targets, this.hostLabel,
         `the host probe failed${r.exitCode !== null ? ` (exit ${r.exitCode})` : ""}: ${firstLine(r.stderr) || "no result"}`);
     }
-    const jobs = localActiveJobs(this.jobsDbPath ?? join(this.env.REX_PACK_STATE_DIR
-      ?? join(this.env.XDG_STATE_HOME ?? join(this.env.HOME ?? homedir(), ".local", "state"), "rex-pack"), "jobs.sqlite"));
-    return inventoryFromProbe(raw, targets, this.hostLabel, { jobs });
+    return inventoryFromProbe(raw, targets, this.hostLabel, { jobs: localActiveJobs(this.jobsDb()) });
+  }
+
+  /**
+   * The jobs database is read here (it needs no sqlite3 on this machine), immediately before one
+   * `/bin/sh` re-checks the target and execs the update in the same process.
+   */
+  async execTargetGuarded(
+    target: TargetSpec, action: ExecAction, guard: TargetGuard, opts: { timeoutMs: number; signal?: AbortSignal },
+  ): Promise<GuardedExecResult> {
+    const started = Date.now();
+    const pre = this.guardPrecheck(target, action);
+    if (pre !== null) return refused(pre, started);
+    const jobs = localActiveJobs(this.jobsDb());
+    if (jobs.state !== "ok" && jobs.state !== "absent") return refused("could not read the rex-pack jobs database", started);
+    if (jobsUseTarget(jobs, target)) return refused("it is in use by an active rex-pack job", started);
+    const cmd = this.actionCommand(action);
+    const dir = mkdtempSync(join(tmpdir(), "rp-guard-"));
+    const verdictFile = join(dir, "verdict");
+    try {
+      const argv = guardArgv(target, guard, "lg", newNonce(), envArgv({ REX_SERVER: null, ...cmd.env }, cmd.file, cmd.args));
+      const r = await runSupervisedCommand(argv[0]!, argv.slice(1), {
+        env: childEnv(this.env, { REX_SERVER: null, RP_GUARD_FILE: verdictFile }),
+        cwd: cmd.cwd ?? this.env.HOME ?? homedir(),
+        timeoutMs: opts.timeoutMs,
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      });
+      let text: string | null = null;
+      try {
+        text = readFileSync(verdictFile, "utf8");
+      } catch { /* no verdict written */ }
+      return guardResult(r, parseGuardVerdict(text));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 }
 
@@ -1264,6 +1825,12 @@ export interface RexRemoteRunnerOptions {
   /** Value for `rex -S`. */
   selector: string;
   hostLabel?: string;
+  /**
+   * Verified Rex host ID this runner is pinned to. When set, every command runs only after the
+   * host's server reports this ID (checked on the host, in the same session), and a restart is
+   * refused unless the server answering the selector reports it.
+   */
+  expectedHostId?: string | null;
   probeTimeoutMs?: number;
   /** Budget for killing (or finding and killing) the temporary session, even after an abort. */
   cleanupBudgetMs?: number;
@@ -1272,6 +1839,7 @@ export interface RexRemoteRunnerOptions {
   onSessionNonce?: (label: string) => void;
   nonce?: () => string;
   now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   restart?: Partial<RestartDeps>;
 }
 
@@ -1307,6 +1875,8 @@ function parseCreated(stdout: string): { sessionId: string; blockId: string } | 
   return sessionId && blockId ? { sessionId, blockId } : null;
 }
 
+type SessionResult = ExecResult & { guard?: string | null };
+
 /**
  * Runs commands on another host in temporary Rex sessions (`rex -S HOST new ... --keep-open`). Each
  * run shares one deadline across new, wait, and capture, and always cleans up its session with a
@@ -1319,13 +1889,16 @@ export class RexRemoteRunner extends BaseRunner {
   readonly registeredNonces = new Set<string>();
   /** Every cleanup that could not be confirmed. */
   readonly cleanupWarnings: string[] = [];
+  private readonly unresolved = new Map<string, string>();
   private readonly rexExec: RexExec;
   private readonly selector: string;
+  private readonly expectedHostId: string | null;
   private readonly probeTimeoutMs: number;
   private readonly cleanupBudgetMs: number;
   private readonly onSessionNonce: ((label: string) => void) | undefined;
   private readonly makeNonce: () => string;
   private readonly now: () => number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly restartOpts: Partial<RestartDeps>;
 
   constructor(opts: RexRemoteRunnerOptions) {
@@ -1333,13 +1906,23 @@ export class RexRemoteRunner extends BaseRunner {
     this.rexExec = opts.rex;
     this.selector = opts.selector;
     this.hostLabel = opts.hostLabel ?? opts.selector;
+    this.expectedHostId = opts.expectedHostId || null;
     this.probeTimeoutMs = opts.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     this.cleanupBudgetMs = opts.cleanupBudgetMs ?? CLEANUP_BUDGET_MS;
     this.manifestUrl = opts.manifestUrl ?? rexReleaseManifestUrl;
     this.onSessionNonce = opts.onSessionNonce;
     this.makeNonce = opts.nonce ?? newNonce;
     this.now = opts.now ?? Date.now;
+    this.sleep = opts.sleep ?? defaultSleep;
     this.restartOpts = opts.restart ?? {};
+  }
+
+  /**
+   * One warning per temporary session whose removal could not be confirmed (its nonce is still in
+   * `registeredNonces`), so the caller can report it and tell the user what may be left open.
+   */
+  unresolvedCleanupWarnings(): string[] {
+    return [...this.unresolved.values()];
   }
 
   protected override restartTuning(): Partial<RestartDeps> {
@@ -1352,18 +1935,47 @@ export class RexRemoteRunner extends BaseRunner {
 
   execAction(action: ExecAction, opts: { timeoutMs: number; signal?: AbortSignal }): Promise<RemoteExecResult> {
     const cmd = this.actionCommand(action);
-    const env: Record<string, string | null> = { ...NONINTERACTIVE_ENV, ...cmd.env };
-    const unset = Object.entries(env).filter(([, v]) => v === null).flatMap(([k]) => ["-u", k]);
-    const set = Object.entries(env).filter((e): e is [string, string] => e[1] !== null).map(([k, v]) => `${k}=${v}`);
-    // `exec "$0"` keeps a file path containing `=` from being read as another assignment by env.
-    const argv = ["env", ...unset, ...set, "/bin/sh", "-c", 'exec "$0" "$@"', cmd.file, ...cmd.args];
-    return this.runRemote(argv, cmd.cwd, opts);
+    return this.runRemote(envArgv({ ...NONINTERACTIVE_ENV, ...cmd.env }, cmd.file, cmd.args), cmd.cwd, opts);
+  }
+
+  async execTargetGuarded(
+    target: TargetSpec, action: ExecAction, guard: TargetGuard, opts: { timeoutMs: number; signal?: AbortSignal },
+  ): Promise<GuardedExecResult> {
+    const started = this.now();
+    const pre = this.guardPrecheck(target, action);
+    if (pre !== null) return refused(pre, started);
+    const cmd = this.actionCommand(action);
+    const argv = guardArgv(target, guard, "dg", newNonce(), envArgv({ ...NONINTERACTIVE_ENV, ...cmd.env }, cmd.file, cmd.args));
+    const r = await this.runSessionCommand(argv, cmd.cwd, opts);
+    const { guard: verdict, ...rest } = r;
+    const parsed = parseGuardVerdict(verdict ?? null);
+    // A refusal with no verdict frame (for example, a damaged capture) is still a refusal.
+    if (parsed === null && rest.exitCode === GUARD_REFUSED_EXIT) {
+      return { ...rest, guardPassed: false, guardReason: "the on-host check refused the update" };
+    }
+    return guardResult(rest, parsed);
+  }
+
+  /** Refuse a restart unless the server answering this selector is the pinned host. */
+  override async restartRexServer(opts: RestartOptions): Promise<RexRestartResult> {
+    const fail = (note: string): RexRestartResult => ({ status: "failed", note, instanceId: null, rexVersion: null });
+    const pinned = this.expectedHostId;
+    if (pinned !== null) {
+      if (opts.expectedHostId !== null && opts.expectedHostId !== pinned) {
+        return fail("the restart was asked for a different Rex host than this runner verified; nothing was stopped");
+      }
+      const s = await this.queryRexStatus(opts.signal);
+      if (s === null || s.hostId === null) return fail("could not confirm the Rex host ID before restarting; nothing was stopped");
+      if (s.hostId !== pinned) return fail("a different Rex host answered (host ID changed); nothing was stopped");
+      opts = { ...opts, expectedHostId: pinned };
+    }
+    return super.restartRexServer(opts);
   }
 
   async probeHost(targets: TargetSpec[], signal?: AbortSignal): Promise<HostInventory> {
     const nonce = newNonce();
     const r = await this.runRemote(
-      ["/bin/sh", "-c", PROBE_SCRIPT, "rex-pack-probe", ...probeArgs(nonce, true, targets)],
+      ["/bin/sh", "-c", PROBE_SCRIPT, "rex-pack-probe", ...probeArgs(nonce, "d", targets)],
       null,
       { timeoutMs: this.probeTimeoutMs, ...(signal ? { signal } : {}) },
     );
@@ -1380,13 +1992,21 @@ export class RexRemoteRunner extends BaseRunner {
 
   /** Run argv in a temporary session on the host. Never throws. */
   async runRemote(argv: string[], cwd: string | null, opts: { timeoutMs: number; signal?: AbortSignal }): Promise<RemoteExecResult> {
+    const out: SessionResult & { cleanupWarning?: string } = await this.runSessionCommand(argv, cwd, opts);
+    delete out.guard;
+    return out;
+  }
+
+  private async runSessionCommand(
+    argv: string[], cwd: string | null, opts: { timeoutMs: number; signal?: AbortSignal },
+  ): Promise<SessionResult & { cleanupWarning?: string }> {
     const started = this.now();
     const deadline = started + opts.timeoutMs;
     const remaining = (): number => Math.max(0, deadline - this.now());
     const sig = opts.signal ? { signal: opts.signal } : {};
     const nonce = this.makeNonce();
     const label = `${UPDATE_SESSION_PREFIX}${nonce}`;
-    const base = (extra: Partial<ExecResult>): ExecResult => ({
+    const base = (extra: Partial<SessionResult>): SessionResult => ({
       exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: false, durationMs: this.now() - started, ...extra,
     });
     if (opts.signal?.aborted) return base({ aborted: true });
@@ -1395,7 +2015,7 @@ export class RexRemoteRunner extends BaseRunner {
     this.registeredNonces.add(nonce);
     this.onSessionNonce?.(label);
     let created: { sessionId: string; blockId: string } | null = null;
-    let result: ExecResult;
+    let result: SessionResult;
     try {
       result = await this.runInSession(argv, cwd, nonce, label, opts.timeoutMs, remaining, sig, (c) => { created = c; }, base);
     } catch (error) {
@@ -1409,11 +2029,14 @@ export class RexRemoteRunner extends BaseRunner {
   private async runInSession(
     argv: string[], cwd: string | null, nonce: string, label: string, timeoutMs: number, remaining: () => number,
     sig: { signal?: AbortSignal }, onCreated: (c: { sessionId: string; blockId: string }) => void,
-    base: (extra: Partial<ExecResult>) => ExecResult,
-  ): Promise<ExecResult> {
+    base: (extra: Partial<SessionResult>) => SessionResult,
+  ): Promise<SessionResult> {
     const watchdogSecs = Math.max(1, Math.ceil(timeoutMs / 1000));
     const made = await this.rex(
-      ["new", label, "--keep-open", "--json", "--", "/bin/sh", "-c", REMOTE_WRAPPER, "rex-pack-update", nonce, String(watchdogSecs), cwd ?? "", ...argv],
+      [
+        "new", label, "--keep-open", "--json", "--", "/bin/sh", "-c", REMOTE_WRAPPER, "rex-pack-update", nonce,
+        String(watchdogSecs), cwd ?? "", this.expectedHostId ?? "", ...argv,
+      ],
       { timeoutMs: Math.max(1, remaining()), ...sig },
     );
     const created = made.exitCode === 0 ? parseCreated(made.stdout) : null;
@@ -1449,20 +2072,30 @@ export class RexRemoteRunner extends BaseRunner {
     const meta = extractFramedJson(captured.stdout, `${nonce}x`);
     const stdout = extractFramedText(captured.stdout, `${nonce}o`);
     const stderr = extractFramedText(captured.stdout, `${nonce}e`);
+    const guard = extractFramedText(captured.stdout, `${nonce}g`);
     const timedOut = isObj(meta) && meta.timedOut === true;
     const metaExit = isObj(meta) ? num(meta.exitCode) : null;
+    if (isObj(meta) && typeof meta.hostCheck === "string" && meta.hostCheck !== "ok") {
+      return base({
+        exitCode: null, stdout: stdout ?? "", stderr: stderr ?? "",
+        transportError: meta.hostCheck === "mismatch"
+          ? `host identity check failed on ${this.hostLabel}: a different Rex host answered; nothing was run`
+          : `host identity check failed on ${this.hostLabel}: the host did not report its Rex host ID; nothing was run`,
+      });
+    }
     if (captured.exitCode !== 0 || !isObj(meta) || stdout === null || stderr === null) {
       return base({
         exitCode: timedOut ? null : payload.exitCode,
         timedOut,
         stdout: stdout ?? "",
         stderr: stderr ?? "",
+        guard,
         transportError: captured.exitCode !== 0
           ? `rex capture failed: ${firstLine(captured.stderr) || "no output"}`
           : "the command's output frame was missing or damaged",
       });
     }
-    return base({ exitCode: timedOut ? null : (metaExit ?? payload.exitCode), timedOut, stdout, stderr });
+    return base({ exitCode: timedOut ? null : (metaExit ?? payload.exitCode), timedOut, stdout, stderr, guard });
   }
 
   /** Kill the session (or find it by nonce when `new` never answered). Returns a warning or null. */
@@ -1477,25 +2110,43 @@ export class RexRemoteRunner extends BaseRunner {
       return `could not confirm cleanup of Rex session ${label} (${sessionId}) on ${this.hostLabel}: `
         + `${firstLine(k.stderr || k.stdout) || (k.timedOut || k.aborted ? "no reply" : `exit ${k.exitCode ?? "unknown"}`)}`;
     };
+    const find = async (): Promise<Array<{ id: string }> | null> => {
+      const listed = await this.rex(["ls", "--json"], { timeoutMs: left(), signal });
+      const sessions = listed.exitCode === 0 ? parseSessions(listed.stdout) : null;
+      return sessions === null ? null : sessions.filter((x) => x.label === label);
+    };
     let warning: string | null;
     if (created) {
       warning = await kill(created.sessionId);
     } else {
-      const listed = await this.rex(["ls", "--json"], { timeoutMs: left(), signal });
-      const sessions = listed.exitCode === 0 ? parseSessions(listed.stdout) : null;
-      if (sessions === null) {
+      let found = await find();
+      if (found !== null && found.length === 0) {
+        // A create that is still in flight may not be listed yet: look once more, within the budget.
+        const pause = Math.min(500, Math.floor(this.cleanupBudgetMs / 4));
+        if (deadline - this.now() > pause + 50) {
+          await this.sleep(pause, signal);
+          found = await find();
+        }
+      }
+      if (found === null) {
         warning = `could not confirm cleanup on ${this.hostLabel}: rex new gave no clear answer and listing sessions to find ${label} failed`;
       } else {
         const warnings: string[] = [];
-        for (const s of sessions.filter((x) => x.label === label)) {
+        for (const s of found) {
           const w = await kill(s.id);
           if (w) warnings.push(w);
         }
         warning = warnings.length ? warnings.join("; ") : null;
       }
     }
-    if (warning === null) this.registeredNonces.delete(nonce);
-    else this.cleanupWarnings.push(redactSecrets(warning));
-    return warning === null ? null : redactSecrets(warning);
+    if (warning === null) {
+      this.registeredNonces.delete(nonce);
+      this.unresolved.delete(nonce);
+      return null;
+    }
+    const safe = redactSecrets(warning);
+    this.cleanupWarnings.push(safe);
+    this.unresolved.set(nonce, `${safe} (the temporary session ${label} may still be open on ${this.hostLabel})`);
+    return safe;
   }
 }
