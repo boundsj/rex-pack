@@ -471,3 +471,15 @@ test("#24: in a real PTY, Ctrl-C at the prompt exits 130 and --no-color writes n
   assert.equal(colored.code, 130, colored.out);
   assert.ok(!colored.out.includes("No changes made"), colored.out);
 });
+
+test("update passes --force to both planner and executor (works with --dry-run and without --yes)", async () => {
+  const r = await run(["--force", "--yes"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.planCalls[0]?.force, true);
+  assert.equal(r.execCalls[0]?.opts.force, true);
+
+  const dry = await run(["--force", "--dry-run"]);
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.equal(dry.planCalls[0]?.force, true);
+  assert.equal(dry.execCalls.length, 0);
+});

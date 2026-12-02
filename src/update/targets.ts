@@ -235,8 +235,13 @@ const isShimPath = (path: string): boolean =>
 
 const isUnderMiseNode = (path: string | null): boolean => path !== null && /\/mise\/installs\/node\//.test(path);
 
+export interface ClassifyCliOptions {
+  /** Override `in_use` skips on agent CLIs (still keeps all install, ownership, sudo, and override checks). */
+  force?: boolean;
+}
+
 /** Decide how (or whether) to update one CLI on one host. */
-export function classifyCliInstall(spec: TargetSpec, probe: CliProbeInfo): TargetPlan {
+export function classifyCliInstall(spec: TargetSpec, probe: CliProbeInfo, opts: ClassifyCliOptions = {}): TargetPlan {
   let plan = basePlan(spec);
   if (spec.customWrapper || probe.customWrapper) {
     return skip(plan, "custom_wrapper", `custom wrapper ${spec.command}; not run or updated (update the CLI it wraps instead)`, "custom_wrapper");
@@ -246,12 +251,27 @@ export function classifyCliInstall(spec: TargetSpec, probe: CliProbeInfo): Targe
   if (cli === null) return skip(plan, "unknown_install_method", "not a CLI target");
   if (!probe.installed) return skip(plan, "not_installed", "not installed");
   plan = { ...plan, currentVersion: parseVersion(cli, probe.versionRaw) };
-  if (probe.inUse) return skip(plan, "in_use", `in use (${probe.inUseReason ?? "running"})`);
-  if (probe.inUseUnknown) return skip(plan, "in_use", "could not check whether it is in use, so leaving it alone");
+  let forceNote: string | null = null;
+  if (probe.inUse) {
+    if (!opts.force) return skip(plan, "in_use", `in use (${probe.inUseReason ?? "running"})`);
+    forceNote = `in use (${probe.inUseReason ?? "running"}); forced`;
+  } else if (probe.inUseUnknown) {
+    if (!opts.force) return skip(plan, "in_use", "could not check whether it is in use, so leaving it alone");
+    forceNote = "in-use check unavailable; forced";
+  }
   if (cli === "pi" && probe.piSelfUpdateOverride !== null) {
     return skip(plan, "custom_update_override",
       "Pi has a custom update command (PI_SELF_UPDATE_COMMAND or selfUpdateCommand); rex-pack does not run it");
   }
+  const withForceNote = (p: TargetPlan): TargetPlan =>
+    forceNote === null || p.status !== "planned"
+      ? p
+      : { ...p, note: redactSecrets(p.note ? `${p.note}; ${forceNote}` : forceNote) };
+  const result = classifyInstalledCli(plan, cli, probe);
+  return withForceNote(result);
+}
+
+function classifyInstalledCli(plan: TargetPlan, cli: BuiltinCliTarget, probe: CliProbeInfo): TargetPlan {
   const path = probe.realPath ?? probe.resolvedPath;
 
   // mise-managed tool (but not an npm global under mise's Node, which updates like any npm install).

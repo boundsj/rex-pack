@@ -67,7 +67,7 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack usage [WORKER...] [--json] [--no-color] [--ascii] [--timeout 20s]
                                              How much each worker has left (5-hour, weekly, per model).
                                              Reads only what each CLI reports; never starts a turn.
-  rex-pack update [--local | --hosts LIST] [--only LIST] [--dry-run] [--yes] [--force-rex-restart]
+  rex-pack update [--local | --hosts LIST] [--only LIST] [--dry-run] [--yes] [--force] [--force-rex-restart]
                   [--json] [--no-color] [--ascii] [--timeout 180s]
                                              Update the agent CLIs (claude, codex, agy, pi, grok, muse) and
                                              Rex Server on this Mac and every reachable Rex host. Shows the
@@ -75,6 +75,7 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
                                              --only take comma-separated names. --dry-run: show the plan
                                              and commands, change nothing. --yes: no prompts; a Rex Server
                                              with active sessions is skipped unless --force-rex-restart.
+                                             --force: update agent CLIs even if they appear in use.
                                              --json needs --yes or --dry-run. Never uses sudo and never
                                              installs a missing CLI. Exit 0 ok, 1 any failure or
                                              unreachable host, 2 bad flags. Does not need REX_BLOCK.
@@ -651,6 +652,7 @@ async function runUpdate(
         only: { type: "string", multiple: true },
         "dry-run": { type: "boolean" },
         yes: { type: "boolean", short: "y" },
+        force: { type: "boolean" },
         "force-rex-restart": { type: "boolean" },
         json: { type: "boolean" },
         "no-color": { type: "boolean" },
@@ -663,6 +665,7 @@ async function runUpdate(
   }
   const dryRun = values["dry-run"] === true;
   const yes = values.yes === true;
+  const force = values.force === true;
   const forceRexRestart = values["force-rex-restart"] === true;
   const json = values.json === true;
   if (values.local && values.hosts !== undefined) return fail("--local and --hosts can't be used together");
@@ -718,6 +721,7 @@ async function runUpdate(
     ...(values.local ? { localOnly: true } : {}),
     ...(values.hosts !== undefined ? { hosts: values.hosts } : {}),
     ...(values.only !== undefined ? { only: values.only } : {}),
+    ...(force ? { force: true } : {}),
     timeoutMs, dryRun, signal: controller.signal,
   };
   const runnerDeps = { config };
@@ -730,7 +734,7 @@ async function runUpdate(
         stdout.write(JSON.stringify(toPublicUpdatePlan(plan), null, 2) + "\n");
         return planOrReportFailed(plan) ? 1 : 0;
       }
-      const report = await execute$(plan, { yes: true, forceRexRestart, timeoutMs, signal: controller.signal }, runnerDeps);
+      const report = await execute$(plan, { yes: true, ...(force ? { force: true } : {}), forceRexRestart, timeoutMs, signal: controller.signal }, runnerDeps);
       stdout.write(JSON.stringify(toPublicUpdateReport(report), null, 2) + "\n");
       return report.exitCode;
     }
@@ -776,7 +780,7 @@ async function runUpdate(
     };
     if (yes) liveDisplay.resume();
     const report: ExecutedUpdateReport = await execute$(plan, {
-      yes, forceRexRestart, timeoutMs, signal: controller.signal, onEvent: (e) => liveDisplay.onEvent(e),
+      yes, ...(force ? { force: true } : {}), forceRexRestart, timeoutMs, signal: controller.signal, onEvent: (e) => liveDisplay.onEvent(e),
     }, { ...runnerDeps, confirmPlan, confirmRexRestart });
     if (declined) {
       liveDisplay.stop();

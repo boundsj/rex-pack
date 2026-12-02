@@ -366,5 +366,6 @@ missing CLI, and skips anything a running worker or rex-pack job is using.
    `logPath` of any failure.
 
 Without `--force-rex-restart`, `--yes` skips a Rex Server that has active sessions (restarting it
-would end them). Pass `--force-rex-restart` only when the user asks for that explicitly. Exit
-codes: 0 ok, 1 a target failed or a selected host was unreachable, 2 bad flags or names.
+would end them). Pass `--force` to override `in_use` skips on agent CLIs, or `--force-rex-restart`
+for busy Rex Servers, only when the user asks explicitly. Exit codes: 0 ok, 1 a target failed or a
+selected host was unreachable, 2 bad flags or names.

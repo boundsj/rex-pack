@@ -860,3 +860,27 @@ test("a retargeted worker name keeps canonical IDs first and folds as a worker a
   assert.deepEqual(parseOnlyFilter(["codex"], targets), ["codex"], "--only codex is the Codex CLI, not Pi's worker alias");
   assert.deepEqual(parseOnlyFilter(["sol"], targets), ["codex"]);
 });
+
+test("classifyCliInstall with force overrides in_use and inUseUnknown but keeps other safety rails", () => {
+  const busy = classifyCliInstall(spec("codex"), cli({
+    resolvedPath: "/opt/homebrew/bin/codex", inUse: true, inUseReason: "4 running processes",
+  }), { force: true });
+  assert.equal(busy.status, "planned");
+  assert.match(busy.note ?? "", /in use \(4 running processes\); forced/);
+
+  const unknown = classifyCliInstall(spec("codex"), cli({
+    resolvedPath: "/opt/homebrew/bin/codex", inUseUnknown: true,
+  }), { force: true });
+  assert.equal(unknown.status, "planned");
+  assert.match(unknown.note ?? "", /in-use check unavailable; forced/);
+
+  // Other safety rails still hold under --force.
+  assert.equal(classifyCliInstall(spec("codex"), cli({ installed: false }), { force: true }).reason, "not_installed");
+  assert.equal(classifyCliInstall(spec("pi"), cli({
+    resolvedPath: "/usr/local/bin/pi", piSelfUpdateOverride: "PI_SELF_UPDATE_COMMAND",
+  }), { force: true }).reason, "custom_update_override");
+  assert.equal(classifyCliInstall(spec("codex"), cli({
+    resolvedPath: "/opt/homebrew/bin/codex", npmPrefix: "/opt/homebrew", currentNpmGlobalPrefix: "/other",
+    npmPackage: "@openai/codex", npmPrefixWritable: false, npmBinaryPath: "/usr/local/bin/npm",
+  }), { force: true }).reason, "requires_sudo");
+});

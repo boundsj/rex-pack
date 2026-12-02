@@ -3350,3 +3350,34 @@ test("R8-35 value-taking and inline-code options are scoped by interpreter", asy
     h.cleanup();
   }
 });
+
+test("execTargetGuarded with ignoreInUse runs even when busy, while still enforcing install integrity", async () => {
+  const h = host(["sqlite3"]);
+  try {
+    const m = museInstall(h);
+    const [museSpec] = builtins("muse");
+    const runner = new LocalRunner({ env: { ...h.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
+    fakePs(h.fake, [["  300     1 /bin/sh /path/to/bin/muse", "/bin/sh"]]);
+
+    // Without ignoreInUse: refused.
+    const blocked = await runner.execTargetGuarded(museSpec!, m.action, m.guard, { timeoutMs: 30_000 });
+    assert.equal(blocked.guardPassed, false);
+    assert.equal(existsSync(join(h.marks, "muse-updated")), false);
+
+    // With ignoreInUse (--force): runs despite the active process.
+    const forced = await runner.execTargetGuarded(museSpec!, m.action, { ...m.guard, ignoreInUse: true }, { timeoutMs: 30_000 });
+    assert.equal(forced.guardPassed, true, forced.stderr);
+    assert.equal(forced.exitCode, 0);
+    assert.equal(existsSync(join(h.marks, "muse-updated")), true);
+
+    // Install integrity still enforced under ignoreInUse: wrong expectedRealPath is refused.
+    rmSync(join(h.marks, "muse-updated"), { force: true });
+    const badReal = await runner.execTargetGuarded(
+      museSpec!, m.action, { ...m.guard, expectedRealPath: "/nonexistent/muse", ignoreInUse: true }, { timeoutMs: 30_000 },
+    );
+    assert.equal(badReal.guardPassed, false);
+    assert.equal(existsSync(join(h.marks, "muse-updated")), false);
+  } finally {
+    h.cleanup();
+  }
+});

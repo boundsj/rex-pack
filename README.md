@@ -226,7 +226,7 @@ rex-pack update --yes --json             # for agents: the report as JSON
 ```
 
 It never uses `sudo`, never installs a CLI that isn't there, and skips anything a worker or
-rex-pack job is using. A Rex Server with active sessions is restarted only after you confirm;
+rex-pack job is using (pass `--force` to update agent CLIs even if they appear in use). A Rex Server with active sessions is restarted only after you confirm;
 with `--yes` it is skipped unless you also pass `--force-rex-restart`. Exit codes: **0** ok,
 **1** something failed or a host was unreachable, **2** bad flags.
 

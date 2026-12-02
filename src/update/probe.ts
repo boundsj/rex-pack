@@ -104,6 +104,8 @@ export interface TargetGuard {
   expectedExecutable?: string | null;
   /** `CliProbeInfo.npmPrefix` from the plan. */
   expectedNpmPrefix?: string | null;
+  /** Skip the in-use process and active-job checks (`--force`). */
+  ignoreInUse?: boolean;
 }
 
 export interface GuardedExecResult extends ExecResult {
@@ -295,7 +297,7 @@ nonce=$1
 flags=$2
 shift 2
 case "$nonce" in ''|*[!A-Za-z0-9]*) echo "rex-pack update probe: bad nonce" >&2; exit 2 ;; esac
-dbcheck=0; dbopt=0; guard=0; svconly=0
+dbcheck=0; dbopt=0; guard=0; svconly=0; force=0
 case "$flags" in
   1) dbcheck=1 ;;
   0) ;;
@@ -304,6 +306,7 @@ case "$flags" in
     case "$flags" in *o*) dbcheck=1; dbopt=1 ;; esac
     case "$flags" in *g*) guard=1 ;; esac
     case "$flags" in *s*) svconly=1 ;; esac
+    case "$flags" in *f*) force=1 ;; esac
     ;;
 esac
 # Every check here must only ever see this machine's own Rex server, local or remote: an inherited
@@ -988,11 +991,11 @@ if [ "$guard" = 1 ]; then
   elif [ -n "$g_exe" ] && [ "$c_exe" != "$g_exe" ]; then g_reason="it now resolves to a different executable"
   elif [ -n "$g_npm" ] && [ "$c_npmprefix" != "$g_npm" ]; then g_reason="its npm prefix changed"
   elif [ -n "$c_piov" ]; then g_reason="Pi has a custom update command (or its settings could not be read)"
-  elif [ "$ps_ok" != true ]; then g_reason="could not check whether it is in use"
-  elif [ "$ps_counts" != '{}' ]; then g_reason="it is in use by a running process"
-  elif [ "$dbcheck" = 1 ] && [ "$jobs_state" != ok ] && [ "$jobs_state" != absent ] && [ "$jobs_state" != skipped ]; then
+  elif [ "$force" != 1 ] && [ "$ps_ok" != true ]; then g_reason="could not check whether it is in use"
+  elif [ "$force" != 1 ] && [ "$ps_counts" != '{}' ]; then g_reason="it is in use by a running process"
+  elif [ "$force" != 1 ] && [ "$dbcheck" = 1 ] && [ "$jobs_state" != ok ] && [ "$jobs_state" != absent ] && [ "$jobs_state" != skipped ]; then
     g_reason="could not read the rex-pack jobs database"
-  elif [ "$dbcheck" = 1 ] && [ "$jobs_state" = ok ] && job_match; then g_reason="it is in use by an active rex-pack job"
+  elif [ "$force" != 1 ] && [ "$dbcheck" = 1 ] && [ "$jobs_state" = ok ] && job_match; then g_reason="it is in use by an active rex-pack job"
   # Short checks only from here to exec: the install is still where it was resolved.
   elif [ -n "$c_real" ] && [ ! -e "$c_real" ]; then g_reason="it is no longer installed"
   elif [ -n "$c_npmprefix" ] && [ ! -d "$c_npmprefix/lib/node_modules" ]; then g_reason="its npm prefix changed"
@@ -2701,11 +2704,14 @@ export class LocalRunner extends BaseRunner {
     const dir = mkdtempSync(join(tmpdir(), "rp-guard-"));
     const verdictFile = join(dir, "verdict");
     try {
-      const argv = guardArgv(target, guard, "lgd", newNonce(), cmd.file, envArgv({ REX_SERVER: null, ...cmd.env }, cmd.file, cmd.args));
-      // Read the jobs database fresh, as the last step before the guard runs.
-      const jobs = localActiveJobs(this.jobsDb());
-      if (jobs.state !== "ok" && jobs.state !== "absent") return refused("could not read the rex-pack jobs database", started);
-      if (jobsUseTarget(jobs, target)) return refused("it is in use by an active rex-pack job", started);
+      const guardFlags = guard.ignoreInUse ? "lgdf" : "lgd";
+      const argv = guardArgv(target, guard, guardFlags, newNonce(), cmd.file, envArgv({ REX_SERVER: null, ...cmd.env }, cmd.file, cmd.args));
+      if (!guard.ignoreInUse) {
+        // Read the jobs database fresh, as the last step before the guard runs.
+        const jobs = localActiveJobs(this.jobsDb());
+        if (jobs.state !== "ok" && jobs.state !== "absent") return refused("could not read the rex-pack jobs database", started);
+        if (jobsUseTarget(jobs, target)) return refused("it is in use by an active rex-pack job", started);
+      }
       const r = await runSupervisedCommand(argv[0]!, argv.slice(1), {
         // RP_NODE_EXE: this Node's node:sqlite reads the jobs database in the guard's final check
         // when the host has no sqlite3 or python3, so that check is never skipped here.
@@ -2857,7 +2863,8 @@ export class RexRemoteRunner extends BaseRunner {
     const pre = this.guardPrecheck(target, action);
     if (pre !== null) return refused(pre, started);
     const cmd = this.actionCommand(action);
-    const argv = guardArgv(target, guard, "dg", newNonce(), cmd.file, envArgv({ ...NONINTERACTIVE_ENV, ...cmd.env }, cmd.file, cmd.args));
+    const guardFlags = guard.ignoreInUse ? "dgf" : "dg";
+    const argv = guardArgv(target, guard, guardFlags, newNonce(), cmd.file, envArgv({ ...NONINTERACTIVE_ENV, ...cmd.env }, cmd.file, cmd.args));
     const r = await this.runSessionCommand(argv, cmd.cwd, opts);
     const { guard: verdict, ...rest } = r;
     const parsed = parseGuardVerdict(verdict ?? null);

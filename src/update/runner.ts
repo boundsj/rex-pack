@@ -87,6 +87,8 @@ export interface PlanOptions {
   hosts?: string[];
   /** Raw `--only` values. */
   only?: string[];
+  /** Override `in_use` skips on agent CLIs (`--force`). */
+  force?: boolean;
   /** Per-target budget. Default 180s. Discovery calls use at most 30s each. */
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -98,6 +100,8 @@ export interface PlanOptions {
 export interface ExecuteOptions {
   dryRun?: boolean;
   yes?: boolean;
+  /** Override `in_use` skips on agent CLIs (`--force`). */
+  force?: boolean;
   forceRexRestart?: boolean;
   /** Per-target budget. Default 180s. */
   timeoutMs?: number;
@@ -240,10 +244,16 @@ function hostSkippedTargets(specs: TargetSpec[], reason: SkipReason, note: strin
   })));
 }
 
-function classifyTargets(specs: TargetSpec[], inventory: { clis: Record<string, CliProbeInfo>; rexServer: RexServerProbeInfo }): TargetPlan[] {
+function classifyTargets(
+  specs: TargetSpec[],
+  inventory: { clis: Record<string, CliProbeInfo>; rexServer: RexServerProbeInfo },
+  opts: { force?: boolean } = {},
+): TargetPlan[] {
   return collapseSharedInstalls(orderTargets(specs.map((spec) => {
     if (spec.kind === "rex-server") return classifyRexServerInstall(inventory.rexServer);
-    return classifyCliInstall(spec, inventory.clis[spec.id] ?? emptyCliProbe("the probe did not report this target"));
+    return classifyCliInstall(spec, inventory.clis[spec.id] ?? emptyCliProbe("the probe did not report this target"), {
+      ...(opts.force ? { force: true } : {}),
+    });
   })), inventory.clis);
 }
 
@@ -375,7 +385,7 @@ export async function planUpdates(opts: PlanOptions, deps: RunnerDeps = {}): Pro
         } else {
           host = {
             ...base, hostId: fleetHost.isLocal ? (base.hostId ?? inventory.hostId) : base.hostId, status: "ok", error: null,
-            targets: classifyTargets(specs, inventory),
+            targets: classifyTargets(specs, inventory, { ...(opts.force ? { force: true } : {}) }),
           };
         }
       } catch (err) {
@@ -745,7 +755,7 @@ async function runCliTarget(run: HostRun, target: TargetPlan, ctx: ExecContext, 
   if (deadlinePassed(clock, ctx)) return planToResult(target, { status: "failed", reason: null, note: TIMED_OUT });
   ctx.signal?.throwIfAborted();
   if (!("versionRaw" in pre)) return planToResult(target, { status: "failed", reason: "probe_error", note: "recheck returned no CLI info" });
-  const recheck = classifyCliInstall(spec, pre);
+  const recheck = classifyCliInstall(spec, pre, { ...(ctx.opts.force ? { force: true } : {}) });
   if (recheck.status !== "planned") {
     return planToResult(target, {
       status: recheck.status, reason: recheck.reason, note: recheck.note, beforeVersion: recheck.currentVersion,
@@ -772,6 +782,7 @@ async function runCliTarget(run: HostRun, target: TargetPlan, ctx: ExecContext, 
       expectedRealPath: pre.realPath,
       expectedExecutable: pre.resolvedExecutable ?? null,
       expectedNpmPrefix: pre.npmPrefix,
+      ...(ctx.opts.force ? { ignoreInUse: true } : {}),
     }, { timeoutMs: clock.remaining(), ...sig });
     noteCleanup(run, guarded);
     if (guarded.guardPassed === false) {
