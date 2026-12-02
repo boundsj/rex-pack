@@ -484,6 +484,8 @@ export async function discoverFleet(
   const localDns = localStatus?.tailscaleDnsName ?? null;
   const usedIds = new Set<string>(["local"]);
   const remotes: RemoteCandidate[] = [];
+  /** Raw routes of saved entries folded onto this machine: private, matched only by routing key. */
+  const localRoutes: string[] = [];
   /** Remotes reached at this machine's own Rex URL; once verified they must be this machine. */
   const atLocalUrl = new Set<RemoteCandidate>();
   const addConflict = (remote: RemoteCandidate, message: string): void => {
@@ -494,8 +496,12 @@ export async function discoverFleet(
     const remote = toRemote(group, usedIds);
     // Only a recorded host_id that equals this machine's live one folds here before probing. A shared
     // hostname or URL alone never does: another SSH account on this machine is another Rex server.
-    if (local.hostId !== null && group.hostId === local.hostId) {
+    // A group with an identity conflict (a shared endpoint reporting another host ID) is never folded:
+    // it stays a separate, unreachable entry so selecting it reports the conflict.
+    if (local.hostId !== null && group.hostId === local.hostId && group.conflicts.length === 0) {
       mergeAliases(local, remote.host);
+      // Its private routes still select this machine (`--hosts ssh://user@host`), never shown.
+      localRoutes.push(...remote.candidates);
       continue;
     }
     const sameCanonical = localCanonical !== null && remote.canonicalEndpoints.includes(localCanonical);
@@ -519,7 +525,9 @@ export async function discoverFleet(
   // Public names (redacted labels and aliases), plus a qualified route (`ssh://bob@host`) matched
   // privately against the raw endpoints, so naming one SSH account never selects another.
   const privateMatch = (x: FleetHost | RemoteCandidate, name: string): boolean =>
-    "candidates" in x && x.candidates.some((c) => routeMatchesName(c, name));
+    "candidates" in x
+      ? x.candidates.some((c) => routeMatchesName(c, name))
+      : x === local && localRoutes.some((c) => routeMatchesName(c, name));
   const matches = (x: FleetHost | RemoteCandidate, name: string): boolean => matchesName(hostOf(x), name) || privateMatch(x, name);
   const explicitNames = new Map<RemoteCandidate, string[]>();
   let selected: Array<FleetHost | RemoteCandidate>;

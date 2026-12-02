@@ -807,3 +807,35 @@ test("the guarded lookup refuses mise command wrappers by PATH spelling and by r
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------------------------------
+// Round 3 regressions
+
+test("a saved self-entry with a host identity conflict is never folded onto local (R1-3)", async () => {
+  const hostsJson = {
+    hosts: [
+      { host: { label: "self-saved", endpoints: ["ssh://jesse@shared.example"], host_id: LOCAL_HOST_ID } },
+      { host: { label: "other-saved", endpoints: ["ssh://jesse@shared.example"], host_id: "other-host-id" } },
+    ],
+  };
+  const rex = fakeRex({ [LOCAL_KEY]: ok(LOCAL_STATUS), "hosts --json": ok(JSON.stringify(hostsJson)) });
+  const { hosts } = await discoverFleet({ hosts: ["self-saved"], localLabel: "Mercury" }, rex);
+  assert.equal(hosts.length, 1);
+  assert.equal(hosts[0]!.isLocal, false, "the conflicted entry is not the healthy local host");
+  assert.equal(hosts[0]!.reachable, false);
+  assert.equal(hosts[0]!.unreachableReason, "host identity conflict");
+  assert.match(hosts[0]!.conflictError ?? "", /different host IDs/);
+  assert.deepEqual(probedSelectors(rex), [], "a conflicted entry is never contacted");
+});
+
+test("a conflict-free saved self-entry folded onto local keeps its private SSH route for --hosts (R1-3)", async () => {
+  const hostsJson = { hosts: [{ host: { label: "me-saved", endpoints: ["ssh://jesse@myhost"], host_id: LOCAL_HOST_ID } }] };
+  const rex = fakeRex({ [LOCAL_KEY]: ok(LOCAL_STATUS), "hosts --json": ok(JSON.stringify(hostsJson)) });
+  const { hosts } = await discoverFleet({ hosts: ["ssh://jesse@myhost"], localLabel: "Mercury" }, rex);
+  assert.equal(hosts.length, 1);
+  assert.equal(hosts[0]!.isLocal, true);
+  for (const value of [hosts[0]!.label, ...hosts[0]!.aliases]) assert.doesNotMatch(value, /jesse@/);
+  const bare = await discoverFleet({ hosts: ["jesse@myhost"], localLabel: "Mercury" },
+    fakeRex({ [LOCAL_KEY]: ok(LOCAL_STATUS), "hosts --json": ok(JSON.stringify(hostsJson)) }));
+  assert.equal(bare.hosts[0]!.isLocal, true);
+});

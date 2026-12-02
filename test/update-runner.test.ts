@@ -1074,3 +1074,34 @@ test("R2-31: targets that resolve to the same installation and method are update
   assert.equal(codex.reason, "in_use");
   assert.equal(busy.runners.get("alpha")!.execCalls.length, 0);
 });
+
+// ---------------------------------------------------------------------------------------------------
+// Round 3 regressions
+
+test("R1-26: a Homebrew Rex server with an unread disk version is never upgraded or restarted", async () => {
+  const brew = rexServer({
+    brewFormula: "rex", runningVersion: "rex 1.0.0", diskVersion: null, os: "darwin", arch: "arm64", serviceManager: "launchd",
+    runningBinaryPath: "/opt/homebrew/Cellar/rex/1.0.0/bin/rex", pathBinaryPath: "/opt/homebrew/bin/rex",
+    stableLinkPath: "/opt/homebrew/bin/rex", binaryMatchesRunning: false, serviceVerified: true,
+  });
+  const h = harness({ alpha: { rexServer: brew } });
+  const { report } = await planAndRun(h, { hosts: ["alpha"], only: ["rex-server"] }, { yes: true });
+  const r = result(report, "alpha", "rex-server");
+  assert.equal(r.status, "failed");
+  assert.match(r.note ?? "", /could not read the installed Rex Server version/);
+  assert.equal(h.runners.get("alpha")!.execCalls.length, 0, "brew upgrade never ran");
+  assert.equal(h.runners.get("alpha")!.restartCalls.length, 0);
+});
+
+test("R3-32: an unlinked Homebrew keg is skipped, never replaced from a release archive", async () => {
+  const keg = rexServer({
+    brewFormula: "rex", stableLinkPath: null, os: "darwin", arch: "arm64", serviceManager: "launchd",
+    runningBinaryPath: "/opt/homebrew/Cellar/rex/0.1.0/bin/rex", pathBinaryPath: "/opt/homebrew/Cellar/rex/0.1.0/bin/rex",
+  });
+  const h = harness({ alpha: { rexServer: keg } });
+  const { report } = await planAndRun(h, { hosts: ["alpha"], only: ["rex-server"] }, { yes: true });
+  const r = result(report, "alpha", "rex-server");
+  assert.equal(r.status, "skipped");
+  assert.equal(r.method, "homebrew");
+  assert.equal(h.runners.get("alpha")!.execCalls.length, 0, "nothing was downloaded or replaced");
+});

@@ -313,6 +313,9 @@ export function classifyCliInstall(spec: TargetSpec, probe: CliProbeInfo): Targe
   return planned(plan, method, { kind: "argv", file: bin, args: [...args] });
 }
 
+/** A Homebrew Cellar or Caskroom path, which only Homebrew may replace. */
+const KEG_PATH = /\/(?:Cellar|Caskroom)\/[^/]+\/[^/]+\//;
+
 const REX_SERVER_SPEC = {
   id: REX_SERVER_TARGET, kind: "rex-server", label: "Rex Server", aliases: [], customWrapper: false,
 } as const satisfies Pick<TargetSpec, "id" | "kind" | "label" | "aliases" | "customWrapper">;
@@ -334,15 +337,25 @@ export function classifyRexServerInstall(probe: RexServerProbeInfo): TargetPlan 
   if (!probe.binaryWritable) return skip(plan, "requires_sudo", "the server binary is not writable without sudo");
   const needsRestartConfirm = probe.activeSessions === null || probe.activeSessions > 0 || probe.sessionStateUnknown;
   // Homebrew first: after an upgrade the stable link already names the new keg while the old keg
-  // still runs, so the paths differ by design. The probe sets `brewFormula` only when both belong to
-  // the same formula. The installed version is the stable link's, or the running one when unread.
+  // still runs, so the paths differ by design. The probe sets `brewFormula` whenever Homebrew owns
+  // the running keg, and `stableLinkPath` only when the prefix's bin/rex link names that formula. The
+  // installed version is the stable link's; an unread one stays null so the runner refuses to act.
   if (probe.brewFormula !== null) {
-    const installed = parseVersion(REX_SERVER_TARGET, probe.diskVersion ?? probe.runningVersion);
+    if (!probe.stableLinkPath) {
+      return skip(plan, "unknown_install_method",
+        `Homebrew formula ${probe.brewFormula} is not linked (no prefix bin/rex); run \`brew link ${probe.brewFormula}\` or update it with Homebrew`,
+        "homebrew");
+    }
     return {
       ...planned(plan, "homebrew", { kind: "argv", file: "brew", args: ["upgrade", probe.brewFormula] }),
-      diskVersion: plan.diskVersion ?? installed,
       needsRestartConfirm,
     };
+  }
+  // A Homebrew keg whose formula could not be verified is still Homebrew's: never overwrite it.
+  if (probe.runningBinaryPath !== null && KEG_PATH.test(probe.runningBinaryPath)) {
+    return skip(plan, "unknown_install_method",
+      `the running server binary (${probe.runningBinaryPath}) is inside a Homebrew keg whose formula could not be verified; update it with Homebrew`,
+      "homebrew");
   }
   if (!probe.binaryMatchesRunning) {
     return skip(plan, "unknown_install_method",

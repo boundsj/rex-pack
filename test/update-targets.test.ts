@@ -554,7 +554,7 @@ test("standalone Linux and macOS servers update from the release archive", () =>
 });
 
 test("Homebrew rex upgrades with brew", () => {
-  const plan = classifyRexServerInstall(rex({ brewFormula: "rex", os: "darwin", arch: "arm64" }));
+  const plan = classifyRexServerInstall(rex({ brewFormula: "rex", os: "darwin", arch: "arm64", stableLinkPath: "/opt/homebrew/bin/rex" }));
   assert.equal(plan.method, "homebrew");
   assert.deepEqual(argv(plan.action).args, ["upgrade", "rex"]);
 });
@@ -586,7 +586,7 @@ test("restart needs confirmation when sessions are active or unknown", () => {
   assert.equal(classifyRexServerInstall(rex({ activeSessions: null })).needsRestartConfirm, true);
   assert.equal(classifyRexServerInstall(rex({ sessionStateUnknown: true })).needsRestartConfirm, true);
   assert.equal(classifyRexServerInstall(rex({ activeSessions: 0 })).needsRestartConfirm, false);
-  assert.equal(classifyRexServerInstall(rex({ brewFormula: "rex", activeSessions: 1 })).needsRestartConfirm, true);
+  assert.equal(classifyRexServerInstall(rex({ brewFormula: "rex", stableLinkPath: "/opt/homebrew/bin/rex", activeSessions: 1 })).needsRestartConfirm, true);
 });
 
 // ---------------------------------------------------------------------------------------------------
@@ -810,7 +810,53 @@ test("a pending Homebrew restart is recognized as Homebrew before the path check
   assert.equal(plan.needsRestartConfirm, true);
   assert.deepEqual(argv(plan.action).args, ["upgrade", "rex"]);
 
-  // With no disk read, the installed version falls back to the running one.
-  const unread = classifyRexServerInstall(rex({ brewFormula: "rex", runningVersion: "rex 1.0.0", diskVersion: null }));
-  assert.equal(unread.diskVersion, "1.0.0");
+  // With no disk read, the installed version stays unknown (R1-26): the runner refuses to act on it.
+  const unread = classifyRexServerInstall(rex({
+    brewFormula: "rex", runningVersion: "rex 1.0.0", diskVersion: null, stableLinkPath: "/opt/homebrew/bin/rex",
+  }));
+  assert.equal(unread.diskVersion, null);
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Round 3 regressions
+
+test("an unlinked Homebrew keg is never planned as a release archive replacement (R3-32)", () => {
+  const unlinked = classifyRexServerInstall(rex({
+    os: "darwin", arch: "arm64", serviceManager: "launchd", brewFormula: "rex", stableLinkPath: null,
+    runningBinaryPath: "/opt/homebrew/Cellar/rex/1.0.0/bin/rex", pathBinaryPath: "/opt/homebrew/Cellar/rex/1.0.0/bin/rex",
+  }));
+  assert.equal(unlinked.status, "skipped");
+  assert.equal(unlinked.method, "homebrew");
+  assert.equal(unlinked.action, null);
+  assert.match(unlinked.note ?? "", /not linked/);
+
+  // A keg whose formula could not be verified at all is still never overwritten from an archive.
+  const unverified = classifyRexServerInstall(rex({
+    os: "darwin", arch: "arm64", serviceManager: "launchd", brewFormula: null,
+    runningBinaryPath: "/opt/homebrew/Cellar/rex/1.0.0/bin/rex", pathBinaryPath: "/opt/homebrew/Cellar/rex/1.0.0/bin/rex",
+  }));
+  assert.equal(unverified.status, "skipped");
+  assert.notEqual(unverified.method, "release_archive");
+  assert.equal(unverified.action, null);
+});
+
+test("an unread Homebrew disk version is never replaced by the running version (R1-26)", () => {
+  const plan = classifyRexServerInstall(rex({
+    os: "darwin", arch: "arm64", brewFormula: "rex", stableLinkPath: "/opt/homebrew/bin/rex",
+    runningVersion: "rex 1.0.0", diskVersion: null,
+  }));
+  assert.equal(plan.method, "homebrew");
+  assert.equal(plan.currentVersion, "1.0.0");
+  assert.equal(plan.diskVersion, null);
+});
+
+test("a retargeted worker name keeps canonical IDs first and folds as a worker alias only (R1-25)", () => {
+  const config = { workers: { codex: { use: "pi" }, sol: { use: "codex" } } } as unknown as Config;
+  const targets = resolveConfiguredTargets(config);
+  const pi = targets.find((t) => t.id === "pi")!;
+  const codex = targets.find((t) => t.id === "codex")!;
+  assert.deepEqual(pi.aliases, ["codex"], "the codex worker runs Pi");
+  assert.deepEqual(codex.aliases, ["sol"], "sol runs the Codex CLI");
+  assert.deepEqual(parseOnlyFilter(["codex"], targets), ["codex"], "--only codex is the Codex CLI, not Pi's worker alias");
+  assert.deepEqual(parseOnlyFilter(["sol"], targets), ["codex"]);
 });

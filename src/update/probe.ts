@@ -181,7 +181,8 @@ frame() {
 }
 # redact: stdin to stdout with common credential shapes masked, on this host, before anything is
 # framed into Rex scrollback (bearer and basic auth, Cookie and Set-Cookie headers, sk-/gh*_/JWT
-# tokens, URL userinfo, and token=, secret=, password=, api_key= style assignments or flags). Lines
+# tokens, URL userinfo, the query and fragment of http, https, and ssh URLs (signed download links),
+# and token=, secret=, password=, api_key= style assignments or flags). Lines
 # inside a nested rex-pack frame are base64 of output that was already sanitized on this host, so
 # they pass as is.
 redact() {
@@ -195,6 +196,9 @@ redact() {
     -e 's#github_pat_[A-Za-z0-9_]{8,}#github_pat_***#g' \
     -e 's#eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{2,}(\.[A-Za-z0-9_-]*)?#eyJ***#g' \
     -e 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]:"]+:[^/@[:space:]"]+@#\1***:***@#g' \
+    -e 's#(https?://)[^/@[:space:]]+@#\1#g' \
+    -e 's|(https?://[^[:space:]'\''"<>?#]*)[?#][^[:space:]'\''"<>]*|\1|g' \
+    -e 's|(ssh://[^[:space:]'\''"<>?#]*)[?#][^[:space:]'\''"<>]*|\1|g' \
     -e 's#(--?[A-Za-z0-9-]*([Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo]?[Rr]?[Dd]|[Aa][Pp][Ii]-?[Kk][Ee][Yy])[[:space:]]+)[^-[:space:]][^[:space:]]*#\1***#g' \
     -e 's#([A-Za-z0-9_.-]*([Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo]?[Rr]?[Dd]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy])[A-Za-z0-9_.-]*["]?[[:space:]]*[=:][[:space:]]*["]?)[^[:space:]"&,;*][^[:space:]"&,;]*#\1***#g'
 }
@@ -256,10 +260,11 @@ const PROBE_SCRIPT = SH_COMMON + sh`
 # FLAGS: 0 or 1 (legacy: 1 = check the jobs database), or letters: d = check the jobs database,
 # o = check the jobs database only if this host has a reader (the caller already checked it),
 # l = this is the coordinator's own machine, g = guard mode: EXPECT_REAL EXPECT_EXE
-# EXPECT_NPM_PREFIX JOB_NAMES UPDATER, one target group, then the update command. Guard mode checks
-# processes and jobs first, then re-resolves the target, its npm package, and the UPDATER executable,
-# and only if all of it still holds execs the command in this same process, so nothing can change
-# between the last check and the update. RP_JOBS_DB, when set, names the jobs database.
+# EXPECT_NPM_PREFIX JOB_NAMES UPDATER, one target group, then the update command. Guard mode first
+# resolves the target, its npm package, and its settings (the potentially slow lookups), then takes
+# the process and job snapshots, then makes only short file, prefix, and executable checks, and
+# only if all of it still holds execs the command in this same process, so no slow command runs
+# between the last process and job check and the update. RP_JOBS_DB, when set, names the jobs database.
 # Read-only otherwise: never runs a mise shim, never runs a custom wrapper, never prints raw ps lines.
 nonce=$1
 flags=$2
@@ -562,9 +567,11 @@ probe_rex() {
     if [ -z "$r_running" ]; then r_running=$(ps -p "$r_pid" -o comm= 2>/dev/null | sed -n '1p'); fi
     case "$r_running" in /*) r_runreal=$(rp "$r_running") ;; *) r_running="" ;; esac
   fi
-  # Homebrew: the stable link is the formula prefix's bin/rex (never a versioned Cellar bin directory
-  # that happens to be on PATH), and only when the running keg and that link both belong to the
-  # same prefix's rex formula. The installed version is read through that link.
+  # Homebrew owns the running keg when it is in this prefix's Cellar/rex and the formula is installed;
+  # that ownership holds whether or not the formula is linked. The stable link is the prefix's
+  # bin/rex (never a versioned Cellar bin directory that happens to be on PATH), and only when it
+  # names the same formula; an unlinked keg has no stable link (null), and is never treated as a
+  # plain binary to replace. The installed version is read through the stable link.
   r_brew=""; r_stable=$r_cmd
   case "$r_runreal" in
     */Cellar/rex/*)
@@ -576,11 +583,12 @@ probe_rex() {
           b_link_real=""; [ -e "$b_link" ] && b_link_real=$(rp "$b_link")
           case "$r_runreal" in
             "$b_pre/Cellar/rex/"*|"$b_pre_real/Cellar/rex/"*)
-              case "$b_link_real" in
-                "$b_pre/Cellar/rex/"*|"$b_pre_real/Cellar/rex/"*)
-                  if bounded 30 "$work/bl" "$b_exe" list --versions rex; then r_brew=rex; r_stable=$b_link; fi
-                  ;;
-              esac
+              if bounded 30 "$work/bl" "$b_exe" list --versions rex; then
+                r_brew=rex; r_stable=""
+                case "$b_link_real" in
+                  "$b_pre/Cellar/rex/"*|"$b_pre_real/Cellar/rex/"*) r_stable=$b_link ;;
+                esac
+              fi
               ;;
           esac
           ;;
@@ -589,7 +597,7 @@ probe_rex() {
       ;;
   esac
   r_bin=$r_runreal
-  if [ -n "$r_brew" ]; then r_bin=$r_stable
+  if [ -n "$r_brew" ] && [ -n "$r_stable" ]; then r_bin=$r_stable
   elif [ -z "$r_bin" ] || [ ! -x "$r_bin" ]; then r_bin=$r_cmd
   fi
   r_dver=""
@@ -624,8 +632,13 @@ probe_rex() {
         ;;
     esac
   fi
+  # Writability is checked on what an update replaces: for a linked Homebrew formula the installed
+  # formula's file (through the stable link; the running keg may already be gone after an upgrade),
+  # otherwise the running binary.
+  r_wpath=$r_runreal
+  if [ -n "$r_brew" ] && [ -n "$r_stable" ]; then r_wpath=$(rp "$r_stable"); fi
   r_w=false
-  if [ -n "$r_runreal" ] && [ -w "$r_runreal" ] && [ -w "$(dirname "$r_runreal")" ]; then r_w=true; fi
+  if [ -n "$r_wpath" ] && [ -w "$r_wpath" ] && [ -w "$(dirname "$r_wpath")" ]; then r_w=true; fi
   r_match=false
   if [ -n "$r_runreal" ] && [ "$r_runreal" = "$r_pathreal" ]; then r_match=true; fi
   r_inst_ok=false
@@ -646,8 +659,10 @@ while [ $# -ge 5 ]; do
   if [ "$2" = rex-server ]; then
     want_rex=true
   else
-    # Guard mode resolves its one target only after the process and job checks (below).
-    if [ "$guard" = 1 ]; then g_id=$1; g_cmd=$4; else probe_cli "$1" "$3" "$4" "$5"; fi
+    # Guard mode resolves its one target (with any slow lookups: npm prefix -g, mise which, Pi's
+    # settings) first, so the process and job snapshots below are the last thing before exec.
+    if [ "$guard" = 1 ]; then g_id=$1; g_cmd=$4; fi
+    probe_cli "$1" "$3" "$4" "$5"
     printf '%s\t%s\t%s\t%s\n' "$1" "$3" "$\{4##*/}" "$5" >>"$work/targets"
     g_cli=$3; g_custom=$5
   fi
@@ -729,13 +744,21 @@ if [ "$ps_ok" = true ]; then
           j++
         }
         # The script path can contain spaces: extend it token by token (up to a flag) until it names
-        # a known CLI, rex-pack, or a custom wrapper; otherwise keep the first token.
+        # a known CLI or a custom wrapper; otherwise keep the first token. A rex-pack match counts
+        # only where the path ends: at the end of the line, before a flag, or before an argument that
+        # is not another path segment. A directory such as "rex-pack tools/..." keeps extending, and
+        # is only treated as rex-pack when no longer reading names a CLI.
         if (!inline && j <= n) {
-          script = tok[j]; acc = tok[j]
+          script = tok[j]; acc = tok[j]; selfacc = ""
           for (m = j; m <= n && m < j + 12; m++) {
             if (m > j) { if (tok[m] ~ /^-/) break; acc = acc " " tok[m] }
-            if (selfcli(acc) || cls("", acc) != "" || customhit(acc)) { script = acc; break }
+            if (cls("", acc) != "" || customhit(acc)) { script = acc; selfacc = ""; break }
+            if (selfcli(acc)) {
+              if (m == n || tok[m + 1] ~ /^-/ || tok[m + 1] !~ /\//) { script = acc; selfacc = ""; break }
+              if (selfacc == "") selfacc = acc
+            }
           }
+          if (selfacc != "" && script == tok[j]) script = selfacc
         }
       }
       if (selfcli(exe) || selfcli(script)) next
@@ -790,11 +813,12 @@ if [ "$dbcheck" = 1 ]; then
 fi
 
 if [ "$guard" = 1 ]; then
-  # job_match: an active job's provider or worker name belongs to the guarded target.
+  # job_match: an active job's provider is the guarded target's own CLI adapter, or its worker name
+  # is one of the target's worker names. A provider is never compared with worker names.
   job_match() {
     LC_ALL=C awk -F '\t' -v names=",$g_names," -v cli="$g_cli" -v custom="$g_custom" '
       { p = tolower($1); w = tolower($2)
-        if ((custom != "1" && p != "" && p == cli) || (w != "" && index(names, "," w ",") > 0) || (p != "" && index(names, "," p ",") > 0)) found = 1 }
+        if ((custom != "1" && p != "" && p == cli) || (w != "" && index(names, "," w ",") > 0)) found = 1 }
       END { exit found ? 0 : 1 }' "$work/jobs"
   }
   # updater_ok: the update command's executable still exists and is not a version-manager shim
@@ -813,27 +837,27 @@ if [ "$guard" = 1 ]; then
     done
     return 0
   }
+  # The target was resolved (with its slow lookups) before the process and job snapshots; only
+  # short file, prefix, and executable checks run between those snapshots and exec.
   g_reason=""
   if [ -z "$g_cli" ]; then g_reason="guarded updates only cover CLI targets"
+  elif [ "$c_installed" != true ]; then g_reason="it is no longer installed"
+  elif [ -n "$g_real" ] && [ "$c_real" != "$g_real" ]; then g_reason="it now resolves to a different installation"
+  elif [ -n "$g_exe" ] && [ "$c_exe" != "$g_exe" ]; then g_reason="it now resolves to a different executable"
+  elif [ -n "$g_npm" ] && [ "$c_npmprefix" != "$g_npm" ]; then g_reason="its npm prefix changed"
+  elif [ -n "$c_piov" ]; then g_reason="Pi has a custom update command (or its settings could not be read)"
   elif [ "$ps_ok" != true ]; then g_reason="could not check whether it is in use"
   elif [ "$ps_counts" != '{}' ]; then g_reason="it is in use by a running process"
   elif [ "$dbcheck" = 1 ] && [ "$jobs_state" != ok ] && [ "$jobs_state" != absent ] && [ "$jobs_state" != skipped ]; then
     g_reason="could not read the rex-pack jobs database"
   elif [ "$dbcheck" = 1 ] && [ "$jobs_state" = ok ] && job_match; then g_reason="it is in use by an active rex-pack job"
-  fi
-  # Only now resolve the target: the install, its npm package, and the updater are what the process
-  # and job checks just covered, and nothing else runs before exec.
-  if [ -z "$g_reason" ]; then
-    probe_cli "$g_id" "$g_cli" "$g_cmd" "$g_custom"
-    if [ "$c_installed" != true ]; then g_reason="it is no longer installed"
-    elif [ -n "$c_real" ] && [ ! -e "$c_real" ]; then g_reason="it is no longer installed"
-    elif [ -n "$g_real" ] && [ "$c_real" != "$g_real" ]; then g_reason="it now resolves to a different installation"
-    elif [ -n "$g_exe" ] && [ "$c_exe" != "$g_exe" ]; then g_reason="it now resolves to a different executable"
-    elif [ -n "$g_npm" ] && [ "$c_npmprefix" != "$g_npm" ]; then g_reason="its npm prefix changed"
-    elif [ -n "$c_npmpkg" ] && [ ! -d "$c_npmprefix/lib/node_modules/$c_npmpkg" ]; then g_reason="it is no longer installed (its npm package is gone)"
-    elif [ -n "$c_piov" ]; then g_reason="Pi has a custom update command (or its settings could not be read)"
-    elif ! updater_ok; then g_reason="its update command is no longer available"
-    fi
+  # Short checks only from here to exec: the install is still where it was resolved.
+  elif [ -n "$c_real" ] && [ ! -e "$c_real" ]; then g_reason="it is no longer installed"
+  elif [ -n "$c_npmprefix" ] && [ ! -d "$c_npmprefix/lib/node_modules" ]; then g_reason="its npm prefix changed"
+  elif [ -n "$c_npmpkg" ] && [ ! -d "$c_npmprefix/lib/node_modules/$c_npmpkg" ]; then g_reason="it is no longer installed (its npm package is gone)"
+  elif [ -n "$c_exe" ] && { [ ! -f "$c_exe" ] || [ ! -x "$c_exe" ]; }; then g_reason="it is no longer installed"
+  elif [ "$(command -v "$g_cmd" 2>/dev/null)" != "$c_resolved" ]; then g_reason="it now resolves to a different executable"
+  elif ! updater_ok; then g_reason="its update command is no longer available"
   fi
   g_file=$\{RP_GUARD_FILE:-}
   unset RP_GUARD_FILE
@@ -879,17 +903,48 @@ fail() { printf 'rex update: %s\n' "$1" >&2; exit 1; }
 if [ -z "$url" ] || [ -z "$os" ] || [ -z "$arch" ] || [ -z "$dest" ]; then fail "missing arguments"; fi
 case "$dest" in /*) ;; *) fail "destination must be an absolute path" ;; esac
 command -v curl >/dev/null 2>&1 || fail "curl is required"
-# This only ever replaces an existing installation: a missing destination is never recreated.
-if [ ! -f "$dest" ] || [ -L "$dest" ]; then fail "$dest is not an installed rex binary; nothing was changed"; fi
+# This only ever replaces an existing installation: a missing destination is never recreated, and
+# it must be a writable, executable regular file (not a link).
+if [ ! -f "$dest" ] || [ -L "$dest" ] || [ ! -x "$dest" ]; then fail "$dest is not an installed rex binary; nothing was changed"; fi
 if [ ! -w "$dest" ]; then fail "cannot write to $dest"; fi
 dir=$(dirname "$dest")
 if [ ! -d "$dir" ] || [ ! -w "$dir" ]; then fail "cannot write to $dir"; fi
-# identity FILE: inode, size, and modification time, so a replaced or rewritten file is noticed.
-identity() { ls -ilnd "$1" 2>/dev/null | awk '{ print $1, $6, $7, $8, $9 }'; }
+# identity FILE: inode, mode, size, and modification time, so a replaced, rewritten, or re-moded
+# file is noticed.
+identity() { ls -ilnd "$1" 2>/dev/null | awk '{ print $1, $2, $6, $7, $8, $9 }'; }
 dest_id=$(identity "$dest")
 [ -n "$dest_id" ] || fail "could not read the identity of $dest"
-# rex_version FILE: the version from a "rex VERSION" line of FILE, and nothing else.
-rex_version() { tr -d '\r' <"$1" | sed -n 's/^rex \([0-9][^ ]*\)\( .*\)\{0,1\}$/\1/p' | sed -n '1p'; }
+# rex_version FILE: the version from a complete "rex VERSION" line of FILE (nothing after the
+# version, so an advisory such as "rex 1.2.3 is available" never counts), and nothing else.
+rex_version() { tr -d '\r' <"$1" | sed -e 's/[[:space:]]*$//' | sed -n 's/^rex \([0-9][^[:space:]]*\)$/\1/p' | sed -n '1p'; }
+rp() {
+  if command -v realpath >/dev/null 2>&1 && realpath "$1" 2>/dev/null; then return 0; fi
+  if readlink -f "$1" 2>/dev/null; then return 0; fi
+  printf '%s\n' "$1"
+}
+# find_verified_bin NAME: the first NAME on PATH that is an executable file and neither it nor its
+# resolved path is a version-manager shim (a lazy shim could install or run something else).
+find_verified_bin() {
+  f_ifs=$IFS; IFS=:
+  set -f
+  for f_d in $PATH; do
+    case "$f_d" in /*) ;; *) continue ;; esac
+    f_p="$f_d/$1"
+    [ -f "$f_p" ] && [ -x "$f_p" ] || continue
+    f_r=$(rp "$f_p")
+    f_bad=false
+    for f_x in "$f_p" "$f_r"; do
+      case "$f_x" in */mise/shims/*|*/mise/command-wrappers/*|*/rtx/shims/*|*/asdf/shims/*|*/.asdf/shims/*) f_bad=true ;; esac
+    done
+    case "$f_r" in */mise|*/rtx) f_bad=true ;; esac
+    [ "$f_bad" = false ] || continue
+    set +f; IFS=$f_ifs
+    printf '%s\n' "$f_p"
+    return 0
+  done
+  set +f; IFS=$f_ifs
+  return 1
+}
 work=$(mktemp -d "$dir/.rex-update.XXXXXX" 2>/dev/null) || fail "could not create a temp dir beside $dest"
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT
@@ -899,8 +954,8 @@ exts=""
 if command -v tar >/dev/null 2>&1; then exts="tar.gz"; fi
 if command -v unzip >/dev/null 2>&1; then exts="$exts zip"; fi
 [ -n "$exts" ] || fail "tar or unzip is required"
-if command -v python3 >/dev/null 2>&1; then
-  python3 -I -c '
+if py=$(find_verified_bin python3); then
+  "$py" -I -c '
 import json, sys
 m = json.load(open(sys.argv[1]))
 os_, arch, exts = sys.argv[2], sys.argv[3], sys.argv[4:]
@@ -912,8 +967,8 @@ for ext in exts:
             sys.exit(0)
 sys.exit(1)
 ' "$work/manifest.json" "$os" "$arch" $exts >"$work/pick" || fail "no $os-$arch archive in the release manifest"
-elif command -v node >/dev/null 2>&1; then
-  node -e '
+elif nd=$(find_verified_bin node); then
+  "$nd" -e '
 const m = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
 const [os, arch, ...exts] = process.argv.slice(2);
 const arts = (m.artifacts || []).filter((a) => a.os === os && a.arch === arch);
@@ -924,14 +979,14 @@ for (const ext of exts) for (const a of arts) {
 }
 process.exit(1);
 ' "$work/manifest.json" "$os" "$arch" $exts >"$work/pick" || fail "no $os-$arch archive in the release manifest"
-elif command -v jq >/dev/null 2>&1; then
-  jq -r --arg os "$os" --arg arch "$arch" --arg exts "$exts" '
+elif jqx=$(find_verified_bin jq); then
+  "$jqx" -r --arg os "$os" --arg arch "$arch" --arg exts "$exts" '
     . as $m | [ ($exts | split(" ") | map(select(. != "")))[] as $e | ($m.artifacts // [])[]
       | select(.os == $os and .arch == $arch and (((.filename // .downloadUrl) // "") | endswith("." + $e))) ]
     | if length == 0 then error("none") else .[0] as $a | ($m.version // ""), ($a.sha256 // ""), ($a.downloadUrl // "") end
   ' "$work/manifest.json" >"$work/pick" 2>/dev/null || fail "no $os-$arch archive in the release manifest"
 else
-  fail "python3, node, or jq is required to read the release manifest"
+  fail "a verified (non-shim) python3, node, or jq is required to read the release manifest"
 fi
 version=$(sed -n '1p' "$work/pick")
 sha=$(sed -n '2p' "$work/pick" | tr 'ABCDEF' 'abcdef')
@@ -963,10 +1018,10 @@ staged=$(rex_version "$work/staged-version" | cut -c 1-200)
 if [ "$staged" != "$version" ]; then
   fail "the downloaded rex reports '$\{staged:-no version}', not $version from the release manifest; $dest was not changed"
 fi
-# The destination must still be the file this run started with: never recreate a removed rex or
-# overwrite one that something else replaced in the meantime.
-if [ ! -f "$dest" ] || [ -L "$dest" ] || [ "$(identity "$dest")" != "$dest_id" ]; then
-  fail "$dest was removed or replaced during the update; nothing was changed"
+# The destination must still be the file this run started with, still a writable executable: never
+# recreate a removed rex, overwrite one that something else replaced, or undo a permission change.
+if [ ! -f "$dest" ] || [ -L "$dest" ] || [ ! -w "$dest" ] || [ ! -x "$dest" ] || [ "$(identity "$dest")" != "$dest_id" ]; then
+  fail "$dest was removed, replaced, or changed permissions during the update; nothing was changed"
 fi
 mv -f "$new" "$dest" || fail "could not replace $dest"
 printf 'installed rex %s at %s\n' "$version" "$dest"
@@ -1019,6 +1074,17 @@ verified_tool() {
 }
 sig_tree() { [ -n "$pid" ] && kill -"$1" -"$pid" 2>/dev/null; return 0; }
 alive() { [ -n "$pid" ] && kill -0 -"$pid" 2>/dev/null; }
+# on_cancel: HUP, INT, or TERM. TERM goes to the whole group at once, and the grace timer starts at
+# the same moment, so the group is KILLed 5 seconds later even if the direct child ignores TERM.
+grace=""
+on_cancel() {
+  cancelled=true
+  sig_tree TERM
+  if [ -z "$grace" ] && [ -n "$pid" ]; then
+    ( sleep 5; kill -KILL -"$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+    grace=$!
+  fi
+}
 
 if [ -n "$expect_host" ]; then
   host_check=missing
@@ -1095,7 +1161,7 @@ else
   fi
   RP_GUARD_FILE="$work/guard"
   export RP_GUARD_FILE
-  trap 'cancelled=true; sig_tree TERM' HUP INT TERM
+  trap 'on_cancel' HUP INT TERM
   start_in_group "$grp_method" "$o_sink" "$e_sink" "$@"
   unset RP_GUARD_FILE
   if ! leads_group "$grp_method" && kill -0 "$pid" 2>/dev/null; then
@@ -1119,13 +1185,15 @@ else
   else
     kill -TERM -"$dog" 2>/dev/null || kill -TERM "$dog" 2>/dev/null
     if [ "$cancelled" = true ]; then
-      # Cancelled (HUP, INT, or TERM): the same escalation as a timeout. TERM went out from the
-      # trap; give the group a grace period, then KILL whatever is left.
+      # Cancelled (HUP, INT, or TERM): TERM and the grace timer went out from the trap, so the
+      # direct child is already gone; give any descendants the rest of the grace period, then KILL
+      # whatever is left and stop the timer.
       sig_tree TERM
       n=0
       while alive && [ "$n" -lt 5 ]; do sleep 1; n=$((n + 1)); done
       n=0
       while alive && [ "$n" -lt 10 ]; do sig_tree KILL; sleep 1; n=$((n + 1)); done
+      if [ -n "$grace" ]; then kill "$grace" 2>/dev/null; wait "$grace" 2>/dev/null; fi
       if [ "$rc" = 0 ]; then rc=143; fi
     fi
   fi
@@ -1246,19 +1314,32 @@ function pick<T extends string>(values: readonly T[], v: unknown, fallback: T): 
   return typeof v === "string" && (values as readonly string[]).includes(v) ? (v as T) : fallback;
 }
 
-/** Job worker names and providers that count against a target. */
-function jobMatchesTarget(name: string, target: TargetSpec): boolean {
-  const key = name.toLowerCase();
-  if (key === target.id.toLowerCase() || target.aliases.some((a) => a.toLowerCase() === key)) return true;
-  return !target.customWrapper && target.cli !== null && key === target.cli;
+/** A job's stored provider (its adapter) counts only against the target running that canonical CLI. */
+function providerMatchesTarget(provider: string, target: TargetSpec): boolean {
+  return !target.customWrapper && target.cli !== null && provider.toLowerCase() === target.cli;
 }
 
-/** Active jobs that count against a target: by built-in provider, worker name, or legacy name. */
+/** A job's worker name counts only against the target's own ID and worker names. */
+function workerMatchesTarget(worker: string, target: TargetSpec): boolean {
+  const key = worker.toLowerCase();
+  return key === target.id.toLowerCase() || target.aliases.some((a) => a.toLowerCase() === key);
+}
+
+/** Legacy rows carry one name that can be either a worker name or a provider. */
+function jobMatchesTarget(name: string, target: TargetSpec): boolean {
+  return workerMatchesTarget(name, target) || providerMatchesTarget(name, target);
+}
+
+/**
+ * Active jobs that count against a target: a provider only against the canonical CLI adapter, a
+ * worker name only against the target's worker names (a retargeted worker name such as `codex` with
+ * `use = "pi"` is never read as the Codex provider, nor a `codex` provider as Pi's worker alias).
+ */
 function jobCountForTarget(jobs: JobCheck, target: TargetSpec): number {
   let count = 0;
   if (jobs.pairs) {
     for (const [provider, worker, n] of jobs.pairs) {
-      if ((provider && jobMatchesTarget(provider, target)) || (worker && jobMatchesTarget(worker, target))) count += n;
+      if ((provider && providerMatchesTarget(provider, target)) || (worker && workerMatchesTarget(worker, target))) count += n;
     }
     return count;
   }
@@ -1609,6 +1690,11 @@ export interface BoundRestartRequest {
   previousInstanceId: string;
   serviceManager: RexServiceManager;
   timeoutMs: number;
+  /**
+   * idle-stop: the scheduled stop must run within this long, or not at all (it gets an expiry on the
+   * host), so it never acts after the target's deadline.
+   */
+  stopWithinMs?: number;
   signal?: AbortSignal;
 }
 
@@ -1617,15 +1703,20 @@ export interface BoundRestartStart {
    * scheduled: the idle stop was scheduled on the verified server. handed_off: the supervisor restart
    * was started (or the connection dropped as it was). busy: another session is open. mismatch: the
    * host or instance is not the verified one. unsupported: no verified supervisor tool on the host.
+   * too_late: too little time is left before the target's deadline to schedule the stop.
    */
-  status: "scheduled" | "handed_off" | "busy" | "mismatch" | "unsupported" | "failed" | "aborted";
+  status: "scheduled" | "handed_off" | "busy" | "mismatch" | "unsupported" | "too_late" | "failed" | "aborted";
   note: string | null;
   /** Identifies a scheduled idle stop's outcome on the host. */
   token: string | null;
 }
 
-export type BoundStopOutcome = "stopped" | "refused" | "mismatch" | "too_old" | "failed";
-const BOUND_STOP_OUTCOMES: readonly BoundStopOutcome[] = ["stopped", "refused", "mismatch", "too_old", "failed"];
+/**
+ * refused: Rex's own idle refusal. error: the stop failed for any other reason (for example a lost
+ * connection). expired: the job reached its expiry before it could stop the server.
+ */
+export type BoundStopOutcome = "stopped" | "refused" | "mismatch" | "too_old" | "failed" | "error" | "expired";
+const BOUND_STOP_OUTCOMES: readonly BoundStopOutcome[] = ["stopped", "refused", "mismatch", "too_old", "failed", "error", "expired"];
 
 const LAUNCHD_LABEL = "com.superlogical.rex.server";
 
@@ -1675,6 +1766,9 @@ const IDLE_REFUSAL = /\bnot idle\b|\bserver is in use\b|\bactive sessions?\b|\bs
 /** A lost connection, which says nothing about whether the server stopped. */
 const TRANSPORT_ERROR = /connection (?:reset|refused|closed|lost|aborted)|broken pipe|\bEOF\b|unexpected end|transport|disconnect|socket (?:closed|hang up)|ECONNRESET|EPIPE|timed? ?out/i;
 
+/** Shortest window in which a detached idle stop is still scheduled (its delay plus a status check). */
+const MIN_STOP_WINDOW_MS = 5_000;
+
 const defaultSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
   new Promise((resolve) => {
     if (signal?.aborted) return resolve();
@@ -1719,11 +1813,22 @@ export async function restartRexServer(deps: RestartDeps, opts: RestartOptions):
   }
   if (remaining() <= 0) return result("failed", "timed out before the restart; nothing was stopped");
 
+  // A scheduled idle stop leaves its outcome on the host; keep time at the end to read it back. The
+  // stop itself must happen before that reserve (less a margin for the last status poll), or not at
+  // all: the job on the host gets that expiry.
+  const stopReserve = deps.boundRestart && deps.readBoundStopResult && !opts.forceActiveSessions
+    ? Math.min(15_000, Math.floor(remaining() / 4)) : 0;
   let boundToken: string | null = null;
   const bound = async (mode: BoundRestartRequest["mode"]): Promise<RexRestartResult | null> => {
+    const stopWithinMs = mode === "idle-stop" ? Math.max(0, remaining() - stopReserve - 1000) : undefined;
+    if (stopWithinMs !== undefined && stopWithinMs < MIN_STOP_WINDOW_MS) {
+      return result("restart_pending",
+        "insufficient time remaining before target timeout to schedule stop, so the server was left running; restart it to finish");
+    }
     const b = await deps.boundRestart!({
       mode, expectedHostId: opts.expectedHostId, previousInstanceId: opts.previousInstanceId!,
-      serviceManager: opts.serviceManager, timeoutMs: budget(60_000), ...sig,
+      serviceManager: opts.serviceManager, timeoutMs: budget(60_000),
+      ...(stopWithinMs !== undefined ? { stopWithinMs } : {}), ...sig,
     });
     const why = b.note ? `: ${firstLine(b.note)}` : "";
     switch (b.status) {
@@ -1732,12 +1837,35 @@ export async function restartRexServer(deps: RestartDeps, opts: RestartOptions):
       case "mismatch": return result("failed", `the Rex server on the host is not the one that was checked; nothing was stopped${why}`);
       case "unsupported":
         return result("restart_pending", `no verified supervisor tool on the host could run the restart, so the server was left running; restart it to finish${why}`);
+      case "too_late":
+        return result("restart_pending",
+          "insufficient time remaining before target timeout to schedule stop, so the server was left running; restart it to finish");
       case "failed": return result("failed", `the restart could not be started on the host${why}`);
       default:
         boundToken = b.token;
         return null;
     }
   };
+
+  // Local path (no bound restart): `rex` reaches this machine's own server, so confirm right before
+  // acting that it is still the verified host and the exact instance the plan saw. A replacement that
+  // started in the meantime is never stopped or restarted.
+  if (!deps.boundRestart) {
+    const res = await deps.rex(["server", "status", "--json", "--autostart=false"], { timeoutMs: budget(10_000), ...sig });
+    if (res.aborted || opts.signal?.aborted) return result("failed", "cancelled before the server stopped");
+    const live = res.exitCode === 0 && !res.transportError ? parseStatus(res.stdout) : null;
+    if (live === null || live.instanceId === null) {
+      return result("restart_pending",
+        "could not confirm the local server instance before stopping it, so it was left running; restart it to finish");
+    }
+    if (opts.expectedHostId !== null && live.hostId !== opts.expectedHostId) {
+      return result("failed", "local server host changed before stop; nothing was stopped", live);
+    }
+    if (live.instanceId !== opts.previousInstanceId) {
+      return result("failed", "local server instance changed before stop; nothing was stopped", live);
+    }
+    if (remaining() <= 0) return result("failed", "timed out before the restart; nothing was stopped");
+  }
 
   if (!opts.forceActiveSessions) {
     if (deps.boundRestart) {
@@ -1776,8 +1904,7 @@ export async function restartRexServer(deps: RestartDeps, opts: RestartOptions):
     // A transport error is expected here: the server (and any session running the handoff) restarts.
   }
 
-  // A scheduled idle stop leaves its outcome on the host; keep time to read it back.
-  const reserve = boundToken !== null && deps.readBoundStopResult ? Math.min(15_000, Math.floor(remaining() / 4)) : 0;
+  const reserve = boundToken !== null && deps.readBoundStopResult ? stopReserve : 0;
   let sawOld = false;
   let sawWrongHost = false;
   let last: RexStatusInfo | null = null;
@@ -1813,6 +1940,13 @@ export async function restartRexServer(deps: RestartDeps, opts: RestartOptions):
     }
     if (outcome === "too_old") {
       return result("restart_pending", "this server is too old for `server stop --if-idle`; restart it to finish", last);
+    }
+    if (outcome === "expired") {
+      return result("restart_pending",
+        "the scheduled stop reached the target's deadline before the server was idle, so it was left running; restart it to finish", last);
+    }
+    if (outcome === "error") {
+      return result("failed", "the scheduled stop failed on the host (not an idle refusal); the old server instance is still running", last);
     }
     if (outcome === null && sawOld && last?.instanceId === opts.previousInstanceId) {
       return result("failed", "the stop scheduled on the host had not run before the restart timeout", last);
@@ -1880,28 +2014,39 @@ exec "$p" "$@"
 
 /**
  * Detached idle stop, run by the host's own supervisor after the session that scheduled it is gone.
- * Arguments: REX EXPECT_HOST PREV_INSTANCE RESULT_FILE DELAY_SECS [LAUNCHCTL LABEL]. It stops the
- * server only while the same host and instance are running with no session open, through the
- * machine-local socket (REX_SERVER unset), and records stopped, refused, mismatch, too_old, or failed.
+ * Arguments: REX EXPECT_HOST PREV_INSTANCE RESULT_FILE DELAY_SECS EXPIRY_EPOCH [LAUNCHCTL LABEL]. It
+ * stops the server only while the same host and instance are running with no session open, through
+ * the machine-local socket (REX_SERVER unset), and only before EXPIRY_EPOCH (host clock, seconds), so
+ * it never acts after the coordinator has given up on the target. It records stopped, refused (only
+ * for Rex's own idle refusal), mismatch, too_old, expired, error (any other stop failure), or failed.
  */
 const IDLE_STOP_JOB = SH_TOOLS + sh`
-rex_bin=$1; expect_host=$2; prev=$3; result=$4; delay=$5; lc=$\{6:-}; label=$\{7:-}
+rex_bin=$1; expect_host=$2; prev=$3; result=$4; delay=$5; expiry=$6; lc=$\{7:-}; label=$\{8:-}
 unset REX_SERVER
 case "$delay" in ''|*[!0-9]*) delay=2 ;; esac
 finish() {
   printf '%s\n' "$1" >"$result.tmp" 2>/dev/null && mv -f "$result.tmp" "$result"
-  rm -f "$result.status"
+  rm -f "$result.status" "$result.out"
   if [ -n "$lc" ]; then "$lc" remove "$label" >/dev/null 2>&1; fi
   exit 0
+}
+# expired: past EXPIRY_EPOCH, or no usable clock or expiry (fails closed).
+expired() {
+  case "$expiry" in ''|*[!0-9]*) return 0 ;; esac
+  e_now=$(date +%s 2>/dev/null)
+  case "$e_now" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$e_now" -ge "$expiry" ]
 }
 # launchd starts a submitted job again when it exits; a second run only removes it.
 if [ -e "$result" ]; then
   if [ -n "$lc" ]; then "$lc" remove "$label" >/dev/null 2>&1; fi
   exit 0
 fi
+expired && finish expired
 sleep "$delay"
 n=0
 while :; do
+  expired && finish expired
   "$rex_bin" server status --json --autostart=false </dev/null >"$result.status" 2>/dev/null || finish failed
   host=$(jget host_id "$result.status"); inst=$(jget instance_id "$result.status"); sess=$(jget session_count "$result.status")
   if [ -n "$expect_host" ] && [ "$host" != "$expect_host" ]; then finish mismatch; fi
@@ -1912,20 +2057,29 @@ while :; do
   sleep 1
 done
 rm -f "$result.status"
-"$rex_bin" server stop --if-idle </dev/null >/dev/null 2>&1
-case $? in 0) finish stopped ;; 1) finish refused ;; 4) finish too_old ;; *) finish failed ;; esac
+# The last check before acting: never stop after the coordinator's deadline.
+expired && finish expired
+"$rex_bin" server stop --if-idle </dev/null >"$result.out" 2>&1
+s_rc=$?
+case $s_rc in 0) finish stopped ;; 4) finish too_old ;; esac
+# Only Rex's own idle refusal is a refusal; a lost connection or any other failure is an error.
+if grep -Eiq 'not idle|server is in use|active sessions?|sessions? (are |is )?(running|open|active|attached)|refus(ed|ing) to stop' "$result.out" 2>/dev/null; then
+  finish refused
+fi
+finish error
 `;
 
 /**
  * Restart this host's Rex server, bound to the server that was verified. Arguments: MODE
- * EXPECT_HOST PREV_INSTANCE MANAGER TOKEN DELAY_SECS JOB_SCRIPT. With REX_SERVER unset, it checks the
+ * EXPECT_HOST PREV_INSTANCE MANAGER TOKEN DELAY_SECS JOB_SCRIPT STOP_WITHIN_SECS. The scheduled job
+ * gets an absolute expiry (this host's clock plus STOP_WITHIN_SECS). With REX_SERVER unset, it checks the
  * host ID and the instance ID of the machine-local server, then either execs the supervisor restart
  * (MODE restart) or, when only this session is open, schedules JOB_SCRIPT through the supervisor
  * (MODE idle-stop). Exits 81 host mismatch, 82 instance mismatch, 83 busy, 84 no verified
- * supervisor tool, 85 status unreadable.
+ * supervisor tool, 85 status unreadable, 86 too little time left to schedule the stop.
  */
 const BOUND_RESTART_SCRIPT = SH_TOOLS + sh`
-mode=$1; expect_host=$2; prev=$3; manager=$4; token=$5; delay=$6; job=$7
+mode=$1; expect_host=$2; prev=$3; manager=$4; token=$5; delay=$6; job=$7; within=$\{8:-}
 unset REX_SERVER
 case "$token" in ''|*[!A-Za-z0-9]*) echo "rex-pack update: bad token" >&2; exit 2 ;; esac
 case "$mode" in idle-stop|restart) ;; *) echo "rex-pack update: bad mode" >&2; exit 2 ;; esac
@@ -1958,6 +2112,14 @@ fi
 # idle-stop: this session must be the only one open.
 case "$sess" in ''|*[!0-9]*) echo "rex-pack update: could not read the session count" >&2; exit 85 ;; esac
 if [ "$sess" -gt 1 ]; then echo "rex-pack update: $((sess - 1)) other Rex session(s) open" >&2; exit 83; fi
+case "$within" in ''|*[!0-9]*) echo "rex-pack update: no stop deadline" >&2; exit 2 ;; esac
+case "$delay" in ''|*[!0-9]*) delay=2 ;; esac
+if [ "$within" -lt $((delay + 3)) ]; then
+  echo "rex-pack update: insufficient time remaining before target timeout to schedule stop" >&2; exit 86
+fi
+now_s=$(date +%s 2>/dev/null)
+case "$now_s" in ''|*[!0-9]*) echo "rex-pack update: could not read this host's clock" >&2; exit 85 ;; esac
+expiry=$((now_s + within))
 state="$\{XDG_STATE_HOME:-$HOME/.local/state}/rex-pack"
 mkdir -p "$state" 2>/dev/null || { echo "rex-pack update: could not create $state" >&2; exit 85; }
 result="$state/idle-stop-$token"
@@ -1965,10 +2127,10 @@ rm -f "$result"
 rm -rf "$work"; trap - EXIT
 if [ "$manager" = systemd-user ]; then
   exec "$sup" --user --collect --quiet --unit="rex-pack-idle-stop-$token" \
-    /bin/sh -c "$job" rex-pack-idle-stop "$rex_bin" "$expect_host" "$prev" "$result" "$delay"
+    /bin/sh -c "$job" rex-pack-idle-stop "$rex_bin" "$expect_host" "$prev" "$result" "$delay" "$expiry"
 fi
 label="com.superlogical.rex-pack.idle-stop.$token"
-exec "$sup" submit -l "$label" -- /bin/sh -c "$job" rex-pack-idle-stop "$rex_bin" "$expect_host" "$prev" "$result" "$delay" "$sup" "$label"
+exec "$sup" submit -l "$label" -- /bin/sh -c "$job" rex-pack-idle-stop "$rex_bin" "$expect_host" "$prev" "$result" "$delay" "$expiry" "$sup" "$label"
 `;
 
 /** Print (and remove) the outcome a scheduled idle stop recorded. Argument: TOKEN. */
@@ -1980,7 +2142,7 @@ if [ -f "$f" ]; then sed -n '1p' "$f"; rm -f "$f"; else echo none; fi
 `;
 
 /** Exit codes of BOUND_RESTART_SCRIPT. */
-const BOUND_EXIT = { hostMismatch: 81, instanceMismatch: 82, busy: 83, unsupported: 84, statusUnreadable: 85 } as const;
+const BOUND_EXIT = { hostMismatch: 81, instanceMismatch: 82, busy: 83, unsupported: 84, statusUnreadable: 85, tooLate: 86 } as const;
 
 /** `env -u K... K=V... /bin/sh -c 'exec "$0" "$@"' FILE ARGS...`, applying env changes right before FILE. */
 function envArgv(env: Record<string, string | null>, file: string, args: string[]): string[] {
@@ -2102,7 +2264,8 @@ abstract class BaseRunner implements HostRunner {
     if (exe === null) {
       if (left() <= 0) return null;
       const info = await this.preflightTarget(target, opts.signal);
-      return "versionRaw" in info && left() > 0 ? parseVersion(cli, info.versionRaw) : null;
+      // A failed or damaged probe (probeError) never yields a version.
+      return "versionRaw" in info && info.probeError === undefined && left() > 0 ? parseVersion(cli, info.versionRaw) : null;
     }
     return version(cli, await run(exe, ["--version"]));
   }
@@ -2473,6 +2636,7 @@ export class RexRemoteRunner extends BaseRunner {
       args: [
         "-c", BOUND_RESTART_SCRIPT, "rex-pack-restart", req.mode, req.expectedHostId ?? "", req.previousInstanceId,
         req.serviceManager, token, String(this.idleStopDelaySecs), IDLE_STOP_JOB,
+        String(Math.floor((req.stopWithinMs ?? 0) / 1000)),
       ],
     }, { timeoutMs: req.timeoutMs, ...(req.signal ? { signal: req.signal } : {}) });
     const note = r.transportError ?? (firstLine(r.stderr) || null);
@@ -2486,6 +2650,7 @@ export class RexRemoteRunner extends BaseRunner {
       case BOUND_EXIT.instanceMismatch: return out("mismatch");
       case BOUND_EXIT.busy: return out("busy");
       case BOUND_EXIT.unsupported: return out("unsupported");
+      case BOUND_EXIT.tooLate: return out("too_late");
       default:
         // A dropped connection is expected when a supervisor restart takes the session down with it,
         // and says nothing either way about a scheduled stop: poll and read the outcome back.
@@ -2513,9 +2678,14 @@ export class RexRemoteRunner extends BaseRunner {
     );
     if (r.aborted) return failedInventory(targets, this.hostLabel, "cancelled");
     if (r.timedOut) return failedInventory(targets, this.hostLabel, "the host probe timed out");
+    // A failed run or a damaged capture is rejected before any inventory is decoded from it.
+    if (r.transportError || r.exitCode !== 0) {
+      const why = r.transportError ?? `exit ${r.exitCode ?? "unknown"}${firstLine(r.stderr) ? `: ${firstLine(r.stderr)}` : ""}`;
+      return failedInventory(targets, this.hostLabel, `the host probe failed: ${redactSecrets(why)}`);
+    }
     const raw = extractFramedJson(r.stdout, nonce);
     if (raw === null) {
-      const why = r.transportError ?? (firstLine(r.stderr) || "no result");
+      const why = firstLine(r.stderr) || "no result";
       return failedInventory(targets, this.hostLabel, `the host probe failed: ${redactSecrets(why)}`);
     }
     // The probe's own temporary session was open when it counted sessions.
@@ -2634,8 +2804,8 @@ export class RexRemoteRunner extends BaseRunner {
    * Kill the session (or find it by nonce when `new` never answered). Returns a warning or null.
    *
    * Listings only count when they come from the pinned host (its host ID is checked before and after),
-   * so a route change cannot make a session look gone. After an ambiguous create the listing is
-   * polled across most of the cleanup budget before the nonce is cleared. After a failed kill (a
+   * so a route change cannot make a session look gone. After an ambiguous create the verified listing
+   * is polled through the whole cleanup budget before the nonce is cleared. After a failed kill (a
    * restart can end the session's own pane) the session's absence on the verified host is confirmed
    * instead of reporting a false orphan.
    */
@@ -2687,28 +2857,30 @@ export class RexRemoteRunner extends BaseRunner {
     if (created) {
       warning = await kill(created.sessionId);
     } else {
-      // A create that is still in flight may not be listed yet: keep looking for most of the budget.
-      const window = Math.min(3000, Math.floor(this.cleanupBudgetMs * 0.6));
-      const attempts = Math.floor(window / step) + 1;
+      // A create that is still in flight may not be listed yet: keep looking, on the verified host
+      // only, through the cleanup budget (keeping a little time to kill a late find). Only listings
+      // confirmed to come from the pinned host count, so empty answers from another host never
+      // clear the nonce.
+      const killReserve = Math.min(500, Math.floor(this.cleanupBudgetMs / 10));
       let found: Array<{ id: string; label: string }> | null = null;
-      let listedOnce = false;
-      for (let i = 0; i < attempts; i++) {
+      let verifiedOnce = false;
+      for (let i = 0; ; i++) {
         if (i > 0) {
-          if (!hasTime(step + 50)) break;
+          if (!hasTime(step + killReserve)) break;
           await this.sleep(step, signal);
         }
-        const sessions = await list();
-        if (sessions === null) continue;
-        listedOnce = true;
-        found = sessions.filter((x) => x.label === label);
-        if (found.length > 0) break;
+        const sessions = await verifiedList();
+        if (sessions !== null) {
+          verifiedOnce = true;
+          found = sessions.filter((x) => x.label === label);
+          if (found.length > 0) break;
+        }
+        if (!hasTime(step + killReserve)) break;
       }
-      if (!listedOnce || found === null) {
-        warning = `could not confirm cleanup on ${this.hostLabel}: rex new gave no clear answer and listing sessions to find ${label} failed`;
+      if (!verifiedOnce || found === null) {
+        warning = `could not confirm cleanup on ${this.hostLabel}: rex new gave no clear answer and no listing from the verified host showed whether ${label} exists`;
       } else if (found.length === 0) {
-        // Nothing found: only trust that answer if it came from the pinned host.
-        warning = (await hostOk()) ? null
-          : `could not confirm cleanup on ${this.hostLabel}: the host answering the listing for ${label} could not be verified`;
+        warning = null;
       } else {
         const warnings: string[] = [];
         for (const x of found) {
