@@ -759,6 +759,12 @@ if [ "$ps_ok" = true ]; then
       if (b ~ /^(node|nodejs|bun|deno)$/) return t ~ /^(-r|--require|--preload|--import|--loader|--experimental-loader|--conditions|-C|--env-file|--env-file-if-exists|--title|--redirect-warnings|--diagnostic-dir|--cpu-prof-dir|--cpu-prof-name|--heap-prof-dir|--heap-prof-name|--max-old-space-size|--max-semi-space-size|--stack-size|--input-type|--inspect-port|--debug-port|--openssl-config|--icu-data-dir|--report-dir|--report-directory|--report-filename|--report-signal|--heapsnapshot-signal|--trace-event-categories|--trace-event-file-pattern|--unhandled-rejections|--disable-warning|--dns-result-order|--watch-path|--secure-heap|--secure-heap-min|--experimental-config-file|--localstorage-file|--tsconfig-override|--cwd|--config)$/
       return 0
     }
+    function is_inline_opt(b, t) {
+      if (shellb(b)) return t ~ /^-[a-zA-Z]*c[a-zA-Z]*$/
+      if (b ~ /^python[0-9.]*$/) return t == "-c"
+      if (b ~ /^(node|nodejs|bun|deno)$/) return t ~ /^(-e|--eval|-p|--print)$/
+      return t ~ /^(-e|--eval|-p|--print|-c)$/
+    }
     function helper(p) { return p != "" && (p ~ /\.app\/Contents\// || p ~ /Crashpad|ShipIt|ChatGPT for Chrome|Grok Bot/) }
     function samecmd(acc, cm,   ba, bc) {
       if (acc == cm) return 1
@@ -847,7 +853,7 @@ if [ "$ps_ok" = true ]; then
         inline = 0; first = ""; selfacc = ""
         while (j <= n) {
           while (j <= n && (tok[j] ~ /^-/ || (shellb(b0) && tok[j] ~ /^\+/))) {
-            if (tok[j] ~ /^(-e|--eval|-p|--print|-c)$/) { inline = 1; break }
+            if (is_inline_opt(b0, tok[j])) { inline = 1; break }
             if (takes_opt_val(b0, tok[j])) j++
             j++
           }

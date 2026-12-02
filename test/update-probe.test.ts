@@ -3306,17 +3306,21 @@ test("R8 the shell guard refuses the update for every plausible script target", 
   }
 });
 
-test("R8-35 value-taking options are scoped by interpreter", () => {
-  const h = host();
+test("R8-35 value-taking and inline-code options are scoped by interpreter", async () => {
+  const h = host(["sqlite3"]);
   try {
-    museInstall(h);
+    const m = museInstall(h);
     for (const [line, comm, want] of [
-      // sh -o takes a value; -C does not.
+      // sh -o takes a value; -C and -e do not, and -e is NOT inline code for sh.
       ["/bin/sh -o errexit -C /path/to/bin/muse", "/bin/sh", { muse: 1 }],
+      ["/bin/sh -e /path/to/bin/muse", "/bin/sh", { muse: 1 }],
+      ["/bin/sh -C -e /path/to/bin/muse", "/bin/sh", { muse: 1 }],
+      ["/bin/sh -c /path/to/bin/muse", "/bin/sh", {}],
       ["/bin/bash +o posix /path/to/bin/muse", "/bin/bash", { muse: 1 }],
       ["/bin/dash -C /path/to/bin/muse --session x", "/bin/dash", { muse: 1 }],
-      // Node's -C (conditions) still takes its value.
+      // Node's -C (conditions) still takes its value, and -e is inline code.
       ["node -C development /opt/tools/bin/muse", "/opt/homebrew/bin/node", { muse: 1 }],
+      ["node -e /opt/tools/bin/muse", "/opt/homebrew/bin/node", {}],
       // Python -X consumes its value, so the launcher path is read as the script.
       ["python3 -X dev /path/to/bin/muse", "/usr/bin/python3", { muse: 1 }],
     ] as Array<[string, string, Record<string, number>]>) {
@@ -3325,6 +3329,14 @@ test("R8-35 value-taking options are scoped by interpreter", () => {
       assert.equal(r.status, 0, r.stderr);
       assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, want, line);
     }
+    // Verify the final shell guard also refuses `sh -C -e /path/to/bin/muse`.
+    fakePs(h.fake, [["  300     1 /bin/sh -C -e /path/to/bin/muse", "/bin/sh"]]);
+    const [museSpec] = builtins("muse");
+    const runner = new LocalRunner({ env: { ...h.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
+    const g = await runner.execTargetGuarded(museSpec!, m.action, m.guard, { timeoutMs: 30_000 });
+    assert.equal(g.guardPassed, false, g.stderr);
+    assert.match(g.guardReason ?? "", /in use by a running process/);
+    assert.equal(existsSync(join(h.marks, "muse-updated")), false, "the updater ran");
   } finally {
     h.cleanup();
   }
