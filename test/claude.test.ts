@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,7 @@ import { EventLog, readEvents } from "../src/host/eventlog.ts";
 import { LogEvent, type HostSpec } from "../src/host/protocol.ts";
 import { renderEvents, renderRequest } from "../src/host/render.ts";
 import { Failure, SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
-import { ClaudeSession, type ClaudeQuery } from "../src/providers/claude.ts";
+import { ClaudeSession, claudeAccountFingerprint, type ClaudeQuery } from "../src/providers/claude.ts";
 import { classifyClaudeFailure } from "../src/providers/claude-errors.ts";
 
 const rejectsAs = (error: unknown, code: string) => Failure.safeParse(error).data?.code === code;
@@ -1717,4 +1717,227 @@ test("an interrupt on a turn with no steers never fails it for a late result", a
   f.push(reply([c1], aborted));
   await setImmediate();
   assert.deepEqual(f.endings().map((event) => [event.nativeTurnId, event.status]), [[c1, "interrupted"]]);
+});
+
+test("Claude reports a pre-assigned session ID, adopts system/init's before readiness, and announces a later one", async (t) => {
+  // Without system/init, open() reports the session ID it picked and passed to the SDK.
+  const plain = fixture(t);
+  const ready = await plain.session.open();
+  assert.match(plain.options.sessionId ?? "", /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(ready.nativeSessionId, plain.options.sessionId);
+  assert.equal(ready.effectiveModel, null, "no model asked for and none resolved");
+
+  // system/init that lands before readiness is the ID and the model open() reports.
+  const account = Promise.withResolvers<AccountInfo>();
+  const f = fixture(t, account.promise, { model: "opus" });
+  const opening = f.session.open();
+  await setImmediate();
+  f.push({ type: "system", subtype: "init", session_id: "init-before-ready", model: "claude-opus-4-9" });
+  for (let i = 0; i < 5; i++) await setImmediate();
+  account.resolve(plan);
+  const early = await opening;
+  assert.equal(early.nativeSessionId, "init-before-ready");
+  assert.equal(early.effectiveModel, "claude-opus-4-9", "system/init.model, not the advisory list's resolution");
+  assert.ok(!f.events.some((event) => event.type === "session.identified"), "nothing announced before readiness");
+
+  // After readiness a new ID is announced once; a repeat is not.
+  f.push({ type: "system", subtype: "init", session_id: "init-after-ready" });
+  f.push({ type: "system", subtype: "init", session_id: "init-after-ready" });
+  await setImmediate();
+  assert.deepEqual(f.events.filter((event) => event.type === "session.identified"),
+    [{ type: "session.identified", nativeSessionId: "init-after-ready" }]);
+  // Even mid-turn: system/init is not tied to a turn.
+  await f.session.startTurn(1, "go", randomUUID());
+  f.push({ type: "system", subtype: "init", session_id: "init-mid-turn" });
+  await setImmediate();
+  assert.equal(f.events.filter((event) => event.type === "session.identified").at(-1)?.nativeSessionId, "init-mid-turn");
+});
+
+test("Claude's effective model is system/init.model, also from a late init, and unknown without it (D11)", async (t) => {
+  // The CLI default: nothing was requested. Before, the effective model was null even with init.
+  const plain = fixture(t);
+  const ready = await plain.session.open();
+  assert.equal(ready.effectiveModel, null, "no system/init seen yet: unknown, not guessed");
+  plain.push({ type: "system", subtype: "init", session_id: plain.options.sessionId!, model: "claude-sonnet-5" });
+  await setImmediate();
+  // The first confirmation is announced even though it repeats the pre-assigned ID, and carries the model.
+  assert.deepEqual(plain.events.filter((event) => event.type === "session.identified"),
+    [{ type: "session.identified", nativeSessionId: plain.options.sessionId, effectiveModel: "claude-sonnet-5" }]);
+  // A repeat is not announced again.
+  plain.push({ type: "system", subtype: "init", session_id: plain.options.sessionId!, model: "claude-sonnet-5" });
+  await setImmediate();
+  assert.equal(plain.events.filter((event) => event.type === "session.identified").length, 1);
+
+  // An alias the advisory list omits is never echoed back as the effective model.
+  const unlisted = fixture(t, plan, { model: "mystery-alias" });
+  assert.equal((await unlisted.session.open()).effectiveModel, null);
+});
+
+test("Claude's account fingerprint is a private digest of the real AccountInfo fields", async (t) => {
+  const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(["claude", ...fields])).digest("hex");
+  const full: AccountInfo = { email: "me@example.com", organization: "Org", subscriptionType: "max", apiProvider: "firstParty" };
+  assert.equal(claudeAccountFingerprint(full), digest("me@example.com", "Org", "max", "firstParty"));
+  assert.equal(claudeAccountFingerprint({ email: "me@example.com" }), digest("me@example.com", null, null, null));
+  assert.equal(claudeAccountFingerprint({ organization: "Org", subscriptionType: "team" }), digest(null, "Org", "team", null));
+  // Too little to tell accounts apart: no fingerprint rather than a shared one.
+  assert.equal(claudeAccountFingerprint({ subscriptionType: "max", apiProvider: "firstParty" }), null);
+  assert.equal(claudeAccountFingerprint({ organization: "Org" }), null);
+  assert.equal(claudeAccountFingerprint({}), null);
+  // Each field matters: a same-tier account swap changes it.
+  assert.notEqual(claudeAccountFingerprint(full), claudeAccountFingerprint({ ...full, email: "other@example.com" }));
+  assert.notEqual(claudeAccountFingerprint(full), claudeAccountFingerprint({ ...full, organization: "Other" }));
+  assert.notEqual(claudeAccountFingerprint(full), claudeAccountFingerprint({ ...full, apiProvider: "bedrock" }));
+
+  const f = fixture(t, full);
+  const ready = await f.session.open();
+  assert.equal(ready.accountFingerprint, claudeAccountFingerprint(full));
+  assert.equal(ready.account, "max");
+  assert.ok(!JSON.stringify(ready).includes("me@example.com"), "the email never leaves the provider");
+  const anonymous = fixture(t);
+  assert.equal((await anonymous.session.open()).accountFingerprint, null);
+});
+
+test("Claude confirms a turn only on a non-error provider echo of its own ID, never at queue push", async (t) => {
+  const f = fixture(t);
+  await f.session.open();
+  const confirmations = () => f.events.filter((event) => event.type === "turn.confirmed");
+
+  // Queuing the prompt proves nothing.
+  const a = randomUUID();
+  const started = await f.session.startTurn(1, "first", a);
+  assert.deepEqual([started.nativeTurnId, started.confirmed], [a, false]);
+  await setImmediate();
+  assert.equal(f.prompts.at(-1)?.uuid, a);
+  assert.deepEqual(confirmations(), []);
+  // Frames that echo another ID, a subagent's stream, or a synthetic or error reply don't confirm.
+  f.push({ type: "stream_event", user_message_uuid: randomUUID(), parent_tool_use_id: null,
+    event: { type: "message_start" } });
+  f.push({ type: "stream_event", user_message_uuid: a, parent_tool_use_id: "tool-1", event: { type: "message_start" } });
+  f.push({ type: "assistant", user_message_uuid: a, parent_tool_use_id: null,
+    message: { model: "<synthetic>", content: [{ type: "text", text: "API Error" }] } });
+  f.push({ type: "assistant", user_message_uuid: a, parent_tool_use_id: null, error: "rate_limit",
+    message: { model: "claude-actual", content: [{ type: "text", text: "Limit" }] } });
+  await setImmediate();
+  assert.deepEqual(confirmations(), []);
+  // A top-level stream event that echoes the turn's ID does, once.
+  f.push({ type: "stream_event", user_message_uuid: a, parent_tool_use_id: null, event: { type: "message_start" } });
+  f.push({ type: "assistant", user_message_uuid: a, parent_tool_use_id: null,
+    message: { model: "claude-actual", content: [{ type: "text", text: "Hi" }] } });
+  f.push({ type: "result", subtype: "success", user_message_uuid: a, is_error: false });
+  await setImmediate();
+  assert.deepEqual(confirmations(), [{ type: "turn.confirmed", nativeTurnId: a, evidence: "stream_echo" }]);
+
+  // An assistant reply alone confirms by assistant echo.
+  const b = randomUUID();
+  await f.session.startTurn(2, "second", b);
+  f.push({ type: "assistant", user_message_uuid: b, parent_tool_use_id: null,
+    message: { model: "claude-actual", content: [{ type: "text", text: "Hi" }] } });
+  f.push({ type: "result", subtype: "success", user_message_uuid: b, is_error: false });
+  await setImmediate();
+  assert.deepEqual(confirmations().at(-1), { type: "turn.confirmed", nativeTurnId: b, evidence: "assistant_echo" });
+
+  // A clean success result alone confirms by result echo.
+  const c = randomUUID();
+  await f.session.startTurn(3, "third", c);
+  f.push({ type: "result", subtype: "success", user_message_uuids: [randomUUID(), c], is_error: false });
+  await setImmediate();
+  assert.deepEqual(confirmations().at(-1), { type: "turn.confirmed", nativeTurnId: c, evidence: "result_echo" });
+  assert.equal(confirmations().length, 3);
+
+  // A delivery failure that echoes the queued ID ends the turn without confirming it.
+  for (const failed of [
+    { type: "result", subtype: "success", is_error: true },
+    { type: "result", subtype: "error_during_execution", is_error: true },
+    { type: "result", subtype: "error_during_execution", is_error: false },
+  ]) {
+    const id = randomUUID();
+    await f.session.startTurn(4, "undelivered", id);
+    f.push({ ...failed, user_message_uuid: id });
+    await setImmediate();
+    assert.equal(f.endings().at(-1)?.nativeTurnId, id, JSON.stringify(failed));
+    assert.ok(!confirmations().some((event) => event.nativeTurnId === id), JSON.stringify(failed));
+  }
+});
+
+test("Claude never retries an oversized request or a sign-in failure", () => {
+  for (const input of [
+    { code: "request_too_large" }, { code: "prompt_too_long" }, { code: "context_length_exceeded" }, { status: 413 },
+    { code: "invalid_request", text: "Prompt is too long: 250000 tokens > 200000 maximum" },
+    { text: "API Error: 413 {\"type\":\"error\",\"error\":{\"type\":\"request_too_large\"}}" },
+  ]) {
+    const failure = classifyClaudeFailure(input);
+    assert.deepEqual([failure.class, failure.retryable], ["provider", false], JSON.stringify(input));
+    assert.match(failure.message, /too large for the model's context window\. Retrying will not help/);
+  }
+  assert.equal(classifyClaudeFailure({ status: 413 }).code, "413");
+  assert.equal(classifyClaudeFailure({ text: "request too large" }).code, "request_too_large");
+  for (const code of ["authentication_failed", "oauth_org_not_allowed", "account_on_hold", "verification_required"]) {
+    assert.equal(classifyClaudeFailure({ code }).retryable, false, code);
+  }
+  // A usage limit stays a usage limit even when its text mentions size.
+  assert.equal(classifyClaudeFailure({ code: "rate_limit", text: "request too large" }).class, "usage_limit");
+});
+
+test("a Claude 413 result fails the turn as not retryable", async (t) => {
+  const f = fixture(t);
+  await f.session.open();
+  const id = randomUUID();
+  await f.session.startTurn(1, "big", id);
+  f.push({
+    type: "assistant", user_message_uuid: id, parent_tool_use_id: null,
+    message: { model: "claude-actual", content: [{ type: "text", text: "Prompt is too long" }] }, error: "invalid_request",
+  });
+  f.push({ type: "result", subtype: "success", is_error: true, user_message_uuid: id, api_error_status: 413, result: "Prompt is too long" });
+  await setImmediate();
+  const failure = f.endings()[0]?.failure;
+  assert.deepEqual([failure?.class, failure?.retryable], ["provider", false]);
+});
+
+test("Claude reads the reset from its message when no rate_limit_event names one, and never guesses", async (t) => {
+  const f = fixture(t);
+  await f.session.open();
+  const before = Date.now();
+  const limited = randomUUID();
+  await f.session.startTurn(1, "limited", limited);
+  f.push({
+    type: "assistant", user_message_uuid: limited, parent_tool_use_id: null,
+    message: { model: "claude-actual", content: [{ type: "text", text: "You've hit your limit · resets in 2h 5m" }] }, error: "rate_limit",
+  });
+  f.push({ type: "result", subtype: "success", is_error: true, user_message_uuid: limited, result: "You've hit your limit · resets in 2h 5m" });
+  await setImmediate();
+  const failure = f.endings()[0]?.failure;
+  assert.equal(failure?.class, "usage_limit");
+  const resetMs = Date.parse(failure!.resetAt!);
+  // 2h 5m, plus a minute because the text left out seconds.
+  const delta = (2 * 60 + 5 + 1) * 60_000;
+  assert(resetMs >= before + delta && resetMs <= Date.now() + delta, failure?.resetAt);
+
+  const vague = randomUUID();
+  await f.session.startTurn(2, "vague", vague);
+  f.push({
+    type: "assistant", user_message_uuid: vague, parent_tool_use_id: null,
+    message: { model: "claude-actual", content: [{ type: "text", text: "You've hit your limit. Try again later." }] }, error: "rate_limit",
+  });
+  f.push({ type: "result", subtype: "success", is_error: true, user_message_uuid: vague });
+  await setImmediate();
+  assert.equal(f.endings()[1]?.failure?.class, "usage_limit");
+  assert.equal(f.endings()[1]?.failure?.resetAt, undefined);
+});
+
+test("a Claude stream failure makes the runtime unusable, so the host never schedules a retry on it", async (t) => {
+  const f = fixture(t);
+  assert.equal(f.session.isUsable(), false);
+  await f.session.open();
+  assert.equal(f.session.isUsable(), true);
+  const id = randomUUID();
+  await f.session.startTurn(1, "work", id);
+  assert.deepEqual(await f.session.probeTurn(id), { state: "unknown", detail: "Claude process is running, but no tool is in progress" });
+  assert.deepEqual(await f.session.probeTurn("other"), { state: "unknown", detail: "Claude has no running turn with this ID" });
+  f.fail();
+  await setImmediate();
+  assert.equal(f.endings().at(-1)?.failure?.class, "transport");
+  assert.equal(f.session.isUsable(), false);
+  const probed = await f.session.probeTurn(id);
+  assert.deepEqual([probed.state, probed.failure?.class], ["failed", "transport"]);
+  await assert.rejects(f.session.verifyIdentity(), { class: "transport", retryable: true });
 });

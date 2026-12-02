@@ -8,7 +8,7 @@ import { processInfo } from "./hoststate.ts";
 import type { HostSpec } from "./protocol.ts";
 import {
   Failure, PolicyDecision, RequestDraft, SteerRefused, ToolOptionalFields,
-  type Decision, type ProviderSession, type SessionHooks,
+  type Decision, type ProviderSession, type SessionHooks, type TurnProbeResult,
 } from "./session.ts";
 
 const FakeTool = z.strictObject({
@@ -19,8 +19,38 @@ const FakeTool = z.strictObject({
   ...ToolOptionalFields,
 });
 
+const Confirm = z.enum(["immediate", "stream", "never"]);
+
+const ProbeResult = z.strictObject({
+  state: z.enum(["active", "blocked", "failed", "unknown"]),
+  detail: z.string().default(""),
+  failure: Failure.optional(),
+});
+
 const Script = z.strictObject({
   model: z.string().nullable().default("fake-model"),
+  // Identity open() reports. Left out of session.ready when unset.
+  nativeSessionId: z.string().min(1).nullable().optional(),
+  accountFingerprint: z.string().min(1).nullable().optional(),
+  effectiveModel: z.string().min(1).nullable().optional(),
+  // Emitted as session.identified once open() returns, as Claude's late system/init would be.
+  identifyAfterOpen: z.string().min(1).optional(),
+  // The account and model that late session.identified reports, and how long after open it comes.
+  identifyAccountFingerprint: z.string().min(1).nullable().optional(),
+  identifyEffectiveModel: z.string().min(1).nullable().optional(),
+  identifyDelayMs: z.int().nonnegative().default(0),
+  // How a turn's receipt is confirmed: by startTurn's reply, by a stream event, or not at all.
+  confirmTurn: Confirm.default("never"),
+  // isUsable(): false makes the runtime unusable from the start; unusableAfterTurn, once that turn starts.
+  usable: z.boolean().default(true),
+  unusableAfterTurn: z.int().positive().optional(),
+  // probeTurn() answers this (a turn's own `probe` wins). Without either, the fake has no probeTurn.
+  probeResult: ProbeResult.optional(),
+  // verifyIdentity() answers this. Without it, the fake has no verifyIdentity.
+  verifyIdentityResult: z.strictObject({
+    accountFingerprint: z.string().min(1).nullable(),
+    effectiveModel: z.string().min(1).nullable(),
+  }).optional(),
   readySpeed: z.string().nullable().optional(),
   openDelayMs: z.int().nonnegative().default(0),
   openFailure: Failure.optional(),
@@ -53,6 +83,16 @@ const Script = z.strictObject({
     ending: z.enum(["completed", "hold", "exited", "steer"]).default("completed"),
     // startTurn waits until this file exists beside the script.
     startGate: z.string().optional(),
+    // Overrides the script's confirmTurn for this turn.
+    confirmTurn: Confirm.optional(),
+    // Once the receipt is confirmed, end the turn failed with this failure instead of running it.
+    failAfterConfirm: Failure.optional(),
+    // Sets failAfterConfirm's resetAt this many milliseconds after the failure, for a short usage-limit wait.
+    resetInMs: z.int().optional(),
+    // How long after the turn starts failAfterConfirm fires.
+    failAfterMs: z.int().nonnegative().default(0),
+    // What probeTurn() answers while this turn runs.
+    probe: ProbeResult.optional(),
   })).default([]),
 });
 
@@ -63,6 +103,7 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
   let active: string | null = null;
   let activeStep: z.infer<typeof Script>["turns"][number] | undefined;
   let closed = false;
+  let startedTurn = 0;
   const steers: string[] = [];
   let steerArrived: (() => void) | undefined;
   const completion = (nativeTurnId: string, status: "completed" | "interrupted") => {
@@ -104,9 +145,23 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         while (!existsSync(gate) && !closed) await sleep(10, undefined, { ref: false });
       }
       if (script.openFailure) throw script.openFailure;
+      if (script.identifyAfterOpen) {
+        const nativeSessionId = script.identifyAfterOpen;
+        setTimeout(() => {
+          if (closed) return;
+          hooks.emit({
+            type: "session.identified", nativeSessionId,
+            ...(script.identifyAccountFingerprint !== undefined ? { accountFingerprint: script.identifyAccountFingerprint } : {}),
+            ...(script.identifyEffectiveModel !== undefined ? { effectiveModel: script.identifyEffectiveModel } : {}),
+          });
+        }, script.identifyDelayMs);
+      }
       return {
         model: script.model, account: null, effective: { fake: true },
         ...(script.readySpeed !== undefined ? { speed: script.readySpeed } : {}),
+        ...(script.nativeSessionId !== undefined ? { nativeSessionId: script.nativeSessionId } : {}),
+        ...(script.accountFingerprint !== undefined ? { accountFingerprint: script.accountFingerprint } : {}),
+        ...(script.effectiveModel !== undefined ? { effectiveModel: script.effectiveModel } : {}),
       };
     },
     async startTurn(turn, text) {
@@ -119,6 +174,24 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       const nativeTurnId = `fake-${turn}`;
       active = nativeTurnId;
       activeStep = step;
+      startedTurn = turn;
+      const confirm = step?.confirmTurn ?? script.confirmTurn;
+      if (confirm === "stream") hooks.emit({ type: "turn.confirmed", nativeTurnId, evidence: "stream_echo" });
+      if (step?.failAfterConfirm && confirm !== "never") {
+        const scripted = step.failAfterConfirm;
+        const resetInMs = step.resetInMs;
+        setTimeout(() => {
+          const failure: z.infer<typeof Failure> = resetInMs === undefined ? scripted
+            : { ...scripted, resetAt: new Date(Date.now() + resetInMs).toISOString() };
+          if (closed || active !== nativeTurnId) return;
+          // The turn's model, reported before it fails.
+          if (step.model) hooks.emit({ type: "model", nativeTurnId, model: step.model });
+          active = null;
+          activeStep = undefined;
+          hooks.emit({ type: "turn.ended", nativeTurnId, status: "failed", failure });
+        }, step.failAfterMs);
+        return { nativeTurnId, effective: { fake: true }, confirmed: confirm === "immediate" };
+      }
       const requests = (step?.requests ?? []).map(({ withdrawMs, ...draft }) => {
         const withdrawn = new AbortController();
         const timeout = withdrawMs === undefined ? undefined : setTimeout(() => {
@@ -193,7 +266,7 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         hooks.emit({ type: "notice", text: String(error) });
         hooks.emit({ type: "exited", code: 1, signal: null, stderrTail: "fake turn failed" });
       });
-      return { nativeTurnId, effective: { fake: true } };
+      return { nativeTurnId, effective: { fake: true }, ...(confirm === "immediate" ? { confirmed: true } : {}) };
     },
     async interrupt() {
       if (active && !activeStep?.ignoreInterrupt) completion(active, "interrupted");
@@ -206,6 +279,24 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       }
     },
   };
+  provider.isUsable = () => !closed && script.usable
+    && (script.unusableAfterTurn === undefined || startedTurn < script.unusableAfterTurn);
+  if (script.probeResult || script.turns.some((step) => step.probe)) {
+    provider.probeTurn = async (nativeTurnId): Promise<TurnProbeResult> => {
+      const result = (active === nativeTurnId ? activeStep?.probe : undefined) ?? script.probeResult
+        ?? { state: "unknown" as const, detail: "fake has no probe answer for this turn" };
+      if (result.state === "failed" && active === nativeTurnId) {
+        // The scripted provider gave up on the turn: it says nothing more about it.
+        active = null;
+        activeStep = undefined;
+      }
+      return { state: result.state, detail: result.detail, ...(result.failure ? { failure: result.failure } : {}) };
+    };
+  }
+  if (script.verifyIdentityResult) {
+    const answer = script.verifyIdentityResult;
+    provider.verifyIdentity = async () => ({ ...answer });
+  }
   if (script.steer !== "none") {
     provider.steer = async (nativeTurnId, text) => {
       appendFileSync(`${path}.steers`, text + "\n");

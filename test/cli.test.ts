@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +14,7 @@ import { HostTransport } from "../src/transports/host.ts";
 import { providers } from "../src/providers/index.ts";
 import { hostDirectory, socketFor, stopRecordPath } from "../src/host/hoststate.ts";
 import { readEvents } from "../src/host/eventlog.ts";
-import { HostSpec } from "../src/host/protocol.ts";
+import { HostSpec, type LogEvent } from "../src/host/protocol.ts";
 import { briefPath, resultPath, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
 import type { OpenPane } from "../src/rex.ts";
 import { Store } from "../src/store.ts";
@@ -47,9 +48,12 @@ function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean) {
   };
 
   let host: ChildProcessWithoutNullStreams | undefined;
-  const alive = () => !!host && host.exitCode === null && host.signalCode === null;
+  // Every host this fixture started, by pane, so tests can run more than one job.
+  const hosts = new Map<string, ChildProcessWithoutNullStreams>();
+  const running = (child: ChildProcessWithoutNullStreams | undefined) => !!child && child.exitCode === null && child.signalCode === null;
+  const alive = () => running(host);
+  const scriptPath = join(root, "fake.json");
   if (script) {
-    const scriptPath = join(root, "fake.json");
     writeFileSync(scriptPath, JSON.stringify(script));
     const open = rex.open.bind(rex);
     const close = rex.close.bind(rex);
@@ -57,11 +61,12 @@ function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean) {
       const block = await open(opts);
       rex.screenText = "";
       host = spawn(opts.command, [...opts.args, "--fake", scriptPath], { cwd: opts.dir, env: { PATH: process.env.PATH ?? "" } });
+      hosts.set(block, host);
       host.stdout.on("data", (data: Buffer) => { rex.screenText += data.toString(); });
       host.stderr.on("data", (data: Buffer) => { rex.screenText += data.toString(); });
       return block;
     };
-    rex.alive = async () => alive();
+    rex.alive = async (block?: string) => running(block === undefined ? host : hosts.get(block) ?? host);
     rex.close = async (block) => {
       await close(block);
       if (!rex.present) host?.kill("SIGHUP");
@@ -69,12 +74,13 @@ function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean) {
   }
   t.after(async () => {
     for (const job of ctx.store.list()) {
-      if (script && alive()) await transportFor(job, ctx).stop(job);
+      if (script && running(job.block_id ? hosts.get(job.block_id) : host)) await transportFor(job, ctx).stop(job);
       rmSync(socketFor(hostDirectory(stateDir, job.id), job.id), { force: true });
     }
-    if (host && alive()) {
-      host.kill("SIGKILL");
-      await once(host, "exit");
+    for (const child of new Set([...hosts.values(), ...(host ? [host] : [])])) {
+      if (!running(child)) continue;
+      child.kill("SIGKILL");
+      await once(child, "exit");
     }
     ctx.store.close();
     rmSync(root, { recursive: true, force: true });
@@ -94,7 +100,10 @@ function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean) {
   const start = (action: "launch" | "run", timeout = "5s", ...flags: string[]) =>
     run([action, "-w", "codex", "-d", workdir, "-t", "test task", "--trust", "--timeout", timeout, ...flags]);
   return {
-    root, ctx, rex, run, start, typeInHost: (text: string) => host?.stdin.write(text), endInput: () => host?.stdin.end(),
+    root, ctx, rex, run, start,
+    // The next launch's host reads this script instead. A running host keeps the one it read.
+    setScript: (next: unknown) => writeFileSync(scriptPath, JSON.stringify(next)),
+    typeInHost: (text: string) => host?.stdin.write(text), endInput: () => host?.stdin.end(),
     killHost: async () => {
       assert(host && alive());
       const exited = once(host, "exit");
@@ -985,4 +994,230 @@ test("cancel while the pane is still opening records the stop before any host fo
   // A second cancel can now close the pane it knows about.
   assert.equal((await f.run(["cancel", job.id])).code, 0);
   assert.equal(f.ctx.store.get(job.id).status, "cancelled");
+});
+
+test("--[no-]retry-* flags override saved config, and the launch persists retry, worker, native session and epoch", async (t) => {
+  const f = fixture(t, { nativeSessionId: "thread-1", identifyAfterOpen: "thread-2", turns: [{ report: "done" }] });
+  const structured = { transport: "structured" as const, command: process.execPath };
+  // Saved: usage-limit retry off for everyone, resume off for codex.
+  const saved: Config = { retry: { usageLimits: false }, workers: { codex: { ...structured, retry: { afterInterruption: false } } } };
+  const raw = (id: string) => {
+    using db = new DatabaseSync(join(f.ctx.stateDir, "jobs.sqlite"));
+    return db.prepare("SELECT retry_usage_limits AS u, retry_after_interruption AS a FROM jobs WHERE id = ?").get(id);
+  };
+  const cases: { config: Config; flags: string[]; expect: [boolean, boolean] }[] = [
+    { config: saved, flags: [], expect: [false, false] },
+    { config: saved, flags: ["--retry-usage-limits"], expect: [true, false] },
+    { config: saved, flags: ["--retry-after-interruption", "--retry-usage-limits"], expect: [true, true] },
+    { config: { workers: { codex: structured } }, flags: [], expect: [true, true] },
+    { config: { workers: { codex: structured } }, flags: ["--no-retry-usage-limits"], expect: [false, true] },
+    { config: { workers: { codex: structured } }, flags: ["--no-retry-usage-limits", "--no-retry-after-interruption"], expect: [false, false] },
+  ];
+  for (const [index, { config, flags, expect }] of cases.entries()) {
+    const label = `${index}: ${flags.join(" ") || "(no flags)"}`;
+    f.ctx.config = config;
+    const before = new Set(f.ctx.store.list().map((job) => job.id));
+    const ran = await f.start("run", "5s", ...flags);
+    assert.equal(ran.code, 0, `${label}: ${ran.err}`);
+    const job = f.ctx.store.list().find((row) => !before.has(row.id));
+    assert(job, label);
+    assert.deepEqual(
+      [job.retry_usage_limits, job.retry_after_interruption, job.worker_name, job.host_epoch, job.status],
+      [...expect, "codex", 1, "done"], label,
+    );
+    // Stored as 0/1, never as text or left NULL.
+    assert.deepEqual({ ...raw(job.id) }, { u: expect[0] ? 1 : 0, a: expect[1] ? 1 : 0 }, label);
+    // The session ID the provider confirmed after readiness replaces the one it opened with.
+    assert.equal(job.native_session_id, "thread-2", label);
+    // The host gets the same resolved settings, at epoch 1.
+    const spec = HostSpec.parse(JSON.parse(readFileSync(join(hostDirectory(f.ctx.stateDir, job.id), "spec.json"), "utf8")));
+    assert.deepEqual([spec.retry, spec.epoch, spec.worker], [{ usageLimits: expect[0], afterInterruption: expect[1] }, 1, "codex"], label);
+  }
+  // A launch reports the ID the session opened with before any later one arrives.
+  f.ctx.config = { workers: { codex: structured } };
+  const launched = await f.start("launch", "5s", "--no-retry-after-interruption");
+  assert.equal(launched.code, 0, launched.err);
+  const row = JSON.parse(launched.out);
+  assert.ok(["thread-1", "thread-2"].includes(row.native_session_id), row.native_session_id);
+  assert.deepEqual([row.retry_usage_limits, row.retry_after_interruption, row.host_epoch], [true, false, 1]);
+  assert.equal((await f.run(["wait", row.id])).code, 0);
+  assert.equal(f.ctx.store.get(row.id).native_session_id, "thread-2");
+  // A flag given a value is a usage error, not a silent true.
+  const valued = await f.start("launch", "5s", "--retry-usage-limits=false");
+  assert.notEqual(valued.code, 0);
+});
+
+test("a pane worker persists its worker name and retry flags with no host epoch or native session", async (t) => {
+  const f = fixture(t);
+  f.ctx.config = { retry: { afterInterruption: false }, workers: { codex: { transport: "pane" } } };
+  const launched = await f.start("launch", "5s", "--no-retry-usage-limits");
+  assert.equal(launched.code, 0, launched.err);
+  const row = f.ctx.store.get(JSON.parse(launched.out).id);
+  assert.deepEqual(
+    [row.worker_name, row.retry_usage_limits, row.retry_after_interruption, row.host_epoch, row.native_session_id],
+    ["codex", false, false, null, null],
+  );
+});
+
+// --- PR 3: usage-limit waiting and exit code 12 ---
+
+const limit = { class: "usage_limit", code: "fake-limit", message: "You've hit your limit", retryable: true };
+const NUDGE = "Continue where you left off. Check what is already in the workspace before repeating any work, then finish and write your report.";
+// A usage-limit continuation needs a known account and model that the provider confirms again at wakeup.
+const limitedIdentity = { accountFingerprint: "a".repeat(64), effectiveModel: "fake-model-1" };
+const limitedScript = (resetInMs = 1500) => ({
+  ...limitedIdentity, verifyIdentityResult: limitedIdentity,
+  confirmTurn: "immediate", turns: [{ failAfterConfirm: limit, resetInMs }, { report: "continued: {text}" }],
+});
+
+function hostEvents(f: ReturnType<typeof fixture>, id: string): LogEvent[] {
+  const job = f.ctx.store.get(id);
+  const transport = transportFor(job, f.ctx);
+  assert(transport instanceof HostTransport);
+  return transport.events(job);
+}
+
+async function untilEvent(f: ReturnType<typeof fixture>, id: string, match: (event: LogEvent) => boolean) {
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    const found = hostEvents(f, id).find(match);
+    if (found) return found;
+    if (Date.now() > deadline) throw new Error("timed out waiting for a host event");
+    await sleep(20);
+  }
+}
+
+test("usage limit: wait exits 12 at once with reset_at, keeps the pane, and a later wait follows the continuation to done", async (t) => {
+  const f = fixture(t, limitedScript());
+  const launched = await f.start("launch");
+  assert.equal(launched.code, 0, launched.err);
+  const { id } = JSON.parse(launched.out);
+  const began = Date.now();
+  const waited = await f.run(["wait", id, "--close", "--timeout", "30s"]);
+  assert(Date.now() - began < 5000, `wait took ${Date.now() - began} ms`);
+  assert.equal(waited.code, 12, waited.out + waited.err);
+  const [row] = JSON.parse(waited.out);
+  const waiting = hostEvents(f, id).find((event) => event.type === "turn.waiting");
+  assert(waiting?.type === "turn.waiting");
+  assert.deepEqual([row.status, row.reset_at, row.wait_reason, row.failure.class, row.turn],
+    ["waiting", waiting.resetAt, "usage_limit", "usage_limit", 1]);
+  // turn.waiting is the turn's only settlement: no failed turn.ended came first.
+  assert.deepEqual(hostEvents(f, id).filter((event) => event.type === "turn.ended"), []);
+  // --close leaves a waiting job's pane open: the worker resumes in it.
+  assert.equal(f.ctx.store.get(id).block_id, row.block_id);
+  assert.equal(f.rex.present, true);
+  const status = JSON.parse((await f.run(["status", id])).out);
+  assert.deepEqual([status.job.status, status.job.reset_at, status.failure.class], ["waiting", waiting.resetAt, "usage_limit"]);
+  // A follow-up is refused while the host waits.
+  const refused = await f.run(["send", id, "something else"]);
+  assert.notEqual(refused.code, 0);
+
+  // Until the host wakes, another wait still reports the wait at once.
+  const again = await f.run(["wait", id, "--timeout", "15s"]);
+  assert.equal(again.code, 12, again.out + again.err);
+  // After the reset, wait follows the deterministic continuation to done and clears the wait.
+  await untilEvent(f, id, (event) => event.type === "turn.accepted" && event.turn === 2);
+  assert(Date.now() >= Date.parse(waiting.resetAt));
+  const done = await f.run(["wait", id, "--timeout", "15s"]);
+  assert.equal(done.code, 0, done.out + done.err);
+  const [finished] = JSON.parse(done.out);
+  assert.deepEqual([finished.status, finished.turn, finished.reset_at, finished.wait_reason], ["done", 2, null, null]);
+  const accepted = hostEvents(f, id).find((event) => event.type === "turn.accepted" && event.turn === 2);
+  assert(accepted?.type === "turn.accepted");
+  assert.deepEqual([accepted.by, accepted.rootTurn, accepted.continuationId], ["retry", 1, waiting.continuationId]);
+  assert.equal((await f.run(["result", id, "--keep"])).out, `Model: fake-model\n\ncontinued: ${NUDGE}`);
+});
+
+test("usage limit: run exits 12 and keeps the pane, and a first wait after the wakeup follows turn 2 to done", async (t) => {
+  const f = fixture(t, limitedScript(800));
+  const run = await f.start("run", "30s");
+  assert.equal(run.code, 12, run.out + run.err);
+  const [job] = f.ctx.store.list();
+  assert(job);
+  assert.equal(f.rex.present, true);
+  assert(job.block_id);
+  // Nobody waits until the continuation has finished.
+  await untilEvent(f, job.id, (event) => event.type === "turn.ended" && event.turn === 2);
+  assert.equal(f.ctx.store.get(job.id).turn, 1);
+  const late = await f.run(["wait", job.id]);
+  assert.equal(late.code, 0, late.out + late.err);
+  const [row] = JSON.parse(late.out);
+  assert.deepEqual([row.status, row.turn, row.reset_at], ["done", 2, null]);
+
+  // A fresh launch whose first wait comes only after the wakeup.
+  const g = fixture(t, limitedScript(300));
+  const { id } = JSON.parse((await g.start("launch")).out);
+  await untilEvent(g, id, (event) => event.type === "turn.ended" && event.turn === 2);
+  const first = await g.run(["wait", id]);
+  assert.equal(first.code, 0, first.out + first.err);
+  assert.deepEqual(JSON.parse(first.out).map((r: ObservedJob) => [r.status, r.turn]), [["done", 2]]);
+});
+
+test("usage limit: wait on several jobs exits 12 as soon as one waits, while the others keep running", async (t) => {
+  const f = fixture(t, limitedScript(60_000));
+  const limited = JSON.parse((await f.start("launch")).out).id;
+  f.setScript({ turns: [{ delayMs: 4000, report: "slow done" }] });
+  const slow = JSON.parse((await f.start("launch")).out).id;
+  const began = Date.now();
+  const waited = await f.run(["wait", limited, slow, "--timeout", "30s"]);
+  const elapsed = Date.now() - began;
+  assert.equal(waited.code, 12, waited.out + waited.err);
+  assert(elapsed < 3000, `wait took ${elapsed} ms, but should not wait for the slow job`);
+  const rows: ObservedJob[] = JSON.parse(waited.out);
+  assert.deepEqual(rows.map((row) => [row.id, row.status]), [[limited, "waiting"], [slow, "running"]]);
+  assert(rows[0]?.reset_at);
+  // The slow job was not stopped: it finishes on its own.
+  const slowDone = await f.run(["wait", slow, "--timeout", "15s"]);
+  assert.equal(slowDone.code, 0, slowDone.out + slowDone.err);
+  assert.equal((await f.run(["result", slow, "--keep"])).out, "Model: fake-model\n\nslow done");
+  // Exit codes rank errors above waiting, and waiting above still running.
+  assert.equal((await f.run(["wait", limited, slow])).code, 12);
+});
+
+test("usage limit: --no-retry-usage-limits, retry.usageLimits false, or no reset time fail at once with 11", async (t) => {
+  const flagged = fixture(t, limitedScript());
+  const run = await flagged.start("run", "10s", "--no-retry-usage-limits");
+  assert.equal(run.code, 11, run.out + run.err);
+  const failed = splitRun(run.out).job as ObservedJob;
+  assert.deepEqual([failed.status, failed.failure?.class, failed.reset_at, failed.retry_usage_limits], ["error", "usage_limit", null, false]);
+
+  const configured = fixture(t, limitedScript());
+  const config: Config = { workers: { codex: { transport: "structured", command: process.execPath, retry: { usageLimits: false } } } };
+  configured.ctx.config = config;
+  const { id } = JSON.parse((await configured.run(
+    ["launch", "-w", "codex", "-d", join(configured.root, "work"), "-t", "test task", "--trust"], config)).out);
+  const waited = await configured.run(["wait", id], config);
+  assert.equal(waited.code, 11, waited.out + waited.err);
+  assert.equal(JSON.parse(waited.out)[0].failure.class, "usage_limit");
+  assert.deepEqual(hostEvents(configured, id).filter((event) => event.type === "turn.waiting"), []);
+
+  const noReset = fixture(t, { confirmTurn: "immediate", turns: [{ failAfterConfirm: limit }, {}] });
+  const started = Date.now();
+  const none = await noReset.start("run", "30s");
+  assert.equal(none.code, 11, none.out + none.err);
+  assert(Date.now() - started < 5000);
+  const [row] = noReset.ctx.store.list();
+  assert.deepEqual([row?.status, row?.failure?.class, row?.reset_at], ["error", "usage_limit", null]);
+});
+
+test("usage limit: cancel during a wait records the stop, ends the turn, and the wakeup never sends", async (t) => {
+  const f = fixture(t, limitedScript(1200));
+  const { id } = JSON.parse((await f.start("launch")).out);
+  assert.equal((await f.run(["wait", id])).code, 12);
+  const cancelled = await f.run(["cancel", id]);
+  assert.equal(cancelled.code, 0, cancelled.err);
+  assert.equal(JSON.parse(cancelled.out).status, "cancelled");
+  // P3-10: a cancelled job no longer waits, so it keeps no reset time or promise to resume.
+  const stored = f.ctx.store.get(id);
+  assert.deepEqual([stored.status, stored.reset_at, stored.wait_reason, stored.detail], ["cancelled", null, null, null]);
+  assert(existsSync(stopRecordPath(f.ctx.stateDir, id)));
+  assert.notEqual(f.ctx.store.get(id).cancel_requested_at, null);
+  await sleep(1800);
+  const events = hostEvents(f, id);
+  assert.deepEqual(events.filter((event) => event.type === "turn.accepted").map((event) => event.turn), [1]);
+  assert.deepEqual(events.filter((event) => event.type === "turn.ended").map((event) => event.type === "turn.ended" && [event.turn, event.status]),
+    [[1, "interrupted"]]);
+  const after = await f.run(["wait", id]);
+  assert.equal(after.code, 11);
+  assert.equal(JSON.parse(after.out)[0].status, "cancelled");
 });

@@ -1,20 +1,25 @@
 // Core job operations: launch, wait, status, result, cancel. Plain functions so a later MCP
 // adapter can expose the same calls.
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { PromptNotSent, PromptStopped, type Clock } from "./driver.ts";
 import { paneState, type Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
 import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
-import { dispatchLockDirectory, hostLiveness, paneLockDirectory, readStopIntent, writeStopIntent, type StopIntent } from "./host/hoststate.ts";
+import {
+  dispatchLockDirectory, eventsForEpoch, hostDirectory, hostLiveness, paneLockDirectory, readStopIntent, takeLock, withLeaseLock,
+  writeStopIntent, type StopIntent,
+} from "./host/hoststate.ts";
+
+export { takeLock } from "./host/hoststate.ts";
 import type { LogEvent, PendingRequest } from "./host/protocol.ts";
 import { Failure, type Decision } from "./host/session.ts";
 import { briefPath, resultPath } from "./jobfiles.ts";
-import { CLI_DEFAULT, onPath, resolveWorker } from "./workers.ts";
+import { CLI_DEFAULT, onPath, resolveWorker, type RetryOverrides } from "./workers.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";
-import { HostTransport } from "./transports/host.ts";
+import { chainState, HostTransport, type HostTurnOutcome } from "./transports/host.ts";
 import { PaneTransport } from "./transports/pane.ts";
 import type { TurnOutcome } from "./transport.ts";
 import { createWorktree, integration, removeWorktree, type Worktree } from "./worktrees.ts";
@@ -115,6 +120,8 @@ export interface LaunchOptions {
   /** Run in a new git worktree (branch rex-pack/<id>) made from workdir's checkout, instead of workdir itself. */
   worktree?: boolean;
   launchTimeoutMs?: number;
+  /** Retry settings from launch flags. Omitted fields fall back to the saved config, then true. */
+  retry?: RetryOverrides;
 }
 
 export function transportFor(job: Pick<Job, "transport">, ctx: Ctx): PaneTransport | HostTransport {
@@ -136,7 +143,7 @@ export async function withDispatchLock<T>(ctx: Pick<Ctx, "stateDir">, id: string
   }
 }
 
-export const activeTurn = ["running", "blocked"] as const;
+export const activeTurn = ["running", "blocked", "waiting"] as const;
 export const nonTerminal = ["launching", ...activeTurn] as const;
 
 /** Milliseconds from "540s", "9m", "30d", or a plain number of seconds. */
@@ -149,7 +156,7 @@ export function durationMs(d: string): number {
 
 /** Open a worker pane, wait until it is ready, and send it the brief. Returns the job record. */
 export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
-  const worker = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort, opts.approvals, opts.speed);
+  const worker = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort, opts.approvals, opts.speed, opts.retry);
   if (worker.migration) opts.notice?.(worker.migration);
   const transport = transportFor({ transport: worker.transport === "structured" ? "host" : "pane" }, ctx);
   if (transport.name === "pane" && !ctx.skipInstallCheck && !onPath(worker.command)) {
@@ -192,6 +199,14 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     speed: null,
     speed_note: null,
     cancel_requested_at: null,
+    worker_name: worker.name,
+    native_session_id: null,
+    retry_usage_limits: worker.retry.usageLimits,
+    retry_after_interruption: worker.retry.afterInterruption,
+    // A host job starts at epoch 1; a pane job has no host.
+    host_epoch: transport.name === "host" ? 1 : null,
+    reset_at: null,
+    wait_reason: null,
   };
   writeFileSync(briefPath(job), renderBrief(opts.task, job));
   ctx.store.insert(job);
@@ -244,10 +259,11 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
         finished_at: started.status === "blocked" ? null : iso(ctx),
       });
     }
-    const opened = ctx.store.updateIf(id, guard, {
+    let opened = ctx.store.updateIf(id, guard, {
       block_id: started.block,
       detail: [job.detail, started.detail].filter(Boolean).join("; ") || null,
     });
+    if (transport.name === "host") opened = recordNativeSession(ctx, opened, transport);
     if (opened.status !== "launching") return opened;
 
     const releasePane = await takeLock(paneLockDirectory(ctx.stateDir, id));
@@ -290,13 +306,17 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
 export type ObservedJob = Job & { requests?: PendingRequest[] };
 
 function outcomeFields(ctx: Ctx, outcome: TurnOutcome) {
-  const waiting = outcome.status === "running" || outcome.status === "blocked";
+  const unfinished = activeTurn.some((status) => status === outcome.status);
+  const waiting = outcome.status === "waiting";
   return {
     status: outcome.status,
     detail: outcome.detail,
     failure: outcome.failure ?? null,
-    finished_at: waiting ? null : iso(ctx),
+    finished_at: unfinished ? null : iso(ctx),
     event_seq: outcome.seq,
+    // Only a waiting job has a reset time; any other status clears it.
+    reset_at: waiting ? outcome.resetAt ?? null : null,
+    wait_reason: waiting ? outcome.waitReason ?? null : null,
     ...(outcome.model !== undefined ? { model: outcome.model } : {}),
     ...(outcome.speed !== undefined ? { speed: outcome.speed } : {}),
     ...(outcome.speedNote !== undefined ? { speed_note: outcome.speedNote } : {}),
@@ -304,6 +324,27 @@ function outcomeFields(ctx: Ctx, outcome: TurnOutcome) {
 }
 
 type AcceptedEvent = Extract<LogEvent, { type: "turn.accepted" }>;
+
+/**
+ * Save the provider's native session ID once the host reports it: at readiness, or later through
+ * session.identified. Read from the current epoch only, and never written over a newer epoch's row.
+ */
+function recordNativeSession(ctx: Ctx, job: Job, transport: HostTransport): Job {
+  const all = transport.events(job);
+  const epoch = transport.observedEpoch(job, all);
+  let nativeSessionId: string | null = null;
+  for (const event of eventsForEpoch(all, epoch)) {
+    if (event.type === "session.ready" && event.nativeSessionId) nativeSessionId = event.nativeSessionId;
+    else if (event.type === "session.identified") nativeSessionId = event.nativeSessionId;
+  }
+  if (nativeSessionId === null || (nativeSessionId === job.native_session_id && job.host_epoch === epoch)) return job;
+  return ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: Number.MAX_SAFE_INTEGER, hostEpoch: epoch },
+    { native_session_id: nativeSessionId, host_epoch: epoch });
+}
+
+/** The host epoch a wait outcome was observed under, if it came from a host. */
+const outcomeEpoch = (outcome: TurnOutcome | HostTurnOutcome): number | undefined =>
+  "epoch" in outcome ? outcome.epoch : undefined;
 
 // For host jobs the event log, not the send reply, decides which turn the row follows, so a lost
 // reply or an exited CLI cannot lose an accepted turn.
@@ -316,8 +357,22 @@ function recordAcceptance(ctx: Ctx, job: Job, accepted: AcceptedEvent): Job {
     pending_command_id: job.pending_command_id === accepted.commandId ? null : job.pending_command_id,
     event_seq: accepted.seq, sent_at: accepted.at,
     finished_at: null, failure: null, detail: job.turn === null ? job.detail : null,
-    speed: null, speed_note: null,
+    speed: null, speed_note: null, reset_at: null, wait_reason: null,
   });
+}
+
+/**
+ * Move the row to the newest turn the host started by itself to continue the row's turn (a retry
+ * after a usage limit or transient failure, or a resume), even with no send pending. Only the row's
+ * own continuation chain counts: a follow-up sent by someone else never moves it.
+ */
+function followContinuation(ctx: Ctx, job: Job, transport: HostTransport): Job {
+  if (job.turn === null || job.status === "cancelled") return job;
+  const events = transport.events(job);
+  const { turn } = chainState(events, job.turn);
+  if (turn <= job.turn) return job;
+  const accepted = events.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === turn);
+  return accepted ? recordAcceptance(ctx, job, accepted) : job;
 }
 
 // A pending send that the log shows was added to a running turn has its answer already: nothing
@@ -333,6 +388,7 @@ function settleSteered(ctx: Ctx, job: Job, transport: HostTransport): Job {
 function reconcileAcceptance(ctx: Ctx, job: Job, transport: HostTransport, latest = false): Job {
   if (job.status === "cancelled") return job;
   job = settleSteered(ctx, job, transport);
+  job = followContinuation(ctx, job, transport);
   for (;;) {
     if (!latest && !job.pending_command_id) return job;
     const accepted = transport.events(job).findLast((event): event is AcceptedEvent =>
@@ -360,34 +416,93 @@ function reconcilePendingLaunch(ctx: Ctx, job: Job, transport: HostTransport): J
 }
 
 /** Wait for one turn. Passing the launch row lets run pin that turn before any follow-up. */
-export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Promise<ObservedJob> {
+export async function wait(ctx: Ctx, target: string | Job, timeout = "540s", signal?: AbortSignal): Promise<ObservedJob> {
   let job = typeof target === "string" ? ctx.store.get(target) : target;
   const transport = transportFor(job, ctx);
   if (transport.name === "host") {
     if (typeof target === "string") job = reconcileAcceptance(ctx, job, transport);
+    // A pinned row still follows the continuations the host started for its own turn.
+    else job = followPinned(ctx, job, transport);
     if (job.turn === null && job.pending_command_id) job = reconcilePendingLaunch(ctx, job, transport);
   }
   if (job.status === "launching") return settleUnsentLaunch(ctx, job, transport);
-  if ((job.status !== "running" && job.status !== "blocked") || !job.sent_at) return job;
-  const outcome = await transport.wait(job, { timeoutMs: durationMs(timeout) });
-  if (outcome.stale) {
-    // No fresh turn status: the row as stored now stands, including a blocked state another waiter
-    // recorded meanwhile. Only a row still running for the same turn takes the explanation.
-    const current = ctx.store.get(job.id);
-    if (current.status !== "running" || current.turn !== outcome.turn) return current;
-    return ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: ["running"] }, { detail: outcome.detail });
+  if (!activeTurn.some((status) => status === job.status) || !job.sent_at) return job;
+  const outcome = await transport.wait(job, { timeoutMs: durationMs(timeout), ...(signal ? { signal } : {}) });
+  // The host moved on to a continuation of this turn: the row follows it before taking the outcome.
+  if (outcome.continuationTurn !== undefined && transport.name === "host") {
+    const moved = followPinned(ctx, job, transport);
+    if (moved.turn === outcome.continuationTurn) job = moved;
   }
-  const fields = outcomeFields(ctx, outcome);
-  const current = ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn }, fields);
+  const pinned = typeof target !== "string";
+  // A host outcome is fenced on the epoch it was observed under: an older waiter never overwrites a
+  // row a newer epoch already wrote.
+  const epoch = outcomeEpoch(outcome);
+  const fence = epoch === undefined ? {} : { hostEpoch: epoch };
+  // A host outcome's final lease check and row write happen under the host's lease lock, which a
+  // takeover also holds to publish its lease: no newer epoch can take over between the two.
+  const hostDir = epoch !== undefined && transport.name === "host" ? hostDirectory(ctx.stateDir, job.id) : null;
+  const write = (): { done: ObservedJob } | { current: Job } => {
+    if (hostDir && transport.name === "host") {
+      // A newer epoch that took over since the observation fences the row first, so this
+      // observation (and any other one from the older epoch) is dropped.
+      const now = transport.observedEpoch(job);
+      if (now !== epoch) {
+        const current = ctx.store.get(job.id);
+        const fenced = (current.host_epoch ?? 0) >= now ? current
+          : ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: Number.MAX_SAFE_INTEGER, hostEpoch: now }, { host_epoch: now });
+        return { done: { ...fenced, requests: [] } };
+      }
+    }
+    if (outcome.stale) {
+      // No fresh turn status: the row as stored now stands, including a blocked state another waiter
+      // recorded meanwhile. Only a row still running for the same turn takes the explanation.
+      const current = ctx.store.get(job.id);
+      // A pinned caller asked about its own turn: a row another turn moved on is not its answer.
+      if (pinned && current.turn !== outcome.turn) return { done: { ...job, detail: outcome.detail, requests: [] } };
+      if (current.status !== "running" || current.turn !== outcome.turn) return { done: current };
+      return { done: ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: ["running"], ...fence }, { detail: outcome.detail }) };
+    }
+    const current = ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn, ...fence }, fields);
+    // The native session is read for the same epoch, under the same lock: a replacement's session
+    // never lands on a row whose status this older observation just wrote.
+    return { current: transport.name === "host" ? recordNativeSession(ctx, current, transport) : current };
+  };
+  const fields = { ...outcomeFields(ctx, outcome), ...(epoch === undefined ? {} : { host_epoch: epoch }) };
+  const written = hostDir ? withLeaseLock(hostDir, write) : write();
+  if ("done" in written) return written.done;
+  let current = written.current;
   if (transport.name === "pane") return current;
   if (current.turn !== outcome.turn) {
-    return { ...job, ...fields, requests: outcome.requests ?? [] };
+    // The stored row moved to another turn (a follow-up): answer with the observed turn's own outcome.
+    return { ...job, ...fields, turn: outcome.turn, requests: outcome.requests ?? [] };
   }
   if (current.event_seq > outcome.seq && activeTurn.some((status) => status === current.status)) {
     const live = await transport.live(current);
     return { ...current, requests: live.requests.filter((request) => request.turn === current.turn) };
   }
   return { ...current, requests: current.status === outcome.status ? outcome.requests ?? [] : [] };
+}
+
+/**
+ * followContinuation for a row the caller pinned: the stored row moves, and the pinned copy with it.
+ * The pinned copy is built from the continuation's own acceptance, never from the stored row: an
+ * unrelated follow-up may already have moved the stored row to a later turn.
+ */
+function followPinned(ctx: Ctx, job: Job, transport: HostTransport): Job {
+  if (job.turn === null || job.status === "cancelled") return job;
+  const events = transport.events(job);
+  const { turn } = chainState(events, job.turn);
+  if (turn <= job.turn) return job;
+  const accepted = events.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === turn);
+  if (!accepted) return job;
+  const row = ctx.store.get(job.id);
+  const stored = row.status === "cancelled" ? row : recordAcceptance(ctx, row, accepted);
+  if (stored.turn === accepted.turn) return stored;
+  return {
+    ...job, status: "running", turn: accepted.turn, command_id: accepted.commandId, event_seq: accepted.seq,
+    sent_at: accepted.at, finished_at: null, failure: null, detail: null,
+    speed: null, speed_note: null, reset_at: null, wait_reason: null,
+  };
 }
 
 /**
@@ -405,9 +520,10 @@ async function settleUnsentLaunch(ctx: Ctx, job: Job, transport: ReturnType<type
     let gone: boolean;
     if (transport.name === "host") {
       // Only the recorded host's proven death counts. A pane can be gone while the host runs on,
-      // and without a recorded start nothing proves the host never came up.
-      const started = transport.events(current).find((event) => event.type === "host.started");
-      gone = !!started && hostLiveness(started) === "dead";
+      // and without a recorded start or a published lease nothing proves the host never came up.
+      // A host that died after publishing its lease but before logging its start is identified by the lease.
+      const host = transport.hostIdentity(current);
+      gone = !!host && hostLiveness(host) === "dead";
     } else {
       // Rex saying the pane is gone, or that its process exited. The process query is asked even
       // when inspect could not answer, as the turn wait does: a confirmed exit is still an exit.
@@ -434,6 +550,9 @@ async function submit(
   assertNotStopped(ctx, job);
   const commandId = randomUUID();
   if (transport.name === "host") {
+    // An earlier send whose outcome is unknown keeps its command ID until the log settles it.
+    // Another send now would replace that record, and with it the only trace of the first input.
+    if (job.pending_command_id !== null) throw unresolvedSend(job);
     const pending = ctx.store.updateIf(job.id, {
       turn: job.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: job.pending_command_id,
     }, { pending_command_id: commandId });
@@ -453,8 +572,9 @@ async function submit(
       if (!accepted || accepted.turn !== turn) throw new Error("host did not record the accepted command");
       return reconcileAcceptance(ctx, ctx.store.get(job.id), transport);
     } catch (error) {
-      // An explicit refusal is final. A lost response can leave an accepted turn in the log.
-      if (error instanceof RejectedOperation) {
+      // An explicit refusal is final. A lost response, or a reply saying the outcome is unknown,
+      // can leave an accepted turn or a steer in the log: the command ID stays pending then.
+      if (error instanceof RejectedOperation && !error.unknown) {
         const current = ctx.store.get(job.id);
         ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: commandId },
           { pending_command_id: null });
@@ -470,6 +590,9 @@ async function submit(
     speed: null, speed_note: null,
   });
 }
+
+const unresolvedSend = (job: Job) =>
+  new Error(`job ${job.id}: the previous send has an unknown outcome; wait or inspect the job before sending another message`);
 
 /** Whether a deliberate stop was recorded for the job ID, read fresh. */
 function stopRecorded(ctx: Ctx, id: string): boolean {
@@ -505,6 +628,8 @@ export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job 
     if (job.status === "launching" && job.sent_at === null) {
       throw new Error(`job ${id} is still launching; its brief has not been sent yet`);
     }
+    // The log has not settled an earlier send: another one would erase the only record of it.
+    if (transport.name === "host" && job.pending_command_id !== null) throw unresolvedSend(job);
     const closed = () => transport.name === "host"
       ? `job ${id} cannot resume because its worker pane is closed`
       : `job ${id} has a closed worker pane`;
@@ -587,11 +712,16 @@ export async function cancel(ctx: Ctx, id: string): Promise<Job> {
  * Closing a settled pane is not a deliberate stop and records nothing.
  */
 async function stopJob(
-  ctx: Ctx, job: Job, { deliberate }: { deliberate: Extract<StopIntent["by"], "cli_cancel" | "cli_cleanup"> | false },
+  ctx: Ctx, job: Job, { deliberate, observedEpoch }: {
+    deliberate: Extract<StopIntent["by"], "cli_cancel" | "cli_cleanup"> | false;
+    /** For a host job: shut down only this epoch's host. */
+    observedEpoch?: number;
+  },
 ): Promise<{ job: Job; stop: "closed" | "unconfirmed"; note: string | null }> {
   if (deliberate) job = await recordStop(ctx, job, deliberate);
   const transport = transportFor(job, ctx);
-  const stop = job.status === "launching" && job.block_id === null ? "unconfirmed" : await transport.stop(job);
+  const stop = job.status === "launching" && job.block_id === null ? "unconfirmed"
+    : transport.name === "host" ? await transport.stop(job, observedEpoch) : await transport.stop(job);
   // A send may have updated the row while Rex was closing this same pane.
   let current = ctx.store.get(job.id);
   if (transport.name === "host") current = reconcileAcceptance(ctx, current, transport);
@@ -608,6 +738,10 @@ async function stopJob(
       status: "cancelled",
       pending_command_id: null,
       finished_at: iso(ctx),
+      // A cancelled job no longer waits: drop the reset time and the promise to resume by itself.
+      reset_at: null,
+      wait_reason: null,
+      ...(current.status === "waiting" ? { detail: null } : {}),
     });
   }
   return { job: current, stop, note: null };
@@ -664,17 +798,23 @@ async function closeSettledPaneLocked(ctx: Ctx, observed: ObservedJob) {
   }
   const existed = state === "open";
   const transport = transportFor(job, ctx);
+  // The epoch whose settled turn the caller observed, from the caller's row, never the stored one:
+  // another waiter may have moved the stored row to a newer epoch since. Closing it must never stop
+  // a newer epoch's host.
+  const observedEpoch = observed.host_epoch ?? 1;
   if (transport.name === "host") {
+    if ((job.host_epoch ?? 1) !== observedEpoch) return unchanged;
     if (transport.events(job).some((event) => event.type === "turn.accepted" && event.turn > (job.turn ?? 0))) {
       return unchanged;
     }
+    if (transport.observedEpoch(job) !== observedEpoch) return unchanged;
   } else if (existed) {
     const live = await transport.live(job);
     if (live?.alive === null || (live?.alive && (!live.state || live.state === "working" || live.state === "blocked"
       || Date.parse(live.updated_at ?? "") > Date.parse(job.finished_at ?? "")))) return unchanged;
   }
 
-  const stopped = await stopJob(ctx, job, { deliberate: false });
+  const stopped = await stopJob(ctx, job, { deliberate: false, ...(transport.name === "host" ? { observedEpoch } : {}) });
   const withPane = (row: Job) => ({ ...observed, block_id: row.block_id, detail: row.detail });
   if (stopped.stop === "unconfirmed") {
     return { job: withPane(stopped.job), pane: "unconfirmed" as const, reason: stopped.note };
@@ -693,7 +833,10 @@ export async function cleanupDone(ctx: Ctx, id: string): Promise<CleanupResult> 
       if (activeTurn.some((status) => status === job.status)) {
         const { outcome } = await transport.live(job);
         if (outcome && settled.includes(outcome.status)) {
-          job = ctx.store.updateIf(id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn }, outcomeFields(ctx, outcome));
+          const epoch = outcomeEpoch(outcome);
+          job = ctx.store.updateIf(id, {
+            turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn, ...(epoch === undefined ? {} : { hostEpoch: epoch }),
+          }, { ...outcomeFields(ctx, outcome), ...(epoch === undefined ? {} : { host_epoch: epoch }) });
         }
       }
     }
@@ -735,82 +878,4 @@ export async function cleanup(ctx: Ctx, id: string, force = false): Promise<Clea
 
 function layoutLock(ctx: Ctx): Promise<() => void> {
   return takeLock(join(ctx.stateDir, "layout.lock"));
-}
-
-/**
- * Cross-process lock. The lock directory holds an `owner` file with the owner's pid and a token.
- * A lock older than 30s is recovered only when its owner process is gone (or never wrote an owner,
- * as when a CLI died between mkdir and the write, or the host's own pane lock). A live owner keeps
- * the lock however long it takes. Release removes the directory only while the token is still ours.
- */
-export async function takeLock(dir: string): Promise<() => void> {
-  const deadline = Date.now() + 60_000;
-  const token = randomUUID();
-  for (;;) {
-    let made = false;
-    try {
-      mkdirSync(dir);
-      made = true;
-    } catch {
-      // Held by someone else, or not creatable yet. Fall through to the stale check.
-    }
-    if (made) {
-      try {
-        writeFileSync(join(dir, "owner"), `${process.pid} ${token}\n`);
-      } catch (error) {
-        // Never proceed holding an ownerless lock that release cannot match.
-        rmSync(dir, { recursive: true, force: true });
-        throw error;
-      }
-      let released = false;
-      return () => {
-        if (released) return;
-        released = true;
-        if (readOwner(dir)?.token === token) rmSync(dir, { recursive: true, force: true });
-      };
-    }
-    try {
-      if (Date.now() - statSync(dir).mtimeMs > 30_000) recoverStaleLock(dir);
-    } catch {
-      // gone already
-    }
-    if (Date.now() > deadline) throw new Error(`could not take the pane lock ${dir}`);
-    await new Promise((r) => setTimeout(r, 100));
-  }
-}
-
-function readOwner(dir: string): { pid: number; token: string } | null {
-  try {
-    const [pid, token] = readFileSync(join(dir, "owner"), "utf8").trim().split(" ");
-    return pid && token && Number.isInteger(Number(pid)) ? { pid: Number(pid), token } : null;
-  } catch {
-    return null;
-  }
-}
-
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-/** Remove an old lock whose owner is gone. Move it aside first so a new owner's lock is never removed by mistake. */
-function recoverStaleLock(dir: string): void {
-  const seen = readOwner(dir);
-  if (seen && processAlive(seen.pid)) return;
-  const aside = `${dir}.stale-${randomUUID()}`;
-  renameSync(dir, aside);
-  if (readOwner(aside)?.token !== seen?.token) {
-    // The lock changed hands between the check and the move. Put it back.
-    try {
-      renameSync(aside, dir);
-      return;
-    } catch {
-      // A newer lock exists. Drop the moved one below.
-    }
-  }
-  rmSync(aside, { recursive: true, force: true });
 }

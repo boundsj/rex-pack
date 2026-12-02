@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { closePane, PromptNotSent, PromptStopped, send, start, waitTurn, writePath } from "../src/driver.ts";
-import { handledApprovals } from "../src/transports/pane.ts";
+import { closePane, PromptNotSent, PromptStopped, send, start, STOPPED_WAITING, waitTurn, writePath } from "../src/driver.ts";
+import { handledApprovals, PaneTransport } from "../src/transports/pane.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 
 const base = { label: "w", command: "claude", args: [], anchor: "block:p", kind: "claude" as const };
@@ -647,5 +647,60 @@ test("handledApprovals: bare legacy journal entry is treated as reserved (R13)",
     assert.equal(h.state("2026-12-01T00:00:00Z Approve WriteFile: Write: /jobs/x/result.md"), "reserved");
   } finally {
     rmSync(jobDir, { recursive: true, force: true });
+  }
+});
+
+test("P3-04: an aborted pane wait returns at once without spending the timeout", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const since = clock.t;
+  rex.report("working");
+  const aborted = new AbortController();
+  aborted.abort();
+  const before = clock.t;
+  const r = await waitTurn(rex, "b", { since, timeoutMs: 540_000, signal: aborted.signal }, clock);
+  assert.deepEqual(r, { status: "running", detail: STOPPED_WAITING, stopped: true });
+  assert.equal(clock.t, before, "the wait spent time on the test clock");
+});
+
+test("P3-04: a pane wait wakes as soon as a sibling aborts it, even mid-poll", async () => {
+  const clock = new FakeClock();
+  const rex = new FakeRex(clock);
+  const since = clock.t;
+  rex.report("working");
+  const attention = new AbortController();
+  // Rex's change wait never answers on its own: only the abort can end this poll.
+  let polls = 0;
+  rex.changed = () => {
+    polls++;
+    setTimeout(() => attention.abort(), 10);
+    return new Promise<void>(() => {});
+  };
+  const started = Date.now();
+  const r = await waitTurn(rex, "b", { since, timeoutMs: 540_000, signal: attention.signal }, clock);
+  assert.equal(r.status === "running" && r.stopped, true);
+  assert.equal(polls, 1);
+  assert(Date.now() - started < 1000, `the wait took ${Date.now() - started} ms`);
+});
+
+test("P3-04: PaneTransport passes the abort through and keeps the row's state", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-pack-pane-abort-"));
+  try {
+    const clock = new FakeClock();
+    const rex = new FakeRex(clock);
+    rex.report("working");
+    const transport = new PaneTransport(rex, clock);
+    const aborted = new AbortController();
+    aborted.abort();
+    const job = {
+      id: "agy-slow", job_dir: dir, block_id: "b", status: "running", detail: null, turn: null, event_seq: 0,
+      sent_at: new Date(clock.t).toISOString(), provider: "agy",
+    } as unknown as Parameters<PaneTransport["wait"]>[0];
+    const outcome = await transport.wait(job, { timeoutMs: 540_000, signal: aborted.signal });
+    assert.deepEqual(outcome, { turn: null, seq: 0, status: "running", detail: STOPPED_WAITING, stale: true });
+    assert.equal(clock.t, Date.parse(job.sent_at!), "the wait spent time on the test clock");
+    assert.ok(!rex.calls.some((call) => call[0] === "screen"), "a stopped wait captured the screen");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

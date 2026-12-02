@@ -7,6 +7,7 @@ import { fakeProvider } from "./fake.ts";
 import { runHost } from "./host.ts";
 import { validateState } from "./hoststate.ts";
 import { HostSpec } from "./protocol.ts";
+import { BACKOFF_SCHEDULE_MS } from "./retry.ts";
 import { safeText } from "./render.ts";
 import type { SessionHooks } from "./session.ts";
 
@@ -40,6 +41,27 @@ async function main(args: string[]): Promise<void> {
   if (fakeSteerDeadline !== undefined && (!Number.isSafeInteger(fakeSteerDeadline) || fakeSteerDeadline <= 0)) {
     throw new Error("invalid fake steer deadline");
   }
+  const crashBeforeDispatch = fake !== undefined && process.env.REX_PACK_FAKE_CRASH_BEFORE_DISPATCH === "1";
+  // Fast backoff for tests: one delay per attempt ("10,20,40"), or one delay for every attempt ("10").
+  const fakeBackoff = fake && process.env.REX_PACK_FAKE_BACKOFF_MS
+    ? process.env.REX_PACK_FAKE_BACKOFF_MS.split(",").map((part) => Number(part.trim()))
+    : undefined;
+  if (fakeBackoff !== undefined && (fakeBackoff.length === 0 || !fakeBackoff.every((ms) => Number.isSafeInteger(ms) && ms >= 0))) {
+    throw new Error("invalid fake backoff schedule");
+  }
+  const backoffScheduleMs = fakeBackoff?.length === 1 ? BACKOFF_SCHEDULE_MS.map(() => fakeBackoff[0]!) : fakeBackoff;
+  const fakeBackoffBudget = fake && process.env.REX_PACK_FAKE_BACKOFF_BUDGET_MS
+    ? Number(process.env.REX_PACK_FAKE_BACKOFF_BUDGET_MS)
+    : undefined;
+  if (fakeBackoffBudget !== undefined && (!Number.isSafeInteger(fakeBackoffBudget) || fakeBackoffBudget <= 0)) {
+    throw new Error("invalid fake backoff budget");
+  }
+  const fakeQuietProbe = fake && process.env.REX_PACK_FAKE_QUIET_PROBE_MS
+    ? Number(process.env.REX_PACK_FAKE_QUIET_PROBE_MS)
+    : undefined;
+  if (fakeQuietProbe !== undefined && (!Number.isSafeInteger(fakeQuietProbe) || fakeQuietProbe <= 0)) {
+    throw new Error("invalid fake quiet probe threshold");
+  }
   for (const key of Object.keys(process.env)) {
     if (key.startsWith("REX_PACK_") || (spec.provider === "claude" && isClaudeCredentialVariable(key))) {
       delete process.env[key];
@@ -57,6 +79,10 @@ async function main(args: string[]): Promise<void> {
   await runHost(spec, factory, {
     ...(fakeTimeout === undefined ? {} : { openTimeoutMs: fakeTimeout }),
     ...(fakeSteerDeadline === undefined ? {} : { steerDeadlineMs: fakeSteerDeadline }),
+    ...(crashBeforeDispatch ? { crashBeforeDispatch } : {}),
+    ...(backoffScheduleMs === undefined ? {} : { backoffScheduleMs }),
+    ...(fakeBackoffBudget === undefined ? {} : { backoffBudgetMs: fakeBackoffBudget }),
+    ...(fakeQuietProbe === undefined ? {} : { quietProbeMs: fakeQuietProbe }),
   });
 }
 

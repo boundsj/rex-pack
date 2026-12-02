@@ -1,14 +1,16 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { delimiter, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
+import { parseResetTime } from "../host/reset-time.ts";
 import {
   Failure, sanitizeToolOptionalFields, STEER_DEADLINE_MS, SteerRefused, ToolLines,
   type Capabilities, type ProviderSession, type SessionHooks,
-  type ToolKind, type ToolTests,
+  type ToolKind, type ToolTests, type TurnProbeResult,
 } from "../host/session.ts";
 import {
   collectSafePaths, countDiffLines, isNoMatchSearchCommand, parseTestCounts, summarizeSafeCommand,
@@ -26,9 +28,25 @@ const optionalText = text.nullish();
 const object = z.record(text, z.unknown());
 const id = text.min(1);
 const accountSchema = z.object({
-  account: z.object({ type: id, planType: optionalText }).nullable(),
+  account: z.object({ type: id, planType: optionalText, email: optionalText }).nullable(),
   requiresOpenaiAuth: z.boolean(),
+  // Read only to fingerprint the account. Never exported.
+  workspaceRouting: z.object({ chatgptAccountId: z.unknown().optional() }).nullish(),
 });
+
+/**
+ * A private, stable digest of the signed-in Codex account and workspace, so a resumed or woken host
+ * can tell whether it changed without storing who it is. Null when Codex reports too little.
+ */
+export function codexAccountFingerprint(read: z.infer<typeof accountSchema>): string | null {
+  const routed = read.workspaceRouting?.chatgptAccountId;
+  const chatgptAccountId = typeof routed === "string" && routed !== "" ? routed : null;
+  const email = read.account?.email || null;
+  if (chatgptAccountId === null && email === null) return null;
+  return createHash("sha256")
+    .update(JSON.stringify(["codex", read.account?.type ?? null, read.account?.planType ?? null, email, chatgptAccountId]))
+    .digest("hex");
+}
 const threadSchema = z.object({
   thread: z.object({ id }),
   model: id,
@@ -56,6 +74,14 @@ const completedSchema = z.object({
   threadId: id,
   turn: z.object({ id, status: z.enum(["completed", "interrupted", "failed"]), error: object.nullish() }),
 });
+// thread/read, used only to probe a silent turn and to re-read the thread's model.
+const threadReadSchema = z.object({
+  thread: z.looseObject({
+    model: optionalText,
+    turns: z.array(z.looseObject({ id, status: text, error: object.nullish() })).nullish(),
+  }),
+});
+const PROBE_TIMEOUT_MS = 10_000;
 const toolItem = z.looseObject({ id, type: id, status: optionalText });
 const patches = z.array(z.object({ path: text, kind: z.object({ move_path: optionalText }).optional() }));
 
@@ -129,6 +155,7 @@ export class CodexSession implements ProviderSession {
 
   async open(): Promise<{
     model: string; account: string | null; effective: Record<string, unknown>; speed?: string | null;
+    nativeSessionId: string; accountFingerprint: string | null; effectiveModel: string;
   }> {
     if (this.child || this.closing) {
       throw classifyCodexError(new RpcTransportError("Codex session can only be opened once"));
@@ -141,9 +168,10 @@ export class CodexSession implements ProviderSession {
       }), "initialize");
       rpc.notify("initialized");
 
-      const { account, requiresOpenaiAuth } = checked(accountSchema, await rpc.call("account/read", {
+      const accountRead = checked(accountSchema, await rpc.call("account/read", {
         refreshToken: false,
       }), "account/read");
+      const { account, requiresOpenaiAuth } = accountRead;
       if (account === null && requiresOpenaiAuth) {
         throw {
           class: "sign_in", message: "Codex is not signed in. Run codex login.",
@@ -185,6 +213,9 @@ export class CodexSession implements ProviderSession {
       this.threadModel = thread.model;
       return {
         model: thread.model,
+        nativeSessionId: thread.thread.id,
+        accountFingerprint: codexAccountFingerprint(accountRead),
+        effectiveModel: thread.model,
         ...(this.requestedSpeed !== null || applied !== null ? { speed: applied } : {}),
         account: account?.planType ?? account?.type ?? null,
         effective: {
@@ -207,9 +238,10 @@ export class CodexSession implements ProviderSession {
     }
   }
 
-  async startTurn(_turn: number, input: string, _commandId: string): Promise<{
+  async startTurn(_turn: number, input: string, commandId: string): Promise<{
     nativeTurnId: string;
     effective: Record<string, unknown>;
+    confirmed: boolean;
   }> {
     if (!this.threadId || !this.rpc || this.closing || this.exited) {
       throw classifyCodexError(new RpcTransportError("Codex session is closed"));
@@ -238,6 +270,8 @@ export class CodexSession implements ProviderSession {
     this.starting = this.rpc.call("turn/start", {
       threadId: this.threadId,
       input: [{ type: "text", text: input, text_elements: [] }],
+      // Codex stores it on the user message, so thread history can show whether this input arrived.
+      clientUserMessageId: commandId,
       ...effective,
     });
     try {
@@ -251,7 +285,8 @@ export class CodexSession implements ProviderSession {
         }
         this.flushEarlyFrames();
       });
-      return { nativeTurnId: turn.id, effective };
+      // Codex returned its own turn ID, so it has the input.
+      return { nativeTurnId: turn.id, effective, confirmed: true };
     } catch (error) {
       this.flushEarlyFrames();
       const failure = await this.failure(error);
@@ -301,6 +336,81 @@ export class CodexSession implements ProviderSession {
   close(): Promise<void> {
     this.closing ??= this.stopServer();
     return this.closing;
+  }
+
+  // False once the app-server exited, the connection failed, or close began.
+  isUsable(): boolean {
+    return this.rpc !== undefined && this.threadId !== undefined && !this.rpc.stopped && !this.exited && !this.closing;
+  }
+
+  // Reads thread history to learn what became of a silent turn. Never sends input.
+  async probeTurn(nativeTurnId: string): Promise<TurnProbeResult> {
+    const rpc = this.rpc;
+    if (!rpc || !this.threadId || !this.isUsable()) {
+      return {
+        state: "failed", detail: "Codex app-server is not running",
+        failure: classifyCodexError(new RpcTransportError("Codex app-server is not running")),
+      };
+    }
+    let read: z.infer<typeof threadReadSchema>;
+    try {
+      read = checked(threadReadSchema, await rpc.call("thread/read", {
+        threadId: this.threadId, includeTurns: true,
+      }, PROBE_TIMEOUT_MS), "thread/read");
+    } catch (error) {
+      return { state: "unknown", detail: `Could not read Codex thread history: ${classifyCodexError(error).message}` };
+    }
+    const turn = read.thread.turns?.find((entry) => entry.id === nativeTurnId);
+    if (!turn) return { state: "unknown", detail: "Codex thread history does not list this turn" };
+    switch (turn.status) {
+      case "inProgress":
+        return { state: "active", detail: "Codex reports the turn is still in progress" };
+      case "failed": {
+        const failure = turn.error ? await this.failure(turn.error) : undefined;
+        this.forgetTurn(nativeTurnId);
+        return { state: "failed", detail: "Codex reports the turn failed", ...(failure ? { failure } : {}) };
+      }
+      case "interrupted":
+        this.forgetTurn(nativeTurnId);
+        return { state: "failed", detail: "Codex reports the turn was interrupted" };
+      case "completed":
+        // The completion notification was lost. Deliver it now, after the host logs this probe, so the
+        // turn settles normally and the next turn is not refused as already active.
+        if (this.forgetTurn(nativeTurnId)) {
+          setImmediate(() => this.hooks.emit({ type: "turn.ended", nativeTurnId, status: "completed" }));
+        }
+        return { state: "unknown", detail: "Codex reports the turn completed, but its completion never arrived" };
+      default:
+        return { state: "unknown", detail: `Codex reports turn status ${turn.status}` };
+    }
+  }
+
+  /** Thread history says this turn is over: it is no longer the active turn. Says whether it was. */
+  private forgetTurn(nativeTurnId: string): boolean {
+    if (this.activeTurn !== nativeTurnId) return false;
+    this.activeTurn = undefined;
+    this.filePaths.clear();
+    return true;
+  }
+
+  // Re-reads the signed-in account and the thread's model. Throws a Failure when Codex cannot answer.
+  async verifyIdentity(): Promise<{ accountFingerprint: string | null; effectiveModel: string | null }> {
+    const rpc = this.rpc;
+    if (!rpc || !this.threadId || !this.isUsable()) {
+      throw classifyCodexError(new RpcTransportError("Codex app-server is not running"));
+    }
+    try {
+      const accountRead = checked(accountSchema, await rpc.call("account/read", { refreshToken: false }), "account/read");
+      const read = checked(threadReadSchema, await rpc.call("thread/read", {
+        threadId: this.threadId, includeTurns: false,
+      }), "thread/read");
+      return {
+        accountFingerprint: codexAccountFingerprint(accountRead),
+        effectiveModel: read.thread.model || null,
+      };
+    } catch (error) {
+      throw classifyCodexError(error);
+    }
   }
 
   private closeAfterFault(): void {
@@ -461,23 +571,32 @@ export class CodexSession implements ProviderSession {
 
   private async failure(error: unknown): Promise<Failure> {
     const failure = classifyCodexError(error);
-    if (failure.class !== "usage_limit" || !this.rpc) return failure;
+    if (failure.class !== "usage_limit") return failure;
+    // Codex's error text may name the reset time when the quota snapshot does not. Never guess.
+    const resetAt = await this.quotaResetAt() ?? parseResetTime(failure.message);
+    if (resetAt !== null) failure.resetAt = resetAt;
+    return failure;
+  }
+
+  // The latest reset among exhausted windows, or null. A reset already past is kept: the host
+  // decides whether it is too far overdue to trust.
+  private async quotaResetAt(): Promise<string | null> {
+    if (!this.rpc) return null;
     try {
       const response = await this.rpc.call("account/rateLimits/read", { excludeResetCreditDetails: true }, 1_500);
       const { rateLimits } = usageSchema.parse(response);
-      const now = Date.now();
       const windows = [rateLimits.primary, rateLimits.secondary]
         .flatMap((window) => window && window.usedPercent >= 100 ? [window.resetsAt] : []);
       const resetTimes = [...windows, rateLimits.individualLimit?.remainingPercent === 0
         ? rateLimits.individualLimit.resetsAt : null];
       const exhausted = resetTimes.filter((time): time is number =>
-        typeof time === "number" && time * 1_000 > now && time * 1_000 < 8.64e15);
+        typeof time === "number" && time > 0 && time * 1_000 < 8.64e15);
       // An exhausted short window cannot recover usage while a longer one is still exhausted.
-      if (exhausted.length > 0) failure.resetAt = new Date(Math.max(...exhausted) * 1_000).toISOString();
+      return exhausted.length > 0 ? new Date(Math.max(...exhausted) * 1_000).toISOString() : null;
     } catch {
       // A missing quota snapshot does not change the original failure.
+      return null;
     }
-    return failure;
   }
 
   private enqueue(frame: () => void): void {

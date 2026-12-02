@@ -8,12 +8,12 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import { cliRex } from "./rex.ts";
 import { DEFAULT_PRUNE_AGE, emptyReport, prune, pruneHint } from "./prune.ts";
-import { cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, durationMs, stateRoot, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type ObservedJob } from "./jobs.ts";
+import { cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, durationMs, stateRoot, eventTranscript, followUp, launch, liveStatus, requestFor, result, wait, type Ctx, type LaunchOptions, type ObservedJob } from "./jobs.ts";
 import { Approvals, configPath, loadConfig, saveConfig, setField } from "./config.ts";
 import type { Decision } from "./host/session.ts";
 import { AcpSession } from "./providers/acp.ts";
 import { checkClaudeAuthStatus, claudeConfigDirEnv, claudeEnvironment } from "./providers/claude-auth.ts";
-import { grokAcp, listWorkers, resolveWorker } from "./workers.ts";
+import { grokAcp, listWorkers, resolveWorker, type RetryOverrides } from "./workers.ts";
 import { listPlaybooks, playbooksDir, removePlaybook } from "./playbooks.ts";
 import { Store, type Job } from "./store.ts";
 import { MAX_USAGE_TIMEOUT_MS, MIN_USAGE_TIMEOUT_MS, UsageSelectionError, chartOptions, renderUsageChart, usage } from "./usage/index.ts";
@@ -22,6 +22,7 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
 
   rex-pack workers [--check]                 List workers and models. --check probes sign-in without starting a turn.
   rex-pack launch -w WORKER [-d DIR] (-t TASK | -f TASK_FILE) [-m MODEL] [-e EFFORT] [--speed SPEED] [--approvals auto|ask] [-l LABEL] [--trust] [--trust-hooks] [--worktree]
+                                             [--[no-]retry-usage-limits] [--[no-]retry-after-interruption]
                                              Open a worker pane, send the brief, print the job (JSON).
                                              DIR defaults to the current directory; workers may share it.
                                              --worktree: run in a new worktree from DIR's checkout instead.
@@ -44,13 +45,14 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack ls [--all]                        Jobs launched from this pane (or all)
   rex-pack prune [--older-than 30d] [--dry-run]
                                              Delete finished jobs older than the cutoff (job folder, host
-                                             folder, database row), then VACUUM. Keeps running or blocked
+                                             folder, database row), then VACUUM. Keeps running, blocked, or waiting
                                              jobs, open panes, and worktrees cleanup kept. --dry-run lists them.
   rex-pack usage [WORKER...] [--json] [--no-color] [--ascii] [--timeout 20s]
                                              How much each worker has left (5-hour, weekly, per model).
                                              Reads only what each CLI reports; never starts a turn.
   rex-pack config                            Show the config file and its path
   rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
+                                             (retry.FIELD sets the default for every worker)
   rex-pack config unset WORKER[.FIELD]       Remove a setting (or a whole worker entry)
   rex-pack playbooks                         Every saved playbook, its repo, whether it applies and wins
                                              here, and any errors (dir: ~/.config/rex-pack/playbooks)
@@ -60,9 +62,11 @@ Workers run on their CLI's own default model unless -m or a saved default picks 
 Workers use automatic approval review where supported. Use --approvals ask to ask a person first.
 Grok uses ACP. Muse uses its native MSP, with approval requests shown in the worker pane.
 Fields: model, effort, speed, approvals (auto or ask), transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array),
-usage (local).
+usage (local), retry.usageLimits and retry.afterInterruption (true or false; default true).
 Run inside a Rex pane (REX_BLOCK set).
-Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited/cancelled, 124 any still running.`;
+Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited/cancelled,
+12 any waiting (a usage limit; the worker resumes by itself at reset_at), 124 any still running.
+wait returns as soon as any job is blocked or waiting, with the others' current status.`;
 
 function ctx(): Ctx {
   const parentBlock = process.env.REX_BLOCK;
@@ -92,6 +96,7 @@ function pruneCtx(dryRun: boolean): Ctx | null {
 function exitFor(jobs: Pick<Job, "status">[]): number {
   if (jobs.some((j) => j.status === "blocked")) return 10;
   if (jobs.some((j) => ["error", "no_result", "exited", "cancelled"].includes(j.status))) return 11;
+  if (jobs.some((j) => j.status === "waiting")) return 12;
   if (jobs.some((j) => j.status === "running" || j.status === "launching")) return 124;
   return 0;
 }
@@ -121,6 +126,8 @@ const launchOpts = {
   "trust-hooks": { type: "boolean" },
   worktree: { type: "boolean" },
   timeout: { type: "string" },
+  "retry-usage-limits": { type: "boolean" },
+  "retry-after-interruption": { type: "boolean" },
 } as const;
 
 interface CliDeps {
@@ -309,6 +316,7 @@ async function dispatch(
     case "run": {
       const { values: v } = parseArgs({
         args: rest,
+        allowNegative: true,
         options: { ...launchOpts, ...(cmd === "run" ? { keep: { type: "boolean" } as const } : {}) },
       });
       const worker = v.worker ?? v.provider;
@@ -317,8 +325,12 @@ async function dispatch(
       if (!task) throw new Error("launch needs -t TASK or -f TASK_FILE");
       const approvals = Approvals.optional().safeParse(v.approvals);
       if (!approvals.success) throw new Error("--approvals must be auto or ask");
+      const retry: RetryOverrides = {
+        ...(v["retry-usage-limits"] !== undefined ? { usageLimits: v["retry-usage-limits"] } : {}),
+        ...(v["retry-after-interruption"] !== undefined ? { afterInterruption: v["retry-after-interruption"] } : {}),
+      };
       const c = context();
-      const job = await launch(c, {
+      const opts: LaunchOptions = {
         worker,
         workdir: v.dir ?? process.cwd(),
         task,
@@ -331,7 +343,9 @@ async function dispatch(
         ...(v.trust ? { trust: true } : {}),
         ...(v["trust-hooks"] ? { trustHooks: true } : {}),
         ...(v.worktree ? { worktree: true } : {}),
-      });
+        ...(Object.keys(retry).length ? { retry } : {}),
+      };
+      const job = await launch(c, opts);
       if (cmd === "launch") {
         print(job);
         try {
@@ -356,8 +370,12 @@ async function dispatch(
       });
       if (!positionals.length) throw new Error("wait needs at least one JOB");
       const c = context();
+      // As soon as one job needs attention (blocked) or is waiting out a usage limit, stop waiting
+      // for the others and report every job as it stands now.
+      const attention = new AbortController();
       const jobs = await Promise.all(positionals.map(async (id) => {
-        const observed = await wait(c, id, v.timeout);
+        const observed = await wait(c, id, v.timeout, attention.signal);
+        if (observed.status === "blocked" || observed.status === "waiting") attention.abort();
         return v.close ? (await closeSettledPane(c, observed)).job : observed;
       }));
       print(jobs.map(withRequests));

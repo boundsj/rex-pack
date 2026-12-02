@@ -8,6 +8,13 @@ import { z } from "zod";
 export const Approvals = z.enum(["auto", "ask"]);
 export type Approvals = z.infer<typeof Approvals>;
 
+/** Whether to retry a job after a usage limit resets, and resume it after an interruption. Both default to true. */
+export const RetryConfig = z.strictObject({
+  usageLimits: z.boolean().optional(),
+  afterInterruption: z.boolean().optional(),
+});
+export type RetryConfig = z.infer<typeof RetryConfig>;
+
 export const WorkerConfig = z.strictObject({
   /** Built-in worker this one is a variant of (for a wrapper script or a second account). */
   use: z.string().optional(),
@@ -29,15 +36,20 @@ export const WorkerConfig = z.strictObject({
   args: z.array(z.string()).optional(),
   /** Mark a local model worker as having no usage limits. */
   usage: z.enum(["local"]).optional(),
+  /** Retry settings for this worker; override the top-level `retry`. */
+  retry: RetryConfig.optional(),
 });
 export type WorkerConfig = z.infer<typeof WorkerConfig>;
 
 export const Config = z.strictObject({
   workers: z.record(z.string(), WorkerConfig).optional(),
+  /** Retry settings for every worker. */
+  retry: RetryConfig.optional(),
 });
 export type Config = z.infer<typeof Config>;
 
-const FIELDS = ["use", "command", "model", "effort", "speed", "approvals", "transport", "modelFlag", "args", "usage"] as const;
+const FIELDS = ["use", "command", "model", "effort", "speed", "approvals", "transport", "modelFlag", "args", "usage", "retry.usageLimits", "retry.afterInterruption"] as const;
+const RETRY_FIELDS = ["usageLimits", "afterInterruption"] as const;
 
 export function configPath(): string {
   return process.env.REX_PACK_CONFIG ?? join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "rex-pack", "config.json");
@@ -61,21 +73,52 @@ export function workerConfig(config: Config, name: string): WorkerConfig | undef
   return config.workers?.[name];
 }
 
-/** Apply `NAME.FIELD VALUE` (or remove it with value undefined). `args` takes a JSON array. */
+/**
+ * Apply `NAME.FIELD VALUE` (or remove it with value undefined). `args` takes a JSON array.
+ * `retry.FIELD` sets the top-level retry default and `NAME.retry.FIELD` a worker's; both take true or false.
+ */
 export function setField(config: Config, key: string, value: string | undefined): Config {
-  const [name, field, ...extra] = key.split(".");
-  if (!name || extra.length) throw new Error(`expected WORKER or WORKER.FIELD, got "${key}"`);
+  const parts = key.split(".");
+  // Only the two global retry keys are reserved: any other `retry.FIELD` still names a worker called "retry".
+  if (parts.length === 2 && parts[0] === "retry" && (RETRY_FIELDS as readonly string[]).includes(parts[1]!)) {
+    const retry = setRetryField(config.retry, parts[1]!, value);
+    const next: Config = { ...config };
+    if (retry) next.retry = retry;
+    else delete next.retry;
+    return next;
+  }
+  const [name, field, ...extra] = parts;
+  const nested = field === "retry" && extra.length === 1;
+  if (!name || (extra.length && !nested)) throw new Error(`expected WORKER or WORKER.FIELD, got "${key}"`);
   const workers = { ...config.workers };
   if (field === undefined) {
     if (value !== undefined) throw new Error(`set needs WORKER.FIELD (fields: ${FIELDS.join(", ")})`);
     delete workers[name];
     return { ...config, workers };
   }
-  if (!(FIELDS as readonly string[]).includes(field)) throw new Error(`unknown field "${field}" (fields: ${FIELDS.join(", ")})`);
   const entry: Record<string, unknown> = { ...workers[name] };
-  if (value === undefined) delete entry[field];
-  else entry[field] = field === "args" ? JSON.parse(value) : value;
+  if (nested) {
+    const retry = setRetryField(workers[name]?.retry, extra[0]!, value);
+    if (retry) entry.retry = retry;
+    else delete entry.retry;
+  } else {
+    if (!(FIELDS as readonly string[]).includes(field)) throw new Error(`unknown field "${field}" (fields: ${FIELDS.join(", ")})`);
+    if (value === undefined) delete entry[field];
+    else entry[field] = field === "args" ? JSON.parse(value) : value;
+  }
   if (Object.keys(entry).length) workers[name] = WorkerConfig.parse(entry);
   else delete workers[name];
   return { ...config, workers };
+}
+
+/** Set or remove one retry field. Returns undefined when nothing is left, so no empty `retry: {}` stays behind. */
+function setRetryField(retry: RetryConfig | undefined, field: string, value: string | undefined): RetryConfig | undefined {
+  if (!(RETRY_FIELDS as readonly string[]).includes(field)) {
+    throw new Error(`unknown retry field "${field}" (retry fields: ${RETRY_FIELDS.join(", ")})`);
+  }
+  const next: Record<string, unknown> = { ...retry };
+  if (value === undefined) delete next[field];
+  else if (value === "true" || value === "false") next[field] = value === "true";
+  else throw new Error(`retry.${field} must be true or false, got "${value}"`);
+  return Object.keys(next).length ? RetryConfig.parse(next) : undefined;
 }

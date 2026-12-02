@@ -11,12 +11,13 @@ import { test, type TestContext } from "node:test";
 import { main } from "../src/cli.ts";
 import { socketIdentity } from "../src/host/control.ts";
 import { EventLog } from "../src/host/eventlog.ts";
-import { hostDirectory, processInfo, stopRecordPath, writeStopIntent } from "../src/host/hoststate.ts";
+import { claimHostEpoch, hostDirectory, processInfo, publishHostLease, stopRecordPath, writeStopIntent } from "../src/host/hoststate.ts";
 import { durationMs, type Ctx } from "../src/jobs.ts";
 import { diskUsage, prune, pruneHint } from "../src/prune.ts";
 import { Store, type Job, type JobStatus } from "../src/store.ts";
 import { createWorktree } from "../src/worktrees.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
+import { racer } from "./racer.ts";
 
 const DAY = 86_400_000;
 
@@ -766,4 +767,94 @@ test("prune's preview counts the stop file the way removal does, so the totals m
   assert.equal(real.jobs[0]!.bytes, dry.jobs[0]!.bytes);
   assert.equal(real.bytes, dry.bytes);
   assert.equal(dry.jobs[0]!.bytes % 512, 0, "allocated blocks, not a logical length");
+});
+
+test("a host epoch that takes over during prune's final pane check keeps the whole job (D10)", async (t) => {
+  const f = fixture(t);
+  const job = f.add("takeover", { pane: true, host: "dead" });
+  f.panes.delete(job.block_id!);
+  writeStopIntent(f.stateDir, job.id, { requestedAt: new Date().toISOString(), by: "cli_cancel" });
+  const hostDir = hostDirectory(f.stateDir, job.id);
+  let calls = 0;
+  const exists = f.rex.exists;
+  f.rex.exists = async (block?: string) => {
+    // The second check is removeJob's final one, under the pane lock. A replacement claims and publishes now.
+    if (block === job.block_id && ++calls === 2) {
+      const me = { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: join(hostDir, "host-e2.sock") };
+      publishHostLease(hostDir, claimHostEpoch(hostDir, 2, me));
+    }
+    return exists(block);
+  };
+  const report = await run(f.ctx);
+  assert.equal(calls, 2);
+  assert.deepEqual(report.jobs, []);
+  assert.match(report.kept.find((entry) => entry.id === job.id)?.reason ?? "", /host epoch 2 took over during prune/);
+  assert.deepEqual(f.ids(), ["takeover"], "the row was deleted");
+  assert(existsSync(job.job_dir), "the job folder was deleted");
+  assert(existsSync(hostDir));
+  assert(existsSync(stopRecordPath(f.stateDir, job.id)), "the stop record was deleted");
+});
+
+test("D10 re-review: a takeover can't publish between prune's final lease check and the job's removal", async (t) => {
+  const f = fixture(t);
+  const job = f.add("racing", { host: "dead" });
+  writeStopIntent(f.stateDir, job.id, { requestedAt: new Date().toISOString(), by: "cli_cancel" });
+  const hostDir = hostDirectory(f.stateDir, job.id);
+  const takeover = racer(t, hostDir, 2);
+  const realDelete = f.store.deleteIfUnchanged.bind(f.store);
+  let raced = false;
+  f.store.deleteIfUnchanged = (snapshot) => {
+    if (!raced) {
+      raced = true;
+      // Epoch 2 tries to claim and publish now, after prune's final lease check.
+      takeover.blocked();
+      assert.equal(takeover.published(), false, "epoch 2 published between prune's lease check and its delete");
+    }
+    return realDelete(snapshot);
+  };
+  const report = await run(f.ctx);
+  assert.equal(raced, true);
+  assert.deepEqual(report.jobs.map((entry) => entry.id), [job.id]);
+  // Prune finished the whole removal first: the takeover found no folder to claim, and left no live lease behind.
+  const { code } = await takeover.result();
+  assert.notEqual(code, 0, "epoch 2 took over a job prune had deleted");
+  assert.deepEqual(f.ids(), []);
+  assert.ok(!existsSync(job.job_dir) && !existsSync(hostDir) && !existsSync(stopRecordPath(f.stateDir, job.id)));
+});
+
+
+test("prune keeps waiting jobs, and a dead host's logged usage-limit wait, until the wait ends or continues", async (t) => {
+  const f = fixture(t);
+  const clock = f.ctx.clock as FakeClock;
+  f.add("waiting-row", { status: "waiting", daysAgo: 90 });
+  const failure = { class: "usage_limit", code: null, message: "out of turns", retryable: true };
+  const waiting = (turn: number, seq: number) => JSON.stringify({
+    type: "turn.waiting", turn, rootTurn: 1, reason: "usage_limit", resetAt: ago(clock, 89), attempt: 1,
+    continuationId: `k${turn}`, failure, seq, at: ago(clock, 90),
+  });
+  const accepted = (turn: number, seq: number, by = "cli") => JSON.stringify({
+    type: "turn.accepted", turn, commandId: `c${turn}`, by, seq, at: ago(clock, 90),
+    ...(by === "retry" ? { rootTurn: 1, sourceTurn: turn - 1, continuationId: `k${turn - 1}` } : {}),
+  });
+  const write = (id: string, lines: string[]) => {
+    const path = join(hostDirectory(f.stateDir, id), "events.jsonl");
+    writeFileSync(path, readFileSync(path, "utf8") + lines.join("\n") + "\n");
+  };
+  // The row says done, but the dead host's log still has an open wait: a later host may restore it.
+  const open = f.add("host-waiting", { status: "done", host: "dead", daysAgo: 90 });
+  write(open.id, [accepted(1, 2), waiting(1, 3)]);
+  // A wait that ended (a stop, or a refused wakeup) is finished.
+  const stopped = f.add("host-wait-ended", { status: "waiting", host: "dead", daysAgo: 90 });
+  write(stopped.id, [accepted(1, 2), waiting(1, 3), JSON.stringify({ ...ended(1), status: "interrupted", seq: 4, at: ago(clock, 89) })]);
+  // A wait the host continued, whose continuation ended, is finished too.
+  const continued = f.add("host-wait-continued", { status: "waiting", host: "dead", daysAgo: 90 });
+  write(continued.id, [accepted(1, 2), waiting(1, 3), accepted(2, 4, "retry"), JSON.stringify({ ...ended(2), seq: 5, at: ago(clock, 89) })]);
+
+  const report = await run(f.ctx);
+  assert.deepEqual(report.jobs.map((j) => j.id).sort(), ["host-wait-continued", "host-wait-ended"]);
+  const kept = Object.fromEntries(report.kept.map((k) => [k.id, [k.reason, k.status]]));
+  assert.deepEqual(kept["waiting-row"], ["job is waiting", "waiting"]);
+  assert.deepEqual(kept["host-waiting"], ["turn 1 is waiting to retry", "waiting"]);
+  assert.deepEqual(f.ids(), ["host-waiting", "waiting-row"]);
+  assert(existsSync(hostDirectory(f.stateDir, open.id)));
 });

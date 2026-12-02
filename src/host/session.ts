@@ -3,16 +3,41 @@ import { z } from "zod";
 
 export interface ProviderSession {
   readonly capabilities: Capabilities;
-  open(): Promise<{ model: string | null; account: string | null; effective: Record<string, unknown>; speed?: string | null }>;
-  // The host calls this only when no turn is active.
-  startTurn(turn: number, text: string, commandId: string): Promise<{ nativeTurnId: string; effective: Record<string, unknown> }>;
+  open(): Promise<{
+    model: string | null;
+    account: string | null;
+    effective: Record<string, unknown>;
+    speed?: string | null;
+    nativeSessionId?: string | null;
+    accountFingerprint?: string | null;
+    effectiveModel?: string | null;
+  }>;
+  // The host calls this only when no turn is active. `confirmed` means the provider's reply itself
+  // proves it received the input (a native turn ID, say).
+  startTurn(turn: number, text: string, commandId: string): Promise<{ nativeTurnId: string; effective: Record<string, unknown>; confirmed?: boolean }>;
   // Optional. Called only while nativeTurnId is the host's active turn. Resolve only once the
   // provider confirms the input is part of that turn. Throw SteerRefused when it was not taken.
   // Any other rejection means delivery is unknown. Never queue input for a later turn.
   steer?(nativeTurnId: string, text: string, commandId: string): Promise<void>;
   interrupt(): Promise<void>;
   close(): Promise<void>;
+  // Optional. False once the provider runtime (SDK stream, app-server) is dead, so the host never
+  // schedules an in-host retry or wakeup on it.
+  isUsable?(): boolean;
+  // Optional. Asks the provider what became of a turn that has been silent for a long time. Never
+  // sends input. Resolves "unknown" rather than guessing.
+  probeTurn?(nativeTurnId: string): Promise<TurnProbeResult>;
+  // Optional. Re-reads the signed-in account and the effective model, so a usage-limit wakeup can
+  // refuse to continue as a different account or model. Null fields mean the provider cannot tell.
+  verifyIdentity?(): Promise<{ accountFingerprint: string | null; effectiveModel: string | null }>;
 }
+
+// What probeTurn() learned. `failure` is set only for "failed" when the provider said why.
+export type TurnProbeResult = {
+  state: "active" | "blocked" | "failed" | "unknown";
+  detail: string;
+  failure?: Failure;
+};
 
 // Thrown by steer() when the provider knows the input was not taken.
 export class SteerRefused extends Error {}
@@ -125,7 +150,11 @@ export type SessionEvent =
   | { type: "spawned"; pid: number; pgid: number; startedAt: string }
   | { type: "spawn.unverified" }
   | { type: "exited"; code: number | null; signal: string | null; stderrTail: string }
-  | { type: "notice"; text: string };
+  | { type: "notice"; text: string }
+  | { type: "session.identified"; nativeSessionId: string; accountFingerprint?: string | null; effectiveModel?: string | null }
+  | { type: "turn.confirmed"; nativeTurnId: string; evidence: TurnConfirmationEvidence };
+
+export type TurnConfirmationEvidence = "provider_turn_id" | "stream_echo" | "assistant_echo" | "result_echo" | "history_check";
 
 export const RequestDraft = z.strictObject({
   nativeTurnId: z.string().nullable(),

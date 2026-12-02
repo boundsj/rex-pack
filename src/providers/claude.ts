@@ -1,18 +1,20 @@
 import { spawn } from "node:child_process";
-import type { UUID } from "node:crypto";
+import { createHash, randomUUID, type UUID } from "node:crypto";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type {
-  CanUseTool, Options, PermissionResult, Query, SDKMessage, SDKUserMessage, SpawnOptions, SpawnedProcess,
+  AccountInfo, CanUseTool, Options, PermissionResult, Query, SDKMessage, SDKUserMessage, SpawnOptions, SpawnedProcess,
 } from "@anthropic-ai/claude-agent-sdk";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
 import type { HostSpec } from "../host/protocol.ts";
 import { safeText } from "../host/render.ts";
+import { parseResetTime } from "../host/reset-time.ts";
 import {
   sanitizeToolOptionalFields,
   type Capabilities, type Failure, type ProviderSession, type RequestDraft,
-  SteerRefused, type SessionHooks, type ToolKind, type ToolLines, type ToolTests,
+  SteerRefused, type SessionHooks, type ToolKind, type ToolLines, type ToolTests, type TurnConfirmationEvidence,
+  type TurnProbeResult,
 } from "../host/session.ts";
 import {
   countPatchLines, parseTestCounts, redactedUrlOrigin, safePath, summarizeSafeCommand,
@@ -90,12 +92,16 @@ type ActiveTurn = {
   // True from the start of an interrupt that found steers to settle until its cancellations finish.
   settling: boolean;
   error?: string;
+  // Text of the top-level assistant frame that carried `error`. Read for a reset time or a size refusal.
+  errorText?: string;
   rejectedResetAt?: number;
   model?: string;
   // Why fast mode degraded during this turn, when a notification said so.
   speedFallback?: string;
   // Every per-response usage.speed seen this turn.
   usageSpeeds: Set<string>;
+  // Set once a frame proved Claude received the turn's own input.
+  confirmed?: boolean;
 };
 
 // The SDK has no typed fast-mode fallback frame. The CLI reports it as a generic text notification.
@@ -130,6 +136,18 @@ function disabledReasonMessage(reason: string): { message: string; retryable: bo
     case "network_error": return { message: "Claude fast mode could not be checked (network_error).", retryable: true };
     default: return { message: `Claude fast mode is unavailable (${reason}).`, retryable: false };
   }
+}
+
+/**
+ * A private, stable digest of the signed-in Claude account, so a resumed or woken host can tell
+ * whether the account changed without storing who it is. Null when Claude reports too little.
+ */
+export function claudeAccountFingerprint(account: AccountInfo): string | null {
+  const { email, organization, subscriptionType, apiProvider } = account;
+  if (!email && !(organization && subscriptionType)) return null;
+  return createHash("sha256")
+    .update(JSON.stringify(["claude", email ?? null, organization ?? null, subscriptionType ?? null, apiProvider ?? null]))
+    .digest("hex");
 }
 
 function sentIds(frame: { user_message_uuids?: string[]; user_message_uuid?: string }): string[] {
@@ -197,6 +215,11 @@ export class ClaudeSession implements ProviderSession {
   private fast = false;
   // A known speed refusal. Later turns are refused without sending a prompt.
   private speedRefused?: Failure;
+  // The session ID and model system/init last reported.
+  private identified?: string;
+  private initModel?: string;
+  // Approval or question requests waiting on the host.
+  private pendingRequests = 0;
 
   constructor(spec: HostSpec, hooks: SessionHooks, deps: ClaudeSessionOptions = {}) {
     this.spec = spec;
@@ -239,13 +262,15 @@ export class ClaudeSession implements ProviderSession {
       ...(model !== null ? { model } : {}), ...(sdkEffort ? { effort: sdkEffort } : {}),
       ...(this.fast ? { fastMode: true } : {}) };
 
+    // Pick the session ID up front so it is known before Claude reports it.
+    const sessionId = randomUUID();
     try {
       if (this.closed) throw new Error("Claude session closed during launch.");
       this.query = sdkQuery({
         prompt: this.promptStream(),
         options: {
           cwd: workdir, additionalDirectories, pathToClaudeCodeExecutable: command,
-          env, permissionMode, settingSources,
+          env, permissionMode, settingSources, sessionId,
           abortController: this.abort, includePartialMessages: true,
           ...(model !== null ? { model } : {}), ...(sdkEffort ? { effort: sdkEffort } : {}),
           ...(this.fast ? { settings: { fastMode: true } } : {}),
@@ -277,6 +302,11 @@ export class ClaudeSession implements ProviderSession {
       return {
         model: resolvedModel, account: account.subscriptionType ?? null, effective: this.effective,
         ...(this.fast ? { speed: "fast" } : {}),
+        nativeSessionId: this.identified ?? sessionId,
+        accountFingerprint: claudeAccountFingerprint(account),
+        // Only Claude's own system/init says which model runs. The requested alias and the
+        // advisory model list are not proof, so without system/init the model stays unknown.
+        effectiveModel: this.initModel ?? null,
       };
     } catch (error) {
       await this.close().catch(() => {});
@@ -300,7 +330,8 @@ export class ClaudeSession implements ProviderSession {
     };
     this.prompts.push({ type: "user", uuid: commandId as UUID, parent_tool_use_id: null, message: { role: "user", content: text } });
     this.wakePrompt?.();
-    return { nativeTurnId: commandId, effective: this.effective };
+    // Receipt is confirmed later, by a frame that echoes commandId.
+    return { nativeTurnId: commandId, effective: this.effective, confirmed: false };
   }
 
   // Adds text to the running turn. Resolves once the message is queued for the SDK. The turn then
@@ -503,6 +534,43 @@ export class ClaudeSession implements ProviderSession {
     return this.closing ??= this.shutdown();
   }
 
+  // False before open() succeeds and for good once the stream failed or close began.
+  isUsable(): boolean {
+    return this.ready && !this.closed && !this.failure;
+  }
+
+  // Reports what this session knows about a silent turn. Never sends input.
+  async probeTurn(nativeTurnId: string): Promise<TurnProbeResult> {
+    if (!this.isUsable() || this.exit.code !== null || this.exit.signal !== null) {
+      return {
+        state: "failed", detail: "Claude SDK process or stream is no longer running",
+        failure: this.failure ?? classifyClaudeFailure({ transport: true }),
+      };
+    }
+    const turn = this.active;
+    if (!turn || turn.id !== nativeTurnId) {
+      return { state: "unknown", detail: "Claude has no running turn with this ID" };
+    }
+    if (this.pendingRequests > 0) {
+      return { state: "blocked", detail: "Claude is waiting for an approval or an answer" };
+    }
+    if (this.tools.size > 0) {
+      return { state: "active", detail: `Claude is running ${this.tools.size === 1 ? "a tool" : `${this.tools.size} tools`}` };
+    }
+    // A live process with no tool running may be thinking or may be stuck. The SDK cannot tell which.
+    return { state: "unknown", detail: "Claude process is running, but no tool is in progress" };
+  }
+
+  // Re-reads the signed-in account and the model system/init last reported.
+  async verifyIdentity(): Promise<{ accountFingerprint: string | null; effectiveModel: string | null }> {
+    if (!this.query || !this.isUsable()) {
+      throw new ClaudeFailure(this.failure ?? classifyClaudeFailure({ transport: true }));
+    }
+    const failed = this.streamFailure.promise.then((failure) => { throw new ClaudeFailure(failure); });
+    const account = await Promise.race([this.query.accountInfo(), failed]);
+    return { accountFingerprint: claudeAccountFingerprint(account), effectiveModel: this.initModel ?? null };
+  }
+
   private async shutdown(): Promise<void> {
     this.closed = true;
     if (this.active?.drain) clearTimeout(this.active.drain);
@@ -609,6 +677,7 @@ export class ClaudeSession implements ProviderSession {
     };
     const withdraw = () => this.hooks.emit({ type: "request.withdrawn", nativeId });
     options.signal.addEventListener("abort", withdraw, { once: true });
+    this.pendingRequests++;
     try {
       const decision = await this.hooks.request(draft, options.signal);
       if (options.signal.aborted || decision.kind === "cancel") return cancelled;
@@ -626,6 +695,7 @@ export class ClaudeSession implements ProviderSession {
     } catch {
       return cancelled;
     } finally {
+      this.pendingRequests--;
       options.signal.removeEventListener("abort", withdraw);
     }
   };
@@ -655,6 +725,19 @@ export class ClaudeSession implements ProviderSession {
   }
 
   private receive(frame: SDKMessage): void {
+    // system/init carries the session ID Claude actually uses. Before readiness open() reports it;
+    // after, it is announced.
+    if (frame.type === "system" && frame.subtype === "init" && frame.session_id) {
+      const model = typeof frame.model === "string" && frame.model ? frame.model : undefined;
+      const changed = frame.session_id !== this.identified || (model !== undefined && model !== this.initModel);
+      this.identified = frame.session_id;
+      if (model !== undefined) this.initModel = model;
+      if (changed && this.ready) {
+        this.hooks.emit({
+          type: "session.identified", nativeSessionId: frame.session_id, ...(model !== undefined ? { effectiveModel: model } : {}),
+        });
+      }
+    }
     if (frame.type === "result") {
       this.receiveResult(frame);
       return;
@@ -673,6 +756,12 @@ export class ClaudeSession implements ProviderSession {
     // A frame with no IDs belongs to the active turn unless an earlier frame echoed another turn's ID.
     if (!turn || (ids.length ? !ids.some((id) => turn.ids.has(id)) : this.echoed !== undefined && !turn.ids.has(this.echoed))) return;
     const nativeTurnId = turn.id;
+    // Only a top-level reply that echoes the turn's own ID proves receipt. Synthetic error frames don't.
+    if (ids.includes(turn.id)) {
+      if (frame.type === "stream_event" && frame.parent_tool_use_id === null) this.confirm(turn, "stream_echo");
+      else if (frame.type === "assistant" && frame.parent_tool_use_id === null && !frame.error
+        && frame.message.model !== "<synthetic>") this.confirm(turn, "assistant_echo");
+    }
     if (frame.type === "stream_event" && frame.event.type === "content_block_delta"
       && frame.event.delta.type === "text_delta") {
       this.hooks.emit({ type: "text.delta", nativeTurnId, text: frame.event.delta.text });
@@ -691,7 +780,11 @@ export class ClaudeSession implements ProviderSession {
     }
     if (frame.type === "assistant") {
       if (frame.parent_tool_use_id === null) {
-        if (frame.error) turn.error = frame.error;
+        if (frame.error) {
+          turn.error = frame.error;
+          const text = frame.message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
+          if (text) turn.errorText = text;
+        }
         this.emitModel(turn, frame.message.model);
         if (this.fast) {
           const speed = asRecord(frame.message.usage)?.speed;
@@ -737,6 +830,12 @@ export class ClaudeSession implements ProviderSession {
     }
   }
 
+  private confirm(turn: ActiveTurn, evidence: TurnConfirmationEvidence): void {
+    if (turn.confirmed) return;
+    turn.confirmed = true;
+    this.hooks.emit({ type: "turn.confirmed", nativeTurnId: turn.id, evidence });
+  }
+
   private emitModel(turn: ActiveTurn, model: string): void {
     if (model && model !== "<synthetic>" && model !== turn.model) {
       turn.model = model;
@@ -752,6 +851,8 @@ export class ClaudeSession implements ProviderSession {
     if (!turn || (hasEcho && !echoedIds.some((id) => turn.ids.has(id)))) return;
     // Only a result can cover an ID. A replay of the original ID covers that ID alone.
     for (const id of echoedIds) if (turn.ids.has(id)) turn.covered.add(id);
+    // A delivery failure can echo the queued ID too; only a clean success confirms receipt.
+    if (echoedIds.includes(turn.id) && !frame.is_error && frame.subtype === "success") this.confirm(turn, "result_echo");
     this.releaseDrain(turn);
     const rateReset = turn.rejectedResetAt;
     const code = turn.error ?? (frame.subtype !== "success" ? frame.startup_failure_reason : undefined);
@@ -775,11 +876,22 @@ export class ClaudeSession implements ProviderSession {
     } else if (hasEcho && interrupted) {
       this.endTurn(turn, "interrupted");
     } else if (!hasEcho || frame.is_error || frame.subtype !== "success") {
+      // Older or partial frames can omit these fields.
+      const resultText: unknown[] = frame.subtype === "success" ? [frame.result]
+        : Array.isArray(frame.errors) ? frame.errors : [];
+      const text = [turn.errorText, ...resultText]
+        .filter((part): part is string => typeof part === "string" && part !== "").join("\n");
       const failure = classifyClaudeFailure({
         ...(code !== undefined ? { code } : {}),
         ...(status !== undefined ? { status } : {}),
         ...(rateReset !== undefined ? { rejectedResetAt: rateReset } : {}),
+        ...(text ? { text } : {}),
       });
+      // Without a structured reset, use one Claude's message names. Never guess.
+      if (failure.class === "usage_limit" && failure.resetAt === undefined && text) {
+        const resetAt = parseResetTime(text);
+        if (resetAt !== null) failure.resetAt = resetAt;
+      }
       this.endTurn(turn, "failed", failure);
     } else if (this.fast || this.outstanding(turn).length > 0) {
       const resultSpeed = asRecord(frame.usage)?.speed;

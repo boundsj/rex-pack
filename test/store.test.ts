@@ -151,3 +151,95 @@ test("migration adds cancel_requested_at, round-trips it, and read-only opens an
   assert.equal(reread.get("old").cancel_requested_at, "2026-12-01T00:00:01.000Z");
   assert.equal(reread.get("new").status, "running");
 });
+
+test("migration adds the retry and resume columns, keeps NULL, 0 and 1 apart, and read-only opens an old file", (t) => {
+  const path = oldDatabase(t);
+  const added = ["worker_name", "native_session_id", "retry_usage_limits", "retry_after_interruption", "host_epoch"];
+  const columns = () => {
+    using db = new DatabaseSync(path);
+    return db.prepare("PRAGMA table_info(jobs)").all().map((col) => col.name);
+  };
+  const durability = (job: ReturnType<Store["get"]>) =>
+    [job.worker_name, job.native_session_id, job.retry_usage_limits, job.retry_after_interruption, job.host_epoch];
+
+  // Read-only skips migrations, so the decoder defaults every missing column to null.
+  const ro = Store.readOnly(path);
+  assert.deepEqual(durability(ro.get("old")), [null, null, null, null, null]);
+  ro.close();
+  for (const col of added) assert.ok(!columns().includes(col), `read-only does not add ${col}`);
+
+  const store = new Store(path);
+  t.after(() => store.close());
+  for (const col of added) assert.ok(columns().includes(col), col);
+  const old = store.get("old");
+  assert.deepEqual(durability(old), [null, null, null, null, null]);
+
+  // Explicit INSERT keeps true, false and null distinct for the boolean columns.
+  store.insert({ ...old, id: "on", worker_name: "opus", native_session_id: "session-1",
+    retry_usage_limits: true, retry_after_interruption: true, host_epoch: 1 });
+  store.insert({ ...old, id: "off", worker_name: "codex", native_session_id: null,
+    retry_usage_limits: false, retry_after_interruption: false, host_epoch: null });
+  store.insert({ ...old, id: "mixed", worker_name: null, native_session_id: null,
+    retry_usage_limits: null, retry_after_interruption: true, host_epoch: 2 });
+  // A row inserted without the new fields gets nulls, not a crash on a missing binding.
+  const { worker_name: _w, native_session_id: _n, retry_usage_limits: _u, retry_after_interruption: _a, host_epoch: _h, ...legacy } = old;
+  store.insert({ ...legacy, id: "legacy" } as typeof old);
+  const raw = () => {
+    using db = new DatabaseSync(path);
+    return Object.fromEntries(db.prepare("SELECT id, retry_usage_limits AS u, retry_after_interruption AS a FROM jobs").all()
+      .map((row) => [row.id, [row.u, row.a]]));
+  };
+  assert.deepEqual(raw(), { old: [null, null], on: [1, 1], off: [0, 0], mixed: [null, 1], legacy: [null, null] });
+  assert.deepEqual(durability(store.get("on")), ["opus", "session-1", true, true, 1]);
+  assert.deepEqual(durability(store.get("off")), ["codex", null, false, false, null]);
+  assert.deepEqual(durability(store.get("mixed")), [null, null, null, true, 2]);
+  assert.deepEqual(durability(store.get("legacy")), [null, null, null, null, null]);
+
+  // Updates write booleans as 0/1, and null back as NULL.
+  store.update("on", { retry_usage_limits: false, native_session_id: "session-2", host_epoch: 3 });
+  store.update("off", { retry_after_interruption: null });
+  assert.deepEqual(raw().on, [0, 1]);
+  assert.deepEqual(raw().off, [0, null]);
+
+  // A second connection and a read-only reader decode the same values.
+  const reread = Store.readOnly(path);
+  t.after(() => reread.close());
+  assert.deepEqual(durability(reread.get("on")), ["opus", "session-2", false, true, 3]);
+  assert.deepEqual(durability(reread.get("off")), ["codex", null, false, null, null]);
+  assert.deepEqual(durability(reread.get("mixed")), [null, null, null, true, 2]);
+});
+
+test("updateIf's host epoch guard keeps a stale epoch's writer from overwriting a newer epoch's row", (t) => {
+  const path = oldDatabase(t);
+  const store = new Store(path);
+  const other = new Store(path);
+  t.after(() => {
+    store.close();
+    other.close();
+  });
+  const guard = { turn: null, maxSeq: 10 };
+
+  // A row with no epoch yet takes the first epoch's write.
+  const first = store.updateIf("old", { ...guard, hostEpoch: 1 }, { detail: "epoch 1", host_epoch: 1 });
+  assert.deepEqual([first.detail, first.host_epoch], ["epoch 1", 1]);
+  // The same epoch can keep writing.
+  assert.equal(other.updateIf("old", { ...guard, hostEpoch: 1 }, { detail: "epoch 1 again" }).detail, "epoch 1 again");
+
+  // Epoch 2 takes over from another connection.
+  const second = other.updateIf("old", { ...guard, hostEpoch: 2 }, { detail: "epoch 2", host_epoch: 2, native_session_id: "s2" });
+  assert.deepEqual([second.detail, second.host_epoch], ["epoch 2", 2]);
+
+  // A waiter that observed epoch 1 now writes nothing, not even its own epoch number.
+  const stale = store.updateIf("old", { ...guard, hostEpoch: 1 }, { status: "exited", detail: "epoch 1 died", host_epoch: 1 });
+  assert.deepEqual(stale, second);
+  assert.deepEqual([store.get("old").status, store.get("old").host_epoch], ["running", 2]);
+
+  // A writer with a null epoch only matches rows without one.
+  assert.deepEqual(store.updateIf("old", { ...guard, hostEpoch: null }, { detail: "no epoch" }), second);
+  store.insert({ ...store.get("old"), id: "pane", host_epoch: null, detail: null });
+  assert.equal(store.updateIf("pane", { ...guard, hostEpoch: null }, { detail: "pane write" }).detail, "pane write");
+  // A guard without hostEpoch is unchanged from before epochs existed.
+  assert.equal(store.updateIf("old", guard, { detail: "unguarded" }).detail, "unguarded");
+  // A newer epoch still writes over an older one.
+  assert.equal(store.updateIf("old", { ...guard, hostEpoch: 3 }, { host_epoch: 3 }).host_epoch, 3);
+});

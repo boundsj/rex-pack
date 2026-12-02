@@ -235,7 +235,7 @@ export class AcpSession implements ProviderSession {
     }
   }
 
-  async open(): Promise<{ model: string | null; account: null; effective: Record<string, unknown> }> {
+  async open(): Promise<{ model: string | null; account: null; effective: Record<string, unknown>; nativeSessionId: string }> {
     try {
       const { rpc, init } = await this.connect();
       const addJobDirectory = this.agent.addJobDirectory
@@ -282,6 +282,7 @@ export class AcpSession implements ProviderSession {
         model: config.find((option) => option.category === "model" || option.id === "model")?.currentValue
           ?? ready.models?.currentModelId ?? null,
         account: null,
+        nativeSessionId: ready.sessionId,
         effective: {
           protocolVersion: 1, cwd: this.spec.workdir,
           reasoningEffort: config.find((option) => option.category === "thought_level" || option.id === "reasoning_effort")?.currentValue ?? null,
@@ -297,6 +298,7 @@ export class AcpSession implements ProviderSession {
   async startTurn(turn: number, text: string, _commandId: string): Promise<{
     nativeTurnId: string;
     effective: Record<string, unknown>;
+    confirmed: boolean;
   }> {
     if (!this.rpc || !this.sessionId || this.exited || this.closing) throw transportFailure("ACP session is closed");
     if (this.active) throw classify(new Error("An ACP turn is already active"));
@@ -311,7 +313,8 @@ export class AcpSession implements ProviderSession {
       sessionId: this.sessionId, prompt: [{ type: "text", text }],
     }, null);
     active.finished = this.finishTurn(active, prompt);
-    return { nativeTurnId: active.id, effective: {} };
+    // The turn ID is made here, not by the agent, so it proves nothing about receipt.
+    return { nativeTurnId: active.id, effective: {}, confirmed: false };
   }
 
   async interrupt(): Promise<void> {

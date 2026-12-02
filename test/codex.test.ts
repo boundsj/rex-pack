@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,9 +13,10 @@ import { renderEvents, renderTranscript } from "../src/host/render.ts";
 import {
   SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent, type SessionHooks,
 } from "../src/host/session.ts";
-import { createCodexSession } from "../src/providers/codex.ts";
+import { codexAccountFingerprint, createCodexSession } from "../src/providers/codex.ts";
 import { classifyCodexError } from "../src/providers/codex-errors.ts";
-import { JsonRpc, RpcError, RpcTransportError } from "../src/providers/jsonrpc.ts";
+import { JsonRpc, RpcError, RpcTimeoutError, RpcTransportError } from "../src/providers/jsonrpc.ts";
+import type { Failure } from "../src/host/session.ts";
 
 const command = fileURLToPath(new URL("./fake-codex.ts", import.meta.url));
 const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -195,7 +197,8 @@ test("checks every hidden catalog page and sends effort and sandbox on each turn
       excludeSlashTmp: false, excludeTmpdirEnvVar: false,
     });
     assert.deepEqual(fake.wire().findLast((frame) => frame.method === "turn/start").params, {
-      threadId: "fixture-thread", input: [{ type: "text", text: "fixture prompt", text_elements: [] }], ...effective,
+      threadId: "fixture-thread", input: [{ type: "text", text: "fixture prompt", text_elements: [] }],
+      clientUserMessageId: String(n), ...effective,
     });
     await fake.session.interrupt();
     await waitFor(() => fake.events.find((event) => event.type === "turn.ended" && event.nativeTurnId === nativeTurnId));
@@ -996,4 +999,151 @@ test("steer refuses while turn/start is pending and after close", async (t) => {
   await fake.session.close();
   await assert.rejects(fake.session.steer?.(nativeTurnId, "more", "s1") ?? Promise.resolve(), SteerRefused);
   assert.equal(steerCalls(fake.wire()).length, 0);
+});
+
+test("Codex reports the thread ID as its native session and a private account and workspace fingerprint", async (t) => {
+  const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(["codex", ...fields])).digest("hex");
+
+  // The recorded fixture: a ChatGPT account with an email and no workspace routing.
+  const plain = fixture(t);
+  const ready = await plain.session.open();
+  assert.equal(ready.nativeSessionId, "fixture-thread");
+  assert.equal(ready.effectiveModel, "resolved-model");
+  assert.equal(ready.accountFingerprint, digest("chatgpt", "pro", "fixture@example.invalid", null));
+  assert.equal(ready.account, "pro");
+  assert.ok(!JSON.stringify(ready).includes("fixture@example.invalid"), "the email never leaves the provider");
+
+  // The workspace's ChatGPT account ID is enough on its own, and never leaves the provider either.
+  const routed = fixture(t, { behavior: { account: {
+    account: { type: "chatgpt", planType: "team" }, requiresOpenaiAuth: true,
+    workspaceRouting: { chatgptAccountId: "workspace-account-1" },
+  } } });
+  const routedReady = await routed.session.open();
+  assert.equal(routedReady.accountFingerprint, digest("chatgpt", "team", null, "workspace-account-1"));
+  assert.ok(!JSON.stringify(routedReady).includes("workspace-account-1"));
+
+  // An API key login reports neither, so there is no fingerprint.
+  const apiKey = fixture(t, { behavior: { account: { account: { type: "apiKey" }, requiresOpenaiAuth: false } } });
+  assert.equal((await apiKey.session.open()).accountFingerprint, null);
+
+  // The digest itself.
+  const read = (account: Record<string, unknown> | null, workspaceRouting?: unknown) =>
+    ({ account, requiresOpenaiAuth: true, ...(workspaceRouting !== undefined ? { workspaceRouting } : {}) }) as Parameters<typeof codexAccountFingerprint>[0];
+  const both = read({ type: "chatgpt", planType: "pro", email: "a@example.com" }, { chatgptAccountId: "acct" });
+  assert.equal(codexAccountFingerprint(both), digest("chatgpt", "pro", "a@example.com", "acct"));
+  // A different workspace on the same login, or a different login on the same plan, changes it.
+  assert.notEqual(codexAccountFingerprint(both),
+    codexAccountFingerprint(read({ type: "chatgpt", planType: "pro", email: "a@example.com" }, { chatgptAccountId: "other" })));
+  assert.notEqual(codexAccountFingerprint(both),
+    codexAccountFingerprint(read({ type: "chatgpt", planType: "pro", email: "b@example.com" }, { chatgptAccountId: "acct" })));
+  // A blank or non-string workspace ID and an empty email count as missing.
+  assert.equal(codexAccountFingerprint(read({ type: "chatgpt", planType: "pro" }, { chatgptAccountId: 42 })), null);
+  assert.equal(codexAccountFingerprint(read({ type: "chatgpt", planType: "pro", email: "" }, { chatgptAccountId: "" })), null);
+  assert.equal(codexAccountFingerprint(read(null, null)), null);
+});
+
+test("Codex sends the command ID as clientUserMessageId and confirms receipt on the server's turn ID", async (t) => {
+  const fake = fixture(t);
+  await fake.session.open();
+  const started = await fake.session.startTurn(1, "fixture prompt", "command-1");
+  assert.deepEqual([started.nativeTurnId, started.confirmed], ["native-1", true]);
+  assert.equal(fake.wire().findLast((frame) => frame.method === "turn/start").params.clientUserMessageId, "command-1");
+  // The host turns `confirmed` into turn.confirmed; the provider itself emits no stream confirmation.
+  assert.ok(!fake.events.some((event) => event.type === "turn.confirmed"));
+});
+
+test("Codex never retries an oversized request, a sign-in failure, or an RPC timeout whose outcome is unknown", () => {
+  for (const error of [
+    { codexErrorInfo: "contextWindowExceeded", message: "context window exceeded" },
+    { codexErrorInfo: "context_length_exceeded", message: "fixture" },
+    { codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 413 } }, message: "Payload Too Large" },
+    { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 413 } }, message: "fixture" },
+    { codexErrorInfo: "other", message: "Your input exceeds the context window of this model" },
+    new RpcError(-32000, "too big", { httpStatusCode: 413 }),
+  ]) {
+    const failure = classifyCodexError(error);
+    assert.deepEqual([failure.class, failure.retryable], ["provider", false], JSON.stringify(error));
+    assert.match(failure.message, /too large for the model's context window\. Retrying will not help/);
+  }
+  assert.deepEqual(classifyCodexError({ codexErrorInfo: "contextWindowExceeded", message: "fixture" }).code, "contextWindowExceeded");
+  for (const error of [{ codexErrorInfo: "unauthorized", message: "fixture" }, new RpcError(-32000, "auth", { httpStatusCode: 401 })]) {
+    assert.deepEqual([classifyCodexError(error).class, classifyCodexError(error).retryable], ["sign_in", false]);
+  }
+  const timeout = classifyCodexError(new RpcTimeoutError("codex app-server request timed out (turn/start)"));
+  assert.deepEqual([timeout.class, timeout.retryable], ["transport", false]);
+  assert.match(timeout.message, /The outcome is unknown, so rex-pack will not retry it\./);
+  // A dropped connection, unlike a timeout, is a retryable transport failure.
+  assert.deepEqual([classifyCodexError(new RpcTransportError("closed")).class, classifyCodexError(new RpcTransportError("closed")).retryable],
+    ["transport", true]);
+  assert(new RpcTimeoutError("x") instanceof RpcTransportError);
+});
+
+test("an RPC request with no reply in time rejects with RpcTimeoutError", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const rpc = new JsonRpc(input, output, { notification: () => {}, request: () => {}, fault: () => {} });
+  await assert.rejects(rpc.call("turn/start", {}, 20), (error: unknown) => error instanceof RpcTimeoutError && /timed out \(turn\/start\)/.test(String(error)));
+  assert.equal(rpc.stopped, false);
+  rpc.stop(new RpcTransportError("done"));
+  assert.equal(rpc.stopped, true);
+});
+
+test("Codex keeps a recent past reset from the quota snapshot so the host can judge it overdue", async (t) => {
+  const past = Math.floor(Date.now() / 1000) - 120;
+  const fake = fixture(t, { behavior: { scenario: "usage-limit", rateLimits: { rateLimits: {
+    primary: { usedPercent: 100, resetsAt: past }, secondary: { usedPercent: 20, resetsAt: past + 999_999 }, individualLimit: null,
+  } } } });
+  await fake.session.open();
+  await fake.session.startTurn(1, "fixture", "one");
+  const ended = await waitFor(fake.ended);
+  assert(ended.type === "turn.ended");
+  assert.deepEqual(ended.failure, {
+    class: "usage_limit", message: "fixture quota reached", code: "usageLimitExceeded", retryable: true,
+    resetAt: new Date(past * 1000).toISOString(),
+  });
+});
+
+test("Codex falls back to the reset named in the error text, and never guesses one", async (t) => {
+  // No exhausted window in the snapshot: the error text decides.
+  const fake = fixture(t, { behavior: { rateLimits: { rateLimits: {
+    primary: { usedPercent: 40, resetsAt: 4102444800 }, secondary: null, individualLimit: null,
+  } } } });
+  await fake.session.open();
+  const failure = (fake.session as unknown as { failure(error: unknown): Promise<Failure> }).failure.bind(fake.session);
+  const before = Date.now();
+  const parsed = await failure({ codexErrorInfo: "usageLimitExceeded", message: "You've hit your usage limit. Try again in 30s." });
+  assert.equal(parsed.class, "usage_limit");
+  const resetMs = Date.parse(parsed.resetAt!);
+  assert(resetMs >= before + 30_000 && resetMs <= Date.now() + 30_000, parsed.resetAt);
+  const zoned = await failure({ codexErrorInfo: "usageLimitExceeded", message: "Limit reached; resets at 2100-01-01T00:00:00Z" });
+  assert.equal(zoned.resetAt, "2100-01-01T00:00:00.000Z");
+  const unknown = await failure({ codexErrorInfo: "usageLimitExceeded", message: "You've hit your usage limit. Try again later." });
+  assert.equal(unknown.resetAt, undefined);
+  // Only a usage limit reads a reset at all.
+  assert.equal((await failure({ codexErrorInfo: "serverOverloaded", message: "try again in 30s" })).resetAt, undefined);
+});
+
+test("P3-06: a probe that finds the turn failed or interrupted clears it, so a continuation can start", async (t) => {
+  for (const [status, error] of [["failed", { message: "server overloaded" }], ["interrupted", null]] as const) {
+    const fake = fixture(t, { behavior: { threadReadTurns: [{ id: "native-1", status, error }] } });
+    await fake.session.open();
+    const { nativeTurnId } = await fake.session.startTurn(1, "fixture", "one");
+    const probe = await fake.session.probeTurn!(nativeTurnId);
+    assert.equal(probe.state, "failed", status);
+    // No completion notification ever arrived, yet the next turn is not refused as already active.
+    const next = await fake.session.startTurn(2, "continue", "two");
+    assert.equal(next.nativeTurnId, "native-2", status);
+  }
+});
+
+test("P3-06: a probe that finds the turn completed delivers the lost completion once", async (t) => {
+  const fake = fixture(t, { behavior: { threadReadTurns: [{ id: "native-1", status: "completed", error: null }] } });
+  await fake.session.open();
+  const { nativeTurnId } = await fake.session.startTurn(1, "fixture", "one");
+  assert.equal((await fake.session.probeTurn!(nativeTurnId)).state, "unknown");
+  assert.deepEqual(await waitFor(fake.ended), { type: "turn.ended", nativeTurnId, status: "completed" });
+  await fake.session.probeTurn!(nativeTurnId);
+  await sleep(20);
+  assert.equal(fake.events.filter((event) => event.type === "turn.ended").length, 1);
+  assert.equal((await fake.session.startTurn(2, "next", "two")).nativeTurnId, "native-2");
 });

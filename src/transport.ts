@@ -25,7 +25,8 @@ export interface Transport {
   launch(job: Job, spec: LaunchSpec): Promise<LaunchOutcome>;
   /** `steer` asks a busy structured worker to add the text to its running turn. The pane transport ignores it. */
   send(job: Job, text: string, commandId: string, opts?: { steer?: boolean }): Promise<{ turn: number | null; sentAt: number; steered?: true }>;
-  wait(job: Job, o: { timeoutMs: number }): Promise<TurnOutcome>;
+  /** `signal` aborts the wait early: it then returns the job's current state. */
+  wait(job: Job, o: { timeoutMs: number; signal?: AbortSignal }): Promise<TurnOutcome>;
   respond(job: Job, requestId: string, d: Decision, seq: number): Promise<PendingRequest>;
   stop(job: Job): Promise<"closed" | "unconfirmed">;
   live(job: Job): Promise<unknown>;
@@ -46,4 +47,9 @@ export interface TurnOutcome {
   speedNote?: string | null;
   /** The wait saw no fresh turn status, so the job's stored status and detail stand. */
   stale?: true;
+  /** While waiting: when the usage limit resets. null clears it; omitted leaves it unchanged. */
+  resetAt?: string | null;
+  waitReason?: string | null;
+  /** The turn in the pinned turn's continuation chain this outcome describes, when it moved on. */
+  continuationTurn?: number;
 }

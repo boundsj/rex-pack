@@ -1,9 +1,10 @@
 // The host control socket, both sides: one LF-terminated JSON frame in, one reply line out.
 import { timingSafeEqual } from "node:crypto";
-import { chmodSync, lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, readFileSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { z } from "zod";
+import { isCurrentEpoch, readHostLease, writeFileAtomic } from "./hoststate.ts";
 import { SocketRequest } from "./protocol.ts";
 
 export const MAX_SOCKET_FRAME = 4 * 1024 * 1024;
@@ -45,6 +46,11 @@ export function recordedSocketIdentity(hostDir: string): string | undefined {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+}
+
+/** Write the host token atomically, replacing any earlier epoch's token. */
+export function writeHostToken(hostDir: string, token: string): void {
+  writeFileAtomic(join(hostDir, "token"), token + "\n");
 }
 
 export interface ControlServer {
@@ -108,7 +114,8 @@ export async function serveControl(
   chmodSync(socketPath, 0o600);
   const identity = socketIdentity(socketPath);
   if (!identity) throw new Error("cannot identify host socket");
-  writeFileSync(socketIdentityPath(hostDir), identity, { mode: 0o600, flag: "wx" });
+  // Atomic replace: a later host epoch rotates the identity its predecessor recorded.
+  writeFileAtomic(socketIdentityPath(hostDir), identity);
   return {
     close: () => new Promise<void>((resolve) => {
       for (const client of clients) client.end();
@@ -121,8 +128,18 @@ export async function serveControl(
  * A host calls this as it exits: remove the token and, if it is still the one this host made, the
  * socket. Closing the server usually unlinks the socket already; a replacement at a shared
  * fallback path is left alone.
+ *
+ * With `epoch`, a host that a newer epoch has superseded leaves the token and socket identity to
+ * its successor, and removes only its own socket when that is not the current lease's socket.
  */
-export function removeLiveFiles(hostDir: string, socketPath: string): void {
+export function removeLiveFiles(hostDir: string, socketPath: string, epoch?: number): void {
+  if (epoch !== undefined && !isCurrentEpoch(hostDir, epoch)) {
+    const current = readHostLease(hostDir);
+    if (current && current.socketPath !== socketPath && lstatSync(socketPath, { throwIfNoEntry: false })?.isSocket()) {
+      rmSync(socketPath, { force: true });
+    }
+    return;
+  }
   const expected = recordedSocketIdentity(hostDir);
   if (expected && socketIdentity(socketPath) === expected) rmSync(socketPath, { force: true });
   rmSync(join(hostDir, "token"), { force: true });

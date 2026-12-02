@@ -1,13 +1,17 @@
-import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, rmdirSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface, type Key } from "node:readline";
 import { Writable } from "node:stream";
-import { removeLiveFiles, serveControl, UnknownOutcome } from "./control.ts";
-import { EventLog } from "./eventlog.ts";
+import { removeLiveFiles, serveControl, UnknownOutcome, writeHostToken } from "./control.ts";
+import { EventLog, readEvents } from "./eventlog.ts";
 import { detectRenderOptions, type RenderOptions } from "./format.ts";
-import { gitBranch, hostDirectory, paneLockDirectory, processInfo, readStopIntent, reapGroup, snapshot, socketFor, within, writeStopIntent, type GroupIdentity } from "./hoststate.ts";
+import {
+  claimHostEpoch, dispatchLockDirectory, eventsForEpoch, gitBranch, hostDirectory, isCurrentEpoch, paneLockDirectory, processInfo,
+  publishHostLease, readStopIntent, readTurnInput, reapGroup, snapshot, socketFor, takeLock, turnInputPath, within, writeStopIntent, writeTurnInput,
+  type GroupIdentity,
+} from "./hoststate.ts";
 import {
   createViewState,
   reduceEvent,
@@ -18,10 +22,20 @@ import {
   renderRequestCard,
   safeText,
   statusOsc,
+  waitingLine,
   type HeaderInfo,
 } from "./render.ts";
-import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type HostSpec, type LogEvent, type PendingRequest, type SocketRequest } from "./protocol.ts";
-import { Failure, STEER_DEADLINE_MS, SteerRefused, transportFailure, type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks } from "./session.ts";
+import { OVERDUE_RESET_CAP_MS, validateResetWindow } from "./reset-time.ts";
+import {
+  BACKOFF_BUDGET_MS, BACKOFF_SCHEDULE_MS, deterministicContinuationId, isRetryableTransient, nextBackoffDelay, QUIET_PROBE_MS,
+  supportsAutoRetry, TRANSIENT_NUDGE, USAGE_LIMIT_NUDGE,
+} from "./retry.ts";
+import { HostSpec, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent, type PendingRequest, type SocketRequest } from "./protocol.ts";
+import {
+  Failure, STEER_DEADLINE_MS, SteerRefused, transportFailure,
+  type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks, type TurnConfirmationEvidence,
+  type TurnProbeResult,
+} from "./session.ts";
 import { PaneWriter } from "./tty.ts";
 
 type Source = "cli" | "pane" | "policy" | "provider" | "turn_end" | "stop" | "death";
@@ -44,13 +58,59 @@ interface InFlightSteer {
   stop: (reason: string) => void;
 }
 interface ActiveTurn extends Acceptance {
+  commandId: string;
   nativeId?: string;
+  /** Set once the provider proved it received the input; each turn confirms at most once. */
+  confirmed: boolean;
+  /** Set once turn.dispatching is logged: from then on the provider may have the input. */
+  dispatched: boolean;
   model: string | null;
   early: NativeEvent[];
   interruptPending: boolean;
-  by: "cli" | "pane";
+  by: "cli" | "pane" | "retry";
+  /** The first turn of this turn's continuation chain (itself unless the host retried it). */
+  rootTurn: number;
   /** Set by ctrlC for the rest of the turn, so a steer cannot land in a turn being interrupted. */
   interrupting: boolean;
+  /** When the provider last said anything about this turn, for the silent-turn probe. */
+  lastActivityAt: number;
+  /** Set when the host started this turn by itself to continue a failed one. */
+  continuation?: Continuation;
+}
+/** A turn that failed in a way the host retries by itself, and the continuation it will start. */
+interface WaitState {
+  turn: number;
+  rootTurn: number;
+  sentAt: number;
+  model: string | null;
+  reason: "usage_limit" | "backoff";
+  resetAt: string;
+  resetAtMs: number;
+  attempt: number;
+  continuationId: string;
+  /** The latest moment the continuation may still be sent: the backoff budget's end, or the overdue cap. */
+  deadlineMs: number;
+  failure: Failure;
+  /** Whether the failed turn was confirmed; if not, it was never dispatched and its own input is sent again. */
+  confirmed: boolean;
+  /** The provider identity when the wait began, which the continuation must still have. */
+  accountFingerprint: string | null | undefined;
+  effectiveModel: string | null | undefined;
+  timer?: NodeJS.Timeout;
+  tick?: NodeJS.Timeout;
+  settled: boolean;
+}
+interface Continuation {
+  rootTurn: number;
+  sourceTurn: number;
+  continuationId: string;
+  reason: WaitState["reason"];
+  /** When the source turn was sent: a report written after it means the work may be done. */
+  sourceSentAt: number;
+  /** Past this, the continuation is never sent. */
+  deadlineMs: number;
+  /** The source turn's failure, which a continuation refused at dispatch ends with. */
+  failure: Failure;
 }
 interface RequestEntry {
   draft: RequestDraft;
@@ -80,30 +140,121 @@ function answerMatches(request: PendingRequest, decision: Decision): boolean {
   return request.kind === "question" && keys.length > 0 && keys.every((id) => ids.has(id));
 }
 
-export async function runHost(spec: HostSpec, factory: Factory, options: { openTimeoutMs?: number; steerDeadlineMs?: number } = {}): Promise<void> {
-  const token = readFileSync(join(spec.hostDir, "token"), "utf8").trim();
-  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("invalid host token");
+export interface HostOptions {
+  openTimeoutMs?: number;
+  steerDeadlineMs?: number;
+  /** Test only, fake provider only: the transient backoff delays. */
+  backoffScheduleMs?: readonly number[];
+  /** Test only, fake provider only: the transient backoff budget per root turn. */
+  backoffBudgetMs?: number;
+  /** Test only, fake provider only: how long a turn may stay silent before the host probes it. */
+  quietProbeMs?: number;
+  /** Test only, fake provider only: die right after a turn is accepted, before its dispatch is logged. */
+  crashBeforeDispatch?: boolean;
+}
+
+export async function runHost(input: HostSpec, factory: Factory, options: HostOptions = {}): Promise<void> {
+  // Parsed again so a spec from before epochs and retry gets their defaults (epoch 1, retries on).
+  const spec = HostSpec.parse(input);
   const startedAt = processInfo(process.pid)?.startedAt;
   if (!startedAt) throw new Error("cannot identify host process");
   if (realpathSync(spec.hostDir) !== hostDirectory(realpathSync(spec.stateDir), spec.jobId)) {
     throw new Error("hostDir must be the job's private state directory");
   }
-  // The exclusive create claims the job: a second start of the same job fails here and touches nothing.
-  const log = new EventLog(spec.hostDir);
-  const socketPath = socketFor(spec.hostDir, spec.jobId);
+  const socketPath = socketFor(spec.hostDir, spec.jobId, spec.epoch);
+  // The exclusive create of this epoch's claim file claims the job: a second start of the same
+  // epoch fails here and touches nothing. A later epoch also needs the earlier host and its
+  // provider proven gone, and epoch 1 refuses a folder an older host occupies. Until the claim is
+  // published and the log opened, this process reads, creates and removes none of the control files.
+  const lease = claimHostEpoch(spec.hostDir, spec.epoch, { pid: process.pid, startedAt, socketPath });
+  // Publish the lease before the log: every append is fenced on it.
+  publishHostLease(spec.hostDir, lease);
+  const log = EventLog.open(spec.hostDir, { epoch: spec.epoch });
   try {
+    // Epoch 1 uses the token its launcher made for it. A later epoch makes its own, replacing the
+    // dead predecessor's, so no client holding the old token can reach this host.
+    let token: string;
+    if (spec.epoch === 1) {
+      token = readFileSync(join(spec.hostDir, "token"), "utf8").trim();
+    } else {
+      token = randomBytes(32).toString("hex");
+      writeHostToken(spec.hostDir, token);
+    }
+    if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("invalid host token");
     await runClaimed(spec, factory, options, token, startedAt, log, socketPath);
   } catch (error) {
-    // This process owns the folder now. The socket goes only if this host recorded it.
+    // This process owns the folder now. The socket goes only if this host recorded it, and nothing
+    // goes once a newer epoch took over.
     try {
-      removeLiveFiles(spec.hostDir, socketPath);
+      removeLiveFiles(spec.hostDir, socketPath, spec.epoch);
     } catch {}
     throw error;
   }
 }
 
+/**
+ * Why a replacement host must keep refusing new input until reconciliation (a later change) has
+ * verified the earlier epoch's work, or null when it may take input now: a resume, an earlier turn
+ * with no recorded end, a provider identity that differs from the earlier epoch's, or an earlier
+ * epoch's model this one has not confirmed yet. `current` is this epoch's latest reported identity,
+ * from session.ready and any later session.identified.
+ */
+function replacementHold(
+  spec: HostSpec, current: { accountFingerprint?: string | null; effectiveModel?: string | null },
+): string | null {
+  if (spec.epoch === 1) return null;
+  if (spec.resume) return `host epoch ${spec.epoch} can't verify the resumed session yet; it takes no input until it is reconciled`;
+  const all = readEvents(spec.hostDir);
+  const ownStart = all.findIndex((event) => event.type === "host.started" && event.epoch === spec.epoch);
+  const prior = ownStart < 0 ? all : all.slice(0, ownStart);
+  const ended = new Set(prior.flatMap((event) => event.type === "turn.ended" ? [event.turn] : []));
+  // A turn settled by turn.waiting is finished once the continuation that consumed its wait has
+  // finished, directly or through its own continuations.
+  const continuedBy = new Map<number, number>();
+  for (const event of prior) {
+    if (event.type !== "turn.waiting") continue;
+    const next = prior.find((accepted) => accepted.type === "turn.accepted" && accepted.continuationId === event.continuationId);
+    if (next?.type === "turn.accepted") continuedBy.set(event.turn, next.turn);
+  }
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const [turn, next] of continuedBy) {
+      if (!ended.has(turn) && ended.has(next)) {
+        ended.add(turn);
+        changed = true;
+      }
+    }
+  }
+  const open = prior.find((event) => event.type === "turn.accepted" && !ended.has(event.turn));
+  if (open?.type === "turn.accepted") {
+    return `turn ${open.turn} from an earlier host has no recorded end; host epoch ${spec.epoch} takes no input until it is reconciled`;
+  }
+  // The earlier epoch's last reported identity, from its own events only.
+  const lastStart = prior.findLast((event) => event.type === "host.started");
+  const previous = lastStart?.type === "host.started" ? eventsForEpoch(prior, lastStart.epoch) : prior;
+  let account: string | null | undefined;
+  let model: string | null | undefined;
+  for (const event of previous) {
+    if (event.type === "session.ready" || event.type === "session.identified") {
+      if (event.accountFingerprint !== undefined) account = event.accountFingerprint;
+      if (event.effectiveModel !== undefined) model = event.effectiveModel;
+    }
+  }
+  if (account && current.accountFingerprint && account !== current.accountFingerprint) {
+    return `host epoch ${spec.epoch} signed in to a different provider account than the earlier host; it takes no input until it is reconciled`;
+  }
+  if (model && current.effectiveModel && model !== current.effectiveModel) {
+    return `host epoch ${spec.epoch} runs ${current.effectiveModel}, not the earlier host's ${model}; it takes no input until it is reconciled`;
+  }
+  // The earlier host ran a known model: input waits until this one confirms the same model.
+  if (model && !current.effectiveModel) {
+    return `host epoch ${spec.epoch} has not confirmed it runs the earlier host's ${model}; it takes no input until it does`;
+  }
+  return null;
+}
+
 async function runClaimed(
-  spec: HostSpec, factory: Factory, options: { openTimeoutMs?: number; steerDeadlineMs?: number },
+  spec: HostSpec, factory: Factory, options: HostOptions,
   token: string, startedAt: string, log: EventLog, socketPath: string,
 ): Promise<void> {
   const outcomes = new Map<string, Outcome>();
@@ -113,7 +264,17 @@ async function runClaimed(
   const resolved = new Map<string, Source>();
   // The private stop record is the one authority on a deliberate stop; read it right before any provider write.
   const stopRequested = () => readStopIntent(spec.stateDir, spec.jobId) !== null;
+  // Whether a newer host epoch took over. An unreadable lease counts as superseded.
+  const superseded = () => {
+    try {
+      return !isCurrentEpoch(spec.hostDir, spec.epoch);
+    } catch {
+      return true;
+    }
+  };
   const STOPPED = "this job was stopped; it takes no more input";
+  const SUPERSEDED = "a newer host took over this job; this one takes no more input";
+  const RECONCILING = "host is reconciling previous turn; retry shortly";
   const WAITING_FOR_BRIEF = "Waiting for the initial task from rex-pack; type again once it starts.";
   const rawOutput = (text: string) => process.stdout.write(text);
   const status = (state: Parameters<typeof statusOsc>[0]) => rawOutput(statusOsc(state));
@@ -149,9 +310,29 @@ async function runClaimed(
   let stopping = false;
   let shutdownOrigin: "cli" | "pane" = "pane";
   let shutdownWork: Promise<void> | undefined;
-  let nextTurn = 0;
-  let nextRequest = 0;
+  // A later epoch continues the turn and request numbers its predecessors used.
+  let nextTurn = log.lastTurn;
+  let nextRequest = log.lastRequest;
+  // Input is refused until startup reconciliation of any earlier epoch's turn is done.
+  let reconciling = true;
+  // Set when a replacement host must stay closed: why it refuses input.
+  let held: string | null = null;
+  // The session ID (and model) last logged as session.identified. Only a repeat of it is dropped.
+  let identifiedAs: { id: string; model: string | null | undefined } | null = null;
+  // This epoch's latest reported provider identity, from session.ready and session.identified.
+  const identity: { accountFingerprint?: string | null; effectiveModel?: string | null } = {};
+  // The model the provider most recently said it runs: from session.ready, session.identified, and
+  // each turn's model events. A usage-limit continuation must still run this model.
+  let runModel: string | null | undefined;
   let active: ActiveTurn | null = null;
+  // Set while a failed turn waits to be continued by the host (usage-limit reset or backoff).
+  let waiting: WaitState | null = null;
+  // Per root turn: when its first retried failure happened, and how many retries it has used.
+  // `lastUsageResetMs` is the latest usage-limit reset already waited for: only a later one waits again.
+  const retryRoots = new Map<number, { firstFailureAt: number; backoffs: number; usageWaits: number; lastUsageResetMs?: number }>();
+  const backoffSchedule = options.backoffScheduleMs ?? BACKOFF_SCHEDULE_MS;
+  const backoffBudgetMs = options.backoffBudgetMs ?? BACKOFF_BUDGET_MS;
+  const quietProbeMs = options.quietProbeMs ?? QUIET_PROBE_MS;
   let idleStatus: "idle" | "done" | "error" = "idle";
   let sessionModel: string | null = null;
   let group: GroupIdentity | undefined;
@@ -205,7 +386,7 @@ async function runClaimed(
   }
 
   function syncLiveFooter(): void {
-    const shouldRun = (viewState.phase === "starting" || viewState.phase === "working")
+    const shouldRun = (viewState.phase === "starting" || viewState.phase === "working" || viewState.phase === "waiting")
       && !stopping && !exited && !inputOwned();
     if (!shouldRun) {
       stopSpinner();
@@ -222,10 +403,19 @@ async function runClaimed(
     }
     pane.updateLive([line]);
     pane.resumeLive();
+    // A wait redraws on its one-second countdown tick only; the spinner timer is for live work.
+    if (viewState.phase === "waiting") {
+      stopSpinner();
+      return;
+    }
     if (spinnerTimer === undefined) {
       spinnerTimer = setInterval(() => {
         if (stopping || exited || inputOwned()) {
           pauseLiveFooter();
+          return;
+        }
+        if (viewState.phase === "waiting") {
+          stopSpinner();
           return;
         }
         spinnerFrame += 1;
@@ -269,7 +459,7 @@ async function runClaimed(
   function applyEvent(event: LogEvent): void {
     const res = reduceEvent(viewState, event);
     viewState = res.state;
-    if (viewState.phase !== "starting" && viewState.phase !== "working") {
+    if (viewState.phase !== "starting" && viewState.phase !== "working" && viewState.phase !== "waiting") {
       stopSpinner();
       pane.clearLive();
     }
@@ -342,7 +532,9 @@ async function runClaimed(
   function updatePane(): void {
     if (!stopping && !exited) {
       const blocked = [...shownRequests.values()].some((entry) => entry.visible?.blocking);
-      status(blocked ? "blocked" : active || !open ? "working" : idleStatus);
+      // A wait is still work in progress: "working", with the countdown as Rex's status message.
+      if (!blocked && !active && waiting) rawOutput(statusOsc("working", waitingLine(waiting, Date.now(), renderOpts)));
+      else status(blocked ? "blocked" : active || !open ? "working" : idleStatus);
     }
     if (editingInput()) return;
     if (secretDirty) resetReadline();
@@ -425,18 +617,31 @@ async function runClaimed(
     }
     if (request.seq !== seq) throw new Error(`sequence mismatch for ${id}`);
     if (!answerMatches(request, decision)) throw new Error(`invalid decision for ${id}`);
+    fence();
     // A recorded stop wins over any grant still on its way: only a refusal may reach the provider.
     if (decision.kind !== "deny" && stopRequested()) throw new Error(STOPPED);
     settle(entry, decision, by);
     return request;
   }
 
-  function endTurn(turn: ActiveTurn, ended: Pick<Terminal, "status" | "failure" | "speed" | "speedNote">, by: "turn_end" | "stop" | "death"): void {
+  function endTurn(
+    turn: ActiveTurn, ended: Pick<Terminal, "status" | "failure" | "speed" | "speedNote">, by: "turn_end" | "stop" | "death",
+    reportSince: number = turn.sentAt,
+  ): void {
     if (active !== turn) return;
     for (const entry of pending) if (entry.turn === turn.turn) settle(entry, { kind: "cancel" }, by);
+    // A failure the host retries by itself is settled by one durable turn.waiting, never a failed turn.ended.
+    if (by === "turn_end" && ended.status === "failed" && ended.failure) {
+      const decision = retryDecision(turn, ended.failure);
+      if (decision.wait) {
+        enterWait(turn, ended.failure, decision.wait);
+        return;
+      }
+      if (decision.failure) ended = { ...ended, failure: decision.failure };
+    }
     let report = null;
     try {
-      report = snapshot(spec.hostDir, spec.jobDir, turn.turn, turn.sentAt);
+      report = snapshot(spec.hostDir, spec.jobDir, turn.turn, reportSince);
     } catch {
       ended = { status: "failed", failure: transportFailure(`could not snapshot report for turn ${turn.turn}`) };
     }
@@ -454,6 +659,297 @@ async function runClaimed(
     syncLiveFooter();
   }
 
+  /** Whether the worker wrote result.md after `sentAt`: the turn's work may be done. */
+  function freshReport(sentAt: number): boolean {
+    try {
+      const stat = statSync(join(spec.jobDir, "result.md"));
+      return stat.isFile() && stat.mtimeMs > sentAt;
+    } catch {
+      return false;
+    }
+  }
+
+  type WaitPlan = Pick<WaitState, "reason" | "resetAtMs" | "attempt" | "continuationId" | "deadlineMs">;
+  /**
+   * Whether the host continues a failed turn by itself, and how. Only on a provider that supports
+   * it, on a runtime that is still usable, with no stop, and only when delivery is known: the
+   * provider confirmed the input, or the turn was never dispatched. `failure` replaces the turn's
+   * failure when retries ran out.
+   */
+  function retryDecision(turn: ActiveTurn, failure: Failure): { wait?: WaitPlan; failure?: Failure } {
+    if (!failure.retryable) return {};
+    const usage = failure.class === "usage_limit";
+    if (!usage && !isRetryableTransient(failure)) return {};
+    // A turn the user or CLI is interrupting is never continued.
+    if (turn.interrupting || turn.interruptPending) return {};
+    if (!supportsAutoRetry(spec.provider) || session?.isUsable?.() === false) return {};
+    if (stopping || exited || stopRequested() || superseded()) return {};
+    if (turn.dispatched && !turn.confirmed) return {};
+    if (freshReport(turn.sentAt)) return {};
+    const now = Date.now();
+    const root = retryRoots.get(turn.rootTurn) ?? { firstFailureAt: now, backoffs: 0, usageWaits: 0 };
+    if (usage) {
+      if (!spec.retry.usageLimits || !failure.resetAt) return {};
+      // The continuation must run as the same account on the same model, so both must be known now
+      // and the provider must be able to confirm them again at wakeup.
+      if (!identity.accountFingerprint || !runModel || !session?.verifyIdentity) return {};
+      const window = validateResetWindow(failure.resetAt, now);
+      if (!window.ok) return {};
+      // One attempt per reset on a root turn: a reset already waited for (often one already past)
+      // never schedules another wait, so an exhausted window can't loop.
+      if (root.lastUsageResetMs !== undefined && window.resetAtMs <= root.lastUsageResetMs) return {};
+      const resetAt = new Date(window.resetAtMs).toISOString();
+      const continuationId = deterministicContinuationId(spec.jobId, turn.rootTurn, "usage_limit", resetAt);
+      if (log.seenContinuationIds.has(continuationId)) return {};
+      const attempt = root.usageWaits + 1;
+      retryRoots.set(turn.rootTurn, { ...root, usageWaits: attempt, lastUsageResetMs: window.resetAtMs });
+      return {
+        wait: { reason: "usage_limit", resetAtMs: window.resetAtMs, attempt, continuationId, deadlineMs: window.resetAtMs + OVERDUE_RESET_CAP_MS },
+      };
+    }
+    const attempt = root.backoffs + 1;
+    const delay = nextBackoffDelay(attempt, now - root.firstFailureAt, backoffSchedule, backoffBudgetMs);
+    if (delay === null) {
+      if (root.backoffs === 0) return {};
+      const retries = root.backoffs === 1 ? "1 automatic retry" : `${root.backoffs} automatic retries`;
+      return { failure: { ...failure, message: `${failure.message} (gave up after ${retries})` } };
+    }
+    const continuationId = deterministicContinuationId(spec.jobId, turn.turn, "backoff", String(attempt));
+    if (log.seenContinuationIds.has(continuationId)) return {};
+    retryRoots.set(turn.rootTurn, { ...root, backoffs: attempt });
+    return { wait: { reason: "backoff", resetAtMs: now + delay, attempt, continuationId, deadlineMs: root.firstFailureAt + backoffBudgetMs } };
+  }
+
+  /** Settle the failed turn with one synced turn.waiting and keep the host alive until it can continue. */
+  function enterWait(turn: ActiveTurn, failure: Failure, plan: WaitPlan): void {
+    const resetAt = new Date(plan.resetAtMs).toISOString();
+    const event = log.append({
+      type: "turn.waiting", turn: turn.turn, rootTurn: turn.rootTurn, reason: plan.reason, resetAt,
+      attempt: plan.attempt, continuationId: plan.continuationId, failure,
+    }, { sync: true });
+    active = null;
+    const w: WaitState = {
+      ...plan, turn: turn.turn, rootTurn: turn.rootTurn, sentAt: turn.sentAt, model: turn.model, resetAt, failure,
+      confirmed: turn.confirmed, accountFingerprint: identity.accountFingerprint, effectiveModel: runModel,
+      settled: false,
+    };
+    waiting = w;
+    applyEvent(event);
+    // The pane countdown and Rex's status message, once a second.
+    w.tick = setInterval(() => {
+      if (waiting !== w) return;
+      updatePane();
+      syncLiveFooter();
+    }, 1000);
+    w.tick.unref();
+    updatePane();
+    syncLiveFooter();
+    armWake(w);
+  }
+
+  // Short steps, so a machine that slept past the reset wakes promptly once it is awake again.
+  function armWake(w: WaitState): void {
+    if (w.settled || waiting !== w) return;
+    const remaining = w.resetAtMs - Date.now();
+    if (remaining <= 0) {
+      void wake(w);
+      return;
+    }
+    w.timer = setTimeout(() => armWake(w), Math.min(remaining, 30_000));
+  }
+
+  function clearWait(w: WaitState): void {
+    w.settled = true;
+    clearTimeout(w.timer);
+    clearInterval(w.tick);
+    if (waiting === w) waiting = null;
+  }
+
+  /** End a waiting turn for good, without continuing it. "completed" means the worker's fresh report stands. */
+  function endWaiting(w: WaitState, status: "completed" | "failed" | "interrupted", failure?: Failure): void {
+    if (w.settled) return;
+    clearWait(w);
+    let report = null;
+    try {
+      report = snapshot(spec.hostDir, spec.jobDir, w.turn, w.sentAt);
+    } catch {}
+    const ended = log.append({
+      type: "turn.ended", turn: w.turn, status, report,
+      ...(failure ? { failure } : {}),
+      ...(w.model ? { model: w.model } : {}),
+    });
+    idleStatus = status === "completed" && report ? "done" : "error";
+    applyEvent(ended);
+    updatePane();
+    syncLiveFooter();
+  }
+
+  type ContinuationCheck =
+    | { kind: "superseded" } | { kind: "stopped" } | { kind: "report" } | { kind: "defer" } | { kind: "refuse"; why: string };
+  const blockingRequest = () => [...pending].some((entry) => entry.visible?.blocking);
+  /**
+   * What still stands between a continuation and the provider write, or null when it may be sent.
+   * Checked at wakeup, again after every asynchronous step, and last inside the dispatch lock right
+   * before the provider is asked: the budget, a fresh report, a person being asked something, a
+   * stop, the epoch lease, and the runtime.
+   */
+  function continuationCheck(c: Pick<Continuation, "reason" | "sourceSentAt" | "deadlineMs">): ContinuationCheck | null {
+    if (superseded()) return { kind: "superseded" };
+    if (stopRequested()) return { kind: "stopped" };
+    if (Date.now() > c.deadlineMs) {
+      return {
+        kind: "refuse",
+        why: c.reason === "usage_limit" ? "the usage limit reset is more than 24 hours overdue"
+          : "the automatic retry budget ran out before it could be sent",
+      };
+    }
+    // The worker wrote its report meanwhile: that report stands, and nothing may overwrite it.
+    if (freshReport(c.sourceSentAt)) return { kind: "report" };
+    // A request still waiting on a person goes first.
+    if (blockingRequest()) return { kind: "defer" };
+    const provider = session;
+    if (!provider || exited || provider.isUsable?.() === false) return { kind: "refuse", why: "the provider session is no longer usable" };
+    return null;
+  }
+
+  /** At the reset (or after the backoff delay): check again that continuing is still right, then start the continuation. */
+  async function wake(w: WaitState): Promise<void> {
+    if (w.settled || waiting !== w || stopping) return;
+    const refuse = (why: string) => endWaiting(w, "failed", { ...w.failure, message: `${w.failure.message}; not continued: ${why}` });
+    const c = { reason: w.reason, sourceSentAt: w.sentAt, deadlineMs: w.deadlineMs };
+    // Acts on a failed check. Returns true when the wakeup must stop here.
+    const stopsHere = (check: ContinuationCheck | null): boolean => {
+      if (!check) return false;
+      switch (check.kind) {
+        case "superseded":
+          clearWait(w);
+          void shutdown();
+          break;
+        case "stopped":
+          endWaiting(w, "interrupted", transportFailure(STOPPED));
+          break;
+        case "report":
+          endWaiting(w, "completed");
+          break;
+        case "defer":
+          // Look again shortly.
+          w.timer = setTimeout(() => void wake(w), 1000);
+          break;
+        case "refuse":
+          refuse(check.why);
+          break;
+      }
+      return true;
+    };
+    const gone = () => w.settled || waiting !== w || stopping;
+    try {
+      if (stopsHere(continuationCheck(c))) return;
+      if (nextTurn > w.turn) return refuse("a newer turn started");
+      if (log.seenContinuationIds.has(w.continuationId)) return refuse("this continuation was already sent");
+      const provider = session!;
+      if (w.reason === "usage_limit") {
+        // Never continue as a different account or on a different model than the turn ran with,
+        // nor when either can't be confirmed.
+        if (!provider.verifyIdentity) return refuse("the provider can't confirm its account and model");
+        if (!w.accountFingerprint || !w.effectiveModel) return refuse("the account or model the turn ran with is unknown");
+        let current: { accountFingerprint: string | null; effectiveModel: string | null };
+        try {
+          current = await within(() => provider.verifyIdentity!(), 15_000, "provider identity check timed out");
+        } catch (error) {
+          if (gone()) return;
+          return refuse(`could not confirm the provider account and model (${error instanceof Error ? error.message : String(error)})`);
+        }
+        if (gone()) return;
+        if (!current.accountFingerprint) return refuse("could not confirm the provider account");
+        if (current.accountFingerprint !== w.accountFingerprint) return refuse("the provider is no longer signed in to the same account");
+        if (!current.effectiveModel) return refuse("could not confirm the provider model");
+        if (current.effectiveModel !== w.effectiveModel) return refuse(`the provider no longer runs ${w.effectiveModel}`);
+        // The identity check took time: everything else is checked again.
+        if (stopsHere(continuationCheck(c))) return;
+        if (nextTurn > w.turn) return refuse("a newer turn started");
+      }
+      // A confirmed turn gets a fixed nudge; a turn never dispatched gets its own saved input.
+      const text = w.confirmed ? (w.reason === "usage_limit" ? USAGE_LIMIT_NUDGE : TRANSIENT_NUDGE) : readTurnInput(spec.hostDir, w.turn);
+      if (text === null) return refuse("its input was not saved");
+      accept(text, w.continuationId, "retry", {
+        rootTurn: w.rootTurn, sourceTurn: w.turn, continuationId: w.continuationId,
+        reason: w.reason, sourceSentAt: w.sentAt, deadlineMs: w.deadlineMs, failure: w.failure,
+      });
+      clearWait(w);
+    } catch (error) {
+      try {
+        refuse(error instanceof Error ? error.message : String(error));
+      } catch {
+        // The log refused the end, so a newer epoch owns the job: stop this host.
+        clearWait(w);
+        void shutdown();
+      }
+    }
+  }
+
+  /**
+   * A continuation turn that was accepted but must not be sent after all, settled without asking the
+   * provider. Never retried again. Returns false when it should be looked at again shortly.
+   */
+  function settleUnsent(turn: ActiveTurn, c: Continuation, check: ContinuationCheck): boolean {
+    switch (check.kind) {
+      case "defer":
+        return false;
+      case "superseded":
+        queueMicrotask(() => void shutdown());
+        return true;
+      case "stopped":
+        endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
+        return true;
+      case "report":
+        // The source turn's fresh report is this continuation's result: settle done with it.
+        endTurn(turn, { status: "completed" }, "stop", c.sourceSentAt);
+        return true;
+      case "refuse":
+        endTurn(turn, { status: "failed", failure: { ...c.failure, message: `${c.failure.message}; not continued: ${check.why}` } }, "stop");
+        return true;
+    }
+  }
+
+  /** Ask the provider about a turn that has said nothing for quietProbeMs. Never sends input. */
+  let probing = false;
+  async function probeQuiet(): Promise<void> {
+    const turn = active;
+    const provider = session;
+    if (probing || !turn || !provider?.probeTurn || turn.nativeId === undefined || stopping || exited) return;
+    const asked = () => [...pending].some((entry) => entry.turn === turn.turn);
+    if (asked()) return;
+    const quietMs = Date.now() - turn.lastActivityAt;
+    if (quietMs < quietProbeMs) return;
+    const nativeTurnId = turn.nativeId;
+    probing = true;
+    let result: TurnProbeResult;
+    try {
+      result = await within(() => provider.probeTurn!(nativeTurnId), 30_000, "provider probe timed out");
+    } catch (error) {
+      result = { state: "unknown", detail: error instanceof Error ? error.message : String(error) };
+    } finally {
+      probing = false;
+    }
+    // Act only on the turn that was probed, and only if nobody is being asked anything now.
+    if (active !== turn || stopping || exited || asked()) return;
+    turn.lastActivityAt = Date.now();
+    try {
+      applyEvent(log.append({ type: "turn.probed", turn: turn.turn, quietMs: Math.round(quietMs), state: result.state, detail: result.detail }));
+      if (result.state !== "failed") return;
+      // The provider confirmed the turn is over: it always settles. A retryable failure on a usable
+      // runtime waits to be continued; anything else (a sign-in failure, an interrupt) ends failed.
+      const failure: Failure = result.failure ?? {
+        class: "provider", message: result.detail || "the provider reports the turn failed", code: null, retryable: false,
+      };
+      endTurn(turn, { status: "failed", failure }, "turn_end");
+    } catch {
+      void shutdown();
+    }
+  }
+  const probeTimer = setInterval(() => void probeQuiet(), Math.max(25, Math.min(30_000, Math.floor(quietProbeMs / 4))));
+  probeTimer.unref();
+
   function shutdownFailure(): Failure {
     return shutdownOrigin === "cli"
       ? { ...transportFailure("interrupted by CLI shutdown"), code: SHUTDOWN_CODE }
@@ -468,6 +964,7 @@ async function runClaimed(
       return;
     }
     if (event.nativeTurnId !== turn.nativeId) return;
+    turn.lastActivityAt = Date.now();
     switch (event.type) {
       case "turn.ended":
         endTurn(turn, stopping && event.status === "interrupted" ? {
@@ -492,9 +989,59 @@ async function runClaimed(
       case "model":
         turn.model = event.model;
         sessionModel = event.model;
+        runModel = event.model;
         applyEvent(log.append(event));
         break;
+      case "turn.confirmed":
+        confirm(turn, event.nativeTurnId, event.evidence);
+        break;
     }
+  }
+
+  function confirm(turn: ActiveTurn, nativeTurnId: string, evidence: TurnConfirmationEvidence): void {
+    if (turn.confirmed) return;
+    turn.confirmed = true;
+    applyEvent(log.append({ type: "turn.confirmed", turn: turn.turn, commandId: turn.commandId, nativeTurnId, evidence }));
+  }
+
+  // The provider's first confirmation is always logged, even when it repeats the ID proposed at
+  // readiness: only then is the ID known to be the one the provider uses.
+  function identified(nativeSessionId: string, accountFingerprint: string | null | undefined, effectiveModel: string | null | undefined): void {
+    if (accountFingerprint !== undefined) identity.accountFingerprint = accountFingerprint;
+    if (effectiveModel !== undefined) identity.effectiveModel = effectiveModel;
+    if (effectiveModel) runModel = effectiveModel;
+    // A late identity can open a replacement waiting for its model, or close one it contradicts.
+    if (open && spec.epoch > 1) judgeReplacement();
+    if (identifiedAs?.id === nativeSessionId && (effectiveModel === undefined || effectiveModel === identifiedAs.model)) return;
+    identifiedAs = { id: nativeSessionId, model: effectiveModel ?? identifiedAs?.model };
+    applyEvent(log.append({
+      type: "session.identified", nativeSessionId,
+      ...(accountFingerprint !== undefined ? { accountFingerprint } : {}),
+      ...(effectiveModel !== undefined ? { effectiveModel } : {}),
+    }));
+  }
+
+  /**
+   * Decide whether a replacement epoch may take input, from its latest reported identity. Called at
+   * readiness and again on every later identification: a mismatch closes input again at once.
+   */
+  function judgeReplacement(): void {
+    const reason = replacementHold(spec, identity);
+    const changed = reason !== held;
+    held = reason;
+    reconciling = reason !== null;
+    if (reason && changed) applyNotice(reason);
+    updatePane();
+    syncLiveFooter();
+  }
+
+  /** Refuse input once a newer epoch owns the job (and stop this host), or while reconciling. */
+  function fence(): void {
+    if (superseded()) {
+      queueMicrotask(() => void shutdown());
+      throw new Error(SUPERSEDED);
+    }
+    if (reconciling) throw new Error(held ?? RECONCILING);
   }
 
   function showExit(code: number | null, signal: string | null): void {
@@ -544,6 +1091,7 @@ async function runClaimed(
             endTurn(active, { status: "failed", failure }, "death");
           }
         }
+        if (waiting) endWaiting(waiting, stopping ? "interrupted" : "failed", stopping ? shutdownFailure() : failure);
         for (const entry of pending) settle(entry, { kind: "cancel" }, stopping ? "stop" : "death");
         logProviderExit(event);
         if (!stopping) {
@@ -560,39 +1108,106 @@ async function runClaimed(
       case "notice":
         applyNotice(event.text);
         break;
+      case "session.identified":
+        identified(event.nativeSessionId, event.accountFingerprint, event.effectiveModel);
+        break;
       default:
         native(event);
     }
   }
 
   let session: ProviderSession | undefined;
-  function accept(text: string, commandId: string, by: "cli" | "pane"): Acceptance {
+  function accept(text: string, commandId: string, by: "cli" | "pane" | "retry", continuation?: Continuation): Acceptance {
     if (stopping || exited || !open || !session) throw new Error("host session is not ready");
+    fence();
     if (stopRequested()) throw new Error(STOPPED);
     if (active) throw new Error(`turn ${active.turn} is already running`);
+    // Only the continuation itself may follow a waiting turn.
+    if (waiting && !continuation) {
+      throw new Error(waiting.reason === "usage_limit"
+        ? `turn ${waiting.turn} is waiting for the usage limit to reset at ${waiting.resetAt} and then continues by itself; cancel the job to stop it`
+        : `turn ${waiting.turn} is retrying after a transient failure; send again once it ends`);
+    }
     // Turn 1 belongs to the brief rex-pack sends: text typed in the pane before it can't take its place.
     if (by === "pane" && nextTurn === 0) throw new Error(WAITING_FOR_BRIEF);
     const provider = session;
     const sentAt = Date.now();
-    const accepted = { turn: ++nextTurn, sentAt };
-    const acceptedEvent = log.append({ type: "turn.accepted", turn: accepted.turn, commandId, by }, new Date(sentAt).toISOString());
+    const number = nextTurn + 1;
+    // The exact input is saved durably before the turn is accepted, so a later epoch can tell what was asked.
+    const inputHash = saveTurnInput(number, text);
+    nextTurn = number;
+    const accepted = { turn: number, sentAt };
+    const acceptedEvent = log.append({
+      type: "turn.accepted", turn: accepted.turn, commandId, by, inputHash,
+      ...(continuation ? { rootTurn: continuation.rootTurn, sourceTurn: continuation.sourceTurn, continuationId: continuation.continuationId } : {}),
+    }, new Date(sentAt).toISOString());
     outcomes.set(commandId, { value: accepted });
-    const turn: ActiveTurn = { ...accepted, early: [], model: sessionModel, interruptPending: false, by, interrupting: false };
+    const turn: ActiveTurn = {
+      ...accepted, commandId, confirmed: false, dispatched: false, early: [], model: sessionModel, interruptPending: false, by,
+      rootTurn: continuation?.rootTurn ?? number, interrupting: false, lastActivityAt: sentAt,
+      ...(continuation ? { continuation } : {}),
+    };
     active = turn;
     applyEvent(acceptedEvent);
     updatePane();
     syncLiveFooter();
-    void Promise.resolve().then(() => {
-      if (active !== turn || stopping) return;
-      if (stopRequested()) {
-        endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
-        return;
+    void Promise.resolve().then(async () => {
+      for (;;) {
+        if (active !== turn || stopping) return;
+        // A continuation waits while a person is being asked something; its deadline still holds.
+        if (continuation && blockingRequest() && Date.now() <= continuation.deadlineMs) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          continue;
+        }
+        // The final stop check, the synced dispatch record, and the provider submission happen inside
+        // the job's dispatch critical section, the one a CLI stop is recorded in. A stop is therefore
+        // wholly before them (and wins) or wholly after (and interrupts the started turn).
+        const release = await takeLock(dispatchLockDirectory(spec.stateDir, spec.jobId));
+        let starting: ReturnType<ProviderSession["startTurn"]> | undefined;
+        try {
+          if (active !== turn || stopping) return;
+          if (stopRequested()) {
+            endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
+            return;
+          }
+          // A continuation may have waited for this lock: everything that allowed it is checked again
+          // here, right before the provider write.
+          if (continuation) {
+            const check = continuationCheck(continuation);
+            if (check && !settleUnsent(turn, continuation, check)) continue;
+            if (check) return;
+          }
+          // Test hook: die where a crash proves the provider was never asked to start the turn.
+          if (options.crashBeforeDispatch) process.kill(process.pid, "SIGKILL");
+          // Synced before the provider write: a later epoch must never replay input that may have been sent.
+          log.append({ type: "turn.dispatching", turn: turn.turn, commandId, epoch: spec.epoch }, { sync: true });
+          turn.dispatched = true;
+          // Checked again once the fsync returned, synchronously before the submission.
+          if (stopRequested()) {
+            endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
+            return;
+          }
+          // The critical section must still be ours: if the lock was moved aside, a stop may have
+          // been recorded under someone else's copy of it, so the turn is never submitted.
+          if (!release.held()) {
+            endTurn(turn, { status: "interrupted", failure: transportFailure("lost the dispatch lock before submitting the turn; it was not sent") }, "stop");
+            return;
+          }
+          starting = provider.startTurn(turn.turn, text, commandId);
+        } finally {
+          release();
+        }
+        return starting;
       }
-      return provider.startTurn(turn.turn, text, commandId);
     }).then((started) => {
       if (active !== turn || !started) return;
-      turn.nativeId = started.nativeTurnId;
-      applyEvent(log.append({ type: "turn.started", turn: turn.turn, ...started }));
+      // turn.started is strict: only the native turn ID and effective settings go in it.
+      const { nativeTurnId, effective, confirmed } = started;
+      if (typeof effective.model === "string" && effective.model) runModel = effective.model;
+      turn.nativeId = nativeTurnId;
+      turn.lastActivityAt = Date.now();
+      applyEvent(log.append({ type: "turn.started", turn: turn.turn, nativeTurnId, effective }));
+      if (confirmed === true) confirm(turn, nativeTurnId, "provider_turn_id");
       for (const entry of pending) {
         if (entry.turn !== turn.turn || entry.visible) continue;
         if (entry.draft.nativeTurnId === turn.nativeId) reveal(entry);
@@ -603,8 +1218,22 @@ async function runClaimed(
       if (active === turn && turn.interruptPending && !stopping) ctrlC();
     }).catch((error) => {
       endTurn(turn, { status: "failed", failure: failureOf(error, "provider") }, stopping ? "stop" : "turn_end");
+    }).catch(() => {
+      // The log refused the turn's end, so a newer epoch owns the job: stop this host.
+      void shutdown();
     });
     return accepted;
+  }
+
+  // A file left by an epoch that crashed before acceptance was never dispatched; replace it.
+  function saveTurnInput(turn: number, text: string): string {
+    try {
+      return writeTurnInput(spec.hostDir, turn, text);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || turn <= log.lastTurn) throw error;
+      rmSync(turnInputPath(spec.hostDir, turn), { force: true });
+      return writeTurnInput(spec.hostDir, turn, text);
+    }
   }
 
   function refuse(commandId: string, message: string): never {
@@ -621,7 +1250,12 @@ async function runClaimed(
     }
     const flying = inFlight.get(op.commandId);
     if (flying) return flying.promise;
+    if (log.seenCommandIds.has(op.commandId)) {
+      throw new Error(`command ${op.commandId} was already taken by an earlier host; read the job's status instead of sending again`);
+    }
     if (stopping || exited || !open || !session) refuse(op.commandId, "host session is not ready");
+    // Not cached as an outcome: the same command may be sent again once reconciling ends.
+    fence();
     const turn = active;
     if (!turn) return accept(op.text, op.commandId, "cli");
     if (!op.steer) refuse(op.commandId, `turn ${turn.turn} is already running`);
@@ -736,11 +1370,18 @@ async function runClaimed(
       // Settle steers first so their replies are written before the socket closes.
       for (const flying of [...inFlight.values()]) flying.stop("the host is stopping");
       await interrupt().catch(() => {});
-      for (const entry of pending) settle(entry, { kind: "cancel" }, "stop");
-      if (active) endTurn(active, {
-        status: "interrupted",
-        failure: shutdownFailure(),
-      }, "stop");
+      // A superseded epoch's log refuses appends; shutting down must still finish.
+      try {
+        for (const entry of pending) settle(entry, { kind: "cancel" }, "stop");
+        if (active) endTurn(active, {
+          status: "interrupted",
+          failure: shutdownFailure(),
+        }, "stop");
+        // A stop during a wait ends the waiting turn; its wakeup never fires.
+        if (waiting) endWaiting(waiting, "interrupted", shutdownFailure());
+      } catch {}
+      if (waiting) clearWait(waiting);
+      clearInterval(probeTimer);
       pane.stop();
       discardPendingInput();
       flushDeferred(true);
@@ -757,7 +1398,7 @@ async function runClaimed(
       process.stdin.pause();
       await control.close();
       try {
-        removeLiveFiles(spec.hostDir, socketPath);
+        removeLiveFiles(spec.hostDir, socketPath, spec.epoch);
       } catch {
         // Leftover files are tidied by `rex-pack prune`.
       }
@@ -768,7 +1409,7 @@ async function runClaimed(
 
   const control = await serveControl(socketPath, spec.hostDir, token, (op) => {
     switch (op.op) {
-      case "hello": return { ready: open && !stopping && !exited };
+      case "hello": return { ready: open && !stopping && !exited && !reconciling };
       case "send": return send(op);
       case "respond":
         if (!spec.cliDecisions) throw new Error("answer it in the worker pane");
@@ -784,7 +1425,7 @@ async function runClaimed(
     }
   });
   applyEvent(log.append({
-    type: "host.started", pid: process.pid, startedAt,
+    type: "host.started", pid: process.pid, startedAt, protocolVersion: 2, epoch: spec.epoch,
     ...(socketPath !== join(spec.hostDir, "host.sock") ? { socketPath } : {}),
   }));
   const stopSignal = () => { void shutdown(); };
@@ -793,7 +1434,17 @@ async function runClaimed(
     if (shown === null) flushDeferred();
     updatePane();
     syncLiveFooter();
-    if (!active) return;
+    if (!active) {
+      // Ctrl-C during a wait cancels the automatic continuation; the turn ends interrupted.
+      if (waiting) {
+        try {
+          endWaiting(waiting, "interrupted");
+        } catch (error) {
+          commitPane(safeText(String(error)) + "\n");
+        }
+      }
+      return;
+    }
     active.interrupting = true;
     if (active.nativeId === undefined) { active.interruptPending = true; return; }
     void interrupt().catch((error: unknown) => commitPane(safeText(String(error)) + "\n"));
@@ -909,9 +1560,17 @@ async function runClaimed(
       applyEvent(log.append({
         type: "session.ready", model: ready.model, account: ready.account, effective: ready.effective,
         ...(ready.speed !== undefined ? { speed: ready.speed } : {}),
+        ...(ready.nativeSessionId !== undefined ? { nativeSessionId: ready.nativeSessionId } : {}),
+        ...(ready.accountFingerprint !== undefined ? { accountFingerprint: ready.accountFingerprint } : {}),
+        ...(ready.effectiveModel !== undefined ? { effectiveModel: ready.effectiveModel } : {}),
       }));
-      updatePane();
-      syncLiveFooter();
+      // Startup reconciliation of an earlier epoch's turn goes here; a fresh host has none. Until it
+      // exists, a replacement whose predecessor left unfinished work, or whose provider identity
+      // differs, stays closed to input rather than run new work in the wrong context.
+      if (ready.accountFingerprint !== undefined) identity.accountFingerprint ??= ready.accountFingerprint;
+      if (ready.effectiveModel !== undefined) identity.effectiveModel ??= ready.effectiveModel;
+      runModel ??= ready.effectiveModel ?? undefined;
+      judgeReplacement();
     } catch (error) {
       if (stopping || exited) return;
       exited = true;
@@ -936,6 +1595,8 @@ async function runClaimed(
   try {
     await finished;
   } finally {
+    clearInterval(probeTimer);
+    if (waiting) clearWait(waiting);
     stopSpinner();
     pane.stop();
     if (!rlClosed) {
