@@ -3316,6 +3316,9 @@ test("R8-35 value-taking and inline-code options are scoped by interpreter", asy
       ["/bin/sh -e /path/to/bin/muse", "/bin/sh", { muse: 1 }],
       ["/bin/sh -C -e /path/to/bin/muse", "/bin/sh", { muse: 1 }],
       ["/bin/sh -c /path/to/bin/muse", "/bin/sh", {}],
+      ["/bin/sh -lc /path/to/bin/muse", "/bin/sh", {}],
+      ["/bin/bash -norc /path/to/bin/muse", "/bin/bash", { muse: 1 }],
+      ["/bin/zsh -onoclobber /path/to/bin/muse", "/bin/zsh", { muse: 1 }],
       ["/bin/bash +o posix /path/to/bin/muse", "/bin/bash", { muse: 1 }],
       ["/bin/dash -C /path/to/bin/muse --session x", "/bin/dash", { muse: 1 }],
       // Node's -C (conditions) still takes its value, and -e is inline code.
@@ -3329,14 +3332,20 @@ test("R8-35 value-taking and inline-code options are scoped by interpreter", asy
       assert.equal(r.status, 0, r.stderr);
       assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, want, line);
     }
-    // Verify the final shell guard also refuses `sh -C -e /path/to/bin/muse`.
-    fakePs(h.fake, [["  300     1 /bin/sh -C -e /path/to/bin/muse", "/bin/sh"]]);
+    // Verify the final shell guard refuses script-mode shell invocations (including -C -e, bash -norc, zsh -onoclobber).
     const [museSpec] = builtins("muse");
     const runner = new LocalRunner({ env: { ...h.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
-    const g = await runner.execTargetGuarded(museSpec!, m.action, m.guard, { timeoutMs: 30_000 });
-    assert.equal(g.guardPassed, false, g.stderr);
-    assert.match(g.guardReason ?? "", /in use by a running process/);
-    assert.equal(existsSync(join(h.marks, "muse-updated")), false, "the updater ran");
+    for (const [line, comm] of [
+      ["/bin/sh -C -e /path/to/bin/muse", "/bin/sh"],
+      ["/bin/bash -norc /path/to/bin/muse", "/bin/bash"],
+      ["/bin/zsh -onoclobber /path/to/bin/muse", "/bin/zsh"],
+    ] as const) {
+      fakePs(h.fake, [[`  300     1 ${line}`, comm]]);
+      const g = await runner.execTargetGuarded(museSpec!, m.action, m.guard, { timeoutMs: 30_000 });
+      assert.equal(g.guardPassed, false, `${line}: ${g.stderr}`);
+      assert.match(g.guardReason ?? "", /in use by a running process/, line);
+      assert.equal(existsSync(join(h.marks, "muse-updated")), false, `${line}: the updater ran`);
+    }
   } finally {
     h.cleanup();
   }

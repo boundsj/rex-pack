@@ -760,7 +760,7 @@ if [ "$ps_ok" = true ]; then
       return 0
     }
     function is_inline_opt(b, t) {
-      if (shellb(b)) return t ~ /^-[a-zA-Z]*c[a-zA-Z]*$/
+      if (shellb(b)) return t ~ /^-[eluxif]*c[eluxif]*$/
       if (b ~ /^python[0-9.]*$/) return t == "-c"
       if (b ~ /^(node|nodejs|bun|deno)$/) return t ~ /^(-e|--eval|-p|--print)$/
       return t ~ /^(-e|--eval|-p|--print|-c)$/
