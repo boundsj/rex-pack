@@ -11,7 +11,7 @@ import { loadConfig, type Config } from "../config.ts";
 import { stateRoot } from "../jobs.ts";
 import { createDefaultRexExec, discoverFleet, type FleetHost } from "./fleet.ts";
 import {
-  LocalRunner, RexRemoteRunner, withWorkerNames, type GuardedExecResult, type HostRunner, type RexRestartResult,
+  LocalRunner, RexRemoteRunner, withWorkerNames, type GuardedExecResult, type ScopedTargetSpec, type HostRunner, type RexRestartResult,
 } from "./probe.ts";
 import {
   classifyCliInstall, classifyRexServerInstall, orderTargets, parseOnlyFilter, resolveConfiguredTargets,
@@ -649,7 +649,23 @@ function specFor(run: HostRun, target: TargetPlan): TargetSpec {
   if (spec) {
     // A folded target carries the other targets' names: they all protect the same installation.
     const aliases = [...new Set([...spec.aliases, ...target.aliases])];
-    return aliases.length === spec.aliases.length ? spec : { ...spec, aliases };
+    if (aliases.length === spec.aliases.length) return spec;
+    // The targets folded in are the added aliases that name another configured target. Each one's
+    // worker names and provider count against the surviving target, in preflight and in the guard.
+    const own = spec as ScopedTargetSpec;
+    const workerNames = new Set(own.workerNames ?? [spec.id, ...spec.aliases]);
+    const providers = new Set(own.providers ?? []);
+    for (const a of target.aliases) {
+      if (spec.aliases.includes(a)) continue;
+      const member = run.specs.get(a) as ScopedTargetSpec | undefined;
+      if (!member) { workerNames.add(a); continue; }
+      if (member.id === spec.id) continue;
+      for (const n of member.workerNames ?? [member.id, ...member.aliases]) workerNames.add(n);
+      for (const p of member.providers ?? []) providers.add(p);
+      if (!member.customWrapper && member.cli !== null) providers.add(member.cli);
+    }
+    const merged: ScopedTargetSpec = { ...spec, aliases, workerNames: [...workerNames], providers: [...providers] };
+    return merged;
   }
   return {
     id: target.targetId,

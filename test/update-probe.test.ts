@@ -2887,3 +2887,161 @@ test("R4 R1-25 a Pi job for a retargeted `codex` worker marks only Pi busy", asy
     h.cleanup();
   }
 });
+
+// ---------------------------------------------------------------------------------------------------
+// Round 5 regressions
+
+test("R5-33 the on-host guard and preflight count jobs for every provider and worker folded into a shared install", async () => {
+  // Codex survives the fold of Claude onto one installation: Claude's provider and worker name come along.
+  const [codexBase] = withWorkerNames(builtins("codex"));
+  const merged = { ...codexBase!, aliases: [...codexBase!.aliases, "claude"], workerNames: [...codexBase!.workerNames, "claude"], providers: ["claude"] };
+  const raw = { v: 1, os: "linux", arch: "amd64", clis: { codex: { installed: true } }, ps: { ok: true, counts: {} }, rex: null };
+  const jobs = (pair: [string | null, string | null, number]) => ({ state: "ok" as const, names: {}, pairs: [pair] });
+  assert.equal(inventoryFromProbe(raw, [merged], "t", { jobs: jobs(["claude", null, 1]) }).clis.codex!.inUse, true);
+  assert.equal(inventoryFromProbe(raw, [merged], "t", { jobs: jobs([null, "claude", 1]) }).clis.codex!.inUse, true);
+  assert.equal(inventoryFromProbe(raw, [codexBase!], "t", { jobs: jobs(["claude", null, 1]) }).clis.codex!.inUse, false);
+
+  const h = host(["sqlite3"]);
+  try {
+    const c = npmCodex(h);
+    const state = join(h.root, "state");
+    mkdirSync(state, { recursive: true });
+    const db = join(state, "jobs.sqlite");
+    for (const row of [["claude", null, "waiting"], ["other", "claude", "waiting"]] as Array<[string, string | null, string]>) {
+      rmSync(db, { force: true });
+      makeJobsDb(db, false, [row]);
+      const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
+      const r = await runner.execTargetGuarded(merged, c.action, c.guard, { timeoutMs: 30_000 });
+      assert.equal(r.guardPassed, false, `${JSON.stringify(row)}: ${r.stderr}`);
+      assert.match(r.guardReason ?? "", /rex-pack job/);
+      assert.equal(existsSync(join(h.marks, "npm-ran")), false, "the updater never ran");
+    }
+    // Codex alone does not count a Claude job.
+    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
+    const ok = await runner.execTargetGuarded(codexBase!, c.action, c.guard, { timeoutMs: 30_000 });
+    assert.equal(ok.guardPassed, true, `${ok.guardReason} ${ok.stderr}`);
+    assert.equal(existsSync(join(h.marks, "npm-ran")), true);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R1-1 the local stop's live check reads only status and the supervisor, never `dpkg -S`, and catches a policy change", async () => {
+  const h = serviceHost("Linux");
+  try {
+    // A standalone Rex outside the home directory: the full probe asks dpkg who owns it.
+    const optRex = exe(join(h.root, "opt bin/rex"), [
+      "#!/bin/sh",
+      'case "$1 $2" in',
+      '  "server status")',
+      '    if [ -f "$MARKS/flip-on-status" ]; then echo on-failure > "$MARKS/restart"; fi',
+      `    echo '{"pid": 4242, "instance_id": "inst-1", "host_id": "host-1", "rex_version": "0.1.0-preview.25", "session_count": 0}' ;;`,
+      '  "server stop") touch "$MARKS/stop-called" ;;',
+      '  "version ") echo "rex 0.1.0-preview.25" ;;',
+      "  *) exit 2 ;;",
+      "esac",
+    ].join("\n"));
+    writeFileSync(join(h.home, ".config/systemd/user/rex.service"), `[Service]\nExecStart=${optRex} server run\nRestart=always\n`);
+    exe(join(h.fake, "ps"), `#!/bin/sh\nif [ "$1" = -p ]; then echo '${optRex}'; fi\nexit 0\n`);
+    // The loaded policy is read from a file the fixture can change while the check runs.
+    exe(join(h.fake, "systemctl"), [
+      "#!/bin/sh",
+      'if [ "$2" = show ]; then r=$(cat "$MARKS/restart" 2>/dev/null || echo always); printf "LoadState=loaded\\nActiveState=active\\nMainPID=4242\\nRestart=%s\\n" "$r"; exit 0; fi',
+      'if [ "$2" = is-active ]; then echo inactive; exit 3; fi',
+      "exit 1",
+    ].join("\n"));
+    // dpkg -S changes the policy to on-failure while it runs (the old 10-second window).
+    exe(join(h.fake, "dpkg"), '#!/bin/sh\ntouch "$MARKS/dpkg-ran"\necho on-failure > "$MARKS/restart"\nexit 1\n');
+    const env = { ...h.env, PATH: `${join(h.root, "opt bin")}:${h.env.PATH}` };
+
+    // The planning probe does ask dpkg (and the fixture's policy changes under it).
+    assert.equal(runProbe(env, builtins("rex-server")).inv.rexServer.serviceVerified, true);
+    assert.equal(existsSync(join(h.marks, "dpkg-ran")), true, "the full probe runs dpkg -S");
+    rmSync(join(h.marks, "dpkg-ran"));
+    rmSync(join(h.marks, "restart"));
+
+    const opts: RestartOptions = { ...RESTART, previousInstanceId: "inst-1", serviceVerified: true, timeoutMs: 5_000 };
+    const runnerFor = () => {
+      let t = 0;
+      return new LocalRunner({ env, restart: { now: () => t, sleep: async (ms) => { t += ms; }, pollIntervalMs: 1000 } });
+    };
+    // The handoff check never runs dpkg, so nothing can change the policy after it was read.
+    await runnerFor().restartRexServer(opts);
+    assert.equal(existsSync(join(h.marks, "dpkg-ran")), false, "the live check never runs dpkg -S");
+    assert.equal(existsSync(join(h.marks, "stop-called")), true, "Restart=always held through the check");
+    rmSync(join(h.marks, "stop-called"));
+
+    // The policy changes from always to on-failure right before the live check: restart_pending.
+    writeFileSync(join(h.marks, "flip-on-status"), "");
+    const stale = await runnerFor().restartRexServer(opts);
+    assert.equal(stale.status, "restart_pending", stale.note ?? "");
+    assert.equal(existsSync(join(h.marks, "stop-called")), false, "the server was not stopped");
+    assert.equal(existsSync(join(h.marks, "dpkg-ran")), false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R1-10 a Node process running the installed Pi script under `rex-pack - CLI tools` is in use", () => {
+  for (const rel of ["vendor/pi-coding-agent/dist/bundle/cli.js", "vendor/pi/dist/main.js"]) {
+    const h = host();
+    try {
+      // The installed `pi` link resolves into a directory whose name has a spaced hyphen.
+      const script = exe(join(h.root, "rex-pack - CLI tools", rel), '#!/bin/sh\necho "0.70.0"\n');
+      symlinkSync(script, join(h.fake, "pi"));
+      fakePs(h.fake, [
+        [`  300     1 node ${script} --mode rpc`, "/opt/homebrew/bin/node"],
+        // rex-pack itself with plain arguments still never counts.
+        ["  301     1 node /Users/me/rex-pack - launch pi", "/opt/homebrew/bin/node"],
+      ]);
+      const r = runProbe(h.env, builtins("pi"));
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.inv.clis.pi!.realPath, script, rel);
+      assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, { pi: 1 }, rel);
+      assert.equal(r.inv.clis.pi!.inUse, true, rel);
+      assert.equal(r.inv.clis.pi!.inUseUnknown, false, rel);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test("R1-14 an empty listing at 10 ms with a host-status reply at 4,960 ms of 5,000 keeps the nonce and the warning", async () => {
+  const run = async (slowStatus: boolean) => {
+    let t = 0;
+    let label = "";
+    let statuses = 0;
+    const rex = new FakeRex({
+      new: (args) => { label = args[1]!; return { exitCode: null, transportError: "connection reset" }; },
+      // Before the listing the pinned host answers at 10 ms; the check after it returns at 4,960 ms.
+      "server status": () => {
+        statuses++;
+        if (statuses === 1) t = 10;
+        else if (statuses === 2 && slowStatus) t = 4_960;
+        return status("x");
+      },
+      // The session becomes visible at 3,000 ms.
+      ls: () => ({ exitCode: 0, stdout: JSON.stringify({ sessions: t >= 3_000 ? [{ session_id: "session:late", label }] : [] }) }),
+      kill: () => ({ exitCode: 0 }),
+    });
+    const runner = new RexRemoteRunner({
+      rex, selector: "afk", expectedHostId: "host-1", now: () => t, sleep: async (ms) => { t += ms; }, cleanupBudgetMs: 5_000,
+    });
+    const r = await runner.execAction({ kind: "argv", file: "true", args: [] }, { timeoutMs: 1_000 });
+    return { r, rex, runner, label };
+  };
+
+  const slow = await run(true);
+  assert.ok(slow.label, "a session label was used");
+  assert.equal(slow.rex.sub("ls").length, 1, "only the early listing ran");
+  assert.match(slow.r.cleanupWarning ?? "", /could not confirm cleanup on afk/);
+  assert.equal(slow.runner.registeredNonces.size, 1, "the nonce is kept");
+  assert.equal(slow.runner.unresolvedCleanupWarnings().length, 1);
+  assert.equal(slow.rex.sub("kill").length, 0);
+
+  // With prompt status replies the same fixture finds the late session and kills it.
+  const fast = await run(false);
+  assert.equal(fast.r.cleanupWarning, undefined);
+  assert.deepEqual(fast.rex.sub("kill").map((c) => c.args), [["kill", "session:late"]]);
+  assert.equal(fast.runner.registeredNonces.size, 0);
+});

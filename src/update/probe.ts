@@ -147,6 +147,11 @@ export const UPDATE_SESSION_PREFIX = "rex-pack-update-";
 const DEFAULT_PROBE_TIMEOUT_MS = 120_000;
 const DEFAULT_VERSION_TIMEOUT_MS = 30_000;
 const CLEANUP_BUDGET_MS = 5_000;
+/**
+ * After an ambiguous create, an empty session listing clears the nonce only when it was requested
+ * at most this long before the end of the cleanup budget (the closing observation).
+ */
+const CLOSING_LIST_FRESH_MS = 1_500;
 const OUTPUT_TAIL_BYTES = 256 * 1024;
 const ACTIVE_JOB_STATUSES = ["launching", "running", "blocked", "waiting"] as const;
 
@@ -277,7 +282,8 @@ const PROBE_SCRIPT = SH_COMMON + sh`
 # rex-pack update probe. Arguments: NONCE FLAGS, then groups of five: ID KIND CLI COMMAND CUSTOM.
 # FLAGS: 0 or 1 (legacy: 1 = check the jobs database), or letters: d = check the jobs database,
 # o = check the jobs database only if this host has a reader (the caller already checked it),
-# l = this is the coordinator's own machine, g = guard mode: EXPECT_REAL EXPECT_EXE
+# l = this is the coordinator's own machine, s = service-only (the Rex server's status and its
+# supervisor, nothing else; no targets), g = guard mode: EXPECT_REAL EXPECT_EXE
 # EXPECT_NPM_PREFIX JOB_NAMES UPDATER, one target group, then the update command. Guard mode first
 # resolves the target, its npm package, and its settings (the potentially slow lookups), then takes
 # the process and job snapshots, then makes only short file, prefix, and executable checks, and
@@ -289,7 +295,7 @@ nonce=$1
 flags=$2
 shift 2
 case "$nonce" in ''|*[!A-Za-z0-9]*) echo "rex-pack update probe: bad nonce" >&2; exit 2 ;; esac
-dbcheck=0; dbopt=0; guard=0
+dbcheck=0; dbopt=0; guard=0; svconly=0
 case "$flags" in
   1) dbcheck=1 ;;
   0) ;;
@@ -297,6 +303,7 @@ case "$flags" in
     case "$flags" in *d*) dbcheck=1 ;; esac
     case "$flags" in *o*) dbcheck=1; dbopt=1 ;; esac
     case "$flags" in *g*) guard=1 ;; esac
+    case "$flags" in *s*) svconly=1 ;; esac
     ;;
 esac
 # Every check here must only ever see this machine's own Rex server, local or remote: an inherited
@@ -306,11 +313,13 @@ jobs_db_override=$\{RP_JOBS_DB:-}
 unset RP_JOBS_DB
 node_reader=$\{RP_NODE_EXE:-}
 unset RP_NODE_EXE
-g_real=""; g_exe=""; g_npm=""; g_names=""; g_cli=""; g_custom=""; g_updater=""
+g_real=""; g_exe=""; g_npm=""; g_names=""; g_wnames=""; g_provs=""; g_cli=""; g_custom=""; g_updater=""
 if [ "$guard" = 1 ]; then
   if [ $# -lt 10 ]; then echo "rex-pack update guard: missing arguments" >&2; exit 2; fi
   g_real=$1; g_exe=$2; g_npm=$3; g_names=$4; g_updater=$5
   shift 5
+  # Worker names, then "|", then extra providers folded into this target (a shared installation).
+  case "$g_names" in *'|'*) g_wnames=$\{g_names%%"|"*}; g_provs=$\{g_names#*"|"} ;; *) g_wnames=$g_names; g_provs="" ;; esac
 fi
 unset MUSE_LAUNCHER_INSTALL
 MUSE_NO_AUTO_UPDATE=1 MUSE_LOGIN=0 MISE_AUTO_INSTALL=0 CI=1 NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1
@@ -574,7 +583,8 @@ service_check() {
   return 0
 }
 
-probe_rex() {
+# rex_status: this machine's Rex server status (pid, instance, host) and the running binary.
+rex_status() {
   r_cmd=$(resolve_exe rex) || r_cmd=""
   r_pathreal=""; [ -n "$r_cmd" ] && r_pathreal=$(rp "$r_cmd")
   r_pid=""; r_inst=""; r_host=""; r_rver=""; r_sess=""; r_status=false; r_running=""; r_runreal=""
@@ -589,6 +599,39 @@ probe_rex() {
     if [ -z "$r_running" ]; then r_running=$(ps -p "$r_pid" -o comm= 2>/dev/null | sed -n '1p'); fi
     case "$r_running" in /*) r_runreal=$(rp "$r_running") ;; *) r_running="" ;; esac
   fi
+}
+
+# rex_service: the supervisor that owns the running server (from its unit or agent file), then
+# service_check. Only short file reads and one systemctl or launchctl query.
+rex_service() {
+  r_app=false
+  case "$r_runreal|$r_running" in *"/Rex Server.app/"*|*"/Rex.app/"*) r_app=true ;; esac
+  r_svc=none; r_unit=""
+  if [ "$r_app" = true ]; then r_svc=rex-app
+  elif [ "$os" = darwin ] && [ -f "$HOME/Library/LaunchAgents/com.superlogical.rex.server.plist" ]; then
+    r_svc=launchd; r_unit="$HOME/Library/LaunchAgents/com.superlogical.rex.server.plist"
+  elif [ "$os" = linux ] && [ -f "$HOME/.config/systemd/user/rex.service" ]; then
+    r_svc=systemd-user; r_unit="$HOME/.config/systemd/user/rex.service"
+  fi
+  if [ -n "$r_unit" ] && [ -n "$r_runreal" ]; then
+    r_hrel="%h$\{r_runreal#"$HOME"}"
+    if ! grep -qF "$r_runreal" "$r_unit" 2>/dev/null && ! grep -qF "$r_running" "$r_unit" 2>/dev/null \
+      && ! grep -qF "$r_hrel" "$r_unit" 2>/dev/null; then r_svc=unknown; fi
+  fi
+  service_check
+}
+
+# probe_rex_service: the live handoff check only (status, then the supervisor), with no package,
+# Homebrew, version, process, or job lookups, so nothing slow runs after the service is read.
+probe_rex_service() {
+  rex_status
+  rex_service
+  printf '{"statusOk":%s,"hostId":%s,"instanceId":%s,"pid":%s,"serviceManager":"%s","serviceVerified":%s}' \
+    "$r_status" "$(js "$r_host")" "$(js "$r_inst")" "$(jn "$r_pid")" "$r_svc" "$r_svcok"
+}
+
+probe_rex() {
+  rex_status
   # Homebrew owns the running keg when it is in this prefix's Cellar/rex and the formula is installed;
   # that ownership holds whether or not the formula is linked. The stable link is the prefix's
   # bin/rex (never a versioned Cellar bin directory that happens to be on PATH), and only when it
@@ -626,21 +669,7 @@ probe_rex() {
   if [ -n "$r_bin" ] && bounded 15 "$work/rv" "$r_bin" version; then r_dver=$(version_of rex "$work/rv"); fi
   r_v=$r_rver; [ -n "$r_v" ] || r_v=$r_dver
   case "$r_v" in *-preview*) r_chan=preview ;; *-snapshot*) r_chan=snapshot ;; '') r_chan="" ;; *) r_chan=stable ;; esac
-  r_app=false
-  case "$r_runreal|$r_running" in *"/Rex Server.app/"*|*"/Rex.app/"*) r_app=true ;; esac
-  r_svc=none; r_unit=""
-  if [ "$r_app" = true ]; then r_svc=rex-app
-  elif [ "$os" = darwin ] && [ -f "$HOME/Library/LaunchAgents/com.superlogical.rex.server.plist" ]; then
-    r_svc=launchd; r_unit="$HOME/Library/LaunchAgents/com.superlogical.rex.server.plist"
-  elif [ "$os" = linux ] && [ -f "$HOME/.config/systemd/user/rex.service" ]; then
-    r_svc=systemd-user; r_unit="$HOME/.config/systemd/user/rex.service"
-  fi
-  if [ -n "$r_unit" ] && [ -n "$r_runreal" ]; then
-    r_hrel="%h$\{r_runreal#"$HOME"}"
-    if ! grep -qF "$r_runreal" "$r_unit" 2>/dev/null && ! grep -qF "$r_running" "$r_unit" 2>/dev/null \
-      && ! grep -qF "$r_hrel" "$r_unit" 2>/dev/null; then r_svc=unknown; fi
-  fi
-  service_check
+  rex_service
   r_sys=false
   if [ -n "$r_runreal" ]; then
     case "$r_runreal" in
@@ -674,6 +703,19 @@ probe_rex() {
     "$(js "$r_brew")" "$r_sys" "$r_w" "$r_match" "$(jn "$r_sess")"
 }
 
+# Service-only mode: the live check right before a local stop. It reads nothing else and returns
+# right after the supervisor check.
+if [ "$svconly" = 1 ]; then
+  probe_rex_service >"$work/rex.json"
+  {
+    printf '{"v":1,"os":"%s","arch":"%s","clis":{},"ps":{"ok":false,"counts":{}},"jobs":{"state":"skipped","names":{},"pairs":[]},"rex":' "$os" "$arch"
+    cat "$work/rex.json"
+    printf '}'
+  } >"$work/result.json"
+  frame "$nonce" "$work/result.json"
+  exit 0
+fi
+
 want_rex=false
 : >"$work/clis"
 : >"$work/targets"
@@ -685,7 +727,9 @@ while [ $# -ge 5 ]; do
     # settings) first, so the process and job snapshots below are the last thing before exec.
     if [ "$guard" = 1 ]; then g_id=$1; g_cmd=$4; fi
     probe_cli "$1" "$3" "$4" "$5"
-    printf '%s\t%s\t%s\t%s\n' "$1" "$3" "$\{4##*/}" "$5" >>"$work/targets"
+    # The resolved script or executable (realPath, resolvedExecutable) lets the process scan match
+    # an installed script by its exact path before reading options.
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$3" "$\{4##*/}" "$5" "$c_real" "$c_exe" >>"$work/targets"
     g_cli=$3; g_custom=$5
   fi
   shift 5
@@ -719,14 +763,28 @@ if [ "$ps_ok" = true ]; then
       if (b == "agy" || s == "agy" || b ~ /^antigravity(-cli)?$/) return "agy"
       if (b == "pi" || s == "pi" || script ~ /\/dist\/bundle\/cli\.js$/ || script ~ /pi-coding-agent\//) return "pi"
       if (b == "grok" || s == "grok" || b ~ /^grok-[0-9]/) return "grok"
-      if (b == "muse" || s == "muse" || b ~ /^muse-bin/) return "muse"
+      if (b == "muse" || s == "muse" || b ~ /^muse-bin/ || s ~ /^muse-bin-/) return "muse"
       return ""
     }
     # rex-pack itself (its launcher or its built CLI script), never merely a path that mentions it.
     function selfcli(p) { return p ~ /(^|\/)rex-pack$/ || p ~ /\/rex-pack\/dist\/cli\.js$/ }
     function customhit(p,   i) { for (i = 0; i < nt; i++) if (tcustom[i] == "1" && base(p) == tbase[i]) return 1; return 0 }
     BEGIN { nt = 0 }
-    FILENAME == ARGV[1] { split($0, f, "\t"); tid[nt] = f[1]; tcli[nt] = f[2]; tbase[nt] = f[3]; tcustom[nt] = f[4]; nt++; next }
+    # pathat(s, p): p occurs in s as a whole argument run (start or blank before, end or blank after).
+    function pathat(s, p,   i, rest, off, b, a) {
+      if (p == "" || p !~ /^\//) return 0
+      rest = s; off = 0
+      while ((i = index(rest, p)) > 0) {
+        b = (off + i == 1) ? " " : substr(s, off + i - 1, 1)
+        a = substr(s, off + i + length(p), 1)
+        if ((b == " " || b == "\t") && (a == "" || a == " " || a == "\t")) return 1
+        off += i; rest = substr(s, off + 1)
+      }
+      return 0
+    }
+    FILENAME == ARGV[1] {
+      split($0, f, "\t"); tid[nt] = f[1]; tcli[nt] = f[2]; tbase[nt] = f[3]; tcustom[nt] = f[4]; treal[nt] = f[5]; texe[nt] = f[6]; nt++; next
+    }
     FILENAME == ARGV[2] {
       l = $0; sub(/^[ \t]+/, "", l); p = l; sub(/[ \t].*$/, "", p); c = l; sub(/^[0-9]+[ \t]+/, "", c); sub(/[ \t]+$/, "", c)
       comm[p] = c; next
@@ -753,7 +811,7 @@ if [ "$ps_ok" = true ]; then
           }
         }
       }
-      b0 = base(exe); script = ""; j = k + 1
+      b0 = base(exe); script = ""; j = k + 1; realhit = -1
       if (b0 == "env") {
         while (j <= n && (tok[j] ~ /^-/ || tok[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/)) { if (tok[j] == "-u" || tok[j] == "-C") j++; j++ }
         if (j <= n) { exe = tok[j]; b0 = base(exe); j++ }
@@ -770,7 +828,21 @@ if [ "$ps_ok" = true ]; then
         # at once only where the path certainly ends (the end of the line or a flag). Anywhere else,
         # such as "rex-pack tools/..." or "rex-pack CLI tools/...", the rest of the argument tail is
         # still read, and the process is only treated as rex-pack when no longer reading names a CLI.
+        # An installed script is matched by its exact path first, before any option or hyphen in
+        # the argument tail is read: "node /x/rex-pack - CLI tools/.../cli.js" still names it.
+        # Then the unambiguous installed-script suffixes of the known CLIs.
         if (!inline && j <= n) {
+          tail = tok[j]; for (m = j + 1; m <= n; m++) tail = tail " " tok[m]
+          for (i = 0; i < nt && realhit < 0; i++) {
+            if (tcustom[i] == "1") continue
+            if (pathat(tail, treal[i])) { realhit = i; script = treal[i] }
+            else if (pathat(tail, texe[i])) { realhit = i; script = texe[i] }
+          }
+          if (realhit < 0 && match(tail, /(pi-coding-agent\/dist\/bundle\/cli\.js|@openai\/codex\/bin\/codex\.js|@anthropic-ai\/claude-code\/cli\.js|\/muse-bin-[^ \t\/]*)([ \t]|$)/)) {
+            script = substr(tail, 1, RSTART + RLENGTH - 1); sub(/[ \t]$/, "", script)
+          }
+        }
+        if (!inline && j <= n && script == "") {
           script = tok[j]; acc = tok[j]; selfacc = ""
           for (m = j; m <= n && m < j + 12; m++) {
             if (m > j) { if (tok[m] ~ /^-/) break; acc = acc " " tok[m] }
@@ -789,7 +861,7 @@ if [ "$ps_ok" = true ]; then
       c = cls(exe, script)
       for (i = 0; i < nt; i++) {
         if (tcustom[i] == "1") { if (b0 == tbase[i] || base(script) == tbase[i]) count[i]++ }
-        else if (c != "" && tcli[i] == c) count[i]++
+        else if (i == realhit || (c != "" && tcli[i] == c)) count[i]++
       }
     }
     END { ORS = ""; printf "{"; sep = ""; for (i = 0; i < nt; i++) if (count[i] > 0) { printf "%s\"%s\":%d", sep, esc(tid[i]), count[i]; sep = "," } printf "}" }
@@ -846,9 +918,10 @@ if [ "$guard" = 1 ]; then
   # job_match: an active job's provider is the guarded target's own CLI adapter, or its worker name
   # is one of the target's worker names. A provider is never compared with worker names.
   job_match() {
-    LC_ALL=C awk -F '\t' -v names=",$g_names," -v cli="$g_cli" -v custom="$g_custom" '
+    LC_ALL=C awk -F '\t' -v names=",$g_wnames," -v provs=",$g_provs," -v cli="$g_cli" -v custom="$g_custom" '
       { p = tolower($1); w = tolower($2)
-        if ((custom != "1" && p != "" && p == cli) || (w != "" && index(names, "," w ",") > 0)) found = 1 }
+        if ((custom != "1" && p != "" && p == cli) || (p != "" && index(provs, "," p ",") > 0) ||
+            (w != "" && index(names, "," w ",") > 0)) found = 1 }
       END { exit found ? 0 : 1 }' "$work/jobs"
   }
   # updater_ok: the update command's executable still exists and is not a version-manager shim
@@ -1349,7 +1422,17 @@ function pick<T extends string>(values: readonly T[], v: unknown, fallback: T): 
 
 /** A job's stored provider (its adapter) counts only against the target running that canonical CLI. */
 function providerMatchesTarget(provider: string, target: TargetSpec): boolean {
-  return !target.customWrapper && target.cli !== null && provider.toLowerCase() === target.cli;
+  return providersOf(target).includes(provider.toLowerCase());
+}
+
+/**
+ * Lowercase providers (canonical CLI adapters) whose jobs count against a target: its own CLI, plus
+ * every other CLI folded into it because they share one installation.
+ */
+function providersOf(target: TargetSpec): string[] {
+  const own = !target.customWrapper && target.cli !== null ? [target.cli] : [];
+  const merged = (target as ScopedTargetSpec).providers ?? [];
+  return [...new Set([...own, ...merged].map((p) => p.toLowerCase()).filter(Boolean))];
 }
 
 /**
@@ -1357,7 +1440,11 @@ function providerMatchesTarget(provider: string, target: TargetSpec): boolean {
  * A target's own ID is one of its worker names unless another target claims that name as a worker
  * alias (`workers.codex.use = "pi"`: a job for worker `codex` runs Pi, so it marks only Pi busy).
  */
-export type ScopedTargetSpec = TargetSpec & { workerNames?: readonly string[] };
+export type ScopedTargetSpec = TargetSpec & {
+  workerNames?: readonly string[];
+  /** Extra providers that count against this target (CLIs folded into it on a shared installation). */
+  providers?: readonly string[];
+};
 
 /**
  * Attach `workerNames` to every target, using the whole list to find retargeted IDs. Targets that
@@ -1748,7 +1835,18 @@ export interface RestartDeps {
    * read before the update and can be stale). Anything but true leaves the server running. Without
    * it the local path never stops the server.
    */
-  verifyService?(req: { previousInstanceId: string; serviceManager: RexServiceManager; timeoutMs: number; signal?: AbortSignal }): Promise<boolean>;
+  verifyService?(req: ServiceVerifyRequest): Promise<boolean>;
+}
+
+export interface ServiceVerifyRequest {
+  previousInstanceId: string;
+  serviceManager: RexServiceManager;
+  /** The host the server must still report, when known. */
+  expectedHostId?: string | null;
+  /** The PID the server reported just before this check, when known: the supervisor must own it. */
+  pid?: number | null;
+  timeoutMs: number;
+  signal?: AbortSignal;
 }
 
 export interface BoundRestartRequest {
@@ -1949,7 +2047,8 @@ export async function restartRexServer(deps: RestartDeps, opts: RestartOptions):
     if (deps.verifyService) {
       try {
         serviceOk = await deps.verifyService({
-          previousInstanceId: opts.previousInstanceId, serviceManager: opts.serviceManager, timeoutMs: budget(30_000), ...sig,
+          previousInstanceId: opts.previousInstanceId, serviceManager: opts.serviceManager,
+          expectedHostId: opts.expectedHostId, pid: live.pid ?? null, timeoutMs: budget(30_000), ...sig,
         });
       } catch {
         serviceOk = false;
@@ -2249,9 +2348,13 @@ function envArgv(env: Record<string, string | null>, file: string, args: string[
   return ["env", ...unset, ...set, "/bin/sh", "-c", 'exec "$0" "$@"', file, ...args];
 }
 
-/** Lowercase job names that count against a target, for the on-host guard. */
+/**
+ * Lowercase job names that count against a target, for the on-host guard: worker names, then `|`,
+ * then extra providers (CLIs folded into this target on a shared installation).
+ */
 function guardNames(target: TargetSpec): string {
-  return workerNamesOf(target).map((n) => n.toLowerCase().replace(/[,\t\n]/g, "")).filter(Boolean).join(",");
+  const clean = (list: string[]): string => list.map((n) => n.toLowerCase().replace(/[,|\t\n]/g, "")).filter(Boolean).join(",");
+  return `${clean(workerNamesOf(target))}|${clean(providersOf(target))}`;
 }
 
 /**
@@ -2451,11 +2554,6 @@ export interface LocalRunnerOptions {
  * REX_SERVER removed, so an inherited REX_SERVER that names another machine can never make a local
  * probe, version read, or restart reach that machine's server.
  */
-/** The Rex server target, for the live service check right before a local stop. */
-const LIVE_REX_SERVER_SPEC: TargetSpec = {
-  id: REX_SERVER_TARGET, kind: "rex-server", cli: null, label: "Rex Server", command: "rex", aliases: [], customWrapper: false,
-};
-
 export class LocalRunner extends BaseRunner {
   protected readonly hostLabel: string;
   protected readonly manifestUrl: (channel: string) => string;
@@ -2489,15 +2587,28 @@ export class LocalRunner extends BaseRunner {
   }
 
   /**
-   * Run the probe's own service check again, now: the loaded unit or agent owns the running PID of
-   * the exact instance, is the same supervisor, and starts the server again after a clean stop.
+   * Run the probe's own service check again, now, in its service-only mode: `rex server status`
+   * (REX_SERVER unset) and then the loaded unit or agent, and nothing after it (no package, Homebrew,
+   * process, or job lookups), so nothing can change the supervisor between this check and the stop.
+   * It must own the running PID of the exact instance on the expected host, be the same supervisor,
+   * and start the server again after a clean stop.
    */
-  private async verifyServiceLive(req: { previousInstanceId: string; serviceManager: RexServiceManager; timeoutMs: number; signal?: AbortSignal }): Promise<boolean> {
-    const timer = AbortSignal.timeout(Math.max(1, req.timeoutMs));
-    const signal = req.signal ? AbortSignal.any([req.signal, timer]) : timer;
-    const info = await this.preflightTarget(LIVE_REX_SERVER_SPEC, signal);
-    return "serviceVerified" in info && info.probeError === undefined && info.serviceVerified === true
-      && info.serviceManager === req.serviceManager && info.instanceId === req.previousInstanceId;
+  private async verifyServiceLive(req: ServiceVerifyRequest): Promise<boolean> {
+    const timeoutMs = Math.max(1, req.timeoutMs);
+    const nonce = newNonce();
+    const r = await this.execAction(
+      { kind: "argv", file: "/bin/sh", args: ["-c", PROBE_SCRIPT, "rex-pack-probe", nonce, "s"] },
+      { timeoutMs, ...(req.signal ? { signal: req.signal } : {}) },
+    );
+    if (r.aborted || r.timedOut || r.exitCode !== 0) return false;
+    const raw = extractFramedJson(r.stdout, nonce);
+    if (!isObj(raw) || raw.v !== 1 || !isObj(raw.rex)) return false;
+    const rex = raw.rex;
+    if (rex.statusOk !== true || rex.serviceVerified !== true) return false;
+    if (rex.serviceManager !== req.serviceManager || rex.instanceId !== req.previousInstanceId) return false;
+    if (req.expectedHostId != null && rex.hostId !== req.expectedHostId) return false;
+    if (req.pid != null && rex.pid !== req.pid) return false;
+    return true;
   }
 
   protected rex(args: string[], opts: { timeoutMs: number; signal?: AbortSignal }): Promise<ExecResult> {
@@ -2990,9 +3101,13 @@ export class RexRemoteRunner extends BaseRunner {
       const listed = await this.rex(["ls", "--json"], { timeoutMs: left(), signal });
       return listed.exitCode === 0 && !listed.transportError ? parseSessions(listed.stdout, true) : null;
     };
-    /** Sessions on the verified host, or null when the host or the listing cannot be confirmed. */
-    const verifiedList = async (): Promise<Array<{ id: string; label: string }> | null> => {
+    /**
+     * Sessions on the verified host, or null when the host or the listing cannot be confirmed.
+     * `requested` receives the time the listing itself was asked for.
+     */
+    const verifiedList = async (requested?: (at: number) => void): Promise<Array<{ id: string; label: string }> | null> => {
       if (!(await hostOk())) return null;
+      requested?.(this.now());
       const sessions = await list();
       if (sessions === null || !(await hostOk())) return null;
       return sessions;
@@ -3029,8 +3144,11 @@ export class RexRemoteRunner extends BaseRunner {
       let found: Array<{ id: string; label: string }> | null = null;
       let closingVerified = false;
       for (;;) {
-        const sessions = await verifiedList();
-        closingVerified = sessions !== null;
+        let listRequestedAt = -Infinity;
+        const sessions = await verifiedList((at) => { listRequestedAt = at; });
+        // An empty listing closes the search only when it was asked for near the end of the budget:
+        // a slow host-status reply after an early listing leaves the rest of the budget unobserved.
+        closingVerified = sessions !== null && deadline - listRequestedAt <= CLOSING_LIST_FRESH_MS;
         if (sessions !== null) {
           found = sessions.filter((x) => x.label === label);
           if (found.length > 0) break;

@@ -11,7 +11,7 @@ import {
 import type {
   ActiveRexSessions, GuardedExecResult, ReadVersionOptions, RestartOptions, RexRestartResult, TargetGuard,
 } from "../src/update/probe.ts";
-import { RexRemoteRunner, LocalRunner } from "../src/update/probe.ts";
+import { inventoryFromProbe, RexRemoteRunner, LocalRunner } from "../src/update/probe.ts";
 import { defaultCreateRunner } from "../src/update/runner.ts";
 import type {
   CliProbeInfo, ExecAction, ExecResult, HostInventory, RexExec, RexServerProbeInfo, TargetSpec,
@@ -123,7 +123,7 @@ interface FakeHostOptions {
   probeError?: string;
   probeThrows?: string;
   /** Preflight overrides per target ID (called each time). */
-  preflight?: Record<string, () => CliProbeInfo | RexServerProbeInfo>;
+  preflight?: Record<string, (target: TargetSpec) => CliProbeInfo | RexServerProbeInfo>;
   /** Exec result per target ID. Default: success. */
   exec?: Record<string, () => ExecResult>;
   /** Version after an update, per target ID. Default "2.0.0". */
@@ -215,7 +215,7 @@ class FakeRunner implements HostRunner {
     this.preflightSignals.push(signal);
     if (this.opts.preflightDelayMs) await sleep(this.opts.preflightDelayMs);
     const override = this.opts.preflight?.[target.id];
-    if (override) return override();
+    if (override) return override(target);
     const inv = this.inventory([target]);
     return target.kind === "rex-server" ? inv.rexServer : inv.clis[target.id]!;
   }
@@ -1121,4 +1121,49 @@ test("R4 R1-25: specs carry worker names fixed against every configured target, 
   const { report } = await planAndRun(h, { hosts: ["alpha"], only: ["codex"] }, { yes: true });
   assert.equal(result(report, "alpha", "codex").status, "updated");
   assert.deepEqual(seen.get("codex"), [], "a job for worker `codex` runs Pi and never marks Codex busy");
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Round 5 regressions
+
+test("R5-33 a waiting job for any CLI folded into a shared installation keeps it skipped in preflight and the guard", async () => {
+  const shared = cli({ resolvedPath: "/opt/shared/bin/agent", realPath: "/opt/shared/bin/agent", versionRaw: "1.0.0" });
+  // A job for Codex (by provider only, or by worker name only) while Claude survives the fold.
+  const busyFor = (target: TargetSpec, pair: [string | null, string | null, number]): boolean => {
+    const raw = { v: 1, os: "linux", arch: "amd64", clis: { [target.id]: { installed: true } }, ps: { ok: true, counts: {} }, rex: null };
+    return inventoryFromProbe(raw, [target], "alpha", { jobs: { state: "ok", names: {}, pairs: [pair] } }).clis[target.id]!.inUse;
+  };
+  for (const pair of [["codex", null, 1], [null, "codex", 1]] as Array<[string | null, string | null, number]>) {
+    const seen: TargetSpec[] = [];
+    // Preflight: the waiting Codex job is already there.
+    const pre = harness({
+      alpha: {
+        clis: { claude: shared, codex: shared },
+        preflight: { claude: (t) => { seen.push(t); return { ...shared, inUse: busyFor(t, pair) }; } },
+        guard: () => ({ passed: true, reason: null }),
+      },
+    });
+    const p = await planAndRun(pre, { hosts: ["alpha"], only: ["claude,codex"] }, { yes: true });
+    const targets = p.plan.hosts[0]!.targets.filter((t) => t.kind === "cli");
+    assert.equal(targets.length, 1, JSON.stringify(targets.map((t) => t.targetId)));
+    assert.equal(targets[0]!.targetId, "claude");
+    assert.ok(targets[0]!.aliases.includes("codex"));
+    assert.equal(seen.length, 1, "preflight ran on the merged target");
+    const r = result(p.report, "alpha", "claude");
+    assert.equal(r.status, "skipped", JSON.stringify(pair));
+    assert.equal(r.reason, "in_use");
+    assert.equal(pre.runners.get("alpha")!.execCalls.length, 0, "the updater never ran");
+
+    // Final guard: the job starts waiting after preflight.
+    const late = harness({
+      alpha: {
+        clis: { claude: shared, codex: shared },
+        guard: (t) => (busyFor(t, pair) ? { passed: false, reason: "it is in use by an active rex-pack job" } : { passed: true, reason: null }),
+      },
+    });
+    const g = await planAndRun(late, { hosts: ["alpha"], only: ["claude,codex"] }, { yes: true });
+    assert.equal(late.runners.get("alpha")!.guardCalls.length, 1);
+    assert.equal(late.runners.get("alpha")!.execCalls.length, 0, `the guard refused ${JSON.stringify(pair)}`);
+    assert.notEqual(result(g.report, "alpha", "claude").status, "updated");
+  }
 });
