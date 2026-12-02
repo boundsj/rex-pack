@@ -3155,7 +3155,9 @@ test("R1-10 (R7) interpreter options and a spaced relative script path never hid
       fakePs(h.fake, [[`  300     1 ${line}`, "/opt/homebrew/bin/node"]]);
       const r = runProbe(h.env, builtins("pi", "codex"));
       assert.equal(r.status, 0, r.stderr);
-      assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, { pi: 1 }, line);
+      // (R8) "./codex tools/..." may also be ./codex with a prompt, so both plausible targets count.
+      const want = line.includes("./codex ") ? { pi: 1, codex: 1 } : { pi: 1 };
+      assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, want, line);
       assert.equal(r.inv.clis.pi!.inUse, true, line);
       assert.equal(r.inv.clis.pi!.inUseUnknown, false, line);
     } finally {
@@ -3209,6 +3211,119 @@ test("R6-34 (R7) a positively matched script still stops the scan before prompt 
       assert.equal(r.status, 0, r.stderr);
       assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, { pi: 1 }, line);
       assert.equal(r.inv.clis.codex!.inUse, false, line);
+    }
+  } finally {
+    h.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Round 8 regressions
+
+/** Muse installed as a fixture launcher, with a marking updater. */
+function museInstall(h: ReturnType<typeof host>) {
+  const launcher = exe(join(h.root, "path/to/bin/muse"), '#!/bin/sh\n# Muse launcher v4: execs muse-bin-<version>\necho "1.4.25-R9361.1"\n');
+  symlinkSync(launcher, join(h.fake, "muse"));
+  const updater = exe(join(h.root, "muse-update"), '#!/bin/sh\ntouch "$MARKS/muse-updated"\n');
+  const action: ExecAction = { kind: "argv", file: updater, args: [] };
+  return { launcher, action, guard: { expectedRealPath: launcher } };
+}
+
+type R8Case = { name: string; line: (h: ReturnType<typeof host>) => [string, string]; target: "pi" | "muse"; inUse: string[] };
+const R8_CASES: R8Case[] = [
+  {
+    // One quoted script under "./codex CLI tools/", or ./codex with a prompt: ps args cannot tell.
+    name: "R1-10 spaced multiword relative directory",
+    line: () => ["node ./codex CLI tools/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js --mode rpc", "/opt/homebrew/bin/node"],
+    target: "pi", inUse: ["pi", "codex"],
+  },
+  {
+    // A filename as Pi's positional prompt never replaces the matched Pi script. "./pi src/codex.js"
+    // could also be one spaced script path, so Codex is held too.
+    name: "R6-34 positional filename prompt",
+    line: () => ["node ./pi src/codex.js", "/opt/homebrew/bin/node"],
+    target: "pi", inUse: ["pi", "codex"],
+  },
+  {
+    // sh -C is noclobber and takes no value, so the launcher path is the script. (A space-free
+    // path: under the spaced fixture root a swallowed first fragment would leave ".../muse" behind.)
+    name: "R8-35 sh -C launcher",
+    line: () => ["/bin/sh -C /path/to/bin/muse", "/bin/sh"],
+    target: "muse", inUse: ["muse"],
+  },
+];
+
+test("R8 every plausible script target is in use at preflight", () => {
+  for (const c of R8_CASES) {
+    const h = host();
+    try {
+      if (c.target === "pi") piInstall(h); else museInstall(h);
+      const npm = npmCodex(h);
+      fakePs(h.fake, [[`  300     1 ${c.line(h)[0]}`, c.line(h)[1]]]);
+      const r = runProbe(npm.env, builtins(c.target, "codex"));
+      assert.equal(r.status, 0, r.stderr);
+      const want = Object.fromEntries(c.inUse.map((id) => [id, 1]));
+      assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, want, c.name);
+      for (const id of [c.target, "codex"]) {
+        assert.equal(r.inv.clis[id]!.inUse, c.inUse.includes(id), `${c.name}: ${id}`);
+        assert.equal(r.inv.clis[id]!.inUseUnknown, false, `${c.name}: ${id}`);
+      }
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test("R8 the shell guard refuses the update for every plausible script target", async () => {
+  for (const c of R8_CASES) {
+    const h = host(["sqlite3"]);
+    try {
+      const p = c.target === "pi" ? piInstall(h) : museInstall(h);
+      fakePs(h.fake, [[`  300     1 ${c.line(h)[0]}`, c.line(h)[1]]]);
+      const [spec] = builtins(c.target);
+      const runner = new LocalRunner({ env: { ...h.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
+      const r = await runner.execTargetGuarded(spec!, p.action, p.guard, { timeoutMs: 30_000 });
+      assert.equal(r.guardPassed, false, `${c.name}: ${r.stderr}`);
+      assert.match(r.guardReason ?? "", /in use by a running process/, c.name);
+      assert.equal(existsSync(join(h.marks, `${c.target}-updated`)), false, `${c.name}: the updater ran`);
+    } finally {
+      h.cleanup();
+    }
+  }
+  // The Codex guard also refuses for the ambiguous "./codex CLI tools/..." row.
+  const h = host(["sqlite3"]);
+  try {
+    const c = npmCodex(h);
+    fakePs(h.fake, [[`  300     1 ${R8_CASES[0]!.line(h)[0]}`, "/opt/homebrew/bin/node"]]);
+    const [codex] = builtins("codex");
+    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
+    const r = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
+    assert.equal(r.guardPassed, false, r.stderr);
+    assert.match(r.guardReason ?? "", /in use by a running process/);
+    assert.equal(existsSync(join(h.marks, "npm-ran")), false, "the updater ran");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R8-35 value-taking options are scoped by interpreter", () => {
+  const h = host();
+  try {
+    museInstall(h);
+    for (const [line, comm, want] of [
+      // sh -o takes a value; -C does not.
+      ["/bin/sh -o errexit -C /path/to/bin/muse", "/bin/sh", { muse: 1 }],
+      ["/bin/bash +o posix /path/to/bin/muse", "/bin/bash", { muse: 1 }],
+      ["/bin/dash -C /path/to/bin/muse --session x", "/bin/dash", { muse: 1 }],
+      // Node's -C (conditions) still takes its value.
+      ["node -C development /opt/tools/bin/muse", "/opt/homebrew/bin/node", { muse: 1 }],
+      // Python -X consumes its value, so the launcher path is read as the script.
+      ["python3 -X dev /path/to/bin/muse", "/usr/bin/python3", { muse: 1 }],
+    ] as Array<[string, string, Record<string, number>]>) {
+      fakePs(h.fake, [[`  300     1 ${line}`, comm]]);
+      const r = runProbe(h.env, builtins("muse"));
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, want, line);
     }
   } finally {
     h.cleanup();

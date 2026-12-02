@@ -749,7 +749,16 @@ if [ "$ps_ok" = true ]; then
   ps -axo pid=,comm= >"$work/pscomm" 2>/dev/null || ps -eo pid=,comm= >"$work/pscomm" 2>/dev/null || : >"$work/pscomm"
   ps_counts=$(LC_ALL=C awk -v self="$self" "$esc_fn"'
     function base(p,   n) { n = p; sub(/.*\//, "", n); return n }
-    function interp(b) { return b ~ /^(node|nodejs|bun|deno|python[0-9.]*|sh|bash|zsh|dash|env)$/ }
+    function interp(b) { return b ~ /^(node|nodejs|bun|deno|python[0-9.]*|sh|bash|zsh|dash|ksh|env)$/ }
+    function shellb(b) { return b ~ /^(sh|bash|zsh|dash|ksh)$/ }
+    # takes_opt_val(b, t): option t of interpreter b consumes the next word as its value. Each
+    # interpreter has its own list: "-C" is a Node value option but noclobber (no value) in sh.
+    function takes_opt_val(b, t) {
+      if (shellb(b)) return t ~ /^[-+]o$/
+      if (b ~ /^python[0-9.]*$/) return t ~ /^-[mWXQ]$/
+      if (b ~ /^(node|nodejs|bun|deno)$/) return t ~ /^(-r|--require|--preload|--import|--loader|--experimental-loader|--conditions|-C|--env-file|--env-file-if-exists|--title|--redirect-warnings|--diagnostic-dir|--cpu-prof-dir|--cpu-prof-name|--heap-prof-dir|--heap-prof-name|--max-old-space-size|--max-semi-space-size|--stack-size|--input-type|--inspect-port|--debug-port|--openssl-config|--icu-data-dir|--report-dir|--report-directory|--report-filename|--report-signal|--heapsnapshot-signal|--trace-event-categories|--trace-event-file-pattern|--unhandled-rejections|--disable-warning|--dns-result-order|--watch-path|--secure-heap|--secure-heap-min|--experimental-config-file|--localstorage-file|--tsconfig-override|--cwd|--config)$/
+      return 0
+    }
     function helper(p) { return p != "" && (p ~ /\.app\/Contents\// || p ~ /Crashpad|ShipIt|ChatGPT for Chrome|Grok Bot/) }
     function samecmd(acc, cm,   ba, bc) {
       if (acc == cm) return 1
@@ -813,32 +822,33 @@ if [ "$ps_ok" = true ]; then
           }
         }
       }
-      b0 = base(exe); script = ""; j = k + 1; realhit = -1
+      b0 = base(exe); script = ""; j = k + 1; realhit = -1; nsc = 0; selfonly = 0
+      split("", sc); split("", seen); split("", hit)
       if (b0 == "env") {
         while (j <= n && (tok[j] ~ /^-/ || tok[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/)) { if (tok[j] == "-u" || tok[j] == "-C") j++; j++ }
         if (j <= n) { exe = tok[j]; b0 = base(exe); j++ }
       }
       if (interp(b0) && b0 != "env") {
         # The script argument is read from the original text of the line, so repeated spaces in its
-        # path survive. Options before it are skipped, with the value of each known value-taking
-        # option. At each candidate start an installed script is matched by its exact path at the
-        # start of the argument tail, before any option or hyphen in it is read: "node /x/rex-pack -
-        # CLI tools/.../cli.js" (with any run of spaces) still names it. Otherwise the script path
-        # can contain spaces: extend it token by token (up to a flag; a lone "-" may be part of a
-        # path) until it names a known CLI, ends in an installed-script suffix of one, or names a
-        # custom wrapper. A match stops there unless the next token continues a relative path
-        # ("./codex tools/.../pi-coding-agent/dist/bundle/cli.js"), and nothing after the matched
-        # script (prompt text such as "--print Review .../codex.js") is ever read. A rex-pack match
-        # counts at once only where the path certainly ends (the end of the line or a flag).
-        # Anywhere else, such as "rex-pack tools/..." or "rex-pack CLI tools/...", reading
-        # continues, and the process is only treated as rex-pack when no longer reading names a
-        # CLI. When nothing matches before the next flag (an unknown option value, or a preload
-        # path with a space, before further options), scanning resumes after those options.
-        inline = 0; first = ""
-        while (j <= n && script == "") {
-          while (j <= n && tok[j] ~ /^-/) {
+        # path survive. Options before it are skipped, with the value of each option that takes one
+        # for this interpreter (takes_opt_val). At each candidate start an installed script is
+        # matched by its exact path at the start of the argument tail, before any option or hyphen
+        # in it is read: "node /x/rex-pack - CLI tools/.../cli.js" still names it.
+        # Otherwise the script path can contain spaces, and ps args cannot show where it ends:
+        # "./codex CLI tools/.../pi-coding-agent/dist/bundle/cli.js" may be one quoted script or
+        # ./codex with a prompt. So the path is extended token by token (up to 12) until a flag or
+        # an absolute path ("/..." or "~...", which never continues a path after a space), and
+        # EVERY prefix that names a known CLI, ends in an installed-script suffix of one, or names
+        # a custom wrapper is recorded. Each plausible target is counted once for the process;
+        # an earlier match is never replaced by a later one. A rex-pack match drops the process
+        # only where its path certainly ends (the end of the line or a flag) or when no longer
+        # reading names a CLI. When nothing matches before the next flag or absolute path (an
+        # unknown option value, or a preload path with a space), scanning resumes there.
+        inline = 0; first = ""; selfacc = ""
+        while (j <= n) {
+          while (j <= n && (tok[j] ~ /^-/ || (shellb(b0) && tok[j] ~ /^\+/))) {
             if (tok[j] ~ /^(-e|--eval|-p|--print|-c)$/) { inline = 1; break }
-            if (tok[j] ~ /^(-r|--require|--preload|--import|--loader|--experimental-loader|--conditions|-C|--env-file|--env-file-if-exists|--title|--redirect-warnings|--diagnostic-dir|--cpu-prof-dir|--cpu-prof-name|--heap-prof-dir|--heap-prof-name|--max-old-space-size|--max-semi-space-size|--stack-size|--input-type|--inspect-port|--debug-port|--openssl-config|--icu-data-dir|--report-dir|--report-directory|--report-filename|--report-signal|--heapsnapshot-signal|--trace-event-categories|--trace-event-file-pattern|--unhandled-rejections|--disable-warning|--dns-result-order|--watch-path|--secure-heap|--secure-heap-min|--experimental-config-file|--localstorage-file|--tsconfig-override|--cwd|--config|-m|-W|-X)$/) j++
+            if (takes_opt_val(b0, tok[j])) j++
             j++
           }
           if (inline || j > n) break
@@ -849,43 +859,43 @@ if [ "$ps_ok" = true ]; then
             if (pathstart(rawtail, treal[i])) { realhit = i; script = treal[i] }
             else if (pathstart(rawtail, texe[i])) { realhit = i; script = texe[i] }
           }
-          if (script != "") break
-          pend = ""; selfacc = ""; next_j = 0
+          if (script != "") { sc[++nsc] = script; break }
+          next_j = 0; stop = ""
           for (m = j; m <= n && m < j + 12; m++) {
-            if (m > j && tok[m] ~ /^-./) { next_j = m; break }
+            if (m > j && tok[m] ~ /^-./) { next_j = m; stop = "flag"; break }
+            if (m > j && tok[m] ~ /^[\/~]/) { next_j = m; stop = "abs"; break }
             acc = substr(line, ts[j], te[m] - ts[j] + 1)
             if (cls("", acc) != "" || customhit(acc) || acc ~ /(pi-coding-agent\/dist\/bundle\/cli\.js|@openai\/codex\/bin\/codex\.js|@anthropic-ai\/claude-code\/cli\.js|\/muse-bin-[^ \t\/]*)$/) {
-              pend = acc; selfacc = ""
-              # A relative path continues past a space: "./codex tools/lib/...". A flag, a word
-              # without a slash, or an absolute path ends it, so prompt text is never read.
-              if (m < n && tok[m + 1] ~ /\// && tok[m + 1] !~ /^[-\/~]/) continue
-              break
+              if (!(acc in seen)) { seen[acc] = 1; sc[++nsc] = acc }
+              continue
             }
-            if (pend != "") {
-              if (m < n && tok[m + 1] ~ /\// && tok[m + 1] !~ /^[-\/~]/) continue
-              break
-            }
-            if (pend == "" && selfcli(acc)) {
-              if (m == n || tok[m + 1] ~ /^-./) { script = acc; break }
+            if (nsc == 0 && selfcli(acc)) {
+              if (m == n || tok[m + 1] ~ /^-./) { selfonly = 1; break }
               if (selfacc == "") selfacc = acc
             }
           }
-          if (script != "") break
-          if (pend != "") { script = pend; break }
-          if (selfacc != "") { script = selfacc; break }
+          if (selfonly || nsc > 0) break
+          if (selfacc != "" && stop != "abs") break
           if (next_j == 0) break
           j = next_j
         }
-        if (script == "") script = first
+        if (nsc == 0 && selfacc != "") selfonly = 1
+        if (nsc == 0 && !selfonly) sc[++nsc] = first
       }
-      if (selfcli(exe) || selfcli(script)) next
+      if (selfonly || selfcli(exe)) next
       if (line ~ /(^|[ \t])--chrome-native-host([ \t=]|$)/) next
-      if (helper(exe) || helper(script)) next
-      c = cls(exe, script)
-      for (i = 0; i < nt; i++) {
-        if (tcustom[i] == "1") { if (b0 == tbase[i] || base(script) == tbase[i]) count[i]++ }
-        else if (i == realhit || (c != "" && tcli[i] == c)) count[i]++
+      if (helper(exe)) next
+      if (nsc == 0) sc[++nsc] = ""
+      for (q = 1; q <= nsc; q++) {
+        sv = sc[q]
+        if (selfcli(sv) || helper(sv)) continue
+        c = cls(exe, sv)
+        for (i = 0; i < nt; i++) {
+          if (tcustom[i] == "1") { if (b0 == tbase[i] || base(sv) == tbase[i]) hit[i] = 1 }
+          else if (i == realhit || (c != "" && tcli[i] == c)) hit[i] = 1
+        }
       }
+      for (i = 0; i < nt; i++) if (hit[i]) count[i]++
     }
     END { ORS = ""; printf "{"; sep = ""; for (i = 0; i < nt; i++) if (count[i] > 0) { printf "%s\"%s\":%d", sep, esc(tid[i]), count[i]; sep = "," } printf "}" }
   ' "$work/targets" "$work/pscomm" "$work/ps") || { ps_ok=false; ps_counts='{}'; }
