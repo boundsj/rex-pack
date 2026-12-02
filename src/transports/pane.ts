@@ -1,10 +1,10 @@
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, fsyncSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { closePane, realClock, send, start, waitTurn, type Clock } from "../driver.ts";
-import { resultPath, saveScreen } from "../jobfiles.ts";
+import { closePane, realClock, send, start, waitTurn, type Clock, type Dispatch, type HandledApprovals } from "../driver.ts";
+import { resultPath, saveScreen, screenPath } from "../jobfiles.ts";
 import { Failure, type Decision } from "../host/session.ts";
 import { claudePaneCommand } from "../providers/claude-pane.ts";
-import type { Rex, StatusRecord } from "../rex.ts";
+import { paneState, type Rex, type StatusRecord } from "../rex.ts";
 import type { Job } from "../store.ts";
 import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../transport.ts";
 import { adapters } from "../workers.ts";
@@ -13,10 +13,22 @@ export class PaneTransport implements Transport {
   readonly name = "pane";
   private readonly rex: Rex;
   private readonly clock: Clock;
+  private readonly isStopped: (jobId: string) => boolean;
+  private readonly dispatch: (jobId: string) => Dispatch;
 
-  constructor(rex: Rex, clock: Clock = realClock) {
+  /**
+   * `isStopped` says whether a stop was recorded for a job; it is read right before each keystroke
+   * that submits or approves. `dispatch` wraps that check and keystroke in the job's critical
+   * section shared with stop recording.
+   */
+  constructor(
+    rex: Rex, clock: Clock = realClock, isStopped: (jobId: string) => boolean = () => false,
+    dispatch: (jobId: string) => Dispatch = () => (work) => work(),
+  ) {
     this.rex = rex;
     this.clock = clock;
+    this.isStopped = isStopped;
+    this.dispatch = dispatch;
   }
 
   async launch(job: Job, spec: LaunchSpec): Promise<LaunchOutcome> {
@@ -28,12 +40,16 @@ export class PaneTransport implements Transport {
     const pane = report ? claudePaneCommand(worker.command, args, report, worker.speed) : { command: worker.command, args };
     let started: LaunchOutcome;
     try {
-      started = await start(this.rex, {
+      const result = await start(this.rex, {
         dir: job.workdir, label: job.label, command: pane.command, args: pane.args,
         ...(worker.adapter.kind ? { kind: worker.adapter.kind } : {}),
         anchor, split, opened, trust,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        isStopped: () => this.isStopped(job.id),
+        dispatch: this.dispatch(job.id),
       }, this.clock);
+      // An open, unsent pane comes back as "launching" with its block kept, so it stays findable.
+      started = result;
       if (!started.ok && report) {
         try {
           const failure = Failure.parse(JSON.parse(readFileSync(report, "utf8")));
@@ -52,7 +68,9 @@ export class PaneTransport implements Transport {
 
   async send(job: Job, text: string, _commandId: string): Promise<{ turn: null; sentAt: number }> {
     if (!job.block_id) throw new Error(`job ${job.id} has no pane`);
-    const sentAt = await send(this.rex, job.block_id, text, adapters[job.provider]?.kind, this.clock);
+    const sentAt = await send(
+      this.rex, job.block_id, text, adapters[job.provider]?.kind, this.clock, () => this.isStopped(job.id), this.dispatch(job.id),
+    );
     return { turn: null, sentAt };
   }
 
@@ -69,13 +87,24 @@ export class PaneTransport implements Transport {
       ...(adapters[job.provider]?.approveWritesInJobDir ? { approveIn: job.job_dir } : {}),
       finished: hasResult,
       onApproved: (path) => appendFileSync(join(job.job_dir, "approvals.log"), `${new Date().toISOString()} approved write ${path}\n`),
+      isStopped: () => this.isStopped(job.id),
+      dispatch: this.dispatch(job.id),
+      handled: handledApprovals(job.job_dir),
     }, this.clock);
-    await saveScreen(this.rex, job, job.block_id);
+    if (outcome.status === "running" && outcome.unreachable) {
+      // No fresh turn status: keep a blocked worker blocked rather than guessing it moved on, and
+      // tell the caller so it keeps whatever the row holds by now.
+      if (job.status === "blocked") return { ...position, status: "blocked", detail: job.detail ?? outcome.detail, stale: true };
+      return { ...position, status: "running", detail: outcome.detail, stale: true };
+    }
+    const captured = await saveScreen(this.rex, job, job.block_id);
     if (outcome.status === "done" && !hasResult()) {
       return { ...position, status: "no_result", detail: `the turn ended without writing ${report}` };
     }
-    if (outcome.status === "exited" && hasResult()) return { ...position, ...outcome, status: "done" };
-    return { ...position, ...outcome };
+    if (outcome.status === "exited" && hasResult()) return { ...position, status: "done", detail: outcome.detail };
+    const detail = captured && (outcome.status === "exited" || outcome.status === "error")
+      ? `${outcome.detail}; last screen saved to ${screenPath(job)}` : outcome.detail;
+    return { ...position, status: outcome.status, detail };
   }
 
   async respond(_job: Job, _requestId: string, _decision: Decision, _seq: number): Promise<never> {
@@ -92,14 +121,62 @@ export class PaneTransport implements Transport {
   }
 
   async stop(job: Job): Promise<"closed" | "unconfirmed"> {
-    if (!job.block_id || !(await this.rex.exists(job.block_id))) return "closed";
+    if (!job.block_id) return "closed";
+    const state = await paneState(this.rex, job.block_id);
+    // Only Rex saying the pane is gone confirms closure; an unreachable Rex proves nothing.
+    if (state === "gone") return "closed";
+    if (state === "unknown") return "unconfirmed";
     await saveScreen(this.rex, job, job.block_id);
     return closePane(this.rex, job.block_id, this.clock);
   }
 
-  async live(job: Job): Promise<(StatusRecord & { alive: boolean | null }) | null> {
-    if (!job.block_id || !(await this.rex.exists(job.block_id))) return null;
-    const rec = await this.rex.status(job.block_id);
-    return { ...(rec ?? {}), alive: await this.rex.alive(job.block_id) };
+  /** null only when the pane is confirmed gone; an unreachable Rex gives alive: null and unreachable: true. */
+  async live(job: Job): Promise<(StatusRecord & { alive: boolean | null; unreachable?: true }) | null> {
+    if (!job.block_id) return null;
+    const state = await paneState(this.rex, job.block_id);
+    if (state === "gone") return null;
+    if (state === "unknown") return { alive: null, unreachable: true };
+    const rec = await this.rex.status(job.block_id).catch(() => null);
+    const alive = await this.rex.alive(job.block_id).catch(() => null);
+    // Inspect answered but neither query did: a partial outage, not fresh evidence about the turn.
+    if (rec === null && alive === null) return { alive: null, unreachable: true };
+    return { ...(rec ?? {}), alive };
   }
+}
+
+/**
+ * Write prompts answered for a job, in its folder: "reserved <key>" before the Enter and "sent <key>"
+ * once Rex took it. Read and appended inside the job's dispatch section, so every wait, in any process,
+ * sees each attempt before it presses a key. A bare key line, from an older rex-pack, was written
+ * before dispatch and is therefore treated as reserved (unconfirmed).
+ */
+export function handledApprovals(jobDir: string): HandledApprovals {
+  const file = join(jobDir, "approved-prompts.log");
+  const line = (key: string) => key.replace(/[\r\n]+/g, " ");
+  const append = (text: string) => {
+    // Synced before (and after) the key is pressed, so a crash can't let a later wait answer again.
+    const fd = openSync(file, "a");
+    try {
+      writeSync(fd, `${text}\n`);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  return {
+    state(key) {
+      let lines: string[];
+      try {
+        lines = readFileSync(file, "utf8").split("\n");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        return "none";
+      }
+      const k = line(key);
+      if (lines.includes(`sent ${k}`)) return "sent";
+      return lines.includes(`reserved ${k}`) || lines.includes(k) ? "reserved" : "none";
+    },
+    reserve: (key) => append(`reserved ${line(key)}`),
+    markSent: (key) => append(`sent ${line(key)}`),
+  };
 }

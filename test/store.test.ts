@@ -126,3 +126,28 @@ test("migration adds effort and speed columns, round-trips them, and read-only o
   assert.deepEqual([updated.speed, updated.speed_note, updated.requested_speed, updated.effort], ["fast", "note", "fast", "high"]);
   assert.equal(store.update("new", { speed: null }).speed, null);
 });
+
+test("migration adds cancel_requested_at, round-trips it, and read-only opens an old file without it", (t) => {
+  const path = oldDatabase(t);
+  const columns = () => {
+    using db = new DatabaseSync(path);
+    return db.prepare("PRAGMA table_info(jobs)").all().map((col) => col.name);
+  };
+  const ro = Store.readOnly(path);
+  assert.equal(ro.get("old").cancel_requested_at, null);
+  ro.close();
+  assert.ok(!columns().includes("cancel_requested_at"), "read-only does not migrate");
+
+  const store = new Store(path);
+  t.after(() => store.close());
+  assert.ok(columns().includes("cancel_requested_at"));
+  const old = store.get("old");
+  assert.equal(old.cancel_requested_at, null);
+  store.insert({ ...old, id: "new", cancel_requested_at: "2026-12-01T00:00:00.000Z" });
+  assert.equal(store.get("new").cancel_requested_at, "2026-12-01T00:00:00.000Z");
+  assert.equal(store.update("old", { cancel_requested_at: "2026-12-01T00:00:01.000Z" }).cancel_requested_at, "2026-12-01T00:00:01.000Z");
+  const reread = Store.readOnly(path);
+  t.after(() => reread.close());
+  assert.equal(reread.get("old").cancel_requested_at, "2026-12-01T00:00:01.000Z");
+  assert.equal(reread.get("new").status, "running");
+});

@@ -7,7 +7,7 @@ import { Writable } from "node:stream";
 import { removeLiveFiles, serveControl, UnknownOutcome } from "./control.ts";
 import { EventLog } from "./eventlog.ts";
 import { detectRenderOptions, type RenderOptions } from "./format.ts";
-import { gitBranch, hostDirectory, paneLockDirectory, processInfo, reapGroup, snapshot, socketFor, within, type GroupIdentity } from "./hoststate.ts";
+import { gitBranch, hostDirectory, paneLockDirectory, processInfo, readStopIntent, reapGroup, snapshot, socketFor, within, writeStopIntent, type GroupIdentity } from "./hoststate.ts";
 import {
   createViewState,
   reduceEvent,
@@ -111,6 +111,10 @@ async function runClaimed(
   const pending = new Set<RequestEntry>();
   const shownRequests = new Map<string, RequestEntry>();
   const resolved = new Map<string, Source>();
+  // The private stop record is the one authority on a deliberate stop; read it right before any provider write.
+  const stopRequested = () => readStopIntent(spec.stateDir, spec.jobId) !== null;
+  const STOPPED = "this job was stopped; it takes no more input";
+  const WAITING_FOR_BRIEF = "Waiting for the initial task from rex-pack; type again once it starts.";
   const rawOutput = (text: string) => process.stdout.write(text);
   const status = (state: Parameters<typeof statusOsc>[0]) => rawOutput(statusOsc(state));
 
@@ -421,6 +425,8 @@ async function runClaimed(
     }
     if (request.seq !== seq) throw new Error(`sequence mismatch for ${id}`);
     if (!answerMatches(request, decision)) throw new Error(`invalid decision for ${id}`);
+    // A recorded stop wins over any grant still on its way: only a refusal may reach the provider.
+    if (decision.kind !== "deny" && stopRequested()) throw new Error(STOPPED);
     settle(entry, decision, by);
     return request;
   }
@@ -562,7 +568,10 @@ async function runClaimed(
   let session: ProviderSession | undefined;
   function accept(text: string, commandId: string, by: "cli" | "pane"): Acceptance {
     if (stopping || exited || !open || !session) throw new Error("host session is not ready");
+    if (stopRequested()) throw new Error(STOPPED);
     if (active) throw new Error(`turn ${active.turn} is already running`);
+    // Turn 1 belongs to the brief rex-pack sends: text typed in the pane before it can't take its place.
+    if (by === "pane" && nextTurn === 0) throw new Error(WAITING_FOR_BRIEF);
     const provider = session;
     const sentAt = Date.now();
     const accepted = { turn: ++nextTurn, sentAt };
@@ -575,6 +584,10 @@ async function runClaimed(
     syncLiveFooter();
     void Promise.resolve().then(() => {
       if (active !== turn || stopping) return;
+      if (stopRequested()) {
+        endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
+        return;
+      }
       return provider.startTurn(turn.turn, text, commandId);
     }).then((started) => {
       if (active !== turn || !started) return;
@@ -623,6 +636,7 @@ async function runClaimed(
     if (inFlight.size > 0) {
       refuse(op.commandId, `an earlier send to turn ${turn.turn} is still being delivered; send again once it answers`);
     }
+    if (stopRequested()) refuse(op.commandId, STOPPED);
     return steer(turn, session, op.commandId, op.text);
   }
 
@@ -650,6 +664,8 @@ async function runClaimed(
       timer = setTimeout(() => unknown(`no confirmation within ${deadlineMs / 1000} s`), deadlineMs);
       let delivery: Promise<void>;
       try {
+        // Checked synchronously before the write, so a stop recorded meanwhile wins.
+        if (stopRequested()) throw new SteerRefused(STOPPED);
         delivery = provider.steer!(nativeTurnId, text, commandId);
       } catch (error) {
         delivery = Promise.reject(error);
@@ -807,7 +823,21 @@ async function runClaimed(
         }, "pane");
         return;
       }
-      if (trimmed === "/exit" || (exited && !trimmed)) { void shutdown(); return; }
+      if (trimmed === "/exit" || (exited && !trimmed)) {
+        // An explicit /exit is a deliberate stop: record it first so nothing dispatches afterwards.
+        if (trimmed === "/exit") {
+          try {
+            writeStopIntent(spec.stateDir, spec.jobId, { requestedAt: new Date().toISOString(), by: "pane_exit" });
+          } catch (error) {
+            // Still shut down, since the user asked to stop, but say the stop was not recorded and
+            // exit non-zero so nothing reads this as a clean, durable stop.
+            pane.commit(safeText(`could not record the stop: ${(error as Error).message}`) + "\n");
+            process.exitCode = 1;
+          }
+        }
+        void shutdown();
+        return;
+      }
       if (bound) {
         if (/^y$/i.test(trimmed)) decide(bound.id, bound.seq, { kind: "approve" }, "pane");
         else if (/^n(?:\s|$)/i.test(trimmed)) {

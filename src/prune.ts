@@ -3,14 +3,14 @@
 // Every check is read-only, so a dry run changes nothing, and anything prune can't confirm keeps
 // the job. A real run checks each job again under its pane lock, deletes the row only if no column
 // changed, and removes the job's folders after that.
-import { lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import { join, relative, resolve, isAbsolute, sep } from "node:path";
 import { recordedSocketIdentity, socketIdentity } from "./host/control.ts";
 import { readEvents } from "./host/eventlog.ts";
-import { hostAlive, isJobId, paneLockDirectory } from "./host/hoststate.ts";
+import { hostLiveness, isJobId, isPathComponent, paneLockDirectory, stopRecordPath } from "./host/hoststate.ts";
 import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "./host/protocol.ts";
 import { nonTerminal, takeLock, worktreeOf, type Ctx } from "./jobs.ts";
-import type { Rex } from "./rex.ts";
+import { paneState } from "./rex.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";
 import { providerExitUnconfirmed } from "./transports/host.ts";
 
@@ -104,22 +104,12 @@ const inside = (parent: string, path: string) => {
   return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep));
 };
 
-async function paneState(rex: Rex, block: string): Promise<"open" | "gone" | "unknown"> {
-  try {
-    // Without a three-way lookup, "not listed" can't be told apart from "Rex failed".
-    if (!rex.lookup) return (await rex.exists(block)) ? "open" : "unknown";
-    return await rex.lookup(block);
-  } catch {
-    return "unknown";
-  }
-}
-
 type Spawned = Extract<LogEvent, { type: "provider.spawned" }>;
 
 /**
  * Whether the provider's process group may still be running: any group that answers signal 0
- * (or EPERM) counts. Recorded start times are local wall-clock strings, so they can't prove the
- * number was reused. A reused number keeps an old job until that group exits.
+ * (or EPERM) counts. Start times recorded by earlier versions are local wall-clock strings, so
+ * they can't prove the number was reused. A reused number keeps an old job until that group exits.
  */
 function groupLive(group: Spawned): boolean {
   try {
@@ -139,7 +129,9 @@ function hostEvidence(hostDir: string): { events: LogEvent[]; live: string | nul
     return { events: [], live: `host log can't be read: ${message(error)}` };
   }
   const started = events.find((event) => event.type === "host.started");
-  if (started && hostAlive(started)) return { events, live: "host process is still running" };
+  const liveness = started ? hostLiveness(started) : "dead";
+  if (liveness === "alive") return { events, live: "host process is still running" };
+  if (liveness === "unknown") return { events, live: "host process could not be confirmed stopped" };
   if (providerExitUnconfirmed(events)) return { events, live: "provider exit is unconfirmed" };
   const group = events.findLast((event) => event.type === "provider.spawned");
   if (group && groupLive(group)) return { events, live: `provider process group ${group.pgid} is still running` };
@@ -181,7 +173,9 @@ type Verdict =
 /** Whether prune may remove this row, and when the job last did anything. Read-only. */
 async function judge(ctx: Ctx, job: Job): Promise<Verdict> {
   const keep = (reason: string, status = job.status): Verdict => ({ keep: reason, status });
-  if (!isJobId(job.id)) return keep("job ID is not a plain folder name");
+  // A pane worker's alias can hold spaces; any single path component is fine, since the folder
+  // checks below still require the job folder to be exactly jobs/<id> inside the state folder.
+  if (!isPathComponent(job.id)) return keep("job ID is not a plain folder name");
   for (const [field, value] of [["created_at", job.created_at], ["sent_at", job.sent_at], ["finished_at", job.finished_at]] as const) {
     if (value !== null && !Number.isFinite(Date.parse(value))) return keep(`${field} is not a valid time: ${value}`);
   }
@@ -231,14 +225,41 @@ async function judge(ctx: Ctx, job: Job): Promise<Verdict> {
   return { status, at };
 }
 
-/** The state folder must be canonical, and its jobs and hosts folders real folders, not links elsewhere. */
+/** The state folder must be canonical, and its jobs, hosts, and stops folders real folders, not links elsewhere. */
 function checkRoots(stateDir: string): void {
   if (realpathSync(stateDir) !== stateDir) throw new Error(`state folder ${stateDir} is not a canonical path; nothing was pruned`);
-  for (const name of ["jobs", "hosts"]) {
-    const entry = lstatSync(join(stateDir, name), { throwIfNoEntry: false });
-    if (entry && (entry.isSymbolicLink() || !entry.isDirectory())) {
-      throw new Error(`${join(stateDir, name)} is not a plain folder; nothing was pruned`);
-    }
+  for (const name of ["jobs", "hosts", "stops"]) checkRoot(stateDir, name);
+}
+
+function checkRoot(stateDir: string, name: string): void {
+  const entry = lstatSync(join(stateDir, name), { throwIfNoEntry: false });
+  if (entry && (entry.isSymbolicLink() || !entry.isDirectory())) {
+    throw new Error(`${join(stateDir, name)} is not a plain folder; nothing was pruned`);
+  }
+}
+
+/** The space the job's stop record uses, counted like diskUsage. Only a plain file is ever removed, so only it counts. */
+function stopRecordBytes(stateDir: string, id: string): number {
+  try {
+    const entry = lstatSync(stopRecordPath(stateDir, id), { throwIfNoEntry: false });
+    return entry?.isFile() ? entry.blocks * 512 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Unlink the job's one stop record. Never recursive: anything but a plain file is reported and left. */
+function removeStopRecord(stateDir: string, id: string): { freed: number; error?: string } {
+  const path = stopRecordPath(stateDir, id);
+  try {
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (!entry) return { freed: 0 };
+    if (!entry.isFile()) return { freed: 0, error: `${path} is not a plain file, so it is left; remove it by hand` };
+    unlinkSync(path);
+    return { freed: entry.blocks * 512 };
+  } catch (error) {
+    if (missing(error)) return { freed: 0 };
+    return { freed: 0, error: `${path} is left; remove it by hand: ${message(error)}` };
   }
 }
 
@@ -285,7 +306,7 @@ export async function prune(ctx: Ctx, { olderThanMs, dryRun }: { olderThanMs: nu
     }
     const entry = { id: row.id, status: verdict.status, finished_at: new Date(verdict.at).toISOString(), bytes: 0 };
     if (dryRun) {
-      entry.bytes = diskUsage(row.job_dir) + diskUsage(join(ctx.stateDir, "hosts", row.id));
+      entry.bytes = diskUsage(row.job_dir) + diskUsage(join(ctx.stateDir, "hosts", row.id)) + stopRecordBytes(ctx.stateDir, row.id);
     } else {
       const outcome = await removeJob(ctx, row.id, cutoff);
       report.errors.push(...outcome.errors);
@@ -366,6 +387,8 @@ async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
     const verdict = await judge(ctx, job);
     if (verdict.keep !== undefined) return { ...result, kept: verdict.keep };
     if (verdict.at >= cutoff) return { ...result, kept: "became active during prune" };
+    // The stop record goes after the row, so its folder must still be a real one before the row does.
+    checkRoot(ctx.stateDir, "stops");
     if (!ctx.store.deleteIfUnchanged(snapshot)) return { ...result, kept: "the row changed during prune" };
   } catch (error) {
     return { ...result, errors: [`${id}: the row could not be deleted, so the job is kept: ${message(error)}`] };
@@ -390,5 +413,9 @@ async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
     result.freed += removed.freed;
     if (removed.error) result.errors.push(removed.error);
   }
+  // The stop record only matters while the row exists.
+  const removed = removeStopRecord(ctx.stateDir, id);
+  result.freed += removed.freed;
+  if (removed.error) result.errors.push(removed.error);
   return result;
 }

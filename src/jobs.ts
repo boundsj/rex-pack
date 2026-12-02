@@ -4,11 +4,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { Clock } from "./driver.ts";
-import type { Rex } from "./rex.ts";
+import { PromptNotSent, PromptStopped, type Clock } from "./driver.ts";
+import { paneState, type Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
 import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
-import { paneLockDirectory } from "./host/hoststate.ts";
+import { dispatchLockDirectory, hostLiveness, paneLockDirectory, readStopIntent, writeStopIntent, type StopIntent } from "./host/hoststate.ts";
 import type { LogEvent, PendingRequest } from "./host/protocol.ts";
 import { Failure, type Decision } from "./host/session.ts";
 import { briefPath, resultPath } from "./jobfiles.ts";
@@ -120,7 +120,20 @@ export interface LaunchOptions {
 export function transportFor(job: Pick<Job, "transport">, ctx: Ctx): PaneTransport | HostTransport {
   return job.transport === "host"
     ? new HostTransport(ctx.rex, ctx.stateDir, ctx.hostOptions)
-    : new PaneTransport(ctx.rex, ctx.clock);
+    : new PaneTransport(ctx.rex, ctx.clock, (id) => stopRecorded(ctx, id), (id) => (work) => withDispatchLock(ctx, id, work));
+}
+
+/**
+ * The critical section a stop is recorded in, also held around a pane's final stop check and the
+ * keystroke that submits or approves. It is held only for that check and one key, never a turn.
+ */
+export async function withDispatchLock<T>(ctx: Pick<Ctx, "stateDir">, id: string, work: () => T | Promise<T>): Promise<T> {
+  const release = await takeLock(dispatchLockDirectory(ctx.stateDir, id));
+  try {
+    return await work();
+  } finally {
+    release();
+  }
 }
 
 export const activeTurn = ["running", "blocked"] as const;
@@ -178,6 +191,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     requested_speed: worker.speed,
     speed: null,
     speed_note: null,
+    cancel_requested_at: null,
   };
   writeFileSync(briefPath(job), renderBrief(opts.task, job));
   ctx.store.insert(job);
@@ -190,7 +204,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   const guard = { turn: job.turn, maxSeq: job.event_seq, statuses: ["launching"] as const };
   try {
     for (const j of ctx.store.list(ctx.parentBlock).reverse()) {
-      if (j.id !== id && j.block_id && (await ctx.rex.exists(j.block_id))) {
+      if (j.id !== id && j.block_id && (await paneState(ctx.rex, j.block_id)) === "open") {
         anchor = j.block_id;
         split = "below";
         break;
@@ -211,10 +225,20 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
       trustHooks: opts.trustHooks ?? false,
       ...(opts.launchTimeoutMs !== undefined ? { timeoutMs: opts.launchTimeoutMs } : {}),
     });
+    if (!started.ok && started.status === "launching" && started.block !== null) {
+      // The pane is open but the brief was never sent (startup timed out or Rex stopped answering).
+      // Keep the row launching with its pane so a later wait or status can still find it.
+      return ctx.store.updateIf(id, guard, {
+        block_id: started.block,
+        detail: [job.detail, started.detail].filter(Boolean).join("; ") || null,
+        failure: started.failure ?? null,
+        finished_at: null,
+      });
+    }
     if (!started.ok) {
       return ctx.store.updateIf(id, guard, {
         block_id: started.block,
-        status: started.status,
+        status: started.status === "launching" ? "error" : started.status,
         detail: started.detail,
         failure: started.failure ?? null,
         finished_at: started.status === "blocked" ? null : iso(ctx),
@@ -230,6 +254,8 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     try {
       const current = ctx.store.get(id);
       if (current.status !== "launching") return current;
+      // A cancel or cleanup recorded while the pane opened wins: never send the brief.
+      if (stopRequested(ctx, current)) return current;
       // A structured worker gets the brief itself, so its first step is not a file read that a
       // model may do through a shell command and stop on for approval. A pane worker gets a pointer,
       // since typing a long brief into an interactive app is fragile.
@@ -240,6 +266,14 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     } catch (e) {
       const current = ctx.store.get(id);
       if (current.pending_command_id && transport.name === "host") return reconcilePendingLaunch(ctx, current, transport);
+      // A stop recorded during the send keeps the row for cancel to settle; it never becomes an error.
+      if (e instanceof PromptStopped || stopRequested(ctx, current)) return current;
+      if (e instanceof PromptNotSent) {
+        // Nothing reached the pane: keep the launch observable rather than calling it an error.
+        return ctx.store.updateIf(id, guard, {
+          detail: [job.detail, e.message].filter(Boolean).join("; "), finished_at: null,
+        });
+      }
       const typed = Failure.safeParse(e);
       return ctx.store.updateIf(id, guard, {
         status: "error", detail: typed.success ? typed.data.message : String(e instanceof Error ? e.message : e),
@@ -333,8 +367,16 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Pr
     if (typeof target === "string") job = reconcileAcceptance(ctx, job, transport);
     if (job.turn === null && job.pending_command_id) job = reconcilePendingLaunch(ctx, job, transport);
   }
+  if (job.status === "launching") return settleUnsentLaunch(ctx, job, transport);
   if ((job.status !== "running" && job.status !== "blocked") || !job.sent_at) return job;
   const outcome = await transport.wait(job, { timeoutMs: durationMs(timeout) });
+  if (outcome.stale) {
+    // No fresh turn status: the row as stored now stands, including a blocked state another waiter
+    // recorded meanwhile. Only a row still running for the same turn takes the explanation.
+    const current = ctx.store.get(job.id);
+    if (current.status !== "running" || current.turn !== outcome.turn) return current;
+    return ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: ["running"] }, { detail: outcome.detail });
+  }
   const fields = outcomeFields(ctx, outcome);
   const current = ctx.store.updateIf(job.id, { turn: outcome.turn, maxSeq: outcome.seq, statuses: activeTurn }, fields);
   if (transport.name === "pane") return current;
@@ -348,10 +390,48 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s"): Pr
   return { ...current, requests: current.status === outcome.status ? outcome.requests ?? [] : [] };
 }
 
+/**
+ * A launch whose brief was never sent stays launching while its pane may come back. Once Rex says
+ * the pane is gone, or the host is proven dead, it can never be sent, so the job ends.
+ */
+async function settleUnsentLaunch(ctx: Ctx, job: Job, transport: ReturnType<typeof transportFor>): Promise<Job> {
+  const unsent = (row: Job) => row.status === "launching" && row.sent_at === null && row.turn === null
+    && row.pending_command_id === null && row.block_id !== null;
+  if (!unsent(job)) return job;
+  const release = await takeLock(paneLockDirectory(ctx.stateDir, job.id));
+  try {
+    const current = ctx.store.get(job.id);
+    if (!unsent(current)) return current;
+    let gone: boolean;
+    if (transport.name === "host") {
+      // Only the recorded host's proven death counts. A pane can be gone while the host runs on,
+      // and without a recorded start nothing proves the host never came up.
+      const started = transport.events(current).find((event) => event.type === "host.started");
+      gone = !!started && hostLiveness(started) === "dead";
+    } else {
+      // Rex saying the pane is gone, or that its process exited. The process query is asked even
+      // when inspect could not answer, as the turn wait does: a confirmed exit is still an exit.
+      const pane = await paneState(ctx.rex, current.block_id!);
+      gone = pane === "gone" || (await ctx.rex.alive(current.block_id!).catch(() => null)) === false;
+    }
+    if (!gone) return current;
+    const stopped = stopRequested(ctx, current);
+    return ctx.store.updateIf(current.id, { turn: null, maxSeq: current.event_seq, statuses: ["launching"] }, {
+      status: stopped ? "cancelled" : "exited",
+      detail: stopped ? "stopped before its brief was sent"
+        : transport.name === "host" ? "the host exited before its brief was sent" : "the worker pane closed before its brief was sent",
+      finished_at: iso(ctx),
+    });
+  } finally {
+    release();
+  }
+}
+
 async function submit(
   ctx: Ctx, transport: ReturnType<typeof transportFor>, job: Job, text: string, detail: string | null,
   opts: { steer?: boolean } = {},
 ): Promise<Job & { steered?: true }> {
+  assertNotStopped(ctx, job);
   const commandId = randomUUID();
   if (transport.name === "host") {
     const pending = ctx.store.updateIf(job.id, {
@@ -391,6 +471,26 @@ async function submit(
   });
 }
 
+/** Whether a deliberate stop was recorded for the job ID, read fresh. */
+function stopRecorded(ctx: Ctx, id: string): boolean {
+  if (readStopIntent(ctx.stateDir, id) !== null) return true;
+  try {
+    return ctx.store.get(id).cancel_requested_at !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a deliberate stop was recorded, in the private stop record or its SQLite mirror. */
+function stopRequested(ctx: Ctx, job: Job): boolean {
+  if (readStopIntent(ctx.stateDir, job.id) !== null) return true;
+  return job.cancel_requested_at !== null || ctx.store.get(job.id).cancel_requested_at !== null;
+}
+
+function assertNotStopped(ctx: Ctx, job: Job): void {
+  if (stopRequested(ctx, job)) throw new Error(`job ${job.id} was stopped; it takes no more input`);
+}
+
 /** Send a follow-up prompt to a finished worker and mark it running again, or add it to a running structured turn. */
 export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job & { steered?: true }> {
   const release = await takeLock(paneLockDirectory(ctx.stateDir, ctx.store.get(id).id));
@@ -399,19 +499,31 @@ export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job 
     const transport = transportFor(job, ctx);
     if (transport.name === "host") job = reconcileAcceptance(ctx, job, transport);
     if (job.status === "cancelled") throw new Error(`job ${id} was cancelled`);
+    assertNotStopped(ctx, job);
+    // A job whose brief was never sent is not ready for a follow-up on either transport; the first
+    // send is reserved for the brief, so a follow-up can never replace it.
+    if (job.status === "launching" && job.sent_at === null) {
+      throw new Error(`job ${id} is still launching; its brief has not been sent yet`);
+    }
     const closed = () => transport.name === "host"
       ? `job ${id} cannot resume because its worker pane is closed`
       : `job ${id} has a closed worker pane`;
     const block = job.block_id;
-    if (!block || !(await ctx.rex.exists(block))) throw new Error(closed());
+    const unreachable = `job ${id}: Rex is unreachable, so its worker pane could not be checked; try again once Rex is back`;
+    if (!block) throw new Error(closed());
+    const state = await paneState(ctx.rex, block);
+    if (state === "gone") throw new Error(closed());
+    if (state === "unknown") throw new Error(unreachable);
     try {
       return await submit(ctx, transport, job, text, null, { steer: true });
     } catch (error) {
       // Whether the input was taken is unknown. A closed pane or dead host does not change that.
       if (isUnknownDelivery(error)) throw error;
-      if (!(await ctx.rex.exists(block))) throw new Error(closed());
-      if (transport.name === "host" && !(await transport.live(job)).alive) {
-        throw new Error(`job ${id} cannot resume because its host has exited`);
+      if ((await paneState(ctx.rex, block)) === "gone") throw new Error(closed());
+      if (transport.name === "host") {
+        const live = await transport.live(job);
+        if (live.alive === false) throw new Error(`job ${id} cannot resume because its host has exited`);
+        if (live.alive === null) throw new Error(`job ${id}: its host could not be reached (${error instanceof Error ? error.message : String(error)})`);
       }
       throw error;
     }
@@ -466,10 +578,18 @@ export function result(ctx: Ctx, target: string | Job): { job: Job; text: string
 
 /** Close the worker pane. The job's files stay on disk. A pane Rex still lists afterwards is reported, not assumed closed. */
 export async function cancel(ctx: Ctx, id: string): Promise<Job> {
-  return (await stopJob(ctx, ctx.store.get(id))).job;
+  return (await stopJob(ctx, ctx.store.get(id), { deliberate: "cli_cancel" })).job;
 }
 
-async function stopJob(ctx: Ctx, job: Job): Promise<{ job: Job; stop: "closed" | "unconfirmed"; note: string | null }> {
+/**
+ * A deliberate stop (cancel or full cleanup) first writes the private stop record, then mirrors it in
+ * SQLite, and only then signals the host or closes the pane, so no later dispatch can slip past it.
+ * Closing a settled pane is not a deliberate stop and records nothing.
+ */
+async function stopJob(
+  ctx: Ctx, job: Job, { deliberate }: { deliberate: Extract<StopIntent["by"], "cli_cancel" | "cli_cleanup"> | false },
+): Promise<{ job: Job; stop: "closed" | "unconfirmed"; note: string | null }> {
+  if (deliberate) job = await recordStop(ctx, job, deliberate);
   const transport = transportFor(job, ctx);
   const stop = job.status === "launching" && job.block_id === null ? "unconfirmed" : await transport.stop(job);
   // A send may have updated the row while Rex was closing this same pane.
@@ -491,6 +611,19 @@ async function stopJob(ctx: Ctx, job: Job): Promise<{ job: Job; stop: "closed" |
     });
   }
   return { job: current, stop, note: null };
+}
+
+/**
+ * Write the private stop record, then mirror it in SQLite, inside the dispatch critical section so a
+ * pane's final stop check and Enter happen wholly before or wholly after it. Persistence errors propagate.
+ */
+function recordStop(ctx: Ctx, job: Job, by: Extract<StopIntent["by"], "cli_cancel" | "cli_cleanup">): Promise<Job> {
+  return withDispatchLock(ctx, job.id, () => {
+    writeStopIntent(ctx.stateDir, job.id, { requestedAt: iso(ctx), by });
+    const recorded = readStopIntent(ctx.stateDir, job.id)?.requestedAt || iso(ctx);
+    const current = ctx.store.get(job.id);
+    return current.cancel_requested_at === null ? ctx.store.update(job.id, { cancel_requested_at: recorded }) : current;
+  });
 }
 
 export const worktreeOf = (job: Job): Worktree | null =>
@@ -525,7 +658,11 @@ async function closeSettledPaneLocked(ctx: Ctx, observed: ObservedJob) {
   if (job.turn !== observed.turn || job.event_seq !== observed.event_seq || !settled.includes(job.status)) return unchanged;
   if (job.block_id === null) return { ...unchanged, job: { ...observed, block_id: null } };
   if (job.block_id !== observed.block_id) return unchanged;
-  const existed = await ctx.rex.exists(job.block_id);
+  const state = await paneState(ctx.rex, job.block_id);
+  if (state === "unknown") {
+    return { ...unchanged, pane: "unconfirmed" as const, reason: "Rex is unreachable; the worker pane was left open" };
+  }
+  const existed = state === "open";
   const transport = transportFor(job, ctx);
   if (transport.name === "host") {
     if (transport.events(job).some((event) => event.type === "turn.accepted" && event.turn > (job.turn ?? 0))) {
@@ -537,7 +674,7 @@ async function closeSettledPaneLocked(ctx: Ctx, observed: ObservedJob) {
       || Date.parse(live.updated_at ?? "") > Date.parse(job.finished_at ?? "")))) return unchanged;
   }
 
-  const stopped = await stopJob(ctx, job);
+  const stopped = await stopJob(ctx, job, { deliberate: false });
   const withPane = (row: Job) => ({ ...observed, block_id: row.block_id, detail: row.detail });
   if (stopped.stop === "unconfirmed") {
     return { job: withPane(stopped.job), pane: "unconfirmed" as const, reason: stopped.note };
@@ -576,13 +713,16 @@ export async function cleanup(ctx: Ctx, id: string, force = false): Promise<Clea
   let job = ctx.store.get(id);
   let pane: CleanupResult["pane"] = "none";
   if (job.block_id || job.status === "launching") {
-    const existed = job.block_id !== null && await ctx.rex.exists(job.block_id);
-    const stopped = await stopJob(ctx, job);
+    const existed = job.block_id !== null && (await paneState(ctx.rex, job.block_id)) !== "gone";
+    const stopped = await stopJob(ctx, job, { deliberate: "cli_cleanup" });
     if (stopped.stop === "unconfirmed") {
       return { id, pane: "unconfirmed", worktree: worktreeOf(job) ? "kept" : "none", reason: stopped.note };
     }
     if (existed) pane = "closed";
     job = ctx.store.update(id, { block_id: null });
+  } else {
+    // A full cleanup is deliberate even when an earlier settled close already cleared the pane.
+    job = await recordStop(ctx, job, "cli_cleanup");
   }
   const wt = worktreeOf(job);
   if (!wt) return { id, pane, worktree: "none", reason: null };

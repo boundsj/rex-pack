@@ -45,6 +45,8 @@ export const Job = z.object({
   requested_speed: z.string().nullable().default(null),
   speed: z.string().nullable().default(null),
   speed_note: z.string().nullable().default(null),
+  // When a deliberate stop (cancel or full cleanup) was requested; mirrors the private stop record.
+  cancel_requested_at: z.string().nullable().default(null),
 });
 export type Job = z.infer<typeof Job>;
 
@@ -62,6 +64,7 @@ const ADDED_COLUMNS = {
   requested_speed: "TEXT",
   speed: "TEXT",
   speed_note: "TEXT",
+  cancel_requested_at: "TEXT",
 } as const;
 
 type JobFields = Partial<Omit<Job, "id">>;
@@ -141,10 +144,10 @@ export class Store {
       .prepare(
         `INSERT INTO jobs (id, parent_block, block_id, provider, model, label, workdir, job_dir, status, detail, created_at, sent_at, finished_at,
                            origin_dir, branch, base_commit, transport, turn, command_id, pending_command_id, event_seq, failure,
-                           effort, requested_speed, speed, speed_note)
+                           effort, requested_speed, speed, speed_note, cancel_requested_at)
          VALUES (:id, :parent_block, :block_id, :provider, :model, :label, :workdir, :job_dir, :status, :detail, :created_at, :sent_at, :finished_at,
                  :origin_dir, :branch, :base_commit, :transport, :turn, :command_id, :pending_command_id, :event_seq, :failure,
-                 :effort, :requested_speed, :speed, :speed_note)`,
+                 :effort, :requested_speed, :speed, :speed_note, :cancel_requested_at)`,
       )
       .run({ ...encodeFields(job), id: job.id });
   }

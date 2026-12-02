@@ -21,6 +21,10 @@ export class FakeRex implements Rex {
   opened: OpenPane[] = [];
   typed = "";
   closeWorks = true;
+  /** Rex is down: lookup says "unknown", exists is false, alive is null, status is null, and screen and close throw. */
+  unreachable = false;
+  /** A partial outage: inspect still answers, but the process and status queries fail (null). */
+  queriesFail = false;
   private n = 0;
   /** Called on each wait for a change: advance the scenario here. */
   onChanged: (() => void) | undefined;
@@ -43,12 +47,15 @@ export class FakeRex implements Rex {
     return `block:w${++this.n}`;
   }
   async status() {
+    if (this.unreachable || this.queriesFail) return null;
     return this.rec;
   }
-  async alive() {
+  async alive(): Promise<boolean | null> {
+    if (this.unreachable || this.queriesFail) return null;
     return this.isAlive;
   }
   async screen() {
+    if (this.unreachable) throw new Error("rex capture failed: no server");
     return this.screenText;
   }
   async type(block: string, text: string) {
@@ -62,12 +69,16 @@ export class FakeRex implements Rex {
   }
   async close(block: string) {
     this.calls.push(["close", block]);
+    if (this.unreachable) throw new Error("rex block close failed: no server");
     if (this.closeWorks) this.present = false;
   }
+  /** Like `rex block inspect` exiting non-zero: a disconnected Rex says false, as the real CLI does. */
   async exists(_block?: string) {
+    if (this.unreachable) return false;
     return this.present;
   }
   async lookup(block: string): Promise<"open" | "gone" | "unknown"> {
+    if (this.unreachable) return "unknown";
     return (await this.exists(block)) ? "open" : "gone";
   }
   async changed(_block: string, ms: number) {

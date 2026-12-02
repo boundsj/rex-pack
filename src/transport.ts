@@ -18,7 +18,7 @@ export interface LaunchSpec {
 
 export type LaunchOutcome =
   | { ok: true; block: string; detail?: string }
-  | { ok: false; block: string | null; status: "blocked" | "exited" | "error"; detail: string; failure?: Failure };
+  | { ok: false; block: string | null; status: "blocked" | "exited" | "error" | "launching"; detail: string; failure?: Failure };
 
 export interface Transport {
   readonly name: "pane" | "host";
@@ -44,4 +44,6 @@ export interface TurnOutcome {
   /** Provider-observed speed for the turn. null clears it; omitted leaves it unchanged. */
   speed?: string | null;
   speedNote?: string | null;
+  /** The wait saw no fresh turn status, so the job's stored status and detail stand. */
+  stale?: true;
 }

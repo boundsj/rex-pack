@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync } from "node:fs";
@@ -11,7 +11,7 @@ import { test, type TestContext } from "node:test";
 import { main } from "../src/cli.ts";
 import { socketIdentity } from "../src/host/control.ts";
 import { EventLog } from "../src/host/eventlog.ts";
-import { hostDirectory, processInfo } from "../src/host/hoststate.ts";
+import { hostDirectory, processInfo, stopRecordPath, writeStopIntent } from "../src/host/hoststate.ts";
 import { durationMs, type Ctx } from "../src/jobs.ts";
 import { diskUsage, prune, pruneHint } from "../src/prune.ts";
 import { Store, type Job, type JobStatus } from "../src/store.ts";
@@ -41,7 +41,7 @@ function fixture(t: TestContext) {
     const dir = hostDirectory(stateDir, id);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     writeFileSync(join(dir, "token"), "0".repeat(64));
-    const startedAt = alive ? processInfo(process.pid)!.startedAt : "Mon Jan  1 00:00:00 2001";
+    const startedAt = alive ? processInfo(process.pid)!.startedAt : "Mon Jan  1 00:00:00 2001 UTC";
     const log = new EventLog(dir);
     log.append({ type: "host.started", pid: process.pid, startedAt }, at);
     return { dir, log };
@@ -330,7 +330,7 @@ test("review #4: a recent turn from the worker pane keeps an old row", async (t)
   rmSync(join(dir, "events.jsonl"));
   const events = new EventLog(dir);
   const clock = f.ctx.clock as FakeClock;
-  events.append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001" }, ago(clock, 300));
+  events.append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC" }, ago(clock, 300));
   events.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" }, ago(clock, 300));
   events.append(ended(1), ago(clock, 300));
   events.append({ type: "turn.accepted", turn: 2, commandId: "c2", by: "pane" }, ago(clock, 1));
@@ -344,7 +344,7 @@ test("review #4: a recent turn from the worker pane keeps an old row", async (t)
   const log2 = join(hostDirectory(f.stateDir, unended.id), "events.jsonl");
   rmSync(log2);
   const e2 = new EventLog(hostDirectory(f.stateDir, unended.id));
-  e2.append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001" }, ago(clock, 300));
+  e2.append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC" }, ago(clock, 300));
   e2.append({ type: "turn.accepted", turn: 2, commandId: "c2", by: "pane" }, ago(clock, 299));
   const second = await run(f.ctx, 30, true);
   assert.equal(second.kept.find((k) => k.id === "unended")?.reason, "turn 2 from the worker pane has not ended");
@@ -364,7 +364,7 @@ test("review #5: a dry run writes nothing, removes no socket, and reaps nothing"
   t.after(() => new Promise<void>((done) => server.close(() => done())));
   writeFileSync(join(dir, "socket-identity"), socketIdentity(socket)!);
   const events = new EventLog(dir);
-  events.append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001", socketPath: socket }, ago(clock, 40));
+  events.append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC", socketPath: socket }, ago(clock, 40));
   events.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" }, ago(clock, 40));
   events.append(ended(1), ago(clock, 40));
   events.append({ type: "turn.accepted", turn: 2, commandId: "c2", by: "cli" }, ago(clock, 40));
@@ -608,7 +608,7 @@ test("round 2 F: a socket that can't be unlinked keeps its host folder and ident
   const dir = hostDirectory(f.stateDir, "orphan-sock");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "socket-identity"), socketIdentity(socket)!);
-  new EventLog(dir).append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001", socketPath: socket }, ago(clock, 40));
+  new EventLog(dir).append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC", socketPath: socket }, ago(clock, 40));
   chmodSync(sockDir, 0o500);
   const report = await run(f.ctx);
   assert.deepEqual(report.orphan_hosts, []);
@@ -687,7 +687,7 @@ test("round 3 I: a live group is kept even when its recorded start time doesn't 
   const path = join(hostDirectory(f.stateDir, job.id), "events.jsonl");
   // Start times are local wall-clock strings (a time-zone change alters them), so a mismatch proves nothing.
   writeFileSync(path, readFileSync(path, "utf8") + JSON.stringify({
-    type: "provider.spawned", pid: child.pid, pgid: child.pid, startedAt: "Mon Jan  1 00:00:00 2001", seq: 2, at: ago(clock, 40),
+    type: "provider.spawned", pid: child.pid, pgid: child.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC", seq: 2, at: ago(clock, 40),
   }) + "\n");
   for (const dryRun of [true, false]) {
     const report = await run(f.ctx, 30, dryRun);
@@ -705,4 +705,65 @@ test("round 3 D: prune itself refuses a context whose state folder is a link", a
   await assert.rejects(prune({ ...f.ctx, stateDir: link }, { olderThanMs: 30 * DAY, dryRun: false }), /is not a canonical path; nothing was pruned/);
   await assert.rejects(prune({ ...f.ctx, stateDir: f.stateDir + "/" }, { olderThanMs: 30 * DAY, dryRun: false }), /is not a canonical path/);
   assert.deepEqual(f.ids(), ["old"]);
+});
+
+test("prune refuses a stops folder that links elsewhere and never removes a stop path recursively (R8)", async (t) => {
+  const f = fixture(t);
+  const elsewhere = join(f.root, "elsewhere");
+  mkdirSync(join(elsewhere, "old.json"), { recursive: true });
+  writeFileSync(join(elsewhere, "old.json", "keep.txt"), "not rex-pack's");
+  symlinkSync(elsewhere, join(f.stateDir, "stops"));
+  f.add("old");
+  await assert.rejects(run(f.ctx), /stops is not a plain folder; nothing was pruned/);
+  assert(existsSync(join(elsewhere, "old.json", "keep.txt")));
+  assert.deepEqual(f.ids(), ["old"]);
+
+  rmSync(join(f.stateDir, "stops"));
+  mkdirSync(join(f.stateDir, "stops", "old.json"), { recursive: true });
+  writeFileSync(join(f.stateDir, "stops", "old.json", "keep.txt"), "a folder where a stop file belongs");
+  const report = await run(f.ctx);
+  assert.deepEqual(report.jobs.map((j) => j.id), ["old"]);
+  assert.match(report.errors.join("\n"), /old\.json is not a plain file, so it is left/);
+  assert(existsSync(join(f.stateDir, "stops", "old.json", "keep.txt")), "never removed recursively");
+});
+
+// PR 1 re-review: R9 (alias IDs with spaces) and the stop-file byte accounting nit.
+
+test("an alias job ID with a space is pruned with its stop record; unsafe IDs are still kept (R9)", async (t) => {
+  const f = fixture(t);
+  const id = "night shift-20260101T000000-abc123";
+  const job = f.add(id);
+  writeStopIntent(f.stateDir, id, { requestedAt: new Date(f.rex.clock.t - 40 * DAY).toISOString(), by: "cli_cancel" });
+  for (const unsafe of [".", "..", "a\\b", "nul\0id"]) f.add(unsafe, { jobDir: join(f.stateDir, "jobs", `x${f.ids().length}`) });
+  const dry = await run(f.ctx, 30, true);
+  assert.deepEqual(dry.jobs.map((j) => j.id), [id]);
+  for (const kept of dry.kept) assert.match(kept.reason, /not a plain folder name/, JSON.stringify(kept.id));
+  const real = await run(f.ctx);
+  assert.deepEqual(real.jobs.map((j) => j.id), [id]);
+  assert.deepEqual(real.errors, []);
+  assert.equal(existsSync(job.job_dir), false);
+  assert.equal(existsSync(stopRecordPath(f.stateDir, id)), false, "its stop record went with it");
+  assert.equal(f.ids().includes(id), false);
+});
+
+test("a job folder that doesn't match its ID is kept even when the ID is a safe component (R9)", async (t) => {
+  const f = fixture(t);
+  f.add("night shift-1", { jobDir: join(f.stateDir, "jobs", "night shift-2") });
+  const report = await run(f.ctx);
+  assert.deepEqual(report.jobs, []);
+  assert.match(report.kept[0]!.reason, /is not .*night shift-1/);
+});
+
+test("prune's preview counts the stop file the way removal does, so the totals match", async (t) => {
+  const f = fixture(t);
+  f.add("old");
+  writeStopIntent(f.stateDir, "old", { requestedAt: new Date(f.rex.clock.t - 40 * DAY).toISOString(), by: "cli_cancel" });
+  const stop = lstatSync(stopRecordPath(f.stateDir, "old"));
+  assert(stop.blocks * 512 > stop.size, "the fixture's stop file uses more space than its length");
+  const dry = await run(f.ctx, 30, true);
+  const real = await run(f.ctx);
+  assert.deepEqual(real.jobs.map((j) => j.id), ["old"]);
+  assert.equal(real.jobs[0]!.bytes, dry.jobs[0]!.bytes);
+  assert.equal(real.bytes, dry.bytes);
+  assert.equal(dry.jobs[0]!.bytes % 512, 0, "allocated blocks, not a logical length");
 });
