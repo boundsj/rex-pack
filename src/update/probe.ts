@@ -819,46 +819,64 @@ if [ "$ps_ok" = true ]; then
         if (j <= n) { exe = tok[j]; b0 = base(exe); j++ }
       }
       if (interp(b0) && b0 != "env") {
-        inline = 0
-        while (j <= n && tok[j] ~ /^-/) {
-          if (tok[j] ~ /^(-e|--eval|-p|--print|-c)$/) { inline = 1; break }
-          if (tok[j] ~ /^(-r|--require|--import|--loader|--experimental-loader|-m|-W|-X)$/) j++
-          j++
-        }
         # The script argument is read from the original text of the line, so repeated spaces in its
-        # path survive. An installed script is matched by its exact path at the start of that
-        # argument tail, before any option or hyphen in it is read: "node /x/rex-pack - CLI
-        # tools/.../cli.js" (with any run of spaces) still names it. Otherwise the script path can
-        # contain spaces: extend it token by token (up to a flag; a lone "-" may be part of a path)
-        # until it names a known CLI, ends in an installed-script suffix of one, or names a custom
-        # wrapper, and stop there. Nothing after the script (prompt text such as "--print Review
-        # .../codex.js") is ever read. A rex-pack match counts at once only where the path
-        # certainly ends (the end of the line or a flag). Anywhere else, such as "rex-pack
-        # tools/..." or "rex-pack CLI tools/...", reading continues, and the process is only
-        # treated as rex-pack when no longer reading names a CLI.
-        if (!inline && j <= n) {
+        # path survive. Options before it are skipped, with the value of each known value-taking
+        # option. At each candidate start an installed script is matched by its exact path at the
+        # start of the argument tail, before any option or hyphen in it is read: "node /x/rex-pack -
+        # CLI tools/.../cli.js" (with any run of spaces) still names it. Otherwise the script path
+        # can contain spaces: extend it token by token (up to a flag; a lone "-" may be part of a
+        # path) until it names a known CLI, ends in an installed-script suffix of one, or names a
+        # custom wrapper. A match stops there unless the next token continues a relative path
+        # ("./codex tools/.../pi-coding-agent/dist/bundle/cli.js"), and nothing after the matched
+        # script (prompt text such as "--print Review .../codex.js") is ever read. A rex-pack match
+        # counts at once only where the path certainly ends (the end of the line or a flag).
+        # Anywhere else, such as "rex-pack tools/..." or "rex-pack CLI tools/...", reading
+        # continues, and the process is only treated as rex-pack when no longer reading names a
+        # CLI. When nothing matches before the next flag (an unknown option value, or a preload
+        # path with a space, before further options), scanning resumes after those options.
+        inline = 0; first = ""
+        while (j <= n && script == "") {
+          while (j <= n && tok[j] ~ /^-/) {
+            if (tok[j] ~ /^(-e|--eval|-p|--print|-c)$/) { inline = 1; break }
+            if (tok[j] ~ /^(-r|--require|--preload|--import|--loader|--experimental-loader|--conditions|-C|--env-file|--env-file-if-exists|--title|--redirect-warnings|--diagnostic-dir|--cpu-prof-dir|--cpu-prof-name|--heap-prof-dir|--heap-prof-name|--max-old-space-size|--max-semi-space-size|--stack-size|--input-type|--inspect-port|--debug-port|--openssl-config|--icu-data-dir|--report-dir|--report-directory|--report-filename|--report-signal|--heapsnapshot-signal|--trace-event-categories|--trace-event-file-pattern|--unhandled-rejections|--disable-warning|--dns-result-order|--watch-path|--secure-heap|--secure-heap-min|--experimental-config-file|--localstorage-file|--tsconfig-override|--cwd|--config|-m|-W|-X)$/) j++
+            j++
+          }
+          if (inline || j > n) break
+          if (first == "") first = tok[j]
           rawtail = substr(line, ts[j])
           for (i = 0; i < nt && realhit < 0; i++) {
             if (tcustom[i] == "1") continue
             if (pathstart(rawtail, treal[i])) { realhit = i; script = treal[i] }
             else if (pathstart(rawtail, texe[i])) { realhit = i; script = texe[i] }
           }
-        }
-        if (!inline && j <= n && script == "") {
-          script = tok[j]; selfacc = ""
+          if (script != "") break
+          pend = ""; selfacc = ""; next_j = 0
           for (m = j; m <= n && m < j + 12; m++) {
-            if (m > j && tok[m] ~ /^-./) break
+            if (m > j && tok[m] ~ /^-./) { next_j = m; break }
             acc = substr(line, ts[j], te[m] - ts[j] + 1)
             if (cls("", acc) != "" || customhit(acc) || acc ~ /(pi-coding-agent\/dist\/bundle\/cli\.js|@openai\/codex\/bin\/codex\.js|@anthropic-ai\/claude-code\/cli\.js|\/muse-bin-[^ \t\/]*)$/) {
-              script = acc; selfacc = ""; break
+              pend = acc; selfacc = ""
+              # A relative path continues past a space: "./codex tools/lib/...". A flag, a word
+              # without a slash, or an absolute path ends it, so prompt text is never read.
+              if (m < n && tok[m + 1] ~ /\// && tok[m + 1] !~ /^[-\/~]/) continue
+              break
             }
-            if (selfcli(acc)) {
-              if (m == n || tok[m + 1] ~ /^-./) { script = acc; selfacc = ""; break }
+            if (pend != "") {
+              if (m < n && tok[m + 1] ~ /\// && tok[m + 1] !~ /^[-\/~]/) continue
+              break
+            }
+            if (pend == "" && selfcli(acc)) {
+              if (m == n || tok[m + 1] ~ /^-./) { script = acc; break }
               if (selfacc == "") selfacc = acc
             }
           }
-          if (selfacc != "" && script == tok[j]) script = selfacc
+          if (script != "") break
+          if (pend != "") { script = pend; break }
+          if (selfacc != "") { script = selfacc; break }
+          if (next_j == 0) break
+          j = next_j
         }
+        if (script == "") script = first
       }
       if (selfcli(exe) || selfcli(script)) next
       if (line ~ /(^|[ \t])--chrome-native-host([ \t=]|$)/) next

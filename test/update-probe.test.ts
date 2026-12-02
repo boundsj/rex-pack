@@ -3128,3 +3128,89 @@ test("R6-34 a CLI filename inside a Pi prompt never hides the running Pi or mark
     h.cleanup();
   }
 });
+
+// ---------------------------------------------------------------------------------------------------
+// Round 7 regressions
+
+/** Pi installed as a fixture script, with an updater that marks when it runs. */
+function piInstall(h: ReturnType<typeof host>) {
+  const script = exe(join(h.root, "tools/pi/dist/main.js"), '#!/bin/sh\necho "0.70.0"\n');
+  symlinkSync(script, join(h.fake, "pi"));
+  const updater = exe(join(h.root, "pi-update"), '#!/bin/sh\ntouch "$MARKS/pi-updated"\n');
+  const action: ExecAction = { kind: "argv", file: updater, args: [] };
+  return { script, action, guard: { expectedRealPath: script } };
+}
+
+const R7_PI_LINES = [
+  "node --conditions development --enable-source-maps /opt/tools/bin/pi --mode rpc",
+  "node --require /tmp/my preload/hook.js --enable-source-maps /opt/tools/bin/pi --mode rpc",
+  "node ./codex tools/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js --mode rpc",
+];
+
+test("R1-10 (R7) interpreter options and a spaced relative script path never hide a running Pi at preflight", () => {
+  for (const line of R7_PI_LINES) {
+    const h = host();
+    try {
+      piInstall(h);
+      fakePs(h.fake, [[`  300     1 ${line}`, "/opt/homebrew/bin/node"]]);
+      const r = runProbe(h.env, builtins("pi", "codex"));
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, { pi: 1 }, line);
+      assert.equal(r.inv.clis.pi!.inUse, true, line);
+      assert.equal(r.inv.clis.pi!.inUseUnknown, false, line);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test("R1-10 (R7) the shell guard refuses a Pi update for the same interpreter forms", async () => {
+  for (const line of R7_PI_LINES) {
+    const h = host(["sqlite3"]);
+    try {
+      const p = piInstall(h);
+      fakePs(h.fake, [[`  300     1 ${line}`, "/opt/homebrew/bin/node"]]);
+      const [pi] = builtins("pi");
+      const runner = new LocalRunner({ env: { ...h.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
+      const r = await runner.execTargetGuarded(pi!, p.action, p.guard, { timeoutMs: 30_000 });
+      assert.equal(r.guardPassed, false, `${line}: ${r.stderr}`);
+      assert.match(r.guardReason ?? "", /in use by a running process/, line);
+      assert.equal(existsSync(join(h.marks, "pi-updated")), false, `${line}: the updater ran`);
+    } finally {
+      h.cleanup();
+    }
+  }
+  // Control: with nothing running the same guard lets the update through.
+  const h = host(["sqlite3"]);
+  try {
+    const p = piInstall(h);
+    const [pi] = builtins("pi");
+    const runner = new LocalRunner({ env: { ...h.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
+    const ok = await runner.execTargetGuarded(pi!, p.action, p.guard, { timeoutMs: 30_000 });
+    assert.equal(ok.guardPassed, true, `${ok.guardReason} ${ok.stderr}`);
+    assert.equal(existsSync(join(h.marks, "pi-updated")), true);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R6-34 (R7) a positively matched script still stops the scan before prompt text", () => {
+  const h = host();
+  try {
+    piInstall(h);
+    const c = npmCodex(h);
+    for (const line of [
+      "node ./pi --print Review /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+      "node ./pi Review /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+      "node --conditions development --enable-source-maps ./pi --print Review /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+    ]) {
+      fakePs(h.fake, [[`  300     1 ${line}`, "/opt/homebrew/bin/node"]]);
+      const r = runProbe(c.env, builtins("pi", "codex"));
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, { pi: 1 }, line);
+      assert.equal(r.inv.clis.codex!.inUse, false, line);
+    }
+  } finally {
+    h.cleanup();
+  }
+});
