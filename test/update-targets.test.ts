@@ -1,11 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Config } from "../src/config.ts";
+import { CLAUDE_WORKER } from "../src/workers.ts";
 import {
   classifyCliInstall, classifyRexServerInstall, orderTargets, parseOnlyFilter, resolveConfiguredTargets,
 } from "../src/update/targets.ts";
 import {
-  compareUpdateVersions, formatDisplayCommand, logSlug, parseVersion, redactSecrets, toPublicHostPlan,
+  compareUpdateVersions, formatDisplayCommand, logSlug, parseVersion, redactEndpoint, redactHostText, redactSecrets, toPublicHostPlan,
   toPublicUpdatePlan, toPublicUpdateReport, UpdateError, UpdatePlanSchema, UpdateReportSchema,
   type CliProbeInfo, type ExecAction, type HostPlan, type RexServerProbeInfo, type TargetSpec, type UpdateReport,
 } from "../src/update/types.ts";
@@ -104,6 +105,18 @@ test("parseVersion returns null for missing or unparseable output", () => {
   assert.equal(parseVersion("agy", ""), null);
   assert.equal(parseVersion("grok", "command not found"), null);
   assert.equal(parseVersion("pi", "error: something broke"), null);
+});
+
+test("parseVersion never takes a version from unrelated diagnostics (Finding 26)", () => {
+  assert.equal(parseVersion("pi", "Requires Node >= 22.0.0"), null);
+  assert.equal(parseVersion("pi", "error: Requires Node >= 22.0.0 (found v20.11.1)"), null);
+  assert.equal(parseVersion("pi", "warning: Node 20.11.1 is deprecated\n1.6.1"), "1.6.1");
+  assert.equal(parseVersion("codex", "npm WARN deprecated foo@1.2.3"), null);
+  assert.equal(parseVersion("claude", "Update available: 2.1.335 (run claude update)"), null);
+  assert.equal(parseVersion("grok", "grok: failed to load config v2.0.0"), null);
+  assert.equal(parseVersion("rex-server", "rex 0.1.0-preview.25\ncommit: b070aae645f5cbfac65d65d031a8b712b2ebca36\nbuilt: 2026-11-25T21:59:11Z"), "0.1.0-preview.25");
+  assert.equal(parseVersion("rex-server", "error: server 0.1.0-preview.24 is not reachable"), null);
+  assert.equal(parseVersion("pi", "v1.6.2"), "1.6.2");
 });
 
 test("compareUpdateVersions never calls unknown versions already latest", () => {
@@ -205,10 +218,10 @@ test("resolveConfiguredTargets folds variants into their CLI, keeps wrappers, an
   assert.equal(targets.at(-1)!.kind, "rex-server");
 });
 
-test("resolveConfiguredTargets treats claude-worker and bare CLI commands as the built-in", () => {
+test("resolveConfiguredTargets treats the shipped claude-worker and bare CLI commands as the built-in", () => {
   const targets = resolveConfiguredTargets({ workers: {
-    work: { use: "claude", command: "/opt/rex-pack/libexec/claude-worker" },
-    codex2: { use: "codex", command: "/opt/homebrew/bin/codex" },
+    work: { use: "claude", command: CLAUDE_WORKER },
+    codex2: { use: "codex", command: "codex" },
     neonish: { use: "neon" },
     unknown: { use: "nope" },
   } });
@@ -218,6 +231,48 @@ test("resolveConfiguredTargets treats claude-worker and bare CLI commands as the
   assert.deepEqual(byId.get("agy")!.aliases, ["neonish"]);
   assert.equal(byId.has("unknown"), false);
   assert.equal(targets.filter((t) => t.customWrapper).length, 0);
+});
+
+test("an explicit CLI path is its own target, never collapsed to the bare CLI on PATH (Finding 25)", () => {
+  const targets = resolveConfiguredTargets({ workers: { team: { use: "codex", command: "/opt/team/bin/codex" } } });
+  const byId = new Map(targets.map((t) => [t.id, t]));
+  assert.deepEqual(byId.get("codex")!.aliases, []);
+  assert.equal(byId.get("codex")!.command, "codex");
+  const team = byId.get("team")!;
+  assert.equal(team.cli, "codex");
+  assert.equal(team.command, "/opt/team/bin/codex");
+  assert.equal(team.customWrapper, false);
+  assert.deepEqual(parseOnlyFilter(["team"], targets), ["team"]);
+});
+
+test("an arbitrary claude-worker script is a custom wrapper, not the shipped one (Finding 25)", () => {
+  const targets = resolveConfiguredTargets({ workers: { work: { use: "claude", command: "/opt/rex-pack/libexec/claude-worker" } } });
+  const byId = new Map(targets.map((t) => [t.id, t]));
+  assert.deepEqual(byId.get("claude")!.aliases, []);
+  const work = byId.get("work")!;
+  assert.equal(work.customWrapper, true);
+  assert.equal(work.command, "/opt/rex-pack/libexec/claude-worker");
+  assert.equal(classifyCliInstall(work, cli()).reason, "custom_wrapper");
+});
+
+test("a command override on a built-in worker key is honored, not skipped (Finding 25)", () => {
+  const targets = resolveConfiguredTargets({ workers: {
+    codex: { command: "/opt/team/bin/codex" },
+    claude: { command: "/usr/local/bin/my-claude" },
+    pi: { command: "pi" },
+  } });
+  const byId = new Map(targets.map((t) => [t.id, t]));
+  // An explicit path to the CLI itself: the built-in target resolves exactly that path on each host.
+  assert.equal(byId.get("codex")!.command, "/opt/team/bin/codex");
+  assert.equal(byId.get("codex")!.customWrapper, false);
+  // A wrapper: the CLI on PATH stays a target, and the wrapper is reported, never run.
+  assert.equal(byId.get("claude")!.command, "claude");
+  const wrapper = byId.get("claude-command")!;
+  assert.equal(wrapper.customWrapper, true);
+  assert.equal(wrapper.cli, "claude");
+  assert.equal(wrapper.command, "/usr/local/bin/my-claude");
+  assert.equal(byId.get("pi")!.command, "pi");
+  assert.equal(targets.at(-1)!.id, "rex-server");
 });
 
 test("parseOnlyFilter accepts names, aliases, workers and comma lists in target order", () => {
@@ -314,6 +369,45 @@ test("an npm global under mise's Node updates like npm, not via mise", () => {
   assert.equal(plan.status, "planned");
   assert.equal(plan.method, "npm");
   assert.deepEqual(argv(plan.action).args, ["update", "--self", "--no-approve"]);
+});
+
+test("a Node-installed CLI behind a mise shim updates through the verified backing executable (Finding 6)", () => {
+  const shim = "/Users/jesse/.local/share/mise/shims/pi";
+  const backing = "/Users/jesse/.local/share/mise/installs/node/26.13.1/bin/pi";
+  const base = {
+    resolvedPath: shim,
+    realPath: "/Users/jesse/.local/share/mise/installs/node/26.13.1/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
+    isMiseShim: true,
+    miseTool: "node",
+    npmPrefix: "/Users/jesse/.local/share/mise/installs/node/26.13.1",
+    currentNpmGlobalPrefix: "/Users/jesse/.local/share/mise/installs/node/26.13.1",
+    npmPackage: "@earendil-works/pi-coding-agent",
+  };
+  const plan = classifyCliInstall(spec("pi"), cli({ ...base, resolvedExecutable: backing }));
+  assert.equal(plan.status, "planned");
+  assert.equal(argv(plan.action).file, backing);
+  assert.doesNotMatch(plan.displayCommand ?? "", /shims/);
+
+  // Without a verified executable the shim is still never invoked.
+  const fallback = classifyCliInstall(spec("pi"), cli(base));
+  assert.notEqual(fallback.action && argv(fallback.action).file, shim);
+
+  // A shim that the probe did not flag is caught by path too.
+  const unflagged = classifyCliInstall(spec("claude"), cli({ resolvedPath: "/home/j/.asdf/shims/claude", realPath: null }));
+  assert.equal(unflagged.status, "skipped");
+  assert.equal(unflagged.action, null);
+});
+
+test("an alternate-prefix codex install runs the verified npm when the probe found one (Finding 6)", () => {
+  const probe = cli({
+    resolvedPath: "/opt/node-old/bin/codex",
+    realPath: "/opt/node-old/lib/node_modules/@openai/codex/bin/codex.js",
+    npmPrefix: "/opt/node-old",
+    currentNpmGlobalPrefix: "/usr/local",
+    npmPackage: "@openai/codex",
+  });
+  assert.equal(argv(classifyCliInstall(spec("codex"), { ...probe, npmBinaryPath: "/opt/node-old/bin/npm" }).action).file, "/opt/node-old/bin/npm");
+  assert.equal(argv(classifyCliInstall(spec("codex"), probe).action).file, "npm");
 });
 
 test("codex under a different npm prefix installs into that prefix, or skips when unwritable", () => {
@@ -561,4 +655,52 @@ test("public plans and reports drop ExecAction and redact endpoints and text", (
   assert.ok(!reportJson.includes("\"action\""));
   assert.equal(pubReport.hosts[0]!.endpoint, "https://rex-afk.example.ts.net");
   UpdateReportSchema.parse(JSON.parse(reportJson));
+});
+
+test("public selectors, labels and errors drop URL credentials, query and fragment (Finding 12)", () => {
+  assert.equal(redactEndpoint("ssh://alice:pw@host.example:22/?k=v#f"), "ssh://host.example:22");
+  assert.equal(redactEndpoint("alice@host.example?token=1"), "host.example");
+  assert.equal(redactHostText("Clawd Mac Mini"), "Clawd Mac Mini");
+  assert.equal(redactHostText("https://u:p@h.example/x?sig=abc"), "https://h.example/x");
+  const host: HostPlan = {
+    hostLabel: "https://jesse:hunter2@rex-box.example/?sig=QUERYSECRET#frag",
+    selector: "ssh://bob:pw123@box.example/?sig=QUERYSECRET",
+    hostId: "host-1",
+    endpoint: null,
+    isLocal: false,
+    status: "ok",
+    error: "dial https://jesse:hunter2@rex-box.example failed",
+    targets: [],
+    cleanupWarnings: ["session rex-pack-update-1 left open: token=abc999"],
+  };
+  const pub = toPublicHostPlan(host);
+  assert.equal(pub.hostLabel, "https://rex-box.example");
+  assert.equal(pub.selector, "ssh://box.example");
+  const plan = toPublicUpdatePlan({
+    runId: "r1", createdAt: "2026-12-01T00:00:00Z", dryRun: true, hosts: [host],
+    discoveryError: "Could not list Rex hosts (https://u:hunter2@x.example)", warnings: ["w token=abc999"], cleanupWarnings: [],
+  });
+  const json = JSON.stringify(plan);
+  for (const secret of ["hunter2", "QUERYSECRET", "pw123", "abc999", "frag"]) assert.ok(!json.includes(secret), secret);
+  assert.equal(plan.hosts[0]!.cleanupWarnings!.length, 1);
+  assert.match(plan.discoveryError ?? "", /Could not list Rex hosts/);
+  UpdatePlanSchema.parse(JSON.parse(json));
+
+  const report = toPublicUpdateReport({
+    runId: "r1", startedAt: "s", finishedAt: "f", dryRun: false, exitCode: 1,
+    hosts: [{ hostLabel: host.hostLabel, hostId: null, endpoint: null, isLocal: false, status: "ok", error: null, results: [], cleanupWarnings: ["x"] }],
+    discoveryError: "rex hosts failed", warnings: [],
+  });
+  assert.equal(report.hosts[0]!.hostLabel, "https://rex-box.example");
+  assert.deepEqual(report.hosts[0]!.cleanupWarnings, ["x"]);
+  assert.equal(report.discoveryError, "rex hosts failed");
+  UpdateReportSchema.parse(JSON.parse(JSON.stringify(report)));
+});
+
+test("optional run fields are omitted when absent, so older callers see the same JSON (Findings 14, 22)", () => {
+  const plan = toPublicUpdatePlan({ runId: "r", createdAt: "c", dryRun: true, hosts: [] });
+  assert.deepEqual(Object.keys(plan).sort(), ["createdAt", "dryRun", "hosts", "runId"]);
+  const report = toPublicUpdateReport({ runId: "r", startedAt: "s", finishedAt: "f", dryRun: true, exitCode: 0, hosts: [] });
+  assert.equal("discoveryError" in report, false);
+  assert.equal("warnings" in report, false);
 });

@@ -5,19 +5,26 @@
 // entries into one host per machine, picks a friendly label, filters by `--hosts`, then proves each
 // selected host is reachable and is the machine Rex recorded (by `host_id`) before anything runs there.
 
-import { spawn } from "node:child_process";
-import { hostname } from "node:os";
-import { redactEndpoint, redactSecrets, UpdateError, type ExecResult, type RexExec } from "./types.ts";
+import { accessSync, constants as fsConstants, realpathSync, statSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { spawnSupervised, type SupervisedChild } from "../usage/cli-sources.ts";
+import {
+  redactEndpoint, redactHostText, redactSecrets, UpdateError, type ExecResult, type RexExec,
+} from "./types.ts";
 
 export interface FleetHost {
   /** Canonical `host_id` when known, `local` for this machine, or a deterministic fallback. */
   id: string;
-  /** Friendly display label. */
+  /** Friendly display label, redacted (an endpoint-derived label never carries credentials or a query). */
   label: string;
   /** Every label, hostname and endpoint that names this machine, for `--hosts` matching. */
   aliases: string[];
   isLocal: boolean;
-  /** Verified label or endpoint to pass to `rex -S`. Null for the local host. */
+  /**
+   * Verified label or endpoint to pass to `rex -S`. Null for the local host. This is the raw routing
+   * value and may carry an SSH user; redact it (`redactHostText`) before showing it anywhere.
+   */
   selector: string | null;
   /** Rex `host_id`, verified live for reachable remote hosts. */
   hostId: string | null;
@@ -43,6 +50,11 @@ export interface DiscoverFleetOptions {
 export interface FleetDiscovery {
   hosts: FleetHost[];
   warnings: string[];
+  /**
+   * Set when the fleet could not be listed (`rex hosts --json` failed) outside `--local`, so the host
+   * list is incomplete and the run should fail. Redacted. Null when discovery succeeded.
+   */
+  discoveryError?: string | null;
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -82,6 +94,24 @@ export function normalizeEndpoint(raw: string): string {
   }
 }
 
+/**
+ * Private grouping and routing key: like `normalizeEndpoint`, but keeps the SSH user (or any URL
+ * username), so `ssh://alice@host` and `ssh://bob@host` stay distinct until identity is verified.
+ * Passwords, query and fragment are still dropped. Never shown to the user.
+ */
+function routingKey(raw: string): string {
+  const trimmed = raw.trim();
+  try {
+    const url = new URL(trimmed);
+    const user = url.username ? `${decodeURIComponent(url.username)}@` : "";
+    return `${url.protocol.toLowerCase()}//${user}${url.host.toLowerCase()}${url.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    const noQuery = trimmed.replace(/[?#].*$/s, "").replace(/\/+$/, "");
+    const at = /^([^\s/@:]+)(?::[^\s/@]*)?@(.*)$/.exec(noQuery);
+    return at ? `${at[1]}@${at[2]!.toLowerCase()}` : noQuery.toLowerCase();
+  }
+}
+
 /** Hostname of an endpoint, lowercased, or null when it has none (a unix socket). */
 function endpointHostname(raw: string): string | null {
   try {
@@ -92,8 +122,13 @@ function endpointHostname(raw: string): string | null {
   }
 }
 
+/** Redact every URL in free text: no credentials, query or fragment. */
+function redactUrlsIn(text: string): string {
+  return text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, (url) => redactEndpoint(url));
+}
+
 function sanitizeReason(text: string): string {
-  const line = redactSecrets(text).split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
+  const line = redactSecrets(redactUrlsIn(text)).split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
   const clean = line.replace(/^(?:error|rex):\s*/i, "");
   return clean.length > REASON_MAX ? `${clean.slice(0, REASON_MAX - 1)}…` : clean;
 }
@@ -141,7 +176,10 @@ function parseServerStatus(stdout: string): ServerStatus | null {
 
 interface HostEntry {
   index: number;
+  /** Display label, redacted. */
   label: string;
+  /** Raw label as Rex Settings has it, used only as a `rex -S` selector. */
+  rawLabel: string;
   endpoints: string[];
   hostId: string | null;
   icon: string | null;
@@ -155,12 +193,14 @@ function parseHostsList(stdout: string): { entries: HostEntry[]; warnings: strin
     const host = isRecord(item) && isRecord(item.host) ? item.host : item;
     if (!isRecord(host)) continue;
     const endpoints = Array.isArray(host.endpoints) ? host.endpoints.map(str).filter((e): e is string => e !== null) : [];
-    const label = str(host.label) ?? endpoints[0] ?? null;
-    if (label === null) continue;
-    entries.push({ index: entries.length, label, endpoints, hostId: str(host.host_id), icon: str(host.icon) });
+    const rawLabel = str(host.label) ?? endpoints[0] ?? null;
+    if (rawLabel === null) continue;
+    entries.push({
+      index: entries.length, label: redactHostText(rawLabel), rawLabel, endpoints, hostId: str(host.host_id), icon: str(host.icon),
+    });
   }
   const warnings = Array.isArray(json.warnings)
-    ? json.warnings.map((w) => (typeof w === "string" ? w : JSON.stringify(w))).map((w) => `rex hosts: ${redactSecrets(w)}`)
+    ? json.warnings.map((w) => (typeof w === "string" ? w : JSON.stringify(w))).map((w) => `rex hosts: ${redactSecrets(redactUrlsIn(w))}`)
     : [];
   return { entries, warnings };
 }
@@ -214,7 +254,8 @@ function groupEntries(entries: HostEntry[]): Group[] {
   const byEndpoint = new Map<string, number>();
   entries.forEach((e, i) => {
     for (const raw of e.endpoints) {
-      const key = normalizeEndpoint(raw);
+      // The SSH user stays in the key: two accounts on one machine are different Rex servers.
+      const key = routingKey(raw);
       const first = byEndpoint.get(key);
       if (first === undefined) byEndpoint.set(key, i);
       else union(first, i, raw);
@@ -236,15 +277,15 @@ function groupEntries(entries: HostEntry[]): Group[] {
 
 const FQDN = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+\.?$/i;
 
-/** Labels best-first: not a raw hostname or endpoint, then has an icon, then human-cased, then longer. */
-function rankLabels(group: Group): string[] {
+/** Entries best-first by label: not a raw hostname or endpoint, then has an icon, then human-cased, then longer. */
+function rankLabels(group: Group): HostEntry[] {
   // A bare short name (`afk`) is a friendly alias even when it is also an SSH hostname; a dotted
   // name or URL (`rex-afk.tail6bbdcb.ts.net`) is a raw address.
   const raw = (label: string): boolean => label.includes("://") || FQDN.test(label);
   const human = (label: string): boolean => /\s/.test(label) || /[A-Z]/.test(label);
   const seen = new Set<string>();
   const unique = group.entries.filter((e) => {
-    const key = e.label.toLowerCase();
+    const key = e.rawLabel.toLowerCase();
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -255,7 +296,7 @@ function rankLabels(group: Group): string[] {
     || Number(human(b.label)) - Number(human(a.label))
     || b.label.length - a.label.length
     || a.index - b.index,
-  ).map((e) => e.label);
+  );
 }
 
 function dedupeCaseless(values: Iterable<string>): string[] {
@@ -272,24 +313,26 @@ function dedupeCaseless(values: Iterable<string>): string[] {
 
 interface RemoteCandidate {
   host: FleetHost;
-  /** Selectors to try in order: labels best-first, then raw endpoints. */
+  /** Raw selectors to try in order: labels best-first, then raw endpoints. Private routing values. */
   candidates: string[];
   /** `host_id` recorded in Rex Settings, if any. */
   expectedHostId: string | null;
   canonicalEndpoints: string[];
 }
 
+/** Public aliases for `--hosts` matching: redacted labels, endpoint hostnames, credential-free endpoints. */
 function groupAliases(group: Group, labels: string[]): string[] {
   const endpoints = group.entries.flatMap((e) => e.endpoints);
   return dedupeCaseless([
     ...labels,
     ...endpoints.map(endpointHostname).filter((h): h is string => h !== null),
-    ...endpoints.map(normalizeEndpoint),
+    ...endpoints.map((e) => redactEndpoint(normalizeEndpoint(e))),
   ]);
 }
 
 function toRemote(group: Group, usedIds: Set<string>): RemoteCandidate {
-  const labels = rankLabels(group);
+  const ranked = rankLabels(group);
+  const labels = ranked.map((e) => e.label);
   const label = labels[0]!;
   const endpoints = dedupeCaseless(group.entries.flatMap((e) => e.endpoints));
   let id = group.hostId ?? `label:${label.toLowerCase()}`;
@@ -309,7 +352,7 @@ function toRemote(group: Group, usedIds: Set<string>): RemoteCandidate {
       unreachableReason: conflictError ? "host identity conflict" : null,
       conflictError,
     },
-    candidates: dedupeCaseless([...labels, ...endpoints]),
+    candidates: dedupeCaseless([...ranked.map((e) => e.rawLabel), ...endpoints]),
     expectedHostId: group.hostId,
     canonicalEndpoints: endpoints.map(normalizeEndpoint),
   };
@@ -339,9 +382,24 @@ function matchesName(host: FleetHost, name: string): boolean {
   return host.label.toLowerCase() === key || host.aliases.some((a) => a.toLowerCase() === key);
 }
 
+/** A raw `rex -S` candidate that the user named explicitly with `--hosts`. */
+function candidateMatchesName(candidate: string, name: string): boolean {
+  const key = name.trim().toLowerCase();
+  if (candidate.toLowerCase() === key || redactHostText(candidate).toLowerCase() === key) return true;
+  if (endpointHostname(candidate) === key) return true;
+  return candidate.includes("://") && normalizeEndpoint(candidate) === normalizeEndpoint(name);
+}
+
 function mergeAliases(into: FleetHost, from: FleetHost): void {
   into.aliases = dedupeCaseless([...into.aliases, from.label, ...from.aliases]);
 }
+
+/** Longest wait before also trying the next route for a host while an earlier one is still pending. */
+const STAGGER_MAX_MS = 2_000;
+const STAGGER_MIN_MS = 50;
+
+/** Environment change for machine-local Rex calls: never let an ambient `REX_SERVER` pick a remote. */
+const LOCAL_SERVER_ENV: Record<string, string | null> = { REX_SERVER: null };
 
 /**
  * Find the machines to update. The local host is always known (it needs no Rex). Remote hosts come
@@ -374,14 +432,17 @@ export async function discoverFleet(
     unreachableReason: null,
     conflictError: null,
   };
-  const localStatusResult = await rexExec.runRex(["server", "status", "--json", "--autostart=false"], execOpts);
+  // This machine's own server: `REX_SERVER` is unset so an ambient remote override cannot answer as "local".
+  const localStatusResult = await rexExec.runRex(
+    ["server", "status", "--json", "--autostart=false"], { ...execOpts, env: LOCAL_SERVER_ENV },
+  );
   signal?.throwIfAborted();
   const localStatus = localStatusResult.exitCode === 0 ? parseServerStatus(localStatusResult.stdout) : null;
   if (localStatus) {
     local.hostId = localStatus.hostId;
     if (localStatus.tailscaleUrl) {
       local.endpoint = redactEndpoint(localStatus.tailscaleUrl);
-      local.aliases = dedupeCaseless([...local.aliases, normalizeEndpoint(localStatus.tailscaleUrl)]);
+      local.aliases = dedupeCaseless([...local.aliases, redactEndpoint(normalizeEndpoint(localStatus.tailscaleUrl))]);
     }
     if (localStatus.tailscaleDnsName) local.aliases = dedupeCaseless([...local.aliases, localStatus.tailscaleDnsName]);
   } else if (!opts.localOnly) {
@@ -389,7 +450,8 @@ export async function discoverFleet(
       + "this machine's Rex identity is unknown");
   }
 
-  const finish = (hosts: FleetHost[]): FleetDiscovery => ({ hosts, warnings });
+  let discoveryError: string | null = null;
+  const finish = (hosts: FleetHost[]): FleetDiscovery => ({ hosts, warnings, discoveryError });
   if (opts.localOnly) return finish([local]);
 
   // Remote hosts from Rex Settings.
@@ -399,6 +461,7 @@ export async function discoverFleet(
   let listError: string | null = null;
   if (!listed) {
     listError = listResult.exitCode === 0 ? "unexpected `rex hosts --json` output" : failureReason(listResult, timeoutMs);
+    discoveryError = `Could not list Rex hosts (${listError}); the fleet is incomplete`;
     warnings.push(`Could not list Rex hosts (${listError}); only this machine is available`);
   } else {
     warnings.push(...listed.warnings);
@@ -428,62 +491,137 @@ export async function discoverFleet(
   for (const r of remotes) if (r.host.conflictError) warnings.push(r.host.conflictError);
 
   // Select before probing, so unselected hosts are never contacted.
+  const hostOf = (x: FleetHost | RemoteCandidate): FleetHost => ("candidates" in x ? x.host : x);
+  const explicitNames = new Map<RemoteCandidate, string[]>();
   let selected: Array<FleetHost | RemoteCandidate>;
   if (requested) {
     const all: Array<FleetHost | RemoteCandidate> = [local, ...remotes];
-    const hostOf = (x: FleetHost | RemoteCandidate): FleetHost => ("candidates" in x ? x.host : x);
     const unknown = requested.filter((name) => !all.some((x) => matchesName(hostOf(x), name)));
     if (unknown.length) {
       const available = all.map((x) => hostOf(x).label).join(", ");
       const detail = listError ? ` (Rex hosts unavailable: ${listError})` : "";
-      throw new UpdateError(`Unknown host${unknown.length > 1 ? "s" : ""}: ${unknown.join(", ")}. `
+      throw new UpdateError(`Unknown host${unknown.length > 1 ? "s" : ""}: ${unknown.map((n) => redactHostText(n)).join(", ")}. `
         + `Available: ${available}${detail}`, listError ? 1 : 2);
     }
-    const picked = new Set<FleetHost | RemoteCandidate>();
     selected = [];
     for (const name of requested) {
-      for (const x of all) {
-        if (picked.has(x) || !matchesName(hostOf(x), name)) continue;
-        picked.add(x);
-        selected.push(x);
+      let matches = all.filter((x) => matchesName(hostOf(x), name));
+      if (matches.length > 1) {
+        // An exact label wins; otherwise a name shared by separate, unverified machines is ambiguous.
+        const exact = matches.filter((x) => hostOf(x).label.toLowerCase() === name.toLowerCase());
+        if (exact.length !== 1) {
+          throw new UpdateError(`Host name "${redactHostText(name)}" is ambiguous: it matches `
+            + `${matches.map((x) => hostOf(x).label).join(", ")}. Use a more specific label or endpoint`, 2);
+        }
+        matches = exact;
       }
+      const x = matches[0]!;
+      if ("candidates" in x) explicitNames.set(x, [...(explicitNames.get(x) ?? []), name]);
+      if (!selected.includes(x)) selected.push(x);
     }
   } else {
     selected = [local, ...remotes];
   }
 
-  // Verify each selected remote host in parallel.
+  // Verify each selected remote host in parallel. Within a host, routes are tried best-first (an
+  // explicitly named alias first) with staggered starts, so one hanging route cannot starve the rest.
   const probe = async (remote: RemoteCandidate): Promise<void> => {
     if (remote.host.conflictError) return;
+    const names = explicitNames.get(remote) ?? [];
+    const explicit = remote.candidates.filter((c) => names.some((n) => candidateMatchesName(c, n)));
+    const candidates = [...explicit, ...remote.candidates.filter((c) => !explicit.includes(c))];
     const deadline = Date.now() + timeoutMs;
+    const stagger = Math.max(STAGGER_MIN_MS, Math.min(STAGGER_MAX_MS, Math.floor(timeoutMs / (candidates.length + 1))));
     let mismatch: string | null = null;
     let lastReason: string | null = null;
-    for (const candidate of remote.candidates) {
-      const left = deadline - Date.now();
-      if (left <= 0 || signal?.aborted) break;
-      const opts = signal ? { timeoutMs: left, signal } : { timeoutMs: left };
-      const result = await rexExec.runRex(["-S", candidate, "server", "status", "--json", "--autostart=false"], opts);
-      if (result.aborted) {
+    let winner: { candidate: string; status: ServerStatus } | null = null;
+    const controllers: AbortController[] = [];
+
+    await new Promise<void>((resolveProbe) => {
+      let next = 0;
+      let running = 0;
+      let settled = false;
+      let staggerTimer: NodeJS.Timeout | undefined;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        if (staggerTimer) clearTimeout(staggerTimer);
+        signal?.removeEventListener("abort", onOuterAbort);
+        // Cancel every route still in flight: the race is decided.
+        for (const c of controllers) c.abort();
+        resolveProbe();
+      };
+      function onOuterAbort(): void {
         lastReason = "aborted";
-        break;
+        done();
       }
-      const status = result.exitCode === 0 ? parseServerStatus(result.stdout) : null;
-      if (!status) {
-        lastReason = result.exitCode === 0 ? "unexpected `rex server status` output" : failureReason(result, left);
-        continue;
-      }
-      if (remote.expectedHostId && status.hostId && status.hostId !== remote.expectedHostId) {
-        mismatch = `${candidate} answered as host ${status.hostId}, expected ${remote.expectedHostId}`;
-        continue;
-      }
+      signal?.addEventListener("abort", onOuterAbort, { once: true });
+      const handle = (candidate: string, result: ExecResult, budget: number): void => {
+        if (settled) return;
+        if (result.aborted) {
+          lastReason = "aborted";
+          return;
+        }
+        const status = result.exitCode === 0 ? parseServerStatus(result.stdout) : null;
+        if (!status) {
+          lastReason = result.exitCode === 0 ? "unexpected `rex server status` output" : failureReason(result, budget);
+          return;
+        }
+        if (!status.hostId) {
+          // No live identity means nothing proves this route reaches the machine Rex recorded.
+          lastReason = "`rex server status` reported no host ID, so the host identity is unverified";
+          return;
+        }
+        if (remote.expectedHostId && status.hostId !== remote.expectedHostId) {
+          mismatch = `${redactHostText(candidate)} answered as host ${status.hostId}, expected ${remote.expectedHostId}`;
+          return;
+        }
+        winner = { candidate, status };
+        done();
+      };
+      const launch = (): void => {
+        if (staggerTimer) clearTimeout(staggerTimer);
+        staggerTimer = undefined;
+        if (settled) return;
+        const left = deadline - Date.now();
+        if (next >= candidates.length || left <= 0 || signal?.aborted) {
+          if (running === 0) done();
+          return;
+        }
+        const candidate = candidates[next++]!;
+        const controller = new AbortController();
+        controllers.push(controller);
+        running++;
+        void Promise.resolve()
+          .then(() => rexExec.runRex(
+            ["-S", candidate, "server", "status", "--json", "--autostart=false"],
+            { timeoutMs: left, signal: controller.signal },
+          ))
+          .then((result) => handle(candidate, result, left), (error: unknown) => {
+            if (!settled) lastReason = sanitizeReason(error instanceof Error ? error.message : String(error)) || "rex failed";
+          })
+          .finally(() => {
+            running--;
+            if (settled) return;
+            // A failed route hands over to the next one at once.
+            launch();
+          });
+        if (next < candidates.length) staggerTimer = setTimeout(launch, Math.min(stagger, Math.max(1, left)));
+      };
+      launch();
+    });
+
+    const won = winner as { candidate: string; status: ServerStatus } | null;
+    if (won) {
       remote.host.reachable = true;
-      remote.host.selector = candidate;
-      remote.host.hostId = status.hostId ?? remote.expectedHostId;
+      remote.host.selector = won.candidate;
+      remote.host.hostId = won.status.hostId;
       remote.host.unreachableReason = null;
-      if (status.tailscaleUrl) remote.host.endpoint = redactEndpoint(status.tailscaleUrl);
+      if (won.status.tailscaleUrl) remote.host.endpoint = redactEndpoint(won.status.tailscaleUrl);
       return;
     }
     remote.host.reachable = false;
+    remote.host.selector = null;
     if (mismatch) {
       remote.host.unreachableReason = "host identity mismatch (recycled endpoint)";
       warnings.push(`${remote.host.label}: ${redactSecrets(mismatch)}`);
@@ -499,7 +637,7 @@ export async function discoverFleet(
   const byHostId = new Map<string, FleetHost>();
   if (local.hostId) byHostId.set(local.hostId, local);
   for (const x of selected) {
-    const host = "candidates" in x ? x.host : x;
+    const host = hostOf(x);
     const twin = host.reachable && host.hostId ? byHostId.get(host.hostId) : undefined;
     if (twin && twin !== host) {
       mergeAliases(twin, host);
@@ -520,10 +658,51 @@ export async function discoverFleet(
 // Default Rex runner
 
 const OUTPUT_CAP = 8 * 1024 * 1024;
-const KILL_GRACE_MS = 2_000;
+/** After the Rex client exits, how long a helper holding its pipes may keep them before the group is reaped. */
+const DRAIN_GRACE_MS = 150;
 
-/** Runs the `rex` CLI with no stdin, a bounded runtime, and AbortSignal support. */
-export function createDefaultRexExec(options: { bin?: string; defaultTimeoutMs?: number } = {}): RexExec {
+/** PATH directories that hold version-manager shims, which can install or switch versions when run. */
+const SHIM_DIR = /(?:^|\/)(?:mise|rtx|asdf|\.asdf)\/shims\/?$/;
+const SHIM_TARGET = /\/(?:mise|rtx)$/;
+
+/**
+ * Resolve a bare command on PATH without running anything, skipping version-manager shims so a
+ * lazy shim never runs (even on a dry run). A command with a slash is used as given.
+ */
+export function resolveGuardedCommand(bin: string, pathEnv: string | undefined): { path: string | null; shimOnly: boolean } {
+  if (bin.includes("/")) return { path: bin, shimOnly: false };
+  let shimOnly = false;
+  for (const dir of (pathEnv ?? "").split(delimiter)) {
+    if (dir === "") continue;
+    const candidate = join(dir, bin);
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, fsConstants.X_OK);
+    } catch {
+      continue;
+    }
+    let real = candidate;
+    try {
+      real = realpathSync(candidate);
+    } catch { /* keep the PATH entry */ }
+    if (SHIM_DIR.test(dir) || SHIM_TARGET.test(real)) {
+      shimOnly = true;
+      continue;
+    }
+    return { path: candidate, shimOnly: false };
+  }
+  return { path: null, shimOnly };
+}
+
+/**
+ * Runs the `rex` CLI with no stdin, a bounded runtime, and AbortSignal support. The client runs as a
+ * supervised process group: on timeout or abort the whole group is killed, and once the client exits
+ * any helper still holding its stdout or stderr is reaped after a short drain, so an inherited pipe
+ * can never hold the call open past its deadline.
+ */
+export function createDefaultRexExec(
+  options: { bin?: string; defaultTimeoutMs?: number; pathEnv?: string } = {},
+): RexExec {
   const bin = options.bin ?? "rex";
   const defaultTimeout = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   return {
@@ -532,57 +711,99 @@ export function createDefaultRexExec(options: { bin?: string; defaultTimeoutMs?:
       const signal = opts.signal;
       const started = Date.now();
       return new Promise<ExecResult>((resolve) => {
-        const done = (r: Omit<ExecResult, "durationMs">): void => resolve({ ...r, durationMs: Date.now() - started });
-        if (signal?.aborted) {
-          done({ exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: true });
-          return;
+        const empty = (extra: Partial<ExecResult>): void => resolve({
+          exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: false, ...extra, durationMs: Date.now() - started,
+        });
+        if (signal?.aborted) return empty({ aborted: true });
+        const resolved = resolveGuardedCommand(bin, options.pathEnv ?? process.env.PATH);
+        if (resolved.path === null) {
+          return empty({
+            transportError: resolved.shimOnly
+              ? `${bin} on PATH is only a version-manager shim; not running it`
+              : `${bin} CLI not found on PATH`,
+          });
+        }
+        const env: NodeJS.ProcessEnv = { ...process.env };
+        for (const [key, value] of Object.entries(opts.env ?? {})) {
+          if (value === null) delete env[key];
+          else env[key] = value;
+        }
+        let sup: SupervisedChild;
+        try {
+          sup = spawnSupervised(resolved.path, args, { cwd: tmpdir(), env, pipeStdin: false });
+        } catch (error) {
+          return empty({ transportError: `could not run ${bin}: ${error instanceof Error ? error.message : String(error)}` });
         }
         let stdout = "", stderr = "";
-        let timedOut = false, aborted = false, settled = false;
+        let timedOut = false, aborted = false, finished = false;
+        let code: number | null = null;
         let spawnError: string | null = null;
-        const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
-        let killTimer: NodeJS.Timeout | undefined;
-        const kill = (): void => {
-          child.kill("SIGTERM");
-          killTimer = setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS);
-          killTimer.unref();
+        let drain: NodeJS.Timeout | undefined;
+        const finish = (): void => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          if (drain) clearTimeout(drain);
+          signal?.removeEventListener("abort", onAbort);
+          sup.stdout.removeAllListeners("data");
+          sup.stderr.removeAllListeners("data");
+          // Keep draining until the group is gone so the supervisor never blocks on a full pipe.
+          sup.stdout.resume();
+          sup.stderr.resume();
+          void sup.reap().catch(() => {}).finally(() => {
+            sup.stdout.destroy();
+            sup.stderr.destroy();
+            const result: ExecResult = {
+              exitCode: timedOut || aborted ? null : code,
+              stdout,
+              stderr,
+              timedOut,
+              aborted,
+              durationMs: Date.now() - started,
+            };
+            if (spawnError) result.transportError = spawnError;
+            else if (!timedOut && !aborted && (code === 126 || code === 127)) {
+              result.transportError = code === 127 ? `${bin} CLI not found` : `could not run ${bin}`;
+            }
+            resolve(result);
+          });
         };
-        const timer = setTimeout(() => {
-          timedOut = true;
-          kill();
-        }, Math.max(1, timeoutMs));
         const onAbort = (): void => {
           aborted = true;
-          kill();
+          finish();
         };
         signal?.addEventListener("abort", onAbort, { once: true });
-        child.stdout.setEncoding("utf8").on("data", (d: string) => {
-          if (stdout.length < OUTPUT_CAP) stdout += d;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          finish();
+        }, Math.max(1, timeoutMs));
+        sup.child.on("error", (err: NodeJS.ErrnoException) => {
+          spawnError = `could not run ${bin}: ${err.message}`;
+          finish();
         });
-        child.stderr.setEncoding("utf8").on("data", (d: string) => {
-          if (stderr.length < OUTPUT_CAP) stderr += d;
+        sup.stdout.on("data", (d: Buffer) => {
+          if (stdout.length < OUTPUT_CAP) stdout += d.toString("utf8");
         });
-        const finish = (code: number | null): void => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (killTimer) clearTimeout(killTimer);
-          signal?.removeEventListener("abort", onAbort);
-          const result: Omit<ExecResult, "durationMs"> = {
-            exitCode: timedOut || aborted ? null : code,
-            stdout,
-            stderr,
-            timedOut,
-            aborted,
-          };
-          if (spawnError) result.transportError = spawnError;
-          done(result);
+        sup.stderr.on("data", (d: Buffer) => {
+          if (stderr.length < OUTPUT_CAP) stderr += d.toString("utf8");
+        });
+        sup.stdout.on("error", () => {});
+        sup.stderr.on("error", () => {});
+        let streamsEnded = 0;
+        let commandDone = false;
+        const streamEnded = (): void => {
+          streamsEnded++;
+          if (streamsEnded === 2 && commandDone) finish();
         };
-        child.on("error", (err: NodeJS.ErrnoException) => {
-          spawnError = err.code === "ENOENT" ? `${bin} CLI not found on PATH` : `could not run ${bin}: ${err.message}`;
-          finish(null);
+        sup.stdout.on("end", streamEnded);
+        sup.stderr.on("end", streamEnded);
+        void sup.ended.then((status) => {
+          code = status;
+          commandDone = true;
+          // Output is already in the pipes; a helper holding them open must not stall the call.
+          if (streamsEnded === 2) finish();
+          else drain = setTimeout(finish, DRAIN_GRACE_MS);
         });
-        child.on("close", (code) => finish(code));
       });
     },
   };

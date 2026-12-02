@@ -130,7 +130,15 @@ export interface ExecResult {
 
 /** Runs the local `rex` CLI. Injectable so fleet and runner logic can be tested without Rex. */
 export interface RexExec {
-  runRex(args: string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult>;
+  runRex(
+    args: string[],
+    opts?: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      /** Environment changes for this call. A null value unsets the variable (e.g. `REX_SERVER: null`). */
+      env?: Record<string, string | null>;
+    },
+  ): Promise<ExecResult>;
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -145,6 +153,13 @@ export interface CliProbeInfo {
   resolvedPath: string | null;
   /** Fully resolved path after symlinks (for a mise shim, the path `mise which` returned). */
   realPath: string | null;
+  /**
+   * The verified executable to invoke (for a mise shim, the unresolved path `mise which` returned).
+   * Preferred over `resolvedPath` so an update never runs through a shim.
+   */
+  resolvedExecutable?: string | null;
+  /** Verified absolute path of the `npm` to run for npm-prefix installs; bare `npm` when absent. */
+  npmBinaryPath?: string | null;
   /** Raw `--version` output, or null when it was not read. */
   versionRaw: string | null;
   /** The PATH entry is a mise shim or command wrapper. */
@@ -183,6 +198,8 @@ export interface RexServerProbeInfo {
   diskVersion: string | null;
   runningBinaryPath: string | null;
   pathBinaryPath: string | null;
+  /** Stable PATH or prefix link (such as Homebrew's `bin/rex`), as opposed to the version-specific keg. */
+  stableLinkPath?: string | null;
   instanceId: string | null;
   hostId: string | null;
   channel: string | null;
@@ -195,6 +212,8 @@ export interface RexServerProbeInfo {
   /** The `rex` on PATH is the same file as the running server binary. */
   binaryMatchesRunning: boolean;
   serviceManager: RexServiceManager;
+  /** The loaded service was verified to own the running PID and to restart it. */
+  serviceVerified?: boolean;
   activeSessions: number | null;
   sessionStateUnknown: boolean;
 }
@@ -249,6 +268,8 @@ export interface HostPlan {
   status: HostStatus;
   error: string | null;
   targets: TargetPlan[];
+  /** Temporary sessions or other leftovers this run could not clean up on the host. */
+  cleanupWarnings?: string[];
 }
 
 export interface UpdatePlan {
@@ -256,6 +277,10 @@ export interface UpdatePlan {
   createdAt: string;
   dryRun: boolean;
   hosts: HostPlan[];
+  /** Fleet discovery failed (for example `rex hosts --json`), so the host list is incomplete. */
+  discoveryError?: string | null;
+  warnings?: string[];
+  cleanupWarnings?: string[];
 }
 
 export interface TargetResult {
@@ -282,6 +307,7 @@ export interface HostReport {
   status: HostStatus;
   error: string | null;
   results: TargetResult[];
+  cleanupWarnings?: string[];
 }
 
 export interface UpdateReport {
@@ -291,6 +317,9 @@ export interface UpdateReport {
   dryRun: boolean;
   exitCode: 0 | 1 | 2 | 130 | 143;
   hosts: HostReport[];
+  discoveryError?: string | null;
+  warnings?: string[];
+  cleanupWarnings?: string[];
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -326,6 +355,7 @@ export const PublicHostPlanSchema = z.object({
   status: HostStatusSchema,
   error: nullableString,
   targets: z.array(PublicTargetPlanSchema),
+  cleanupWarnings: z.array(z.string()).optional(),
 });
 export type PublicHostPlan = z.infer<typeof PublicHostPlanSchema>;
 
@@ -334,6 +364,9 @@ export const UpdatePlanSchema = z.object({
   createdAt: z.string(),
   dryRun: z.boolean(),
   hosts: z.array(PublicHostPlanSchema),
+  discoveryError: nullableString.optional(),
+  warnings: z.array(z.string()).optional(),
+  cleanupWarnings: z.array(z.string()).optional(),
 });
 export type PublicUpdatePlan = z.infer<typeof UpdatePlanSchema>;
 
@@ -353,37 +386,68 @@ export const TargetResultSchema = z.object({
   logPath: nullableString,
 });
 
+export const HostReportSchema = z.object({
+  hostLabel: z.string(),
+  hostId: nullableString,
+  endpoint: nullableString,
+  isLocal: z.boolean(),
+  status: HostStatusSchema,
+  error: nullableString,
+  results: z.array(TargetResultSchema),
+  cleanupWarnings: z.array(z.string()).optional(),
+});
+
 export const UpdateReportSchema = z.object({
   runId: z.string(),
   startedAt: z.string(),
   finishedAt: z.string(),
   dryRun: z.boolean(),
   exitCode: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(130), z.literal(143)]),
-  hosts: z.array(z.object({
-    hostLabel: z.string(),
-    hostId: nullableString,
-    endpoint: nullableString,
-    isLocal: z.boolean(),
-    status: HostStatusSchema,
-    error: nullableString,
-    results: z.array(TargetResultSchema),
-  })),
+  hosts: z.array(HostReportSchema),
+  discoveryError: nullableString.optional(),
+  warnings: z.array(z.string()).optional(),
+  cleanupWarnings: z.array(z.string()).optional(),
 });
 export type PublicUpdateReport = z.infer<typeof UpdateReportSchema>;
 
 const redactNullable = (value: string | null): string | null => (value === null ? null : redactSecrets(value));
 
-/** Drop credentials, query and fragment from an endpoint URL. */
+/** Drop credentials (`user:pass@`), query and fragment from an endpoint URL. */
+export function redactEndpoint(endpoint: string): string;
+export function redactEndpoint(endpoint: string | null): string | null;
 export function redactEndpoint(endpoint: string | null): string | null {
   if (endpoint === null) return null;
-  try {
-    const url = new URL(endpoint);
-    const path = url.pathname === "/" ? "" : url.pathname;
-    return redactSecrets(`${url.protocol}//${url.host}${path}`);
-  } catch {
-    return redactSecrets(endpoint.replace(/[?#].*$/s, ""));
+  const trimmed = endpoint.trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    try {
+      const url = new URL(trimmed);
+      const path = url.pathname === "/" ? "" : url.pathname;
+      return redactSecrets(`${url.protocol}//${url.host}${path}`);
+    } catch { /* fall through to the textual form */ }
   }
+  return redactSecrets(trimmed
+    .replace(/[?#].*$/s, "")
+    .replace(/^([a-z][a-z0-9+.-]*:\/\/)?[^\s/@]*@/i, "$1"));
 }
+
+/** A value that is (or contains) an endpoint: a URL, `user@host`, or anything with a query or fragment. */
+function looksLikeEndpoint(value: string): boolean {
+  return /:\/\/|@|[?#]/.test(value);
+}
+
+/**
+ * Redact a host label or `rex -S` selector for display: endpoint-shaped values lose credentials,
+ * query and fragment, and every value is masked for secrets.
+ */
+export function redactHostText(value: string): string;
+export function redactHostText(value: string | null): string | null;
+export function redactHostText(value: string | null): string | null {
+  if (value === null) return null;
+  return looksLikeEndpoint(value) ? redactEndpoint(value) : redactSecrets(value);
+}
+
+const redactList = (values: string[] | undefined): string[] | undefined =>
+  values === undefined ? undefined : values.map(redactSecrets);
 
 /** Public JSON for one target plan: the internal ExecAction is removed and free text redacted. */
 export function toPublicTargetPlan(plan: TargetPlan): PublicTargetPlan {
@@ -407,15 +471,27 @@ export function toPublicTargetPlan(plan: TargetPlan): PublicTargetPlan {
 
 export function toPublicHostPlan(host: HostPlan): PublicHostPlan {
   return PublicHostPlanSchema.parse({
-    hostLabel: redactSecrets(host.hostLabel),
-    selector: redactNullable(host.selector),
+    hostLabel: redactHostText(host.hostLabel),
+    selector: redactHostText(host.selector),
     hostId: host.hostId,
     endpoint: redactEndpoint(host.endpoint),
     isLocal: host.isLocal,
     status: host.status,
     error: redactNullable(host.error),
     targets: host.targets.map(toPublicTargetPlan),
+    ...(host.cleanupWarnings === undefined ? {} : { cleanupWarnings: redactList(host.cleanupWarnings) }),
   });
+}
+
+/** Optional run-level fields, emitted only when the internal shape carries them, always redacted. */
+function publicRunExtras(run: Pick<UpdatePlan, "discoveryError" | "warnings" | "cleanupWarnings">): {
+  discoveryError?: string | null; warnings?: string[]; cleanupWarnings?: string[];
+} {
+  const out: { discoveryError?: string | null; warnings?: string[]; cleanupWarnings?: string[] } = {};
+  if (run.discoveryError !== undefined) out.discoveryError = redactNullable(run.discoveryError);
+  if (run.warnings !== undefined) out.warnings = redactList(run.warnings)!;
+  if (run.cleanupWarnings !== undefined) out.cleanupWarnings = redactList(run.cleanupWarnings)!;
+  return out;
 }
 
 export function toPublicUpdatePlan(plan: UpdatePlan): PublicUpdatePlan {
@@ -424,6 +500,7 @@ export function toPublicUpdatePlan(plan: UpdatePlan): PublicUpdatePlan {
     createdAt: plan.createdAt,
     dryRun: plan.dryRun,
     hosts: plan.hosts.map(toPublicHostPlan),
+    ...publicRunExtras(plan),
   });
 }
 
@@ -435,7 +512,7 @@ export function toPublicUpdateReport(report: UpdateReport): PublicUpdateReport {
     dryRun: report.dryRun,
     exitCode: report.exitCode,
     hosts: report.hosts.map((host) => ({
-      hostLabel: redactSecrets(host.hostLabel),
+      hostLabel: redactHostText(host.hostLabel),
       hostId: host.hostId,
       endpoint: redactEndpoint(host.endpoint),
       isLocal: host.isLocal,
@@ -456,7 +533,9 @@ export function toPublicUpdateReport(report: UpdateReport): PublicUpdateReport {
         durationMs: r.durationMs,
         logPath: r.logPath,
       })),
+      ...(host.cleanupWarnings === undefined ? {} : { cleanupWarnings: redactList(host.cleanupWarnings) }),
     })),
+    ...publicRunExtras(report),
   });
 }
 
@@ -464,11 +543,39 @@ export function toPublicUpdateReport(report: UpdateReport): PublicUpdateReport {
 // Versions
 
 const ANSI = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
-const VERSION = /(?<![\w.])v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z.-]+)?)(?![\w.])/;
+const VERSION_CORE = String.raw`v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z.-]+)?)`;
 
 /**
- * Pull a comparable version out of a CLI's `--version` output (or `rex version`). Returns null when
- * nothing looks like a version.
+ * The only line shapes accepted as each target's version: a bare version line, or the target's own
+ * prefix followed by a version. Anything else (diagnostics such as `Requires Node >= 22.0.0`) is ignored.
+ */
+const VERSION_PREFIXES: Record<TargetId, string> = {
+  claude: String.raw`(?:claude(?:[- ]code)?\s+)?`,
+  codex: String.raw`(?:codex(?:-cli)?\s+)?`,
+  agy: String.raw`(?:(?:agy|antigravity(?:-cli)?)\s+)?`,
+  pi: String.raw`(?:pi(?:-coding-agent)?\s+)?`,
+  grok: String.raw`(?:grok(?:-cli)?\s+)?`,
+  muse: String.raw`(?:muse(?:\s+code)?\s+)?`,
+  "rex-server": String.raw`(?:rex(?:\s+version)?\s+)?`,
+};
+
+/** What may follow the version on the same line. */
+const VERSION_SUFFIXES: Record<TargetId, string> = {
+  claude: String.raw`(?:\s+\(Claude Code\))?`,
+  codex: "",
+  agy: "",
+  pi: "",
+  // grok 1.0.97 (abc1234) [stable]
+  grok: String.raw`(?:\s+\([0-9A-Za-z._-]+\))?(?:\s+\[[0-9A-Za-z._-]+\])?`,
+  // Muse Code 1.4.26 (the build form is handled separately)
+  muse: "",
+  "rex-server": "",
+};
+
+/**
+ * Pull a comparable version out of a CLI's `--version` output (or `rex version`). Only a clean
+ * version line in the target's own format counts; a version number inside some other diagnostic is
+ * never taken as the target's version. Returns null when no line matches.
  *
  *   claude  2.1.334 (Claude Code)                       -> 2.1.334
  *   codex   codex-cli 0.172.0                           -> 0.172.0
@@ -483,21 +590,16 @@ export function parseVersion(target: TargetId, raw: string | null | undefined): 
   const lines = raw.replace(ANSI, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (target === "muse") {
     for (const line of lines) {
-      const build = /(\d+\.\d+\.\d+)\s*\(\s*(\1-[0-9A-Za-z.-]+)\s*\)/.exec(line);
+      const build = /^(?:muse(?:\s+code)?\s+)?v?(\d+\.\d+\.\d+)\s*\(\s*(\1-[0-9A-Za-z.-]+)\s*\)$/i.exec(line);
       if (build) return build[2]!;
     }
   }
-  const preferred: Partial<Record<TargetId, RegExp>> = {
-    codex: /^codex(?:-cli)?\b/i,
-    grok: /^grok\b/i,
-    muse: /^muse\b/i,
-    "rex-server": /^rex\b/i,
-    claude: /\(Claude Code\)/,
-  };
-  const prefer = preferred[target];
-  const ordered = prefer ? [...lines.filter((l) => prefer.test(l)), ...lines.filter((l) => !prefer.test(l))] : lines;
-  for (const line of ordered) {
-    const match = VERSION.exec(line);
+  const prefix = VERSION_PREFIXES[target];
+  const suffix = VERSION_SUFFIXES[target];
+  if (prefix === undefined || suffix === undefined) return null;
+  const pattern = new RegExp(`^${prefix}${VERSION_CORE}${suffix}$`, "i");
+  for (const line of lines) {
+    const match = pattern.exec(line);
     if (match) return match[1]!;
   }
   return null;

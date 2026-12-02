@@ -39,11 +39,19 @@ function baseCli(name: string): BuiltinCliTarget | undefined {
   return isBuiltinCliTarget(resolved) ? resolved : undefined;
 }
 
-/** A configured command that is the built-in CLI itself rather than a wrapper around it. */
-function isBuiltinCommand(command: string, cli: BuiltinCliTarget): boolean {
-  if (command === adapters[cli]?.command || command === CLI_COMMANDS[cli]) return true;
-  if (cli === "claude" && (command === CLAUDE_WORKER || basename(command) === "claude-worker")) return true;
-  return basename(command) === CLI_COMMANDS[cli];
+/**
+ * How a configured worker command relates to the built-in CLI:
+ * - `builtin`: the bare CLI name, or rex-pack's own shipped `claude-worker` (exact path only), so the
+ *   CLI found on each host's PATH;
+ * - `explicit`: an explicit path whose file is named like the CLI (`/opt/team/bin/codex`), which must
+ *   be probed and updated at that exact path, never folded into whatever `codex` is first on PATH;
+ * - `wrapper`: anything else, including some other `claude-worker` script, which is never run.
+ */
+function commandKind(command: string, cli: BuiltinCliTarget): "builtin" | "explicit" | "wrapper" {
+  if (command === CLI_COMMANDS[cli] || command === adapters[cli]?.command) return "builtin";
+  if (cli === "claude" && command === CLAUDE_WORKER) return "builtin";
+  if (command.includes("/") && basename(command) === CLI_COMMANDS[cli]) return "explicit";
+  return "wrapper";
 }
 
 /**
@@ -65,27 +73,39 @@ export function resolveConfiguredTargets(config: Config): TargetSpec[] {
     });
   }
   const custom: TargetSpec[] = [];
+  const takenIds = new Set<string>([...BUILTIN_CLI_TARGETS, REX_SERVER_TARGET]);
+  for (const name of Object.keys(config.workers ?? {})) takenIds.add(name.toLowerCase());
   for (const rawName of Object.keys(config.workers ?? {})) {
     const name = rawName.toLowerCase();
-    if (isBuiltinCliTarget(name) || name === REX_SERVER_TARGET) continue;
+    if (name === REX_SERVER_TARGET) continue;
     const own = workerConfig(config, rawName) ?? {};
-    const cli = baseCli(own.use ?? name);
+    const builtinKey = isBuiltinCliTarget(name);
+    // A built-in key (`workers.claude`) always runs that CLI; `use` cannot retarget it.
+    const cli = builtinKey ? name : baseCli(own.use ?? name);
     if (!cli) continue; // Not something rex-pack can drive, so not something to update either.
     const command = own.command ?? CLI_COMMANDS[cli];
-    if (isBuiltinCommand(command, cli)) {
+    const kind = commandKind(command, cli);
+    if (kind === "builtin") {
+      if (builtinKey) continue;
       const spec = builtins.get(cli)!;
       if (!spec.aliases.includes(name)) spec.aliases.push(name);
-    } else {
-      custom.push({
-        id: name,
-        kind: "cli",
-        cli,
-        label: `${name} (custom wrapper for ${cli})`,
-        command,
-        aliases: [],
-        customWrapper: true,
-      });
+      continue;
     }
+    if (builtinKey && kind === "explicit") {
+      // `workers.codex.command = /opt/team/bin/codex`: the built-in target is that exact binary.
+      builtins.get(cli)!.command = command;
+      continue;
+    }
+    // Its own target. A built-in key needs a distinct ID so it never shadows the CLI on PATH.
+    let id = name;
+    if (builtinKey) {
+      id = `${name}-command`;
+      for (let n = 2; takenIds.has(id); n++) id = `${name}-command-${n}`;
+      takenIds.add(id);
+    }
+    custom.push(kind === "explicit"
+      ? { id, kind: "cli", cli, label: `${name} (${cli} at ${command})`, command, aliases: [], customWrapper: false }
+      : { id, kind: "cli", cli, label: `${name} (custom wrapper for ${cli})`, command, aliases: [], customWrapper: true });
   }
   custom.sort((a, b) => a.id.localeCompare(b.id));
   return [
@@ -171,6 +191,9 @@ function planned(plan: TargetPlan, method: InstallMethod, action: ExecAction, no
   };
 }
 
+/** A version-manager shim (mise, asdf, rtx), which may install or switch versions when run. */
+const isShimPath = (path: string): boolean => /\/(?:mise|rtx|asdf)\/shims\//.test(path) || /\/\.asdf\/shims\//.test(path);
+
 const isUnderMiseNode = (path: string | null): boolean => path !== null && /\/mise\/installs\/node\//.test(path);
 
 /** Decide how (or whether) to update one CLI on one host. */
@@ -212,7 +235,7 @@ export function classifyCliInstall(spec: TargetSpec, probe: CliProbeInfo): Targe
     if (cli === "codex" && probe.npmPrefix !== probe.currentNpmGlobalPrefix) {
       return planned(plan, "npm", {
         kind: "argv",
-        file: "npm",
+        file: probe.npmBinaryPath ?? "npm",
         args: ["--prefix", probe.npmPrefix, "install", "-g", `${probe.npmPackage}@latest`],
         env: { NPM_CONFIG_PREFIX: probe.npmPrefix },
       }, `installed under npm prefix ${probe.npmPrefix}, not the current global prefix`);
@@ -223,8 +246,12 @@ export function classifyCliInstall(spec: TargetSpec, probe: CliProbeInfo): Targe
     return planned(plan, "homebrew", { kind: "argv", file: "brew", args: ["upgrade", probe.brewFormula] });
   }
 
-  const bin = probe.resolvedPath ?? path;
+  // The verified executable, never a shim: for a mise shim, the path `mise which` returned.
+  const bin = probe.resolvedExecutable ?? (probe.isMiseShim ? probe.realPath : probe.resolvedPath ?? path);
   if (bin === null) return skip(plan, "unknown_install_method", "installed, but its path is unknown");
+  if (isShimPath(bin)) {
+    return skip(plan, "unknown_install_method", "only a version-manager shim was found; its backing executable is not verified");
+  }
 
   if (cli === "muse") {
     if (!probe.isMuseLauncher) return skip(plan, "unknown_install_method", "not Muse's launcher; no known update path");

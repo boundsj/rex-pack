@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import {
-  createDefaultRexExec, discoverFleet, normalizeEndpoint, parseHostsFilter, type FleetHost,
+  createDefaultRexExec, discoverFleet, normalizeEndpoint, parseHostsFilter, resolveGuardedCommand, type FleetHost,
 } from "../src/update/fleet.ts";
 import { UpdateError, type ExecResult, type RexExec } from "../src/update/types.ts";
 
@@ -88,15 +91,21 @@ const missing: ExecResult = {
 };
 
 /** Fake Rex: answers by joined args; unknown calls fail like an unknown `-S` host. Records every call. */
-function fakeRex(answers: Record<string, ExecResult | (() => ExecResult)>): RexExec & { calls: string[][] } {
+type RunOpts = Parameters<RexExec["runRex"]>[1];
+type Answer = ExecResult | ((opts: RunOpts) => ExecResult | Promise<ExecResult>);
+
+function fakeRex(answers: Record<string, Answer>): RexExec & { calls: string[][]; opts: RunOpts[] } {
   const calls: string[][] = [];
+  const opts: RunOpts[] = [];
   return {
     calls,
-    async runRex(args) {
+    opts,
+    async runRex(args, o) {
       calls.push(args);
+      opts.push(o);
       const answer = answers[args.join(" ")];
       if (answer === undefined) return fail(`error: unknown host ${args[1] ?? ""}`);
-      return typeof answer === "function" ? answer() : answer;
+      return typeof answer === "function" ? answer(o) : answer;
     },
   };
 }
@@ -105,7 +114,7 @@ const LOCAL_KEY = "server status --json --autostart=false";
 const remoteKey = (selector: string): string => `-S ${selector} server status --json --autostart=false`;
 const probedSelectors = (rex: { calls: string[][] }): string[] => rex.calls.filter((c) => c[0] === "-S").map((c) => c[1]!);
 
-function realFleetRex(overrides: Record<string, ExecResult | (() => ExecResult)> = {}) {
+function realFleetRex(overrides: Record<string, Answer> = {}) {
   return fakeRex({
     [LOCAL_KEY]: ok(LOCAL_STATUS),
     "hosts --json": ok(JSON.stringify(REAL_HOSTS)),
@@ -225,7 +234,7 @@ test("a down friendly label falls back to a working SSH alias but keeps the frie
     [remoteKey("Clawd Mac Mini")]: fail("error: https://rex-clawd-mac-mini.tail6bbdcb.ts.net: connection refused"),
     [remoteKey("clawd")]: ok(status(CLAWD_HOST_ID)),
   });
-  const { hosts } = await discoverFleet({ hosts: ["clawd"] }, rex);
+  const { hosts } = await discoverFleet({ hosts: ["Clawd Mac Mini"] }, rex);
   assert.equal(hosts.length, 1);
   const clawd = hosts[0]!;
   assert.equal(clawd.label, "Clawd Mac Mini");
@@ -233,6 +242,43 @@ test("a down friendly label falls back to a working SSH alias but keeps the frie
   assert.equal(clawd.reachable, true);
   assert.equal(clawd.hostId, CLAWD_HOST_ID);
   assert.deepEqual(probedSelectors(rex), ["Clawd Mac Mini", "clawd"]);
+});
+
+test("an alias named explicitly with --hosts is tried before the friendly label", async () => {
+  const rex = realFleetRex({
+    [remoteKey("Clawd Mac Mini")]: fail("error: connection refused"),
+    [remoteKey("clawd")]: ok(status(CLAWD_HOST_ID)),
+  });
+  const { hosts } = await discoverFleet({ hosts: ["clawd"] }, rex);
+  assert.equal(hosts[0]!.label, "Clawd Mac Mini");
+  assert.equal(hosts[0]!.selector, "clawd");
+  assert.deepEqual(probedSelectors(rex), ["clawd"], "the explicitly selected route is probed first and wins");
+});
+
+test("a hanging friendly label does not starve a working fallback alias", async () => {
+  let hungAborted = false;
+  const rex = realFleetRex({
+    // Hangs until the probe cancels it (or its own timeout), like an unresponsive HTTPS endpoint.
+    [remoteKey("Clawd Mac Mini")]: (o) => new Promise<ExecResult>((resolve) => {
+      const timer = setTimeout(() => resolve({ ...fail(""), exitCode: null, timedOut: true }), o?.timeoutMs ?? 60_000);
+      o?.signal?.addEventListener("abort", () => {
+        hungAborted = true;
+        clearTimeout(timer);
+        resolve({ ...fail(""), exitCode: null, aborted: true });
+      }, { once: true });
+    }),
+    [remoteKey("clawd")]: ok(status(CLAWD_HOST_ID)),
+  });
+  const started = Date.now();
+  const { hosts } = await discoverFleet({ hosts: ["Clawd Mac Mini"], timeoutMs: 4_000 }, rex);
+  const elapsed = Date.now() - started;
+  const clawd = hosts[0]!;
+  assert.equal(clawd.reachable, true);
+  assert.equal(clawd.selector, "clawd");
+  assert.equal(clawd.hostId, CLAWD_HOST_ID);
+  assert.ok(elapsed < 3_000, `fallback should win well before the 4s budget (took ${elapsed} ms)`);
+  assert.equal(hungAborted, true, "the losing route is cancelled once a verified route wins");
+  assert.deepEqual(probedSelectors(rex).slice(0, 2), ["Clawd Mac Mini", "clawd"]);
 });
 
 test("a host whose every route fails is unreachable with a short, redacted reason", async () => {
@@ -245,7 +291,8 @@ test("a host whose every route fails is unreachable with a short, redacted reaso
   assert.equal(afk.reachable, false);
   assert.ok(afk.unreachableReason);
   assert.doesNotMatch(afk.unreachableReason, /hunter2|\n/);
-  assert.deepEqual(probedSelectors(rex), ["afk", "rex-afk.tail6bbdcb.ts.net", "https://rex-afk.tail6bbdcb.ts.net", "ssh://boundsj@afk"]);
+  // The explicitly named label and the SSH route to host "afk" come first, then the other routes.
+  assert.deepEqual(probedSelectors(rex), ["afk", "ssh://boundsj@afk", "rex-afk.tail6bbdcb.ts.net", "https://rex-afk.tail6bbdcb.ts.net"]);
 });
 
 // ---------------------------------------------------------------------------------------------------
@@ -435,4 +482,196 @@ test("default runner enforces its timeout and honors abort", async () => {
   const aborted = await exec.runRex(["-e", "setTimeout(() => {}, 60_000)"], { timeoutMs: 30_000, signal: controller.signal });
   assert.equal(aborted.aborted, true);
   assert.equal(aborted.exitCode, null);
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Round 1 review regressions
+
+test("an empty live status is rejected even when Rex Settings recorded a host_id (Finding 1)", async () => {
+  const rex = realFleetRex({
+    [remoteKey("afk")]: ok("{}"),
+    [remoteKey("rex-afk.tail6bbdcb.ts.net")]: ok(status(null)),
+    [remoteKey("https://rex-afk.tail6bbdcb.ts.net")]: ok(JSON.stringify({ host_id: "" })),
+    [remoteKey("ssh://boundsj@afk")]: ok(JSON.stringify({ host_id: "   " })),
+  });
+  const { hosts } = await discoverFleet({ hosts: ["afk"] }, rex);
+  const afk = hosts[0]!;
+  assert.equal(afk.reachable, false);
+  assert.equal(afk.selector, null);
+  assert.match(afk.unreachableReason ?? "", /no host ID/);
+  assert.equal(probedSelectors(rex).length, 4, "every route was tried; none was accepted without a live ID");
+});
+
+test("a host with no saved host_id is not verified by a status without a live host_id (Finding 1)", async () => {
+  const rex = realFleetRex({
+    [remoteKey("Clawd Mac Mini")]: ok("{}"),
+    [remoteKey("clawd")]: ok(status(null)),
+  });
+  const { hosts } = await discoverFleet({ hosts: ["Clawd Mac Mini"] }, rex);
+  assert.equal(hosts[0]!.reachable, false);
+  assert.equal(hosts[0]!.hostId, null);
+});
+
+test("the local status call unsets REX_SERVER so a remote can never fold onto local (Finding 2)", async () => {
+  const rex = realFleetRex();
+  await discoverFleet({ localLabel: "Mercury" }, rex);
+  const localIndex = rex.calls.findIndex((c) => c.join(" ") === LOCAL_KEY);
+  assert.ok(localIndex >= 0);
+  assert.deepEqual(rex.opts[localIndex]?.env, { REX_SERVER: null });
+  // Remote probes route with -S, never through the local override.
+  for (const [i, c] of rex.calls.entries()) if (c[0] === "-S") assert.equal(rex.opts[i]?.env, undefined);
+});
+
+test("default runner applies env changes and unsets a null variable (Finding 2)", async () => {
+  const previous = process.env.REX_SERVER;
+  process.env.REX_SERVER = "https://remote.example";
+  try {
+    const exec = createDefaultRexExec({ bin: process.execPath });
+    const script = "process.stdout.write(JSON.stringify([process.env.REX_SERVER ?? null, process.env.EXTRA ?? null]))";
+    const cleared = await exec.runRex(["-e", script], { timeoutMs: 5_000, env: { REX_SERVER: null, EXTRA: "x" } });
+    assert.deepEqual(JSON.parse(cleared.stdout), [null, "x"]);
+    const inherited = await exec.runRex(["-e", script], { timeoutMs: 5_000 });
+    assert.deepEqual(JSON.parse(inherited.stdout), ["https://remote.example", null]);
+  } finally {
+    if (previous === undefined) delete process.env.REX_SERVER;
+    else process.env.REX_SERVER = previous;
+  }
+});
+
+const TWO_ACCOUNTS = {
+  hosts: [
+    { host: { label: "alice-box", endpoints: ["ssh://alice@shared.example"] } },
+    { host: { label: "bob-box", endpoints: ["ssh://bob@shared.example"] } },
+  ],
+};
+
+test("two SSH accounts on one machine stay separate hosts before identity is verified (Finding 3)", async () => {
+  const rex = fakeRex({
+    [LOCAL_KEY]: ok(LOCAL_STATUS),
+    "hosts --json": ok(JSON.stringify(TWO_ACCOUNTS)),
+    [remoteKey("alice-box")]: ok(status("alice-server-id")),
+    [remoteKey("bob-box")]: ok(status("bob-server-id")),
+  });
+  const { hosts } = await discoverFleet({ localLabel: "Mercury" }, rex);
+  assert.deepEqual(hosts.map((h) => h.label), ["Mercury", "alice-box", "bob-box"]);
+  assert.equal(byLabel(hosts, "bob-box").hostId, "bob-server-id");
+  assert.equal(byLabel(hosts, "alice-box").hostId, "alice-server-id");
+  // Display aliases never carry the SSH user.
+  for (const h of hosts) for (const a of h.aliases) assert.doesNotMatch(a, /alice@|bob@/);
+});
+
+test("selecting one SSH account probes only that account's route (Finding 3)", async () => {
+  const rex = fakeRex({
+    [LOCAL_KEY]: ok(LOCAL_STATUS),
+    "hosts --json": ok(JSON.stringify(TWO_ACCOUNTS)),
+    [remoteKey("bob-box")]: ok(status("bob-server-id")),
+  });
+  const { hosts } = await discoverFleet({ hosts: ["bob-box"] }, rex);
+  assert.equal(hosts.length, 1);
+  assert.equal(hosts[0]!.hostId, "bob-server-id");
+  assert.deepEqual(probedSelectors(rex), ["bob-box"]);
+});
+
+test("a --hosts name matching separate unverified machines is ambiguous with exit code 2 (Finding 3)", async () => {
+  const rex = fakeRex({ [LOCAL_KEY]: ok(LOCAL_STATUS), "hosts --json": ok(JSON.stringify(TWO_ACCOUNTS)) });
+  await assert.rejects(discoverFleet({ hosts: ["shared.example"] }, rex), (e: unknown) => {
+    assert.ok(e instanceof UpdateError);
+    assert.equal(e.exitCode, 2);
+    assert.match(e.message, /ambiguous/);
+    assert.match(e.message, /alice-box, bob-box/);
+    return true;
+  });
+  assert.deepEqual(probedSelectors(rex), []);
+});
+
+test("endpoint-derived labels and errors never carry credentials or query strings (Finding 12)", async () => {
+  const raw = "https://jesse:hunter2@rex-box.example.ts.net/?token=abc123#frag";
+  const rex = fakeRex({
+    [LOCAL_KEY]: ok(LOCAL_STATUS),
+    "hosts --json": ok(JSON.stringify({ hosts: [{ host: { endpoints: [raw] } }] })),
+    [remoteKey(raw)]: ok(status("box-id")),
+  });
+  const { hosts } = await discoverFleet({ localLabel: "Mercury" }, rex);
+  const box = hosts[1]!;
+  assert.equal(box.label, "https://rex-box.example.ts.net");
+  assert.equal(box.selector, raw, "the raw routing value stays private in the selector");
+  assert.equal(box.reachable, true);
+  for (const value of [box.label, box.endpoint ?? "", ...box.aliases]) assert.doesNotMatch(value, /hunter2|abc123|frag/);
+
+  await assert.rejects(discoverFleet({ hosts: ["https://u:s3cret@nope.example/?api_key=zzz"] }, rex), (e: unknown) => {
+    assert.ok(e instanceof UpdateError);
+    assert.doesNotMatch(e.message, /s3cret|zzz|hunter2|abc123/);
+    return true;
+  });
+});
+
+test("failure reasons strip URL credentials and query strings (Finding 12)", async () => {
+  const rex = fakeRex({
+    [LOCAL_KEY]: ok(LOCAL_STATUS),
+    "hosts --json": ok(JSON.stringify({ hosts: [{ host: { label: "afk", endpoints: [] } }] })),
+    [remoteKey("afk")]: fail("error: GET https://rex-afk.example/status?sig=XYZsecret failed"),
+  });
+  const { hosts } = await discoverFleet({ hosts: ["afk"], timeoutMs: 2_000 }, rex);
+  assert.match(hosts[0]!.unreachableReason ?? "", /rex-afk\.example\/status/);
+  assert.doesNotMatch(hosts[0]!.unreachableReason ?? "", /XYZsecret/);
+});
+
+test("a failed rex hosts listing sets discoveryError in fleet mode only (Finding 22)", async () => {
+  const failing = fakeRex({ [LOCAL_KEY]: ok(LOCAL_STATUS), "hosts --json": fail("error: settings unreadable") });
+  const fleet = await discoverFleet({ localLabel: "Mercury" }, failing);
+  assert.match(fleet.discoveryError ?? "", /Could not list Rex hosts \(settings unreadable\)/);
+  assert.ok(fleet.warnings.some((w) => /Could not list Rex hosts/.test(w)));
+  assert.deepEqual(fleet.hosts.map((h) => h.label), ["Mercury"]);
+
+  const garbled = await discoverFleet({ localLabel: "Mercury" }, fakeRex({ [LOCAL_KEY]: ok(LOCAL_STATUS), "hosts --json": ok("nope") }));
+  assert.match(garbled.discoveryError ?? "", /unexpected/);
+
+  const localOnly = await discoverFleet({ localOnly: true }, fakeRex({ "hosts --json": fail("boom") }));
+  assert.equal(localOnly.discoveryError ?? null, null);
+  const healthy = await discoverFleet({ localLabel: "Mercury" }, realFleetRex());
+  assert.equal(healthy.discoveryError, null);
+});
+
+test("default runner returns within its deadline when a helper inherits its pipes (Finding 20)", async () => {
+  const exec = createDefaultRexExec({ bin: "/bin/sh" });
+  const result = await exec.runRex(["-c", "sleep 30 & echo $!; exit 0"], { timeoutMs: 3_000 });
+  assert.ok(result.durationMs < 2_000, `took ${result.durationMs} ms`);
+  assert.equal(result.exitCode, 0);
+  const helper = Number(result.stdout.trim());
+  assert.ok(Number.isInteger(helper) && helper > 0, result.stdout);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.throws(() => process.kill(helper, 0), "the helper holding the pipe was reaped with the group");
+
+  const timed = await exec.runRex(["-c", "sleep 30 & sleep 30"], { timeoutMs: 200 });
+  assert.equal(timed.timedOut, true);
+  assert.ok(timed.durationMs < 2_000, `timed out call took ${timed.durationMs} ms`);
+});
+
+test("default runner resolves rex past version-manager shims and never runs a lazy shim (Finding 6)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "rex-guard-"));
+  try {
+    const shims = join(root, "mise", "shims");
+    const real = join(root, "bin");
+    mkdirSync(shims, { recursive: true });
+    mkdirSync(real, { recursive: true });
+    const marker = join(root, "shim-ran");
+    writeFileSync(join(shims, "rex"), `#!/bin/sh\ntouch '${marker}'\necho shim\n`);
+    writeFileSync(join(real, "rex"), "#!/bin/sh\necho real \"$@\"\n");
+    chmodSync(join(shims, "rex"), 0o755);
+    chmodSync(join(real, "rex"), 0o755);
+
+    assert.deepEqual(resolveGuardedCommand("rex", [shims, real].join(delimiter)), { path: join(real, "rex"), shimOnly: false });
+    const exec = createDefaultRexExec({ pathEnv: [shims, real].join(delimiter) });
+    const result = await exec.runRex(["version"], { timeoutMs: 5_000 });
+    assert.equal(result.stdout.trim(), "real version");
+    assert.equal(existsSync(marker), false);
+
+    const shimOnly = createDefaultRexExec({ pathEnv: shims });
+    const refused = await shimOnly.runRex(["version"], { timeoutMs: 5_000 });
+    assert.equal(refused.exitCode, null);
+    assert.match(refused.transportError ?? "", /shim/);
+    assert.equal(existsSync(marker), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
