@@ -1,7 +1,7 @@
 // Core job operations: launch, wait, status, result, cancel. Plain functions so a later MCP
 // adapter can expose the same calls.
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { PromptNotSent, PromptStopped, type Clock } from "./driver.ts";
@@ -9,18 +9,21 @@ import { paneState, type Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
 import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
 import {
-  dispatchLockDirectory, eventsForEpoch, hostDirectory, hostLiveness, paneLockDirectory, readStopIntent, takeLock, withLeaseLock,
+  dispatchLockDirectory, eventsForEpoch, hostDirectory, hostLiveness, paneLockDirectory, readStopIntent, snapshot, takeLock, withLeaseLock,
   writeStopIntent, type StopIntent,
 } from "./host/hoststate.ts";
+import { evaluateResume, recentAutoResumeCount, reserveAutoResume, type ResumeDecision } from "./host/resume.ts";
 
 export { takeLock } from "./host/hoststate.ts";
 import type { LogEvent, PendingRequest } from "./host/protocol.ts";
 import { Failure, type Decision } from "./host/session.ts";
-import { briefPath, resultPath } from "./jobfiles.ts";
+import { briefPath, resultPath, screenPath } from "./jobfiles.ts";
 import { CLI_DEFAULT, onPath, resolveWorker, type RetryOverrides } from "./workers.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";
-import { chainState, HostTransport, type HostTurnOutcome } from "./transports/host.ts";
-import { PaneTransport } from "./transports/pane.ts";
+import {
+  chainState, deadHostReason, HostTransport, providerExitUnconfirmed, undeliveredRequests, type HostTurnOutcome, type ResumePlan,
+} from "./transports/host.ts";
+import { PaneTransport, type PaneTurnOutcome } from "./transports/pane.ts";
 import type { TurnOutcome } from "./transport.ts";
 import { createWorktree, integration, removeWorktree, type Worktree } from "./worktrees.ts";
 
@@ -38,6 +41,24 @@ export interface Ctx {
   hostOptions?: ConstructorParameters<typeof HostTransport>[2];
   /** The folder the parent agent ran rex-pack from (default: this process's working folder). */
   cwd?: string;
+  /**
+   * The parent's durable identity, kept with each job so a parent that comes back in another pane
+   * still finds its children. Default: REX_PACK_PARENT_ID, else REX_SESSION.
+   */
+  parentIdentity?: string | null;
+}
+
+/** The caller's durable parent identity, or null when it has none. */
+export function parentIdentityOf(ctx: Pick<Ctx, "parentIdentity">): string | null {
+  if (ctx.parentIdentity !== undefined) return ctx.parentIdentity || null;
+  return process.env.REX_PACK_PARENT_ID || process.env.REX_SESSION || null;
+}
+
+/** Whether the caller launched the job: the same parent pane, or the same durable parent identity. */
+function ownedBy(ctx: Ctx, job: Job): boolean {
+  if (job.parent_block === ctx.parentBlock) return true;
+  const identity = parentIdentityOf(ctx);
+  return identity !== null && job.parent_identity === identity;
 }
 
 /** The configured state folder, before anything creates or resolves it. */
@@ -166,6 +187,8 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   if (!statSync(startDir).isDirectory()) throw new Error(`${startDir} is not a directory`);
 
   const id = newId(ctx, worker.name);
+  // The job whose pane launches this one, if any, kept by ID: its pane ID can change later.
+  const parentJob = ctx.store.list().find((row) => row.block_id !== null && row.block_id === ctx.parentBlock);
   const jobDir = join(ctx.stateDir, "jobs", id);
   mkdirSync(jobDir, { recursive: true, mode: 0o700 });
   const wt = opts.worktree ? createWorktree(startDir, id, join(ctx.stateDir, "worktrees")) : null;
@@ -207,6 +230,10 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     host_epoch: transport.name === "host" ? 1 : null,
     reset_at: null,
     wait_reason: null,
+    interruption_reason: null,
+    held_for_inspection: false,
+    parent_identity: parentIdentityOf(ctx),
+    parent_job_id: parentJob?.id ?? null,
   };
   writeFileSync(briefPath(job), renderBrief(opts.task, job));
   ctx.store.insert(job);
@@ -305,10 +332,15 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
 
 export type ObservedJob = Job & { requests?: PendingRequest[] };
 
-function outcomeFields(ctx: Ctx, outcome: TurnOutcome) {
+function outcomeFields(ctx: Ctx, outcome: TurnOutcome | HostTurnOutcome | PaneTurnOutcome) {
   const unfinished = activeTurn.some((status) => status === outcome.status);
   const waiting = outcome.status === "waiting";
+  const interruption = "interruptionReason" in outcome ? outcome.interruptionReason : undefined;
+  const held = "heldForInspection" in outcome && outcome.heldForInspection === true;
   return {
+    // Why a settled turn stopped mid-way, and whether a person must look before anything resumes it.
+    interruption_reason: unfinished ? null : interruption ?? null,
+    held_for_inspection: held,
     status: outcome.status,
     detail: outcome.detail,
     failure: outcome.failure ?? null,
@@ -357,7 +389,7 @@ function recordAcceptance(ctx: Ctx, job: Job, accepted: AcceptedEvent): Job {
     pending_command_id: job.pending_command_id === accepted.commandId ? null : job.pending_command_id,
     event_seq: accepted.seq, sent_at: accepted.at,
     finished_at: null, failure: null, detail: job.turn === null ? job.detail : null,
-    speed: null, speed_note: null, reset_at: null, wait_reason: null,
+    speed: null, speed_note: null, reset_at: null, wait_reason: null, interruption_reason: null, held_for_inspection: false,
   });
 }
 
@@ -415,8 +447,61 @@ function reconcilePendingLaunch(ctx: Ctx, job: Job, transport: HostTransport): J
   });
 }
 
-/** Wait for one turn. Passing the launch row lets run pin that turn before any follow-up. */
+/**
+ * Wait for one turn. Passing the launch row lets run pin that turn before any follow-up. A host
+ * job this caller launched whose host or provider died mid-turn is resumed automatically (unless
+ * retry.afterInterruption is off, the job is held for inspection, or the auto-resume cap is
+ * reached), and the wait goes on with the resumed turn until the same deadline.
+ */
 export async function wait(ctx: Ctx, target: string | Job, timeout = "540s", signal?: AbortSignal): Promise<ObservedJob> {
+  const deadline = Date.now() + durationMs(timeout);
+  const pinned = typeof target !== "string";
+  let current: string | Job = target;
+  // Follow a newer epoch's running row: another caller resumed the job meanwhile. A pinned caller
+  // takes the stored row only while it still follows the same turn chain.
+  const follow = (row: Job): void => {
+    if (pinned && typeof current !== "string" && row.turn !== null && row.turn >= (current.turn ?? 0)) current = row;
+  };
+  for (;;) {
+    const observed = await waitOnce(ctx, current, `${Math.max(0, deadline - Date.now())}ms`, signal);
+    if (signal?.aborted) return observed;
+    // A host wait answers "running" before its deadline only when a newer epoch fenced the
+    // observation (a takeover happened meanwhile). Keep waiting, on the newer epoch, until the deadline.
+    if (observed.transport === "host" && observed.status === "running" && Date.now() < deadline) {
+      follow(ctx.store.get(observed.id));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(50, Math.max(0, deadline - Date.now()))));
+      continue;
+    }
+    if (!autoResumable(ctx, observed)) return observed;
+    const resumed = await resume(ctx, observed.id, {
+      mode: "auto", deadline, ...(signal ? { signal } : {}),
+      // A pinned caller resumes its own turn's chain, never an unrelated newer follow-up.
+      ...(pinned && observed.turn !== null ? { sourceTurn: observed.turn } : {}),
+    });
+    if (!resumed.resumed) {
+      // Another waiter on the same crash won the takeover: follow its replacement instead.
+      const row = ctx.store.get(observed.id);
+      if ((row.host_epoch ?? 1) > (observed.host_epoch ?? 1) && row.status === "running" && Date.now() < deadline) {
+        follow(row);
+        continue;
+      }
+      return { ...resumed.job, requests: [] };
+    }
+    // A pinned caller keeps following the same turn, now in the new host.
+    current = pinned ? resumed.job : target;
+  }
+}
+
+const CRASH_REASONS: readonly string[] = ["host_stopped", "provider_exited", "machine_restarted"];
+
+/** Whether wait or recover may resume the job by itself now. */
+function autoResumable(ctx: Ctx, job: Job): boolean {
+  return job.transport === "host" && job.status === "exited" && !job.held_for_inspection
+    && job.interruption_reason !== null && CRASH_REASONS.includes(job.interruption_reason)
+    && job.retry_after_interruption !== false && ownedBy(ctx, job) && !stopRequested(ctx, job);
+}
+
+async function waitOnce(ctx: Ctx, target: string | Job, timeout: string, signal?: AbortSignal): Promise<ObservedJob> {
   let job = typeof target === "string" ? ctx.store.get(target) : target;
   const transport = transportFor(job, ctx);
   if (transport.name === "host") {
@@ -657,6 +742,280 @@ export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job 
   }
 }
 
+export interface ResumeResult {
+  job: Job;
+  /** What evaluateResume decided, or "resume" / "restore_wait" when a replacement host was opened. */
+  action: ResumeDecision["action"];
+  /** Whether a replacement host now runs (or waits out) the turn. */
+  resumed: boolean;
+  /** Why nothing was resumed, in plain words; null when resumed. */
+  reason: string | null;
+}
+
+/** The job whose pane launched this one: the ID kept at launch, else (older rows) the pane match now. */
+function parentJobId(ctx: Ctx, job: Job): string | null {
+  if (job.parent_job_id) return job.parent_job_id;
+  return ctx.store.list().find((row) => row.id !== job.id && row.block_id !== null && row.block_id === job.parent_block)?.id ?? null;
+}
+
+/** Whether the parent job (the job whose pane launched this one, if any) was stopped. */
+function parentStopped(ctx: Ctx, job: Job): boolean {
+  const id = parentJobId(ctx, job);
+  if (id === null) return false;
+  if (readStopIntent(ctx.stateDir, id) !== null) return true;
+  try {
+    const parent = ctx.store.get(id);
+    return parent.status === "cancelled" || parent.cancel_requested_at !== null;
+  } catch {
+    return false;
+  }
+}
+
+export interface ResumeOptions {
+  /** How long the replacement host may take to start. Ignored when `deadline` is set. */
+  timeoutMs?: number;
+  /** An absolute deadline (ms since the epoch), shared with the caller's wait. */
+  deadline?: number;
+  /** Stop waiting for the replacement to start when this aborts. */
+  signal?: AbortSignal;
+  mode?: "manual" | "auto";
+  /** The turn a pinned caller follows; its own continuation chain is resumed, nothing newer. */
+  sourceTurn?: number;
+}
+
+/**
+ * Resume an interrupted job: in a new host that picks up the same provider session, or by settling
+ * it with a report the worker already wrote. Every guard rail in evaluateResume applies; a stopped
+ * job is never resumed, in either mode. "manual" (rex-pack resume) never uses the automatic cap;
+ * "auto" (wait, recover) reserves an attempt before it opens anything.
+ */
+export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Promise<ResumeResult> {
+  const mode = opts.mode ?? "manual";
+  const release = await takeLock(paneLockDirectory(ctx.stateDir, ctx.store.get(id).id));
+  try {
+    let job = ctx.store.get(id);
+    const transport = transportFor(job, ctx);
+    if (transport.name === "host") job = reconcileAcceptance(ctx, job, transport);
+    const notResumed = (decision: ResumeDecision, reason: string, row: Job = job): ResumeResult =>
+      ({ job: row, action: decision.action, resumed: false, reason });
+    const hostDir = hostDirectory(ctx.stateDir, job.id);
+    let events: LogEvent[] = [];
+    if (transport.name === "host") {
+      // Only a host proven dead is replaced. A live one is still working; an unknown one may be.
+      // A host whose provider died exits by itself right after logging it: give it a moment. Only
+      // the current epoch's own record counts, never an earlier epoch's.
+      const before = transport.events(job);
+      const last = eventsForEpoch(before, transport.observedEpoch(job, before)).findLast((event) => event.type === "turn.ended");
+      const exiting = last?.type === "turn.ended" && last.interruptionReason === "provider_exited";
+      let live = await transport.live(job);
+      for (const until = Date.now() + 15_000; exiting && live.alive === true && Date.now() < until;) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        live = await transport.live(job);
+      }
+      if (live.alive === true) return notResumed({ action: "none", reason: "" }, "the worker's host is still running");
+      if (live.alive === null) {
+        return notResumed({ action: "none", reason: "" }, "the worker's host could not be checked (Rex or the host is unreachable); try again");
+      }
+      // Read the log only now that the host is proven dead: a request or turn it logged while its
+      // liveness was being checked is part of what is judged.
+      events = transport.events(job);
+      job = reconcileAcceptance(ctx, ctx.store.get(id), transport);
+    }
+    const latest = opts.sourceTurn !== undefined
+      ? events.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === chainState(events, opts.sourceTurn!).turn)
+      : events.findLast((event): event is AcceptedEvent => event.type === "turn.accepted");
+    const since = latest ? Date.parse(latest.at) : job.sent_at ? Date.parse(job.sent_at) : Number.POSITIVE_INFINITY;
+    const reportMtime = statSync(resultPath(job), { throwIfNoEntry: false })?.mtimeMs;
+    const reportFresh = reportMtime !== undefined && reportMtime > since;
+    const epoch = transport.name === "host" ? transport.observedEpoch(job, events) : null;
+    const dead = epoch === null ? [] : eventsForEpoch(events, epoch);
+    const sourceEnd = latest ? events.findLast((event) => event.type === "turn.ended" && event.turn === latest.turn) : undefined;
+    const paneClosed = job.interruption_reason === "pane_closed"
+      || (sourceEnd?.type === "turn.ended" && sourceEnd.interruptionReason === "pane_closed");
+    // A pane Rex says is gone, with no recorded cause (the provider's exit, a machine restart), may
+    // have been closed on purpose: automatic recovery holds it for a person.
+    let paneGone = false;
+    if (transport.name === "host" && mode === "auto" && !paneClosed && job.block_id !== null) {
+      const providerExited = dead.some((event) => event.type === "session.exited"
+        || (event.type === "turn.ended" && event.interruptionReason === "provider_exited"));
+      const host = epoch === null ? undefined : transport.hostIdentity(job);
+      const restarted = job.interruption_reason === "machine_restarted" || (host !== undefined && deadHostReason(host) === "machine_restarted");
+      if (!providerExited && !restarted) paneGone = (await paneState(ctx.rex, job.block_id)) === "gone";
+    }
+    const decision = evaluateResume({
+      job, events, stopIntent: readStopIntent(ctx.stateDir, job.id), parentStopped: parentStopped(ctx, job),
+      reportFresh, nowMs: Date.now(), mode,
+      recentAutoResumes: transport.name === "host" ? recentAutoResumeCount(hostDir) : 0,
+      paneGoneWithoutCrash: paneClosed || paneGone,
+      providerExitUnconfirmed: providerExitUnconfirmed(dead),
+      undeliveredRequest: undeliveredRequests(dead).length > 0,
+      screenSaved: existsSync(screenPath(job)),
+      ...(opts.sourceTurn !== undefined ? { sourceTurn: opts.sourceTurn } : {}),
+    });
+    const hold = (reason: string): Job => ctx.store.update(job.id, { held_for_inspection: true, detail: `held for inspection: ${reason}` });
+    switch (decision.action) {
+      case "keep_stopped":
+        return notResumed(decision, `${decision.reason}; a stopped job is never resumed`);
+      case "none":
+        return notResumed(decision, decision.reason);
+      case "hold":
+        return notResumed(decision, decision.reason, hold(decision.reason));
+      case "cap_reached":
+        return notResumed(decision, decision.reason, hold(decision.reason));
+      case "collect_report": {
+        // The worker finished: its report is the turn's result. Nothing is opened or sent.
+        let row = job;
+        if (transport.name === "host") {
+          try {
+            snapshot(hostDir, job.job_dir, decision.sourceTurn, since);
+          } catch {}
+          if (!transport.report({ ...job, turn: decision.sourceTurn })) {
+            return notResumed(decision, `the report for turn ${decision.sourceTurn} could not be saved`, hold("the report could not be saved"));
+          }
+        }
+        row = ctx.store.update(job.id, {
+          status: "done", turn: transport.name === "host" ? decision.sourceTurn : job.turn, detail: "report recovered after the interruption",
+          failure: null, finished_at: iso(ctx), held_for_inspection: false, pending_command_id: null, reset_at: null, wait_reason: null,
+        });
+        return { job: row, action: decision.action, resumed: false, reason: null };
+      }
+      case "resume":
+      case "restore_wait":
+        break;
+    }
+    if (transport.name !== "host") return notResumed(decision, "pane workers can't be resumed", hold("pane workers can't be resumed"));
+    // B13: an automatic attempt is reserved, durably, before anything opens.
+    if (mode === "auto") {
+      const reserved = reserveAutoResume(hostDir);
+      if (!reserved.allowed) {
+        const reason = `${reserved.count} automatic resumes in the last 5 minutes; run rex-pack resume ${job.id} if appropriate`;
+        return notResumed({ action: "cap_reached", reason, count: reserved.count }, reason, hold(reason));
+      }
+    }
+    // A stop (this job's or its parent's) recorded meanwhile wins, right before the takeover.
+    if (stopRequested(ctx, ctx.store.get(job.id)) || parentStopped(ctx, job)) {
+      return notResumed({ action: "keep_stopped", reason: "" }, "the job was stopped; a stopped job is never resumed");
+    }
+    const plan: ResumePlan = {
+      nativeSessionId: decision.nativeSessionId,
+      sourceTurn: decision.sourceTurn,
+      expectedAccountFingerprint: decision.accountFingerprint,
+      expectedEffectiveModel: decision.effectiveModel,
+      mode,
+      rootTurn: decision.rootTurn,
+      continuationId: decision.continuationId,
+      ...(decision.action === "resume"
+        ? { delivery: decision.delivery, commandId: decision.commandId, nativeTurnId: decision.nativeTurnId }
+        : { restoreWaitResetAt: decision.resetAt }),
+    };
+    const oldBlock = job.block_id;
+    const oldOpen = oldBlock !== null && (await paneState(ctx.rex, oldBlock)) === "open";
+    const layout = await layoutLock(ctx);
+    let anchor = oldOpen ? oldBlock! : ctx.parentBlock;
+    let split: "right" | "below" = oldOpen ? "below" : "right";
+    let opened: Job | null = null;
+    let outcome: Awaited<ReturnType<HostTransport["resume"]>>;
+    try {
+      if (!oldOpen) {
+        for (const j of ctx.store.list(job.parent_block).reverse()) {
+          if (j.id !== job.id && j.block_id && (await paneState(ctx.rex, j.block_id)) === "open") {
+            anchor = j.block_id;
+            split = "below";
+            break;
+          }
+        }
+      }
+      outcome = await transport.resume(job, plan, {
+        anchor, split,
+        ...(opts.deadline !== undefined ? { deadline: opts.deadline } : opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+        opened: (block, newEpoch) => {
+          opened = ctx.store.update(job.id, {
+            block_id: block, host_epoch: newEpoch, turn: decision.sourceTurn,
+            status: decision.action === "restore_wait" ? "waiting" : "running",
+            detail: `resumed in host epoch ${newEpoch}`, failure: null, finished_at: null, held_for_inspection: false,
+            reset_at: decision.action === "restore_wait" ? decision.resetAt : null,
+            wait_reason: decision.action === "restore_wait" ? "usage_limit" : null,
+          });
+          layout();
+        },
+      });
+    } finally {
+      layout();
+    }
+    if (!outcome.ok) {
+      if (opened && outcome.status === "launching" && !outcome.held) {
+        // The replacement is open and still starting: the resume went ahead. The caller's deadline
+        // (or abort) ended the wait for its readiness, not the takeover.
+        const row = ctx.store.update(job.id, { detail: `resumed in host epoch ${outcome.epoch}; ${outcome.detail}` });
+        return { job: row, action: decision.action, resumed: true, reason: outcome.detail };
+      }
+      const reason = `the replacement host did not start: ${outcome.detail}`;
+      // A replacement that refused the session (or one that may still run) settles the job, held:
+      // a wait then reports it settled rather than running.
+      const row = outcome.held
+        ? ctx.store.update(job.id, {
+          status: "error", held_for_inspection: true, detail: `held for inspection: ${outcome.detail}`, finished_at: iso(ctx),
+          failure: outcome.failure ?? null, reset_at: null, wait_reason: null,
+        })
+        : ctx.store.update(job.id, {
+          status: "exited", detail: reason, finished_at: iso(ctx), ...(outcome.failure ? { failure: outcome.failure } : {}),
+        });
+      return notResumed({ action: "hold", reason }, reason, row);
+    }
+    // The dead host's pane has nothing left to show that the job folder doesn't keep.
+    if (oldOpen && oldBlock !== outcome.block) await ctx.rex.close(oldBlock!).catch(() => undefined);
+    const row = recordNativeSession(ctx, ctx.store.get(job.id), transport);
+    return { job: row, action: decision.action, resumed: true, reason: null };
+  } finally {
+    release();
+  }
+}
+
+export interface RecoverEntry {
+  id: string;
+  action: ResumeDecision["action"] | "skipped";
+  resumed: boolean;
+  status: JobStatus;
+  reason: string | null;
+}
+
+/**
+ * For a parent that came back (a new pane, a restarted session): find its host jobs whose host or
+ * provider died mid-turn and resume each one that may be resumed automatically. Scoped to jobs this
+ * caller launched (same parent pane or same parent identity). Returns what happened to each.
+ */
+export async function recover(ctx: Ctx): Promise<RecoverEntry[]> {
+  const out: RecoverEntry[] = [];
+  for (const row of ctx.store.list()) {
+    if (row.transport !== "host" || !ownedBy(ctx, row) || row.retry_after_interruption === false) continue;
+    if (!["launching", "running", "blocked", "waiting", "exited"].includes(row.status)) continue;
+    let job: Job = row;
+    try {
+      // A launch whose first turn the log accepted is an ordinary running job, even if the CLI that
+      // launched it died before saying so: reconcile it before judging it.
+      if (job.status === "launching" && job.turn === null) {
+        job = reconcileAcceptance(ctx, job, transportFor(job, ctx) as HostTransport, true);
+        if (job.status === "launching") continue;
+      }
+      // A row still marked active is looked at once first, so a dead host is noticed.
+      if (activeTurn.some((status) => status === job.status)) job = await waitOnce(ctx, row.id, "0ms");
+      if (!autoResumable(ctx, job)) {
+        if (job.status === "exited") {
+          const why = job.held_for_inspection ? "held for inspection" : stopRequested(ctx, job) ? "stopped" : "not interrupted by a crash";
+          out.push({ id: job.id, action: "skipped", resumed: false, status: job.status, reason: why });
+        }
+        continue;
+      }
+      const result = await resume(ctx, job.id, { mode: "auto" });
+      out.push({ id: job.id, action: result.action, resumed: result.resumed, status: result.job.status, reason: result.reason });
+    } catch (error) {
+      out.push({ id: job.id, action: "skipped", resumed: false, status: job.status, reason: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return out;
+}
+
 export async function liveStatus(ctx: Ctx, id: string) {
   let job = ctx.store.get(id);
   const transport = transportFor(job, ctx);
@@ -790,6 +1149,10 @@ async function closeSettledPaneLocked(ctx: Ctx, observed: ObservedJob) {
   if (!observed.block_id || !settled.includes(observed.status)) return unchanged;
   const job = ctx.store.get(observed.id);
   if (job.turn !== observed.turn || job.event_seq !== observed.event_seq || !settled.includes(job.status)) return unchanged;
+  // A held job's pane is the evidence a person needs: nothing closes it automatically.
+  if (job.held_for_inspection || observed.held_for_inspection) {
+    return { ...unchanged, reason: "held for inspection; the worker pane was left open" };
+  }
   if (job.block_id === null) return { ...unchanged, job: { ...observed, block_id: null } };
   if (job.block_id !== observed.block_id) return unchanged;
   const state = await paneState(ctx.rex, job.block_id);

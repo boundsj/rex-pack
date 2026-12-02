@@ -10,7 +10,7 @@ import { parseResetTime } from "../host/reset-time.ts";
 import {
   Failure, sanitizeToolOptionalFields, STEER_DEADLINE_MS, SteerRefused, ToolLines,
   type Capabilities, type ProviderSession, type SessionHooks,
-  type ToolKind, type ToolTests, type TurnProbeResult,
+  type ToolKind, type ToolTests, type TurnInspection, type TurnProbeResult,
 } from "../host/session.ts";
 import {
   collectSafePaths, countDiffLines, isNoMatchSearchCommand, parseTestCounts, summarizeSafeCommand,
@@ -82,6 +82,32 @@ const threadReadSchema = z.object({
   }),
 });
 const PROBE_TIMEOUT_MS = 10_000;
+// Thread history read by inspectTurn(), in Codex 0.172's shapes. A turn's `itemsView` says how much of
+// `items` it carries ("notLoaded", "summary", "full"); anything short of "full" is listed apart with
+// thread/items/list, whose entries wrap each item in `item`. Older turn pages without `itemsView`
+// count as full only when they carry items.
+const historyItem = z.looseObject({ type: text, clientId: optionalText });
+const historyTurn = z.looseObject({
+  id, status: text, error: object.nullish(), items: z.array(historyItem).nullish(),
+  itemsView: z.enum(["notLoaded", "summary", "full"]).nullish().catch(null),
+});
+const turnsPageSchema = z.looseObject({ data: z.array(historyTurn), nextCursor: id.nullish() });
+const resumeHistorySchema = z.looseObject({
+  thread: z.looseObject({ turns: z.array(historyTurn).nullish() }),
+  // Pass to thread/turns/list with sortDirection "desc"; the first page includes the anchor turn.
+  turnsBackwardsCursor: id.nullish(),
+  initialTurnsPage: turnsPageSchema.nullish(),
+});
+const itemEntry = z.looseObject({ item: historyItem });
+const itemsPageSchema = z.looseObject({ data: z.array(itemEntry), nextCursor: id.nullish() });
+type ResumedHistory = z.infer<typeof resumeHistorySchema>;
+type HistoryTurn = z.infer<typeof historyTurn>;
+// Bounds how many history pages inspectTurn() reads.
+const HISTORY_PAGE_LIMIT = 100;
+
+function resumeMismatch(message: string): Failure {
+  return { class: "provider", message, code: "resume_identity_mismatch", retryable: false };
+}
 const toolItem = z.looseObject({ id, type: id, status: optionalText });
 const patches = z.array(z.object({ path: text, kind: z.object({ move_path: optionalText }).optional() }));
 
@@ -130,6 +156,11 @@ export class CodexSession implements ProviderSession {
   private starting: Promise<unknown> | undefined;
   private activeTurn: string | undefined;
   private earlyFrames: (() => void)[] | undefined;
+  // True from a resumed open() until inspectTurn() or startTurn() settles which turn is live.
+  // Notifications stay buffered in earlyFrames meanwhile.
+  private reconciling = false;
+  // The thread history thread/resume returned, read once by inspectTurn().
+  private resumedHistory: ResumedHistory | undefined;
   private terminal: Promise<void> | undefined;
   private closing: Promise<void> | undefined;
   private modelList: Capabilities["modelList"] = "advisory";
@@ -179,14 +210,42 @@ export class CodexSession implements ProviderSession {
         } satisfies Failure;
       }
       const approvalsReviewer = this.spec.approvals === "ask" ? "user" : "auto_review";
-      const thread = checked(threadSchema, await rpc.call("thread/start", {
+      const resume = this.spec.resume;
+      const accountFingerprint = codexAccountFingerprint(accountRead);
+      if (resume) {
+        const expected = resume.expectedAccountFingerprint ?? null;
+        if (expected !== null && accountFingerprint !== expected) {
+          throw resumeMismatch(accountFingerprint === null
+            ? "Codex did not report enough account detail to confirm the resumed thread's account."
+            : "Codex is signed in to a different account or workspace than the thread being resumed.");
+        }
+        // Hold turn notifications for the resumed thread until inspectTurn() or startTurn() decides
+        // which turn, if any, they belong to.
+        this.earlyFrames = [];
+        this.reconciling = true;
+      }
+      const method = resume ? "thread/resume" : "thread/start";
+      const started = await rpc.call(method, {
+        ...(resume ? { threadId: resume.nativeSessionId } : {}),
         cwd: this.spec.workdir,
         ...(this.spec.model === null ? {} : { model: this.spec.model }),
         approvalPolicy: "on-request",
         approvalsReviewer,
         sandbox: "workspace-write",
         ...(this.requestedSpeed !== null ? { serviceTier: this.requestedSpeed } : {}),
-      }), "thread/start");
+      });
+      const thread = checked(threadSchema, started, method);
+      if (resume) {
+        if (thread.thread.id !== resume.nativeSessionId) {
+          throw resumeMismatch(`Codex resumed thread ${thread.thread.id}, not ${resume.nativeSessionId}.`);
+        }
+        const expectedModel = resume.expectedEffectiveModel ?? null;
+        if (expectedModel !== null && thread.model !== expectedModel) {
+          throw resumeMismatch(`Codex now runs model ${thread.model}, not ${expectedModel} as the thread being resumed did.`);
+        }
+        const history = resumeHistorySchema.safeParse(started);
+        if (history.success) this.resumedHistory = history.data;
+      }
       if (thread.approvalPolicy !== "on-request" || thread.approvalsReviewer !== approvalsReviewer
         || thread.sandbox.type !== "workspaceWrite" || thread.sandbox.networkAccess !== false) {
         throw {
@@ -214,7 +273,7 @@ export class CodexSession implements ProviderSession {
       return {
         model: thread.model,
         nativeSessionId: thread.thread.id,
-        accountFingerprint: codexAccountFingerprint(accountRead),
+        accountFingerprint,
         effectiveModel: thread.model,
         ...(this.requestedSpeed !== null || applied !== null ? { speed: applied } : {}),
         account: account?.planType ?? account?.type ?? null,
@@ -246,6 +305,8 @@ export class CodexSession implements ProviderSession {
     if (!this.threadId || !this.rpc || this.closing || this.exited) {
       throw classifyCodexError(new RpcTransportError("Codex session is closed"));
     }
+    // A resumed thread found no live turn to follow. Buffered notifications belong to no turn.
+    if (this.reconciling && !this.activeTurn) this.endReconciliation();
     if (this.earlyFrames || this.activeTurn || this.terminal) {
       throw {
         class: "provider", message: "A Codex turn is already active", code: null, retryable: false,
@@ -383,6 +444,159 @@ export class CodexSession implements ProviderSession {
       default:
         return { state: "unknown", detail: `Codex reports turn status ${turn.status}` };
     }
+  }
+
+  // Reads thread history to learn what became of the turn commandId started, matched by its native
+  // ID or by the clientUserMessageId sent with it. Never sends input. A turn still in progress on a
+  // resumed thread becomes this session's active turn, so its buffered events reach the host.
+  async inspectTurn(nativeTurnId: string | null, commandId: string): Promise<TurnInspection> {
+    const rpc = this.rpc;
+    const threadId = this.threadId;
+    if (!rpc || !threadId || !this.isUsable()) {
+      this.endReconciliation();
+      return { state: "unknown", detail: "Codex app-server is not running" };
+    }
+    let found: { turn?: HistoryTurn; complete: boolean };
+    try {
+      found = await this.findHistoryTurn(rpc, threadId, nativeTurnId, commandId);
+    } catch (error) {
+      this.endReconciliation();
+      return { state: "unknown", detail: `Could not read Codex thread history: ${classifyCodexError(error).message}` };
+    }
+    const { turn, complete } = found;
+    if (!turn) {
+      this.endReconciliation();
+      return complete
+        ? { state: "not_found", detail: "Codex thread history has no turn for this input" }
+        : { state: "unknown", detail: "Codex thread history could not be read in full" };
+    }
+    switch (turn.status) {
+      case "inProgress":
+        if (this.reconciling && !this.activeTurn) {
+          this.activeTurn = turn.id;
+          this.reconciling = false;
+          // Like startTurn: the host records what it learned before the turn's own events arrive.
+          setImmediate(() => this.flushEarlyFrames());
+        }
+        return { state: "running", nativeTurnId: turn.id, detail: "Codex reports the turn is still in progress" };
+      case "completed":
+        this.endReconciliation();
+        return { state: "completed", nativeTurnId: turn.id };
+      case "interrupted":
+        this.endReconciliation();
+        return { state: "interrupted", nativeTurnId: turn.id, detail: "Codex reports the turn was interrupted" };
+      case "failed": {
+        this.endReconciliation();
+        const failure = turn.error ? await this.failure(turn.error) : undefined;
+        return { state: "failed", nativeTurnId: turn.id, detail: "Codex reports the turn failed", ...(failure ? { failure } : {}) };
+      }
+      default:
+        this.endReconciliation();
+        return { state: "unknown", nativeTurnId: turn.id, detail: `Codex reports turn status ${turn.status}` };
+    }
+  }
+
+  // Stops holding a resumed thread's notifications. With no active turn, turn events are dropped.
+  private endReconciliation(): void {
+    if (!this.reconciling) return;
+    this.reconciling = false;
+    this.flushEarlyFrames();
+  }
+
+  // Searches thread history, newest first, for the turn. `turn` is unset when none matched;
+  // `complete` is false when part of the history could not be read. Starts with the turns the
+  // thread/resume reply carried, then pages backwards with thread/turns/list (sortDirection "desc")
+  // from the reply's turnsBackwardsCursor, or from the newest turn when there is none.
+  private async findHistoryTurn(
+    rpc: JsonRpc, threadId: string, nativeTurnId: string | null, commandId: string,
+  ): Promise<{ turn?: HistoryTurn; complete: boolean }> {
+    const resumed = this.resumedHistory;
+    this.resumedHistory = undefined;
+    const checkedTurns = new Set<string>();
+    let complete = true;
+    const scan = async (newestFirst: HistoryTurn[]): Promise<HistoryTurn | undefined> => {
+      const fresh = newestFirst.filter((turn) => !checkedTurns.has(turn.id));
+      for (const turn of fresh) checkedTurns.add(turn.id);
+      const match = await this.matchTurn(rpc, threadId, fresh, nativeTurnId, commandId);
+      if (!match.complete) complete = false;
+      return match.turn;
+    };
+    // The reply's turns are oldest first; an initial turns page is newest first (its default).
+    const carried = [...(resumed?.thread.turns ?? [])].reverse();
+    let found = await scan(carried);
+    if (found) return { turn: found, complete: true };
+    let cursor: string | undefined;
+    let more: boolean;
+    if (resumed?.initialTurnsPage) {
+      found = await scan(resumed.initialTurnsPage.data);
+      if (found) return { turn: found, complete: true };
+      cursor = resumed.initialTurnsPage.nextCursor ?? undefined;
+      more = cursor !== undefined;
+    } else {
+      cursor = resumed?.turnsBackwardsCursor ?? undefined;
+      // Full turns with no cursor are the whole history; anything else is read page by page.
+      more = cursor !== undefined || carried.length === 0;
+    }
+    const seen = new Set<string>();
+    for (let page = 0; more; page++) {
+      if (page >= HISTORY_PAGE_LIMIT || (cursor !== undefined && seen.has(cursor))) return { complete: false };
+      if (cursor !== undefined) seen.add(cursor);
+      const next = checked(turnsPageSchema, await rpc.call("thread/turns/list", {
+        threadId, sortDirection: "desc", itemsView: "full", ...(cursor !== undefined ? { cursor } : {}),
+      }, PROBE_TIMEOUT_MS), "thread/turns/list");
+      found = await scan(next.data);
+      if (found) return { turn: found, complete: true };
+      cursor = next.nextCursor ?? undefined;
+      more = cursor !== undefined;
+    }
+    return { complete };
+  }
+
+  // `turns` is newest first.
+  private async matchTurn(
+    rpc: JsonRpc, threadId: string, turns: HistoryTurn[], nativeTurnId: string | null, commandId: string,
+  ): Promise<{ turn?: HistoryTurn; complete: boolean }> {
+    if (nativeTurnId !== null) {
+      const byId = turns.find((turn) => turn.id === nativeTurnId);
+      if (byId) return { turn: byId, complete: true };
+    }
+    const matches = (items: z.infer<typeof historyItem>[]) =>
+      items.some((item) => item.type === "userMessage" && item.clientId === commandId);
+    let complete = true;
+    for (const turn of turns) {
+      const carried = turn.items ?? [];
+      if (matches(carried)) return { turn, complete: true };
+      // A full item list without the input settles it; a summary, an unloaded list, or (from an
+      // older Codex with no itemsView) an empty one is listed in full first.
+      const full = turn.itemsView === "full" || (turn.itemsView == null && carried.length > 0);
+      if (full) continue;
+      let items: z.infer<typeof historyItem>[];
+      try {
+        items = await this.listTurnItems(rpc, threadId, turn.id);
+      } catch {
+        complete = false;
+        continue;
+      }
+      if (matches(items)) return { turn, complete: true };
+    }
+    return { complete };
+  }
+
+  private async listTurnItems(rpc: JsonRpc, threadId: string, turnId: string): Promise<z.infer<typeof historyItem>[]> {
+    const items: z.infer<typeof historyItem>[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < HISTORY_PAGE_LIMIT; page++) {
+      const next = checked(itemsPageSchema, await rpc.call("thread/items/list", {
+        threadId, turnId, ...(cursor ? { cursor } : {}),
+      }, PROBE_TIMEOUT_MS), "thread/items/list");
+      items.push(...next.data.map((entry) => entry.item));
+      cursor = next.nextCursor ?? undefined;
+      if (!cursor) return items;
+      if (seen.has(cursor)) break;
+      seen.add(cursor);
+    }
+    throw new RpcTransportError("Codex thread/items/list did not finish");
   }
 
   /** Thread history says this turn is over: it is no longer the active turn. Says whether it was. */

@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, fsyncSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { closePane, realClock, send, start, waitTurn, type Clock, type Dispatch, type HandledApprovals } from "../driver.ts";
 import { resultPath, saveScreen, screenPath } from "../jobfiles.ts";
@@ -8,6 +8,13 @@ import { paneState, type Rex, type StatusRecord } from "../rex.ts";
 import type { Job } from "../store.ts";
 import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../transport.ts";
 import { adapters } from "../workers.ts";
+
+/**
+ * A pane outcome. `interruptionReason` is set when the worker's pane closed mid-turn with nobody
+ * asking; such an outcome is also `heldForInspection`, so nothing closes the pane or resumes the work
+ * by itself.
+ */
+export type PaneTurnOutcome = TurnOutcome & { interruptionReason?: "pane_closed"; heldForInspection?: true };
 
 export class PaneTransport implements Transport {
   readonly name = "pane";
@@ -74,7 +81,7 @@ export class PaneTransport implements Transport {
     return { turn: null, sentAt };
   }
 
-  async wait(job: Job, { timeoutMs, signal }: { timeoutMs: number; signal?: AbortSignal }): Promise<TurnOutcome> {
+  async wait(job: Job, { timeoutMs, signal }: { timeoutMs: number; signal?: AbortSignal }): Promise<PaneTurnOutcome> {
     const position = { turn: job.turn, seq: job.event_seq };
     if (!job.block_id || !job.sent_at) return { ...position, status: job.status, detail: job.detail ?? "" };
 
@@ -107,8 +114,21 @@ export class PaneTransport implements Transport {
       return { ...position, status: "no_result", detail: `the turn ended without writing ${report}` };
     }
     if (outcome.status === "exited" && hasResult()) return { ...position, status: "done", detail: outcome.detail };
-    const detail = captured && (outcome.status === "exited" || outcome.status === "error")
-      ? `${outcome.detail}; last screen saved to ${screenPath(job)}` : outcome.detail;
+    // Only point at a saved screen that is really there.
+    const screen = captured && existsSync(screenPath(job)) ? `; last screen saved to ${screenPath(job)}` : "";
+    if (outcome.status === "exited" && !this.isStopped(job.id)) {
+      // The worker went away mid-turn with no report and nobody asked it to stop. Pane workers
+      // aren't resumed automatically: say what a person can do.
+      const look = screen ? "the saved screen and the job folder" : "the job folder";
+      const manual = job.provider === "agy"
+        ? `agy runs in pane mode, which rex-pack doesn't resume by itself. Inspect ${look}, or run \`agy --resume <id>\` yourself; rex-pack doesn't record a verified agy conversation ID, so don't guess with --continue`
+        : `${job.provider} runs in pane mode, which rex-pack doesn't resume by itself; inspect ${look}`;
+      return {
+        ...position, status: "exited", detail: `${outcome.detail}${screen}; ${manual}`, interruptionReason: "pane_closed",
+        heldForInspection: true,
+      };
+    }
+    const detail = outcome.status === "exited" || outcome.status === "error" ? `${outcome.detail}${screen}` : outcome.detail;
     return { ...position, status: outcome.status, detail };
   }
 

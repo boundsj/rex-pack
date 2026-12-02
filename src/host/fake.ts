@@ -8,7 +8,7 @@ import { processInfo } from "./hoststate.ts";
 import type { HostSpec } from "./protocol.ts";
 import {
   Failure, PolicyDecision, RequestDraft, SteerRefused, ToolOptionalFields,
-  type Decision, type ProviderSession, type SessionHooks, type TurnProbeResult,
+  type Decision, type ProviderSession, type SessionHooks, type TurnInspection, type TurnProbeResult,
 } from "./session.ts";
 
 const FakeTool = z.strictObject({
@@ -26,6 +26,47 @@ const ProbeResult = z.strictObject({
   detail: z.string().default(""),
   failure: Failure.optional(),
 });
+
+const InspectResult = z.strictObject({
+  state: z.enum(["running", "completed", "interrupted", "failed", "not_found", "unknown"]),
+  nativeTurnId: z.string().min(1).optional(),
+  detail: z.string().optional(),
+  failure: Failure.optional(),
+});
+
+const Step = z.strictObject({
+  model: z.string().optional(),
+  speed: z.string().nullable().optional(),
+  speedNote: z.string().nullable().optional(),
+  delayMs: z.int().nonnegative().default(0),
+  report: z.string().optional(),
+  echo: z.boolean().optional(),
+  deltas: z.array(z.string()).default([]),
+  messages: z.array(z.string()).default([]),
+  tools: z.array(FakeTool).default([]),
+  policyDecisions: z.array(PolicyDecision.omit({ nativeTurnId: true })).default([]),
+  ignoreInterrupt: z.boolean().default(false),
+  startFailure: Failure.optional(),
+  requests: z.array(RequestDraft.omit({ nativeTurnId: true }).extend({
+    withdrawMs: z.int().nonnegative().optional(),
+  })).default([]),
+  waitForRequests: z.boolean().default(true),
+  // "steer" holds the turn until a steer arrives, then writes the report and completes.
+  ending: z.enum(["completed", "hold", "exited", "steer"]).default("completed"),
+  // startTurn waits until this file exists beside the script.
+  startGate: z.string().optional(),
+  // Overrides the script's confirmTurn for this turn.
+  confirmTurn: Confirm.optional(),
+  // Once the receipt is confirmed, end the turn failed with this failure instead of running it.
+  failAfterConfirm: Failure.optional(),
+  // Sets failAfterConfirm's resetAt this many milliseconds after the failure, for a short usage-limit wait.
+  resetInMs: z.int().optional(),
+  // How long after the turn starts failAfterConfirm fires.
+  failAfterMs: z.int().nonnegative().default(0),
+  // What probeTurn() answers while this turn runs.
+  probe: ProbeResult.optional(),
+});
+type Step = z.infer<typeof Step>;
 
 const Script = z.strictObject({
   model: z.string().nullable().default("fake-model"),
@@ -62,38 +103,17 @@ const Script = z.strictObject({
   steerGate: z.string().optional(),
   // open() waits until this file exists beside the script.
   openGate: z.string().optional(),
-  turns: z.array(z.strictObject({
-    model: z.string().optional(),
-    speed: z.string().nullable().optional(),
-    speedNote: z.string().nullable().optional(),
-    delayMs: z.int().nonnegative().default(0),
-    report: z.string().optional(),
-    echo: z.boolean().optional(),
-    deltas: z.array(z.string()).default([]),
-    messages: z.array(z.string()).default([]),
-    tools: z.array(FakeTool).default([]),
-    policyDecisions: z.array(PolicyDecision.omit({ nativeTurnId: true })).default([]),
-    ignoreInterrupt: z.boolean().default(false),
-    startFailure: Failure.optional(),
-    requests: z.array(RequestDraft.omit({ nativeTurnId: true }).extend({
-      withdrawMs: z.int().nonnegative().optional(),
-    })).default([]),
-    waitForRequests: z.boolean().default(true),
-    // "steer" holds the turn until a steer arrives, then writes the report and completes.
-    ending: z.enum(["completed", "hold", "exited", "steer"]).default("completed"),
-    // startTurn waits until this file exists beside the script.
-    startGate: z.string().optional(),
-    // Overrides the script's confirmTurn for this turn.
-    confirmTurn: Confirm.optional(),
-    // Once the receipt is confirmed, end the turn failed with this failure instead of running it.
-    failAfterConfirm: Failure.optional(),
-    // Sets failAfterConfirm's resetAt this many milliseconds after the failure, for a short usage-limit wait.
-    resetInMs: z.int().optional(),
-    // How long after the turn starts failAfterConfirm fires.
-    failAfterMs: z.int().nonnegative().default(0),
-    // What probeTurn() answers while this turn runs.
-    probe: ProbeResult.optional(),
-  })).default([]),
+  // Resume: what inspectTurn() answers. Without it, the fake has no inspectTurn.
+  inspectResult: InspectResult.optional(),
+  // Resume: the identity open() reports when the spec resumes a session. A resumed open() refuses,
+  // as the real providers do, when an expected value is set and this one is missing or differs.
+  resumeAccountFingerprint: z.string().min(1).nullable().optional(),
+  resumeEffectiveModel: z.string().min(1).nullable().optional(),
+  // Resume: turns a resumed session runs, in startTurn() call order, instead of `turns`.
+  resumeTurns: z.array(Step).default([]),
+  // Resume: what the turn inspectTurn() reports "running" does once it is attached. Holds without it.
+  attachTurn: Step.optional(),
+  turns: z.array(Step).default([]),
 });
 
 export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks): ProviderSession {
@@ -101,7 +121,9 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
   let child: ChildProcess | undefined;
   let childExit: Promise<void> | undefined;
   let active: string | null = null;
-  let activeStep: z.infer<typeof Script>["turns"][number] | undefined;
+  let activeStep: Step | undefined;
+  // How many turns this (resumed) session has started, to index resumeTurns.
+  let resumedStarts = 0;
   let closed = false;
   let startedTurn = 0;
   const steers: string[] = [];
@@ -115,6 +137,83 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       type: "turn.ended", nativeTurnId, status,
       ...(step?.speed !== undefined ? { speed: step.speed } : {}),
       ...(step?.speedNote !== undefined ? { speedNote: step.speedNote } : {}),
+    });
+  };
+  // Plays a scripted turn: requests, tools, messages, report, and its ending.
+  const run = (nativeTurnId: string, step: Step | undefined, text: string): void => {
+    const requests = (step?.requests ?? []).map(({ withdrawMs, ...draft }) => {
+      const withdrawn = new AbortController();
+      const timeout = withdrawMs === undefined ? undefined : setTimeout(() => {
+        withdrawn.abort();
+        hooks.emit({ type: "request.withdrawn", nativeId: draft.nativeId });
+      }, withdrawMs).unref();
+      return hooks.request({ ...draft, nativeTurnId }, withdrawn.signal).finally(() => clearTimeout(timeout));
+    });
+    const toolsWork = (async () => {
+      for (const { delayMs, ...tool } of step?.tools ?? []) {
+        if (delayMs) await sleep(delayMs, undefined, { ref: false });
+        if (closed || active !== nativeTurnId) return;
+        hooks.emit({ type: "tool", nativeTurnId, ...tool });
+      }
+    })();
+
+    void (async () => {
+      if (step?.delayMs) await sleep(step.delayMs, undefined, { ref: false });
+      const [decisions] = await Promise.all([
+        step?.waitForRequests === false ? Promise.resolve<Decision[]>([]) : Promise.all(requests),
+        toolsWork,
+      ]);
+      if (closed || active !== nativeTurnId) return;
+      for (const decision of step?.policyDecisions ?? []) {
+        hooks.policyDecision({ ...decision, nativeTurnId });
+      }
+      if (step?.model) hooks.emit({ type: "model", nativeTurnId, model: step.model });
+      for (const delta of step?.deltas ?? []) {
+        hooks.emit({ type: "text.delta", nativeTurnId, text: delta });
+      }
+      for (const message of step?.messages ?? []) {
+        hooks.emit({ type: "message", nativeTurnId, text: message });
+      }
+      if (step?.echo) {
+        hooks.emit({ type: "text.delta", nativeTurnId, text });
+        hooks.emit({ type: "message", nativeTurnId, text });
+      }
+      let writeReport: (() => Promise<void>) | undefined;
+      if (step?.report !== undefined) {
+        const report = step.report;
+        const summary = decisions.map((decision) => decision.kind).join(",");
+        const answersSummary = decisions
+          .map((decision) => decision.kind === "answer" ? JSON.stringify(decision.answers) : decision.kind)
+          .join(",");
+        writeReport = async () => {
+          // Distinguish the acceptance timestamp from even an immediate fake report.
+          await sleep(2);
+          writeFileSync(
+            join(spec.jobDir, "result.md"),
+            report
+              .replaceAll("{text}", () => text)
+              .replaceAll("{steers}", () => steers.join(","))
+              .replaceAll("{decisions}", () => summary)
+              .replaceAll("{answers}", () => answersSummary),
+          );
+        };
+      }
+      if (step?.ending === "steer" && steers.length === 0) {
+        await new Promise<void>((resolve) => { steerArrived = resolve; });
+      }
+      if (writeReport) {
+        await writeReport();
+        if (closed || active !== nativeTurnId) return;
+      }
+      if (step?.ending === "exited") {
+        if (child) child.kill("SIGKILL");
+        else hooks.emit({ type: "exited", code: 1, signal: null, stderrTail: "scripted exit" });
+      } else if (step?.ending !== "hold") {
+        completion(nativeTurnId, "completed");
+      }
+    })().catch((error: unknown) => {
+      hooks.emit({ type: "notice", text: String(error) });
+      hooks.emit({ type: "exited", code: 1, signal: null, stderrTail: "fake turn failed" });
     });
   };
   const provider: ProviderSession = {
@@ -145,6 +244,23 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         while (!existsSync(gate) && !closed) await sleep(10, undefined, { ref: false });
       }
       if (script.openFailure) throw script.openFailure;
+      let accountFingerprint = script.accountFingerprint;
+      let effectiveModel = script.effectiveModel;
+      if (spec.resume) {
+        if (script.resumeAccountFingerprint !== undefined) accountFingerprint = script.resumeAccountFingerprint;
+        if (script.resumeEffectiveModel !== undefined) effectiveModel = script.resumeEffectiveModel;
+        const mismatch = (message: string): z.infer<typeof Failure> => ({
+          class: "provider", message, code: "resume_identity_mismatch", retryable: false,
+        });
+        const expectedAccount = spec.resume.expectedAccountFingerprint ?? null;
+        if (expectedAccount !== null && accountFingerprint !== expectedAccount) {
+          throw mismatch("fake account differs from the resumed session's account");
+        }
+        const expectedModel = spec.resume.expectedEffectiveModel ?? null;
+        if (expectedModel !== null && effectiveModel !== expectedModel) {
+          throw mismatch("fake model differs from the resumed session's model");
+        }
+      }
       if (script.identifyAfterOpen) {
         const nativeSessionId = script.identifyAfterOpen;
         setTimeout(() => {
@@ -160,12 +276,12 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         model: script.model, account: null, effective: { fake: true },
         ...(script.readySpeed !== undefined ? { speed: script.readySpeed } : {}),
         ...(script.nativeSessionId !== undefined ? { nativeSessionId: script.nativeSessionId } : {}),
-        ...(script.accountFingerprint !== undefined ? { accountFingerprint: script.accountFingerprint } : {}),
-        ...(script.effectiveModel !== undefined ? { effectiveModel: script.effectiveModel } : {}),
+        ...(accountFingerprint !== undefined ? { accountFingerprint } : {}),
+        ...(effectiveModel !== undefined ? { effectiveModel } : {}),
       };
     },
     async startTurn(turn, text) {
-      const step = script.turns[turn - 1];
+      const step = spec.resume ? script.resumeTurns[resumedStarts++] : script.turns[turn - 1];
       if (step?.startFailure) throw step.startFailure;
       if (step?.startGate) {
         const gate = join(dirname(path), step.startGate);
@@ -192,80 +308,7 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         }, step.failAfterMs);
         return { nativeTurnId, effective: { fake: true }, confirmed: confirm === "immediate" };
       }
-      const requests = (step?.requests ?? []).map(({ withdrawMs, ...draft }) => {
-        const withdrawn = new AbortController();
-        const timeout = withdrawMs === undefined ? undefined : setTimeout(() => {
-          withdrawn.abort();
-          hooks.emit({ type: "request.withdrawn", nativeId: draft.nativeId });
-        }, withdrawMs).unref();
-        return hooks.request({ ...draft, nativeTurnId }, withdrawn.signal).finally(() => clearTimeout(timeout));
-      });
-      const toolsWork = (async () => {
-        for (const { delayMs, ...tool } of step?.tools ?? []) {
-          if (delayMs) await sleep(delayMs, undefined, { ref: false });
-          if (closed || active !== nativeTurnId) return;
-          hooks.emit({ type: "tool", nativeTurnId, ...tool });
-        }
-      })();
-
-      void (async () => {
-        if (step?.delayMs) await sleep(step.delayMs, undefined, { ref: false });
-        const [decisions] = await Promise.all([
-          step?.waitForRequests === false ? Promise.resolve<Decision[]>([]) : Promise.all(requests),
-          toolsWork,
-        ]);
-        if (closed || active !== nativeTurnId) return;
-        for (const decision of step?.policyDecisions ?? []) {
-          hooks.policyDecision({ ...decision, nativeTurnId });
-        }
-        if (step?.model) hooks.emit({ type: "model", nativeTurnId, model: step.model });
-        for (const delta of step?.deltas ?? []) {
-          hooks.emit({ type: "text.delta", nativeTurnId, text: delta });
-        }
-        for (const message of step?.messages ?? []) {
-          hooks.emit({ type: "message", nativeTurnId, text: message });
-        }
-        if (step?.echo) {
-          hooks.emit({ type: "text.delta", nativeTurnId, text });
-          hooks.emit({ type: "message", nativeTurnId, text });
-        }
-        let writeReport: (() => Promise<void>) | undefined;
-        if (step?.report !== undefined) {
-          const report = step.report;
-          const summary = decisions.map((decision) => decision.kind).join(",");
-          const answersSummary = decisions
-            .map((decision) => decision.kind === "answer" ? JSON.stringify(decision.answers) : decision.kind)
-            .join(",");
-          writeReport = async () => {
-            // Distinguish the acceptance timestamp from even an immediate fake report.
-            await sleep(2);
-            writeFileSync(
-              join(spec.jobDir, "result.md"),
-              report
-                .replaceAll("{text}", () => text)
-                .replaceAll("{steers}", () => steers.join(","))
-                .replaceAll("{decisions}", () => summary)
-                .replaceAll("{answers}", () => answersSummary),
-            );
-          };
-        }
-        if (step?.ending === "steer" && steers.length === 0) {
-          await new Promise<void>((resolve) => { steerArrived = resolve; });
-        }
-        if (writeReport) {
-          await writeReport();
-          if (closed || active !== nativeTurnId) return;
-        }
-        if (step?.ending === "exited") {
-          if (child) child.kill("SIGKILL");
-          else hooks.emit({ type: "exited", code: 1, signal: null, stderrTail: "scripted exit" });
-        } else if (step?.ending !== "hold") {
-          completion(nativeTurnId, "completed");
-        }
-      })().catch((error: unknown) => {
-        hooks.emit({ type: "notice", text: String(error) });
-        hooks.emit({ type: "exited", code: 1, signal: null, stderrTail: "fake turn failed" });
-      });
+      run(nativeTurnId, step, text);
       return { nativeTurnId, effective: { fake: true }, ...(confirm === "immediate" ? { confirmed: true } : {}) };
     },
     async interrupt() {
@@ -291,6 +334,27 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         activeStep = undefined;
       }
       return { state: result.state, detail: result.detail, ...(result.failure ? { failure: result.failure } : {}) };
+    };
+  }
+  if (script.inspectResult) {
+    const answer = script.inspectResult;
+    provider.inspectTurn = async (nativeTurnId): Promise<TurnInspection> => {
+      const turnId = answer.nativeTurnId ?? nativeTurnId ?? undefined;
+      // A running turn becomes the active one, as a real provider re-binds a live turn.
+      if (answer.state === "running" && turnId && active === null && !closed) {
+        active = turnId;
+        activeStep = script.attachTurn;
+        if (script.attachTurn) {
+          const step = script.attachTurn;
+          setImmediate(() => run(turnId, step, ""));
+        }
+      }
+      return {
+        state: answer.state,
+        ...(turnId !== undefined ? { nativeTurnId: turnId } : {}),
+        ...(answer.detail !== undefined ? { detail: answer.detail } : {}),
+        ...(answer.failure ? { failure: answer.failure } : {}),
+      };
     };
   }
   if (script.verifyIdentityResult) {

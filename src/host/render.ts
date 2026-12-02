@@ -80,12 +80,13 @@ export function renderEvent(event: LogEvent): string {
       ? `Turn ${event.turn} waiting for the usage limit to reset at ${event.resetAt} · ${event.failure.message}`
       : `Turn ${event.turn} retrying at ${event.resetAt} (attempt ${event.attempt}) · ${event.failure.message}`;
     case "turn.probed": return `Turn ${event.turn} probed after ${Math.round(event.quietMs / 1000)} s quiet: ${event.state}${event.detail ? ` · ${event.detail}` : ""}`;
-    case "turn.ended": return `Turn ${event.turn} ${event.status}${event.model ? ` · ${event.model}` : ""}${event.speed ? ` · speed ${event.speed}` : ""}${event.speed_note ? ` · ${event.speed_note}` : ""}${event.failure ? ` · ${event.failure.message}` : ""}`;
+    case "turn.ended": return `Turn ${event.turn} ${event.status}${event.model ? ` · ${event.model}` : ""}${event.speed ? ` · speed ${event.speed}` : ""}${event.speed_note ? ` · ${event.speed_note}` : ""}${event.interruptionReason ? ` · ${event.interruptionReason.replace(/_/g, " ")}` : ""}${event.failure ? ` · ${event.failure.message}` : ""}${event.held ? " · held for inspection" : ""}`;
     case "message": return event.text;
     case "tool": return `[${event.status}] ${event.title}`;
     case "model": return `Serving model: ${event.model}`;
     case "request.opened": return renderRequest(event.request).trimEnd();
     case "request.resolved": return `${event.id} ${event.outcome} (${event.by})`;
+    case "request.delivered": return `${event.id} delivered to the provider`;
   }
 }
 
@@ -413,6 +414,7 @@ export function reduceEvent(
     case "turn.confirmed":
     case "turn.steered":
     case "turn.started":
+    case "request.delivered":
       return { state, commit: [] };
 
     case "session.ready": {

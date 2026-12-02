@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, uptime } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -8,13 +8,15 @@ import { z } from "zod";
 import { callControl, RejectedOperation, recordedSocketIdentity, socketIdentity, UnknownDelivery, type ControlOperation } from "../host/control.ts";
 import { readEvents } from "../host/eventlog.ts";
 import {
-  eventsForEpoch, hostAlive, hostDirectory, hostLiveness, readHostLease, reapGroup, snapshot, snapshotPath, validateState, within,
-  type ProcessIdentity,
+  claimedEpochs, eventsForEpoch, hostAlive, hostDirectory, hostLiveness, readHostLease, reapGroup, snapshot, snapshotPath, validateState,
+  within, writeFileAtomic, type ProcessIdentity,
 } from "../host/hoststate.ts";
-import { HostSpec, PANE_SHUTDOWN_CODE, PendingRequest, SHUTDOWN_CODE, type LogEvent } from "../host/protocol.ts";
+import {
+  HostSpec, PANE_SHUTDOWN_CODE, PendingRequest, SHUTDOWN_CODE, type InterruptionReason, type LogEvent,
+} from "../host/protocol.ts";
 import { chainForRootTurn } from "../host/retry.ts";
 import { renderEvents } from "../host/render.ts";
-import { transportFailure, type Decision } from "../host/session.ts";
+import { transportFailure, type Decision, type Failure } from "../host/session.ts";
 import { providers } from "../providers/index.ts";
 import { paneState, type Rex } from "../rex.ts";
 import { saveScreen } from "../jobfiles.ts";
@@ -55,8 +57,56 @@ function acceptance(event: AcceptedEvent): z.infer<typeof Acceptance> {
   return { turn: event.turn, sentAt: Date.parse(event.at) };
 }
 
-/** A wait outcome plus the host epoch it was observed under, to fence the job row update. */
-export type HostTurnOutcome = TurnOutcome & { epoch?: number };
+/**
+ * A wait outcome plus the host epoch it was observed under, to fence the job row update. An
+ * interrupted turn says why (`interruptionReason`), and `heldForInspection` marks an outcome
+ * rex-pack could not determine, which nothing resumes or closes by itself.
+ */
+export type HostTurnOutcome = TurnOutcome & { epoch?: number; interruptionReason?: InterruptionReason; heldForInspection?: true };
+
+/** What a replacement host resumes: the decision from evaluateResume, as the host spec carries it. */
+export type ResumePlan = NonNullable<HostSpec["resume"]>;
+
+export type ResumeOutcome =
+  | { ok: true; block: string; epoch: number }
+  | {
+    ok: false; block: string | null; epoch: number | null; status: "error" | "launching";
+    /** The takeover must wait for a person: the earlier provider may still run, or the new one refused the session. */
+    held: boolean; detail: string; failure?: Failure;
+  };
+
+/** The command line that runs a host from `specFile`. */
+function hostArgs(specFile: string): string[] {
+  const hostMain = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../host/main.ts" : "../host/main.js", import.meta.url));
+  const args = [...(hostMain.endsWith(".ts") ? ["--experimental-strip-types"] : []), hostMain, "--spec", specFile];
+  if (process.env.REX_PACK_FAKE_PROVIDER) args.push("--fake", realpathSync(process.env.REX_PACK_FAKE_PROVIDER));
+  return args;
+}
+
+/** Where and how to open a replacement host's pane. */
+export interface ResumeOpen {
+  anchor: string;
+  split: "right" | "below";
+  opened: (block: string, epoch: number) => void;
+  timeoutMs?: number;
+  /** An absolute deadline (ms since the epoch) shared with the caller's wait; wins over timeoutMs. */
+  deadline?: number;
+  /** Stop waiting for readiness when this aborts; the replacement keeps starting by itself. */
+  signal?: AbortSignal;
+}
+
+/** Interruptions that came from the host or provider going away, which rex-pack may resume. */
+const CRASHES: ReadonlySet<string> = new Set(["host_stopped", "provider_exited", "machine_restarted"]);
+
+/**
+ * Why a host proven dead stopped: the machine restarted since it started, or it stopped by itself.
+ * A start time that can't be read says nothing about a restart.
+ */
+export function deadHostReason(host: ProcessIdentity): InterruptionReason {
+  const started = Date.parse(host.startedAt.trim().replace(/\s+/g, " "));
+  const bootedAt = Date.now() - uptime() * 1000;
+  return Number.isFinite(started) && started < bootedAt ? "machine_restarted" : "host_stopped";
+}
 
 /**
  * One host epoch's view of the log. `all` is the whole log, for lookups keyed by turn number,
@@ -127,8 +177,13 @@ export class HostTransport implements Transport {
     return hostDirectory(this.stateDir, job.id);
   }
 
+  /**
+   * The job's log. A malformed final frame is skipped: only a crashed writer leaves one, and the next
+   * epoch repairs it, so `resume` and `recover` must be able to read past it to start that epoch. A
+   * bad frame before the last still throws.
+   */
   events(job: Pick<Job, "id">): LogEvent[] {
-    return readEvents(this.directory(job));
+    return readEvents(this.directory(job), { tolerateTornTail: true });
   }
 
   /**
@@ -223,7 +278,7 @@ export class HostTransport implements Transport {
       return null;
     }
     const all = this.events(job);
-    const ended = all.find((event) => event.type === "turn.ended" && event.turn === job.turn);
+    const ended = endOf(all, job.turn);
     const startedAt = all.findIndex((event) => event.type === "turn.started" && event.turn === job.turn);
     const started = all[startedAt];
     // The model and readiness of the epoch that ran the turn, never another epoch's.
@@ -231,10 +286,10 @@ export class HostTransport implements Transport {
     const turnModel = events.findLast((event) => event.type === "model" && started?.type === "turn.started"
       && event.nativeTurnId === started.nativeTurnId);
     const ready = events.find((event) => event.type === "session.ready");
-    const model = (ended?.type === "turn.ended" && ended.model)
+    const model = ended?.model
       || (turnModel?.type === "model" && turnModel.model) || ready?.model || "unknown";
     const body = text.replace(/^\uFEFF?Model:[^\r\n]*(?:\r?\n(?:[ \t]*\r?\n)?|$)/, "");
-    const speedLine = ended?.type !== "turn.ended" ? "" : ended.speed
+    const speedLine = !ended ? "" : ended.speed
       ? `\nSpeed: ${ended.speed}${ended.speed_note ? ` (${ended.speed_note})` : ""}`
       : ended.speed_note ? `\nSpeed: unverified (${ended.speed_note})` : "";
     return `Model: ${model}${job.effort ? `\nEffort: ${job.effort}` : ""}${speedLine}\n\n${body}`;
@@ -277,6 +332,7 @@ export class HostTransport implements Transport {
         ...(worker.name ? { worker: worker.name } : {}),
         ...(job.label && job.label !== job.id ? { label: job.label } : {}),
         ...(job.branch ? { branch: job.branch } : {}),
+        ...(job.parent_job_id ? { parentJobId: job.parent_job_id } : {}),
         retry: worker.retry,
         epoch: 1,
       });
@@ -287,10 +343,7 @@ export class HostTransport implements Transport {
       writeFileSync(file, JSON.stringify(spec) + "\n", { mode: 0o600, flag: "wx" });
       writeFileSync(join(hostDir, "token"), randomBytes(32).toString("hex") + "\n", { mode: 0o600, flag: "wx" });
 
-      const hostMain = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../host/main.ts" : "../host/main.js", import.meta.url));
-      const args = [...(hostMain.endsWith(".ts") ? ["--experimental-strip-types"] : []), hostMain, "--spec", file];
-      if (process.env.REX_PACK_FAKE_PROVIDER) args.push("--fake", realpathSync(process.env.REX_PACK_FAKE_PROVIDER));
-      block = await this.rex.open({ dir: workdir, label: job.label, command: process.execPath, args, anchor, split });
+      block = await this.rex.open({ dir: workdir, label: job.label, command: process.execPath, args: hostArgs(file), anchor, split });
       opened(block);
       const start = Date.now();
       const deadline = start + (timeoutMs ?? 90_000);
@@ -324,6 +377,72 @@ export class HostTransport implements Transport {
       await saveScreen(this.rex, job, block);
       const detail = (error as Error).message;
       return { ok: false, block, status: "error", detail, failure: transportFailure(detail) };
+    }
+  }
+
+  /**
+   * Replace the job's dead host with a new epoch that resumes `plan`'s turn, in a new pane. Refused
+   * unless the current host is proven dead and its provider group proven gone (a group that can't be
+   * reaped holds the takeover: the old provider could still be working in the folder). The spec is
+   * rewritten atomically with the new epoch and plan; the new host claims the epoch itself. Returns
+   * once the new epoch has started and its provider is ready; reconciliation continues in the host.
+   */
+  async resume(job: Job, plan: ResumePlan, { anchor, split, opened, timeoutMs, deadline: until, signal }: ResumeOpen): Promise<ResumeOutcome> {
+    const hostDir = this.directory(job);
+    const refuse = (detail: string, held = false): ResumeOutcome => ({ ok: false, block: null, epoch: null, status: "error", held, detail });
+    const view = this.view(job);
+    const host = this.hostIdentity(job, view);
+    if (!host) return refuse("the earlier host never recorded its start, so it can't be proven stopped");
+    const liveness = hostLiveness(host);
+    if (liveness !== "dead") {
+      return refuse(liveness === "alive" ? "the earlier host is still running" : "the earlier host could not be proven stopped");
+    }
+    if (providerExitUnconfirmed(view.scoped)) return refuse("the earlier provider process could not be confirmed exited", true);
+    const group = view.scoped.findLast((event) => event.type === "provider.spawned");
+    if (group?.type === "provider.spawned" && !groupGone(group.pgid)) {
+      // Recheck the lease right before reaping: a newer epoch's group is never this caller's to stop.
+      if (this.superseded(job, view.epoch)) return refuse("a newer host epoch took over");
+      if (!(await reapGroup(group))) return refuse(`the earlier provider process group ${group.pgid} is still running`, true);
+    }
+    if (this.superseded(job, view.epoch)) return refuse("a newer host epoch took over");
+    const file = join(hostDir, "spec.json");
+    const previous = HostSpec.parse(JSON.parse(readFileSync(file, "utf8")));
+    const epoch = Math.max(view.epoch, ...claimedEpochs(hostDir)) + 1;
+    const spec = HostSpec.parse({ ...previous, epoch, resume: plan, ...(job.parent_job_id ? { parentJobId: job.parent_job_id } : {}) });
+    validateState(spec);
+    writeFileAtomic(file, JSON.stringify(spec) + "\n", 0o600);
+    let block: string | null = null;
+    try {
+      block = await this.rex.open({ dir: spec.workdir, label: job.label, command: process.execPath, args: hostArgs(file), anchor, split });
+      opened(block, epoch);
+      const start = Date.now();
+      const deadline = until ?? start + (timeoutMs ?? 90_000);
+      for (;;) {
+        const events = eventsForEpoch(this.events(job), epoch);
+        const failed = events.find((event) => event.type === "session.failed");
+        if (failed) {
+          await saveScreen(this.rex, job, block);
+          return { ok: false, block, epoch, status: "error", held: true, detail: failed.failure.message, failure: failed.failure };
+        }
+        const started = events.find((event) => event.type === "host.started");
+        if (started && events.some((event) => event.type === "session.ready")) return { ok: true, block, epoch };
+        const now = Date.now();
+        if ((await this.rex.alive(block)) === false || (started !== undefined && hostLiveness(started) === "dead")) {
+          throw new Error(`replacement host epoch ${epoch} failed to start`);
+        }
+        if (signal?.aborted) {
+          return { ok: false, block, epoch, status: "launching", held: false, detail: "stopped waiting for the replacement host to start; look at the pane" };
+        }
+        if ((!started && now - start >= 30_000) || now >= deadline) {
+          const waited = started ? "replacement host readiness timed out" : "replacement host did not start in time";
+          return { ok: false, block, epoch, status: "launching", held: false, detail: `${waited}; look at the pane` };
+        }
+        await pause(Math.max(0, Math.min(100, deadline - now)), signal);
+      }
+    } catch (error) {
+      if (block) await saveScreen(this.rex, job, block);
+      const detail = (error as Error).message;
+      return { ok: false, block, epoch, status: "error", held: false, detail, failure: transportFailure(detail) };
     }
   }
 
@@ -392,12 +511,17 @@ export class HostTransport implements Transport {
     }
   }
 
-  private terminal(job: Job, events: LogEvent[], turn: number | null = job.turn): TurnOutcome | undefined {
-    const ended = events.find((event) => event.type === "turn.ended" && event.turn === turn);
-    if (ended?.type !== "turn.ended") return;
+  private terminal(job: Job, events: LogEvent[], turn: number | null = job.turn): HostTurnOutcome | undefined {
+    const ended = endOf(events, turn);
+    if (!ended) return;
     const base = { turn, seq: ended.seq, ...(ended.model ? { model: ended.model } : {}),
       ...(ended.speed !== undefined ? { speed: ended.speed } : {}),
-      ...(ended.speed_note !== undefined ? { speedNote: ended.speed_note } : {}), requests: [] };
+      ...(ended.speed_note !== undefined ? { speedNote: ended.speed_note } : {}), requests: [],
+      ...(ended.status === "interrupted" && ended.interruptionReason ? { interruptionReason: ended.interruptionReason } : {}),
+      // A pane closed with no stop recorded may have been closed by accident or on purpose: a person decides.
+      ...(ended.held || (ended.status === "interrupted" && ended.interruptionReason === "pane_closed")
+        ? { heldForInspection: true as const } : {}),
+    };
     if (ended.status === "completed") {
       if (!ended.report) {
         return { ...base, status: "no_result", detail: `the turn ended without writing a fresh ${join(job.job_dir, "result.md")}` };
@@ -408,6 +532,10 @@ export class HostTransport implements Transport {
       return { ...base, status: job.status, detail: job.detail ?? "", failure: ended.failure };
     }
     const failure = ended.failure ?? transportFailure(ended.status === "interrupted" ? "interrupted in the pane" : "provider turn failed");
+    // The provider or host went away mid-turn: the worker exited, and the turn may be resumed.
+    if (ended.status === "interrupted" && ended.interruptionReason && CRASHES.has(ended.interruptionReason)) {
+      return { ...base, status: "exited", detail: `${failure.message}; the turn was interrupted (${ended.interruptionReason.replace(/_/g, " ")})`, failure };
+    }
     return { ...base, status: "error", detail: failure.message, failure };
   }
 
@@ -422,7 +550,7 @@ export class HostTransport implements Transport {
     if (expected && socketIdentity(path) === expected) rmSync(path, { force: true });
   }
 
-  private async settleShutdown(job: Job, terminal: TurnOutcome, view: EpochView): Promise<HostTurnOutcome> {
+  private async settleShutdown(job: Job, terminal: HostTurnOutcome, view: EpochView): Promise<HostTurnOutcome> {
     const code = terminal.failure?.code;
     if (code !== SHUTDOWN_CODE && code !== PANE_SHUTDOWN_CODE) return { ...terminal, epoch: view.epoch };
     // Judge the epoch that logged the turn's end, never whichever epoch holds the lease now.
@@ -551,6 +679,11 @@ export class HostTransport implements Transport {
         }
         const expired = requests.length ? `; expired requests: ${requests.map((request) => request.id).join(", ")}` : "";
         const orphan = reaped ? "" : "; provider group termination unconfirmed";
+        // A decision that never reached the provider, or a provider that may still be running, means
+        // nobody can tell what the turn did: hold it for a person.
+        const held = !report && (!reaped || undeliveredRequests(events).length > 0);
+        const host = this.hostIdentity(job, view);
+        const reason: InterruptionReason = host ? deadHostReason(host) : "host_stopped";
         await saveScreen(this.rex, job, job.block_id);
         // A replacement may have taken over during the capture: this verdict is then about a dead
         // epoch, not the job. Look again rather than report it.
@@ -561,7 +694,9 @@ export class HostTransport implements Transport {
         }
         return {
           ...base, requests: [], status: report ? "done" : "exited",
-          detail: `host exited${report ? "; recovered report" : ""}${expired}${orphan}`,
+          detail: `host exited${report ? "; recovered report" : ""}${expired}${orphan}${held ? "; held for inspection" : ""}`,
+          ...(report ? {} : { interruptionReason: reason }),
+          ...(held ? { heldForInspection: true as const } : {}),
         };
       }
       // A usage-limit wait is the turn's settlement for now: report it at once, with when it resets,
@@ -696,6 +831,36 @@ export class HostTransport implements Transport {
       requests: state === "dead" ? [] : requestsFrom(view.scoped), ...(outcome ? { outcome } : {}),
     };
   }
+}
+
+/**
+ * The turn's end that stands: the last one logged, unless a host resumed the turn after it (its
+ * host.started names the turn in resumedFromTurn). The resumed host then settles the turn anew.
+ */
+function endOf(events: readonly LogEvent[], turn: number | null): Extract<LogEvent, { type: "turn.ended" }> | undefined {
+  if (turn === null) return;
+  let ended: Extract<LogEvent, { type: "turn.ended" }> | undefined;
+  for (const event of events) {
+    if (event.type === "turn.ended" && event.turn === turn) ended = event;
+    else if (event.type === "host.started" && event.resumedFromTurn === turn) ended = undefined;
+  }
+  return ended;
+}
+
+/**
+ * Requests in `events` (one epoch's) that were opened and never reached the provider: still open,
+ * decided by a person (or policy) with no request.delivered after, or cancelled because the provider
+ * or host died while it waited on them (the question was never answered). Only a request.delivered,
+ * the provider withdrawing the request, the turn ending, or a deliberate stop settles one.
+ */
+export function undeliveredRequests(events: readonly LogEvent[]): string[] {
+  const opened = new Set<string>();
+  for (const event of events) {
+    if (event.type === "request.opened") opened.add(event.request.id);
+    else if (event.type === "request.resolved" && ["provider", "turn_end", "stop"].includes(event.by)) opened.delete(event.id);
+    else if (event.type === "request.delivered") opened.delete(event.id);
+  }
+  return [...opened];
 }
 
 export function providerExitUnconfirmed(events: LogEvent[]): boolean {

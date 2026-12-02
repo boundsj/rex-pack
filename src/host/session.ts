@@ -30,7 +30,21 @@ export interface ProviderSession {
   // Optional. Re-reads the signed-in account and the effective model, so a usage-limit wakeup can
   // refuse to continue as a different account or model. Null fields mean the provider cannot tell.
   verifyIdentity?(): Promise<{ accountFingerprint: string | null; effectiveModel: string | null }>;
+  // Optional. Reads provider history to learn what became of a turn whose delivery or outcome is
+  // uncertain after a crash. Never sends input. Matches by nativeTurnId when known, otherwise by
+  // the commandId the host sent with the input. Resolves "unknown" rather than guessing, and
+  // "completed" only on positive evidence that the turn finished.
+  // `steerIds` are the command IDs of steers the host added to that turn: they belong to it.
+  inspectTurn?(nativeTurnId: string | null, commandId: string, steerIds?: readonly string[]): Promise<TurnInspection>;
 }
+
+// What inspectTurn() learned. `failure` is set only for "failed" when the provider said why.
+export type TurnInspection = {
+  state: "running" | "completed" | "interrupted" | "failed" | "not_found" | "unknown";
+  nativeTurnId?: string;
+  detail?: string;
+  failure?: Failure;
+};
 
 // What probeTurn() learned. `failure` is set only for "failed" when the provider said why.
 export type TurnProbeResult = {

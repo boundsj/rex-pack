@@ -129,7 +129,7 @@ test("cleanup --done preserves worktrees and active panes, and keeps the parent 
   assert.deepEqual(f.ctx.store.get(done.id), {
     ...done, block_id: null, pending_command_id: null, cancel_requested_at: null,
     worker_name: null, native_session_id: null, retry_usage_limits: null, retry_after_interruption: null, host_epoch: null,
-    reset_at: null, wait_reason: null,
+    reset_at: null, wait_reason: null, interruption_reason: null, held_for_inspection: false, parent_identity: null, parent_job_id: null,
   });
   const plain = await f.run("cleanup", running.id);
   assert.equal(plain.code, 0, plain.err);

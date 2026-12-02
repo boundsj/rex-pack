@@ -217,7 +217,15 @@ function parseFrame(frame: Buffer): LogEvent | null {
   }
 }
 
-export function readEvents(hostDir: string): LogEvent[] {
+export interface ReadOptions {
+  /**
+   * Skip one malformed final frame, even one that ends in LF: the torn tail a crashed writer can
+   * leave, which the next epoch repairs. A bad frame anywhere before the last still throws.
+   */
+  tolerateTornTail?: boolean;
+}
+
+export function readEvents(hostDir: string, opts: ReadOptions = {}): LogEvent[] {
   let text: string;
   try {
     text = readFileSync(join(hostDir, "events.jsonl"), "utf8");
@@ -227,9 +235,15 @@ export function readEvents(hostDir: string): LogEvent[] {
   }
   const lines = text.split("\n");
   lines.pop(); // A reader may see the writer's uncommitted last frame.
-  return lines.map((line, index) => {
-    const event = LogEvent.parse(JSON.parse(line));
+  return lines.flatMap((line, index) => {
+    let event: LogEvent;
+    try {
+      event = LogEvent.parse(JSON.parse(line));
+    } catch (error) {
+      if (opts.tolerateTornTail && index === lines.length - 1) return [];
+      throw error;
+    }
     if (event.seq !== index + 1) throw new Error("host event sequence is discontinuous");
-    return event;
+    return [event];
   });
 }

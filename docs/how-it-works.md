@@ -38,7 +38,8 @@ and muse do it natively. rex-pack ships a small extension that adds it to Pi.
    below).
 3. **Work.** The worker reads the brief and does the task. You can watch it in its pane.
 4. **Wait.** `rex-pack wait` returns when every job is settled. It exits `0` when all are done,
-   `10` if one needs you, `11` if one failed, or `124` if one is still working.
+   `10` if one needs you, `11` if one failed, `12` if one is waiting out a usage limit, or `124`
+   if one is still working. It returns as soon as any job is blocked or waiting.
 5. **Report.** `rex-pack result` prints `result.md`. For structured workers, the first line,
    `Model: …`, comes from the agent itself, so it names the model that actually ran.
 6. **Close.** `result` and `run` close the worker's pane once the report is read. Pass `--keep` to
@@ -69,6 +70,43 @@ every folder the worker can write to, so a worker can't rewrite its own history.
 gets past the folder-trust prompt when you pass `--trust`, types the brief with `rex send`, and
 follows the agent's Rex status until the turn is over. agy and Pi work this way today. Any worker
 can be switched to it with `rex-pack config set WORKER.transport pane`.
+
+## Durability and recovery
+
+Structured workers (protocol 2) are built so a crash never loses a turn or sends it twice.
+
+- **Turn record.** The host saves each turn's input to disk, then logs `turn.accepted`. It logs
+  `turn.dispatching` (flushed to disk) just before handing the input to the agent, and
+  `turn.confirmed` once the agent acknowledges it with its own turn ID. A later host can tell
+  "never sent" from "sent" from "maybe sent", and replays original input only when it was never
+  sent.
+- **Epochs and fencing.** Each host generation is an epoch. A new host atomically claims
+  `hosts/<id>/epochs/<n>.lease` before it writes anything, so only one host can own a job. Older
+  epochs can't append to the log, answer approvals, or delete the new host's socket. A resumed
+  host also checks the agent's account and model match the original before it continues.
+- **Usage limits.** On a usage limit with a known reset time, the host logs `turn.waiting`, shows
+  a countdown, and sends one fixed continuation message at the reset. The job's status is
+  `waiting` with `reset_at`, and `wait` exits `12` at once so the calling agent can choose to wait,
+  do other work, or tell the user. Transient errors (overloaded, retryable transport) back off
+  inside the host for up to 10 minutes. `retry.usageLimits` turns waiting off.
+- **Interruptions.** If the host or agent dies mid-turn, rex-pack confirms the old agent process
+  group is gone, then starts a new epoch in a new pane on the same conversation. The new host
+  reconciles before taking input: it restores a saved wait, follows a turn still running, collects
+  a finished report, or sends one continuation message. `wait` does this by itself for jobs its
+  parent launched, at most 3 times per job in 5 minutes (`retry.afterInterruption` turns it off).
+  `rex-pack resume JOB` does it by hand and doesn't count toward that cap. `rex-pack recover`
+  scans for a parent's interrupted jobs after the parent restarts.
+- **Held for inspection.** When rex-pack can't tell what happened (an approval or `send` that may
+  or may not have reached the agent, an ambiguous pane close, an agent that won't confirm exit), it
+  marks the job `held_for_inspection` and leaves its pane open. Nothing replays or closes it by
+  itself.
+- **One stop authority.** `cancel` and `cleanup` write a private stop record in
+  `~/.local/state/rex-pack/stops/` before they touch the pane. Every dispatch, wakeup, and resume
+  checks it first, so a stopped job stays stopped.
+
+Claude and Codex get all of this. agy (pane mode) survives Rex outages and reports an unexpected
+exit clearly, with `screen.txt` when captured, but rex-pack can't resume it (run `agy --resume <id>`
+yourself). Grok, muse, and Pi are held for inspection when interrupted.
 
 ## Approvals
 
@@ -114,5 +152,6 @@ kept, with the reason. `--force` throws it away.
 |---|---|
 | `~/.local/state/rex-pack/jobs/<id>/` | `brief.md`, `result.md`, `screen.txt`, `launch.log` |
 | `~/.local/state/rex-pack/jobs.sqlite` | Job metadata |
-| `~/.local/state/rex-pack/hosts/<id>/` | A structured job's event log and control socket |
-| `~/.config/rex-pack/config.json` | Saved workers, default models, effort, approvals, transport |
+| `~/.local/state/rex-pack/hosts/<id>/` | A structured job's event log, epoch leases, and control socket |
+| `~/.local/state/rex-pack/stops/` | Private stop records for cancelled jobs |
+| `~/.config/rex-pack/config.json` | Saved workers, default models, effort, approvals, transport, retry |

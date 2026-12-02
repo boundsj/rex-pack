@@ -78,6 +78,7 @@ async function until<T>(read: () => T | undefined | Promise<T | undefined>): Pro
 function fixture(t: TestContext, script: unknown, options: {
   cliDecisions?: boolean; openTimeout?: number; workdirContainsState?: boolean; deadPane?: boolean; shortPath?: boolean;
   terminal?: boolean; nested?: boolean; cols?: number; env?: Record<string, string>; label?: string; branch?: string | null;
+  retry?: { usageLimits: boolean; afterInterruption: boolean };
 } = {}) {
   const root = realpathSync(mkdtempSync(options.shortPath ? "/tmp/t2-" : join(tmpdir(), "rex-pack-t2-")));
   const state = join(root, "state");
@@ -144,7 +145,7 @@ function fixture(t: TestContext, script: unknown, options: {
     rmSync(socketFor(hostDir, id), { force: true });
   });
   function launch(trust = true, trustHooks = false, timeoutMs = 8000) {
-    const worker = { ...resolveWorker("codex", {}), command: process.execPath };
+    const worker = { ...resolveWorker("codex", {}), command: process.execPath, ...(options.retry ? { retry: options.retry } : {}) };
     return transport.launch(job, {
       worker, trust, trustHooks, timeoutMs, anchor: "parent", split: "right",
       opened: (block) => { job.block_id = block; },
@@ -500,11 +501,13 @@ test("a lost send reply is reconciled without submitting a second turn", async (
 });
 
 test("provider exit fails the active turn before session exit and Enter closes the host", async (t) => {
-  const f = fixture(t, { turns: [{ delayMs: 10, ending: "exited" }] });
+  // With resume after interruption off, a provider death keeps the old Enter-to-close pane.
+  const f = fixture(t, { turns: [{ delayMs: 10, ending: "exited" }] }, { retry: { usageLimits: true, afterInterruption: false } });
   assert.equal((await f.launch()).ok, true, f.screen());
   const row = await f.send();
   const result = await f.wait(row);
-  assert.equal(result.status, "error");
+  assert.equal(result.status, "exited");
+  assert.equal(result.interruptionReason, "provider_exited");
   assert.equal(result.failure?.class, "transport");
   assert(f.events().findIndex((event) => event.type === "session.exited") > f.events().findIndex((event) => event.type === "turn.ended"));
   assert.match(f.screen(), /Press Enter to close/);
@@ -514,6 +517,25 @@ test("provider exit fails the active turn before session exit and Enter closes t
     assert(Date.now() < deadline, f.screen());
     await sleep(10);
   }
+});
+
+test("with resume after interruption on, a provider exit ends the turn interrupted and the host releases itself (B11)", async (t) => {
+  const f = fixture(t, { turns: [{ delayMs: 10, ending: "exited" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  const result = await f.wait(row);
+  assert.deepEqual([result.status, result.interruptionReason, result.failure?.class], ["exited", "provider_exited", "transport"]);
+  // Nobody has to press Enter: the host exits by itself and gives up its lease for a resume.
+  const deadline = Date.now() + 5000;
+  while (await f.rex.alive(f.pane)) {
+    assert(Date.now() < deadline, f.screen());
+    await sleep(10);
+  }
+  assert.doesNotMatch(f.screen(), /Press Enter to close/);
+  const ended = f.events().find((event) => event.type === "turn.ended");
+  assert(ended?.type === "turn.ended");
+  assert.deepEqual([ended.status, ended.interruptionReason], ["interrupted", "provider_exited"]);
+  assert.equal(existsSync(join(f.hostDir, "token")), false);
 });
 
 for (const fresh of [false, true]) {
@@ -750,13 +772,16 @@ test("header card, finish card, single action line per tool across two turns, an
   assert(!turn2Screen.includes("Ran tests"), "turn 2 must clear turn 1 lastActionLabel");
 
   // Finish card must appear before Press Enter to close on crash exit.
-  const crashed = fixture(t, { turns: [{ delayMs: 10, ending: "exited" }] });
+  const crashed = fixture(t, { turns: [{ delayMs: 10, ending: "exited" }] }, { retry: { usageLimits: true, afterInterruption: false } });
   assert.equal((await crashed.launch()).ok, true, crashed.screen());
   const row = await crashed.send();
-  assert.equal((await crashed.wait(row)).status, "error");
+  const crashedOutcome = await crashed.wait(row);
+  assert.equal(crashedOutcome.status, "exited");
+  assert.equal(crashedOutcome.interruptionReason, "provider_exited");
   await until(() => crashed.screen().includes("Press Enter to close") ? true : undefined);
   const crashScreen = crashed.screen();
-  const finishIdx = crashScreen.indexOf("FAILED");
+  // A provider death interrupts the turn (it may be resumed), so the card says so.
+  const finishIdx = crashScreen.indexOf("INTERRUPTED");
   const exitIdx = crashScreen.indexOf("Provider exited");
   const enterIdx = crashScreen.indexOf("Press Enter to close");
   assert(finishIdx !== -1 && exitIdx !== -1 && enterIdx !== -1, crashScreen);
@@ -1071,7 +1096,7 @@ test("PTY: provider crash during a wrapped edit discards the edit under its echo
         }],
         ending: "hold",
       }],
-    }, { terminal: true, cols: 20, env: { LC_ALL: "en_US.UTF-8" } });
+    }, { terminal: true, cols: 20, env: { LC_ALL: "en_US.UTF-8" }, retry: { usageLimits: true, afterInterruption: false } });
 
     assert.equal((await f.launch()).ok, true, f.screen());
     const group = f.events().find((event) => event.type === "provider.spawned");
@@ -1098,11 +1123,12 @@ test("PTY: provider crash during a wrapped edit discards the edit under its echo
       const job = await f.wait(row, 200);
       return job.status === "blocked" ? undefined : job;
     });
-    assert.equal(settled.status, "error");
+    assert.equal(settled.status, "exited");
+    assert.equal(settled.interruptionReason, "provider_exited");
     await until(() => f.screen().slice(beforeCrash).includes("Press Enter to close.") ? true : undefined);
 
     const crashSlice = f.screen().slice(beforeCrash);
-    const failedIdx = crashSlice.indexOf("Failed");
+    const failedIdx = crashSlice.indexOf("Interrupted");
     const exitIdx = crashSlice.indexOf("Provider exited");
     const enterIdx = crashSlice.indexOf("Press Enter to close.");
     assert(failedIdx !== -1 && exitIdx !== -1 && enterIdx !== -1, crashSlice);
