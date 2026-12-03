@@ -9,6 +9,16 @@ description: Delegate a bounded task to another coding agent (Claude Code, Codex
 worker's own reported status, and returns the report file the worker writes. You interpret the
 user's request and synthesize the results; rex-pack only runs jobs.
 
+**MCP tools.** If `rex-pack` MCP tools (`mcp__rex-pack__*`) are available in this session, prefer
+them over shelling out. They run the same code and safety rules, avoid shell quoting and sandbox
+limits, and keep long `wait`, `run`, and `resume` calls alive with progress every 15 seconds. Each
+tool matches the CLI command of the same name (`launch`, `wait`, `run`, `status`, `result`,
+`send`, `resume`, `recover`, `approve`, `deny`, `answer`, `cancel`, `cleanup`, `ls`, `workers`,
+`config`, `playbooks`, `usage`, `prune`), so the guidance below applies with flags as arguments.
+Pass `dir` when the job belongs in another folder; it defaults to the client's root or the
+server's working folder. `update` is CLI-only. With no `rex-pack` tools (outside Rex, or not
+configured), use the CLI as below.
+
 ```sh
 RP=$(command -v rex-pack)
 { [ -n "$RP" ] && "$RP" --help >/dev/null 2>&1; } || RP=$(realpath "<this skill's folder>/../../dist/cli.js")

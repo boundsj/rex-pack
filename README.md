@@ -207,6 +207,34 @@ rex-pack prune --older-than 30d                       # delete them (open panes 
 `wait` exits **0** when everything is done, **10** if a worker needs you, **11** if one failed, and
 **124** if one is still working (just `wait` again).
 
+## 🔌 MCP server
+
+rex-pack also runs as an MCP server, so your agent can call it as typed tools instead of shell
+commands. Add it once:
+
+```sh
+claude mcp add rex-pack -- rex-pack mcp    # Claude Code
+codex mcp add rex-pack -- rex-pack mcp     # Codex
+pi mcp add rex-pack -- rex-pack mcp        # Pi
+```
+
+If Codex filters the server's environment, forward your pane's identity by adding
+`env_vars = ["REX_BLOCK", "REX_SESSION"]` to the `rex-pack` server in `~/.codex/config.toml`.
+Never hardcode a `REX_BLOCK` value: it has to be the pane the agent is actually running in.
+
+- **What you get:** the same commands as tools, with the same names and safety rules: `launch`,
+  `wait`, `run`, `status`, `result`, `send`, `resume`, `recover`, `approve`, `deny`, `answer`,
+  `cancel`, `cleanup`, `ls`, `workers`, `config`, `playbooks`, `usage`, and `prune`. The skill is
+  served as the resource `skill://rex-pack/SKILL.md`, with a one-line pointer to it. `update`
+  stays CLI-only.
+- **Nothing outside Rex.** If `REX_BLOCK` is unset or Rex doesn't know that pane, the server
+  starts empty: no tools, no instructions, no context cost.
+- **Long waits stay alive.** `wait`, `run`, and `resume` send a progress notification every 15
+  seconds when the client asks for them, so a long job doesn't hit the client's request timeout.
+- **MCP or CLI?** Prefer MCP when the agent's harness limits shell commands or sandboxes away the
+  keychain and local sockets (Codex as the parent, for example), or when you want typed inputs and
+  results. The CLI and skill keep working the same way alongside it.
+
 ## ⬆️ Keeping the pack up to date
 
 `rex-pack update` updates the agent CLIs (`claude`, `codex`, `agy`, `pi`, `grok`, `muse`) and Rex
