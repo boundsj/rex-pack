@@ -14,7 +14,10 @@ export { maskArgs, maskArgText } from "../secrets.ts";
  * in-page anchor such as `#tests` are kept.
  */
 export function sanitizeText(text: string): string {
-  return maskArgText(redactMarkdownSecrets(text));
+  // Flag values are masked first, while option boundaries are intact: the generic `Bearer` rule
+  // would otherwise mask `Bearer --password v` into `Bearer *** v` and hide the option name the
+  // flag matcher needs. The second pass sees text with terminal escapes stripped.
+  return maskArgText(redactMarkdownSecrets(maskArgText(text)));
 }
 
 /** Deep copy with every string sanitized. Object keys and non-string values are kept. Never mutates its input. */
