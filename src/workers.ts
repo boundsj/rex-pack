@@ -479,8 +479,11 @@ function shellArgument(value: string): string {
   return /^[A-Za-z0-9_.-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
-/** Every worker name a launch can use: built-ins plus config entries. */
-export function listWorkers(config: Config): Array<{
+/**
+ * Every worker name a launch can use: built-ins plus config entries. A relative configured command
+ * (such as ./bin/wrapper) is looked up from `cwd` (default: this process's working folder).
+ */
+export function listWorkers(config: Config, opts: { cwd?: string } = {}): Array<{
   name: string;
   label: string;
   command: string;
@@ -492,19 +495,21 @@ export function listWorkers(config: Config): Array<{
   return names.flatMap((n) => {
     try {
       const w = resolveWorker(n, config);
-      return [{ name: n, label: w.adapter.label, command: w.command, installed: onPath(w.command), model: w.model ?? CLI_DEFAULT, tested: w.adapter.tested }];
+      return [{ name: n, label: w.adapter.label, command: w.command, installed: onPath(w.command, opts.cwd), model: w.model ?? CLI_DEFAULT, tested: w.adapter.tested }];
     } catch {
       return [];
     }
   });
 }
 
-export function onPath(cmd: string): boolean {
-  return spawnSync("sh", ["-c", 'command -v "$1" >/dev/null', "sh", cmd]).status === 0;
+/** Whether `cmd` runs: found on PATH, or (with a slash) relative to `cwd` (default: this process's folder). */
+export function onPath(cmd: string, cwd?: string): boolean {
+  return spawnSync("sh", ["-c", 'command -v "$1" >/dev/null', "sh", cmd], cwd !== undefined ? { cwd } : {}).status === 0;
 }
 
-export function resolveCommand(command: string): string | undefined {
-  const candidates = command.includes("/") ? [resolve(command)] : (process.env.PATH ?? "").split(delimiter)
+/** The executable `command` names: a path (relative to `cwd`, default this process's folder) or a PATH entry. */
+export function resolveCommand(command: string, cwd?: string): string | undefined {
+  const candidates = command.includes("/") ? [resolve(cwd ?? process.cwd(), command)] : (process.env.PATH ?? "").split(delimiter)
     .map((directory) => resolve(directory, command));
   return candidates.find((candidate) => {
     try {
