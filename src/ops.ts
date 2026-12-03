@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { cliRex, MalformedReplyError, safeMessageOf } from "./rex.ts";
 import { emptyReport, prune, pruneHint, type PruneReport } from "./prune.ts";
 import {
-  cleanup, cleanupDone, closeSettledPane, durationMs, eventTranscript, launch, liveStatus, requestFor, result, resume, stateRoot, wait,
+  cleanup, cleanupDone, closeSettledPane, collectPaneTurn, durationMs, eventTranscript, launch, liveStatus, requestFor, result, resume, stateRoot, wait,
   type CleanupResult, type Ctx, type LaunchOptions, type ObservedJob, type ResumeResult,
 } from "./jobs.ts";
 import { configPath, loadConfig, saveConfig, setField, type Config } from "./config.ts";
@@ -371,11 +371,18 @@ export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOp
     stage = "result";
     // A pane row that moved on to another command (a follow-up sent meanwhile) describes that work:
     // the shared report file and the pane are the follow-up's now. Read and close nothing.
-    if (job.transport === "pane" && observed.command_id !== job.command_id) {
-      return {
-        job: withRequests(job), outcome: outcomeFor([job]), result: null, notices, pruneHint: hint(),
-        error: SUPERSEDED, stage,
-      };
+    const superseded = () => ({
+      job: withRequests(job), outcome: outcomeFor([job]), result: null, notices, pruneHint: hint(), error: SUPERSEDED, stage,
+    });
+    if (job.transport === "pane") {
+      if (observed.command_id !== job.command_id) return superseded();
+      // Recheck ownership and read the report under the lock a follow-up send holds, so a send in
+      // flight (its Enter delivered, its report written, its command ID not yet stored) can't hand
+      // this run the follow-up's report.
+      const collected = await collectPaneTurn(ctx, job, observed, opts.keep === true);
+      if (collected.superseded) return superseded();
+      text = collected.text;
+      return { job: withRequests(collected.job), outcome: outcomeFor([collected.job]), result: text, notices, pruneHint: hint() };
     }
     text = observed.status === "done" ? result(ctx, observed).text : null;
     stage = "close";

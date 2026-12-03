@@ -37,15 +37,17 @@ const SCHEME = /^(?:bearer|basic|token|digest)$/i;
 
 /**
  * Whether `word`, right after an auth scheme word, is a flag of its own rather than the scheme's
- * credential: a single-letter short flag (`-p`), or a long credential flag that carries a value of
- * its own (`--password=v`, or `--password` with `hasValue`), which is masked in turn. Any other
- * dash-prefixed word there, such as `-dash-token` or a bare `--password`, is taken as the credential.
+ * credential. It uses the same one-or-two-dash flag rule as `FLAG`: a credential option that carries
+ * a value of its own (`--password=v`, `-password=v`, or `--password`/`-password` followed by
+ * `hasValue`), which is masked in turn, or a single-letter short flag (`-p`) followed by a value.
+ * Anything else, including `-dash-token`, a bare `--password`, or a terminal `-x`, is ambiguous and
+ * is taken (and masked) as the credential.
  */
 function separateFlag(word: string, hasValue: boolean): boolean {
-  if (/^-[A-Za-z]$/.test(word)) return true;
+  if (/^-[A-Za-z]$/.test(word)) return hasValue;
   const eq = word.indexOf("=");
   const name = eq > 0 ? word.slice(0, eq) : word;
-  return /^--[A-Za-z][\w.-]*$/.test(name) && isCredentialName(name) && (eq > 0 || hasValue);
+  return /^--?[A-Za-z][\w.-]*$/.test(name) && isCredentialName(name) && (eq > 0 || hasValue);
 }
 
 /**

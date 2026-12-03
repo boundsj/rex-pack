@@ -518,6 +518,21 @@ export function onPath(cmd: string, cwd?: string): boolean {
   return resolveCommand(cmd, cwd) !== undefined;
 }
 
+/** The search path when PATH is absent, as POSIX shells and execvp use. */
+const DEFAULT_PATH = ["/usr/bin", "/bin"];
+
+/**
+ * The folders a bare command name is looked up in: PATH's entries, the platform default when PATH
+ * is absent, and none when it is explicitly empty. An empty entry beside others (`:/usr/bin`,
+ * `/usr/bin:`) means the current folder, per POSIX, and resolves from the lookup's `cwd`.
+ */
+function searchPath(): string[] {
+  const path = process.env.PATH;
+  if (path === undefined) return process.platform === "win32" ? [] : DEFAULT_PATH;
+  if (path === "") return [];
+  return path.split(delimiter);
+}
+
 /**
  * The executable `command` names: a path (relative to `cwd`, default this process's folder) or a
  * PATH entry. A relative PATH entry (`bin`, or an empty one) is found from `cwd` too, as a shell
@@ -525,7 +540,7 @@ export function onPath(cmd: string, cwd?: string): boolean {
  */
 export function resolveCommand(command: string, cwd?: string): string | undefined {
   const base = cwd ?? process.cwd();
-  const candidates = command.includes("/") ? [resolve(base, command)] : (process.env.PATH ?? "").split(delimiter)
+  const candidates = command.includes("/") ? [resolve(base, command)] : searchPath()
     .map((directory) => resolve(base, directory, command));
   return candidates.find((candidate) => {
     try {
@@ -546,7 +561,7 @@ export function resolveCommand(command: string, cwd?: string): string | undefine
 export function pinCommand(command: string, cwd?: string): string {
   const base = cwd ?? process.cwd();
   if (command.includes("/")) return resolve(base, command);
-  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+  for (const directory of searchPath()) {
     const candidate = resolve(base, directory, command);
     let runs = false;
     try {

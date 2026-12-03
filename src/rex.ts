@@ -39,8 +39,8 @@ export interface Rex {
   status(block: string): Promise<StatusRecord | null>;
   /** Whether the pane has a running program, or null if the process query failed. */
   alive(block: string, opts?: RexCallOptions): Promise<boolean | null>;
-  /** Screen and scrollback as text, soft wraps joined. */
-  screen(block: string): Promise<string>;
+  /** Screen and scrollback as text, soft wraps joined. With `opts`, a cancelled capture's child is killed and reaped. */
+  screen(block: string, opts?: RexCallOptions): Promise<string>;
   type(block: string, text: string): Promise<void>;
   key(block: string, key: string): Promise<void>;
   close(block: string): Promise<void>;
@@ -145,8 +145,8 @@ function run(args: string[], input?: string, opts: RexCallOptions = {}): Promise
   });
 }
 
-async function ok(args: string[], input?: string): Promise<string> {
-  const r = await run(args, input);
+async function ok(args: string[], input?: string, opts?: RexCallOptions): Promise<string> {
+  const r = await run(args, input, opts);
   if (r.code !== 0) throw new Error(`rex ${args[0]} failed: ${r.stderr.trim() || `exit ${r.code}`}`);
   return r.stdout;
 }
@@ -218,7 +218,7 @@ export function cliRex(session: string): Rex {
       if (p === null || typeof p !== "object") return null;
       return p.last_exit == null && p.child != null;
     },
-    screen: (block) => ok(["capture", "-b", block, "--trim", "--unwrap"]),
+    screen: (block, opts) => ok(["capture", "-b", block, "--trim", "--unwrap"], undefined, opts),
     // Through stdin, so text that starts with "-" is not read as an option.
     async type(block, text) {
       await ok(["send", "-b", block], text);

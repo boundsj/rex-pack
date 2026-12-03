@@ -308,8 +308,10 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
         failure: started.failure ?? null,
         finished_at: started.status === "blocked" ? null : iso(ctx),
       });
-      return opts.originalDiagnostics && started.diagnostic !== undefined && row.detail === started.detail
-        ? { ...row, detail: started.diagnostic } : row;
+      if (!opts.originalDiagnostics || started.diagnostic === undefined || row.detail !== started.detail) return row;
+      // The invoking CLI's display copy only: detail and failure message show the original text.
+      const failure = row.failure && row.failure.message === started.detail ? { ...row.failure, message: started.diagnostic } : row.failure;
+      return { ...row, detail: started.diagnostic, failure };
     }
     let opened = ctx.store.updateIf(id, guard, {
       block_id: started.block,
@@ -1246,6 +1248,29 @@ export async function closeSettledPane(ctx: Ctx, observed: ObservedJob): Promise
   const release = await takeLock(paneLockDirectory(ctx.stateDir, observed.id));
   try {
     return await closeSettledPaneLocked(ctx, observed);
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Collect a pane run's settled turn under the job lock that `followUp` holds while it sends, so a
+ * follow-up in flight can't hand this run its report. With the lock held, the row must still carry
+ * the run's command with no send pending; otherwise the turn was superseded and nothing is read or
+ * closed. Unless `keep`, the settled pane is closed under the same lock.
+ */
+export async function collectPaneTurn(ctx: Ctx, launched: Job, observed: ObservedJob, keep: boolean): Promise<
+  { superseded: true } | { superseded: false; job: ObservedJob; text: string | null }
+> {
+  const release = await takeLock(paneLockDirectory(ctx.stateDir, launched.id));
+  try {
+    const current = ctx.store.get(launched.id);
+    if (current.command_id !== launched.command_id || current.pending_command_id !== null || observed.command_id !== launched.command_id) {
+      return { superseded: true };
+    }
+    const text = observed.status === "done" ? result(ctx, observed).text : null;
+    const job = keep ? observed : (await closeSettledPaneLocked(ctx, observed)).job;
+    return { superseded: false, job, text };
   } finally {
     release();
   }
