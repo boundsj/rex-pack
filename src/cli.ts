@@ -319,6 +319,8 @@ async function dispatch(
         ...(v["trust-hooks"] ? { trustHooks: true } : {}),
         ...(v.worktree ? { worktree: true } : {}),
         ...(Object.keys(retry).length ? { retry } : {}),
+        // The CLI shows a failed launch's original diagnostic; the saved row keeps the safe text.
+        originalDiagnostics: true,
       };
       // A failure after the job row exists still throws here (exit 2, nothing on stdout, the original
       // diagnostic on stderr), as the CLI always has. Only MCP asks for the durable receipt instead.

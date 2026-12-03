@@ -691,13 +691,19 @@ const WHOLE_URL = /^((?:https?|ssh):\/\/)(?:[^\s'"<>/?#]*@)?([^?#]*)([\s\S]*)$/i
 
 /**
  * Where a Markdown link destination that starts at `start` ends: at the `)` that closes the link
- * (parentheses inside it must balance, as in `[w](https://h/Foo_(bar))`), or at a blank or quote.
+ * (parentheses inside it must balance, as in `[w](https://h/Foo_(bar))`, and an escaped `\)` is part of
+ * it), or at a blank or quote.
  */
 function destinationEnd(text: string, start: number): number {
   let depth = 0;
   for (let i = start; i < text.length; i++) {
     const c = text[i]!;
     if (/[\s'"<>]/.test(c)) return i;
+    // A backslash escapes the punctuation after it (`\)`, `\(`, `\\`), which never closes the link.
+    if (c === "\\" && i + 1 < text.length && /[!-\/:-@\[-`{-~]/.test(text[i + 1]!)) {
+      i++;
+      continue;
+    }
     if (c === "(") depth++;
     else if (c === ")" && depth-- === 0) return i;
   }

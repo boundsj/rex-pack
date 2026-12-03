@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cliRex, MalformedReplyError } from "./rex.ts";
+import { cliRex, MalformedReplyError, safeMessageOf } from "./rex.ts";
 import { emptyReport, prune, pruneHint, type PruneReport } from "./prune.ts";
 import {
   cleanup, cleanupDone, closeSettledPane, durationMs, eventTranscript, launch, liveStatus, requestFor, result, resume, stateRoot, wait,
@@ -228,6 +228,8 @@ export interface LaunchJobOptions {
  */
 export function safeErrorMessage(error: unknown): string {
   if (error instanceof MalformedReplyError) return error.safeMessage;
+  const safe = safeMessageOf(error);
+  if (safe !== undefined) return safe;
   if (error instanceof SyntaxError) return "a reply could not be parsed (malformed JSON; its text is not shown)";
   return error instanceof Error ? error.message : String(error);
 }
@@ -350,6 +352,9 @@ export interface RunJobResult extends LaunchJobResult {
   stage?: RunStage;
 }
 
+/** Why a pane run returns no report: a follow-up took over the pane before this run's report was read. */
+export const SUPERSEDED = "a follow-up turn superseded this run before its report was collected; its report and pane belong to the follow-up now";
+
 /** Launch, wait, read the report of the observed turn, and close that settled pane unless `keep`. */
 export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOptions = {}): Promise<RunJobResult> {
   const { job, notices, error } = await launchCollecting(ctx, launchOpts, opts.signal, opts.receipt === true);
@@ -364,6 +369,14 @@ export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOp
   try {
     observed = await wait(ctx, job, timeoutArg(opts), opts.signal);
     stage = "result";
+    // A pane row that moved on to another command (a follow-up sent meanwhile) describes that work:
+    // the shared report file and the pane are the follow-up's now. Read and close nothing.
+    if (job.transport === "pane" && observed.command_id !== job.command_id) {
+      return {
+        job: withRequests(job), outcome: outcomeFor([job]), result: null, notices, pruneHint: hint(),
+        error: SUPERSEDED, stage,
+      };
+    }
     text = observed.status === "done" ? result(ctx, observed).text : null;
     stage = "close";
     const finished = opts.keep ? observed : (await closeSettledPane(ctx, observed)).job;

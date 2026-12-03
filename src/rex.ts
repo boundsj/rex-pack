@@ -24,20 +24,29 @@ export interface OpenPane {
   split?: "right" | "below";
 }
 
+/**
+ * Bounds for a read-only Rex query. When `signal` aborts or `timeoutMs` passes, the `rex` child is
+ * killed and reaped before the call settles (as "could not answer").
+ */
+export interface RexCallOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 export interface Rex {
   open(o: OpenPane): Promise<string>;
   /** The pane's root status record (what its program last reported), or null if none. */
   status(block: string): Promise<StatusRecord | null>;
   /** Whether the pane has a running program, or null if the process query failed. */
-  alive(block: string): Promise<boolean | null>;
+  alive(block: string, opts?: RexCallOptions): Promise<boolean | null>;
   /** Screen and scrollback as text, soft wraps joined. */
   screen(block: string): Promise<string>;
   type(block: string, text: string): Promise<void>;
   key(block: string, key: string): Promise<void>;
   close(block: string): Promise<void>;
-  exists(block: string): Promise<boolean>;
+  exists(block: string, opts?: RexCallOptions): Promise<boolean>;
   /** Whether Rex lists the block, says it is gone, or could not answer. Prune needs the difference. */
-  lookup?(block: string): Promise<PaneLookup>;
+  lookup?(block: string, opts?: RexCallOptions): Promise<PaneLookup>;
   /** Resolve on the next status or exit event for block, or after ms, whichever is first. */
   changed(block: string, ms: number): Promise<void>;
 }
@@ -48,21 +57,89 @@ export type PaneLookup = "open" | "gone" | "unknown";
  * Whether Rex lists the pane, says it is gone, or could not answer. Only "gone" proves the pane
  * closed; a Rex without a three-way lookup, or one that fails, gives "unknown".
  */
-export async function paneState(rex: Rex, block: string): Promise<PaneLookup> {
+export async function paneState(rex: Rex, block: string, opts?: RexCallOptions): Promise<PaneLookup> {
   try {
     // Without a three-way lookup, "not listed" can't be told apart from "Rex failed".
-    if (!rex.lookup) return (await rex.exists(block)) ? "open" : "unknown";
-    return await rex.lookup(block);
+    if (!rex.lookup) return (await (opts ? rex.exists(block, opts) : rex.exists(block))) ? "open" : "unknown";
+    return await (opts ? rex.lookup(block, opts) : rex.lookup(block));
   } catch {
     return "unknown";
   }
 }
 
-function run(args: string[], input?: string): Promise<{ code: number; stdout: string; stderr: string }> {
+/** Node timers overflow past 2^31-1 ms: longer waits are armed in steps. */
+const MAX_TIMER_MS = 0x7fffffff;
+/** How long a read that lost its race may take to settle once cancelled (a killed `rex` child to be reaped). */
+const SETTLE_MS = 100;
+
+/**
+ * Run a read bounded by `deadline` and `signal`: `{ value }` when it answers first, null when they
+ * end it first (or already had). A read that loses is cancelled through the signal it was given and
+ * gets a moment to settle, so a cancelled `rex` child is reaped before this returns. A late
+ * rejection is never an unhandled rejection.
+ */
+export async function raceRead<T>(
+  start: (signal: AbortSignal) => Promise<T>, { deadline, signal }: { deadline?: number; signal?: AbortSignal },
+): Promise<{ value: T } | null> {
+  if (signal?.aborted || (deadline !== undefined && Date.now() >= deadline)) return null;
+  const cancel = new AbortController();
+  const work = Promise.resolve().then(() => start(cancel.signal)).then((value) => ({ value }));
+  work.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  const stop = new Promise<null>((resolve) => {
+    if (deadline !== undefined) {
+      const arm = (): void => {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) resolve(null);
+        else timer = setTimeout(arm, Math.min(remaining, MAX_TIMER_MS));
+      };
+      arm();
+    }
+    onAbort = () => resolve(null);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) resolve(null);
+  });
+  try {
+    const won = await Promise.race([work, stop]);
+    if (won !== null) return won;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
+  }
+  cancel.abort();
+  let settle: NodeJS.Timeout | undefined;
+  await Promise.race([
+    work.then(() => undefined, () => undefined),
+    new Promise<void>((resolve) => { settle = setTimeout(resolve, SETTLE_MS); }),
+  ]);
+  clearTimeout(settle);
+  return null;
+}
+
+/**
+ * Run `rex`. With a signal or timeout, a cancelled child is killed (SIGKILL) and reported as a
+ * failed run, and the call settles only once the child has exited, so no `rex` process outlives it.
+ */
+function run(args: string[], input?: string, opts: RexCallOptions = {}): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = execFile("rex", args, { maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+    let result: { code: number; stdout: string; stderr: string } | null = null;
+    let exited = false;
+    const finish = (): void => {
+      if (result && (exited || child.pid === undefined)) resolve(result);
+    };
+    const child = execFile("rex", args, {
+      maxBuffer: 64 * 1024 * 1024, killSignal: "SIGKILL",
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(opts.timeoutMs !== undefined ? { timeout: Math.max(1, Math.min(opts.timeoutMs, MAX_TIMER_MS)) } : {}),
+    }, (err, stdout, stderr) => {
       const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
-      resolve({ code, stdout: stdout.toString(), stderr: stderr.toString() });
+      result = { code, stdout: stdout.toString(), stderr: stderr.toString() };
+      finish();
+    });
+    child.once("exit", () => {
+      exited = true;
+      finish();
     });
     if (input !== undefined) child.stdin?.end(input);
   });
@@ -95,9 +172,16 @@ export class MalformedReplyError extends SyntaxError {
   }
 }
 
+/** The safe form an error carries for saved details and MCP results (`safeMessage`), if any. */
+export function safeMessageOf(error: unknown): string | undefined {
+  const safe = error instanceof Error ? (error as Error & { safeMessage?: unknown }).safeMessage : undefined;
+  return typeof safe === "string" ? safe : undefined;
+}
+
 /** An error's text for a saved detail or an MCP result: a malformed reply is named, never quoted. */
 export function safeReplyText(error: unknown): string {
-  if (error instanceof MalformedReplyError) return error.safeMessage;
+  const safe = safeMessageOf(error);
+  if (safe !== undefined) return safe;
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -127,8 +211,8 @@ export function cliRex(session: string): Rex {
       const parsed = z.object({ records: z.array(StatusRecord).default([]) }).safeParse(parseReply(r.stdout, "status"));
       return parsed.success ? rootRecord(parsed.data.records) : null;
     },
-    async alive(block) {
-      const r = await run(["block", "call", "-b", block, "process"]);
+    async alive(block, opts) {
+      const r = await run(["block", "call", "-b", block, "process"], undefined, opts);
       if (r.code !== 0) return null;
       const p = parseReply(r.stdout, "process") as { last_exit?: unknown; child?: unknown } | null;
       if (p === null || typeof p !== "object") return null;
@@ -145,12 +229,12 @@ export function cliRex(session: string): Rex {
     async close(block) {
       await run(["block", "close", block]);
     },
-    async exists(block) {
-      return (await run(["block", "inspect", block])).code === 0;
+    async exists(block, opts) {
+      return (await run(["block", "inspect", block], undefined, opts)).code === 0;
     },
-    async lookup(block) {
-      // rex exits 3 for a target it can't find; other failures (no server, 4) prove nothing.
-      const { code } = await run(["block", "inspect", block]);
+    async lookup(block, opts) {
+      // rex exits 3 for a target it can't find; other failures (no server, 4, a cancelled read) prove nothing.
+      const { code } = await run(["block", "inspect", block], undefined, opts);
       return code === 0 ? "open" : code === 3 ? "gone" : "unknown";
     },
     changed(block, ms) {

@@ -36,6 +36,19 @@ const FLAG = /^--?[A-Za-z]/;
 const SCHEME = /^(?:bearer|basic|token|digest)$/i;
 
 /**
+ * Whether `word`, right after an auth scheme word, is a flag of its own rather than the scheme's
+ * credential: a single-letter short flag (`-p`), or a long credential flag that carries a value of
+ * its own (`--password=v`, or `--password` with `hasValue`), which is masked in turn. Any other
+ * dash-prefixed word there, such as `-dash-token` or a bare `--password`, is taken as the credential.
+ */
+function separateFlag(word: string, hasValue: boolean): boolean {
+  if (/^-[A-Za-z]$/.test(word)) return true;
+  const eq = word.indexOf("=");
+  const name = eq > 0 ? word.slice(0, eq) : word;
+  return /^--[A-Za-z][\w.-]*$/.test(name) && isCredentialName(name) && (eq > 0 || hasValue);
+}
+
+/**
  * Mask credential values in an argv-style list: `--api-key=v`, `NAME=v`, and the element after a
  * credential flag even when it starts with a dash (`["--password", "-dash-secret"]`). Other flags
  * and their values are kept, so `["--verbose", "--api-key", "v"]` masks only `v`.
@@ -53,9 +66,10 @@ export function maskArgs(args: readonly string[]): string[] {
     if (FLAG.test(arg) && isCredentialName(arg) && i + 1 < args.length) {
       out.push(MASK);
       i++;
-      // `--authorization Bearer v`: the scheme word alone is not the credential. A following flag
-      // (`--auth basic --password v`) is not its value: the next pass masks that flag's own value.
-      if (SCHEME.test(args[i]!) && i + 1 < args.length && !FLAG.test(args[i + 1]!)) {
+      // `--authorization Bearer v`: the scheme word alone is not the credential. A separate flag
+      // after it (`--auth basic --password v`) is left for the next pass, which masks a credential
+      // flag's value. Anything else, including a dash-prefixed value (`Bearer -tok`), is masked.
+      if (SCHEME.test(args[i]!) && i + 1 < args.length && !separateFlag(args[i + 1]!, i + 2 < args.length)) {
         out.push(MASK);
         i++;
       }
@@ -121,7 +135,10 @@ function maskFlagValues(text: string): string {
           FLAG_AT.lastIndex = end + gap.length + next.length;
           continue;
         }
-        if (next !== undefined && !FLAG.test(next)) {
+        const nextEnd = end + gap.length + (next?.length ?? 0);
+        // As in maskArgs: only a short flag, or a long credential flag with a value of its own, is separate.
+        const separate = next !== undefined && separateFlag(next, /^[ \t]+[^\s]/.test(text.slice(nextEnd)));
+        if (next !== undefined && !separate) {
           out += text.slice(copied, end + gap.length) + masked(next.slice(0, bareLength(next)));
           copied = end + gap.length + bareLength(next);
           FLAG_AT.lastIndex = copied;

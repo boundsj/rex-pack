@@ -14,7 +14,8 @@ export const realClock: Clock = { now: () => Date.now(), sleep: (ms) => new Prom
 
 export type StartResult =
   | { ok: true; block: string }
-  | { ok: false; block: string | null; status: "blocked" | "exited" | "error"; detail: string }
+  /** `diagnostic`: the original error text for CLI display only, when `detail` is its safe form. Never saved. */
+  | { ok: false; block: string | null; status: "blocked" | "exited" | "error"; detail: string; diagnostic?: string }
   /** Startup timed out with the pane still open, or Rex unreachable, and no prompt sent: the launch stays observable. */
   | { ok: false; block: string; status: "launching"; detail: string };
 
@@ -101,7 +102,9 @@ export async function start(rex: Rex, o: StartOptions, clock: Clock = realClock)
     block = await rex.open({ dir: o.dir, label: o.label, command: o.command, args: o.args, anchor: o.anchor, ...(o.split ? { split: o.split } : {}) });
   } catch (e) {
     o.opened?.("");
-    return { ok: false, block: null, status: "error", detail: safeReplyText(e) };
+    const detail = safeReplyText(e);
+    const diagnostic = e instanceof Error ? e.message : String(e);
+    return { ok: false, block: null, status: "error", detail, ...(diagnostic !== detail ? { diagnostic } : {}) };
   }
   o.opened?.(block);
   const deadline = clock.now() + (o.timeoutMs ?? 120_000);
@@ -175,7 +178,20 @@ export async function start(rex: Rex, o: StartOptions, clock: Clock = realClock)
  * Nothing reached the pane: Rex could not be asked, or a stop was recorded, before the first
  * keystroke. Unlike other send failures, the prompt is provably unsent.
  */
-export class PromptNotSent extends Error {}
+export class PromptNotSent extends Error {
+  /** The message for MCP results and saved details: a malformed Rex reply is named, never quoted. */
+  readonly safeMessage: string;
+  constructor(message: string, safeMessage: string = message) {
+    super(message);
+    this.safeMessage = safeMessage;
+  }
+}
+
+/** Unsent because Rex could not be asked: the CLI keeps the original error, saved and MCP text the safe one. */
+const unreachableNotSent = (error: unknown): PromptNotSent => {
+  const prefix = `${UNREACHABLE}; the prompt was not sent`;
+  return new PromptNotSent(`${prefix} (${error instanceof Error ? error.message : String(error)})`, `${prefix} (${safeReplyText(error)})`);
+};
 
 /** A stop was recorded while the prompt was being typed, so it was not submitted. */
 export class PromptStopped extends Error {}
@@ -209,7 +225,7 @@ export async function send(
   try {
     rec = await rex.status(block);
   } catch (error) {
-    throw new PromptNotSent(`${UNREACHABLE}; the prompt was not sent (${safeReplyText(error)})`);
+    throw unreachableNotSent(error);
   }
   // codex reports working from its start until its first turn ends: only its working line means busy.
   let busy = rec?.state === "blocked";
@@ -221,7 +237,7 @@ export async function send(
         screen = await rex.screen(block);
       } catch (error) {
         // Nothing has been typed yet, so a failed look is an unsent prompt, not a failed one.
-        throw new PromptNotSent(`${UNREACHABLE}; the prompt was not sent (${safeReplyText(error)})`);
+        throw unreachableNotSent(error);
       }
       busy = /esc to interrupt/i.test(screen);
     }
