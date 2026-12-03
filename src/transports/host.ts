@@ -309,7 +309,7 @@ export class HostTransport implements Transport {
     return callControl(hostDir, started.socketPath ?? join(hostDir, "host.sock"), op, timeoutMs);
   }
 
-  async launch(job: Job, { worker, anchor, split, opened, trust, trustHooks, inParentFolder, timeoutMs }: LaunchSpec): Promise<LaunchOutcome> {
+  async launch(job: Job, { worker, anchor, split, opened, trust, trustHooks, inParentFolder, timeoutMs, located }: LaunchSpec): Promise<LaunchOutcome> {
     let block: string | null = null;
     try {
       const provider = worker.adapter.structured;
@@ -323,7 +323,8 @@ export class HostTransport implements Transport {
       if (!folder) return { ok: false, block, status: "blocked", detail: `folder is untrusted: ${worker.adapter.label} has no saved trust for ${workdir} or its repository. If you made this folder for the task or it is the user's project, launch again with --trust` };
       const hooks = trustHooks || !hasProjectHooks(provider, workdir, configHome);
       if (!hooks) return { ok: false, block, status: "blocked", detail: "project hooks need approval; launch with --trust-hooks" };
-      const command = resolveCommand(worker.command);
+      // A command launch already located (or found missing) from the caller's folder is final.
+      const command = located !== undefined ? located : resolveCommand(worker.command);
       if (!command) {
         const detail = `${worker.command} is not installed or executable`;
         return { ok: false, block, status: "error", detail, failure: { class: "not_installed", message: detail, code: null, retryable: false } };
@@ -412,17 +413,23 @@ export class HostTransport implements Transport {
       if (!(await reapGroup(group))) return refuse(`the earlier provider process group ${group.pgid} is still running`, true);
     }
     if (this.superseded(job, view.epoch)) return refuse("a newer host epoch took over");
-    // Last moment to give up cleanly: from here the spec gets a new epoch and a pane opens.
-    const stop = ended?.() ?? null;
-    if (stop !== null) {
+    const giveUp = (): ResumeOutcome | null => {
+      const stop = ended?.() ?? null;
+      if (stop === null) return null;
       const detail = stop === "aborted" ? "the resume was cancelled before a replacement started" : "the resume ran out of time before a replacement started";
       return { ok: false, block: null, epoch: null, status: "error", held: false, detail, ended: stop };
-    }
+    };
+    const early = giveUp();
+    if (early) return early;
     const file = join(hostDir, "spec.json");
     const previous = HostSpec.parse(JSON.parse(readFileSync(file, "utf8")));
     const epoch = Math.max(view.epoch, ...claimedEpochs(hostDir)) + 1;
     const spec = HostSpec.parse({ ...previous, epoch, resume: plan, ...(job.parent_job_id ? { parentJobId: job.parent_job_id } : {}) });
     validateState(spec);
+    // Last moment to give up cleanly, after preparing the spec: from here the spec gets a new epoch
+    // and a pane opens, and the pane is recorded whatever the deadline does.
+    const late = giveUp();
+    if (late) return late;
     writeFileAtomic(file, JSON.stringify(spec) + "\n", 0o600);
     let block: string | null = null;
     try {

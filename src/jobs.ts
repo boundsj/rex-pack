@@ -18,7 +18,7 @@ export { takeLock } from "./host/hoststate.ts";
 import type { LogEvent, PendingRequest } from "./host/protocol.ts";
 import { Failure, type Decision } from "./host/session.ts";
 import { briefPath, resultPath, screenPath } from "./jobfiles.ts";
-import { CLI_DEFAULT, onPath, pinCommand, resolveWorker, type RetryOverrides } from "./workers.ts";
+import { CLI_DEFAULT, pinCommand, resolveCommand, resolveWorker, type RetryOverrides } from "./workers.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";
 import {
   chainState, deadHostReason, HostTransport, providerExitUnconfirmed, undeliveredRequests, type HostTurnOutcome, type ResumePlan,
@@ -190,10 +190,13 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   const resolved = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort, opts.approvals, opts.speed, opts.retry);
   // A relative command, or a bare one a relative PATH entry finds, is resolved once from the lookup
   // folder, so the install check, the probe, and the launch all use the same file.
+  // The file itself is located once too, or found missing, and the structured host gets exactly
+  // that: no later lookup (from this process's folder) replaces it.
+  const located = resolveCommand(resolved.command, opts.commandCwd) ?? null;
   const worker = { ...resolved, command: pinCommand(resolved.command, opts.commandCwd) };
   if (worker.migration) opts.notice?.(worker.migration, worker.maskedMigration ?? worker.migration);
   const transport = transportFor({ transport: worker.transport === "structured" ? "host" : "pane" }, ctx);
-  if (transport.name === "pane" && !ctx.skipInstallCheck && !onPath(worker.command)) {
+  if (transport.name === "pane" && !ctx.skipInstallCheck && located === null) {
     throw new Error(`${worker.adapter.label} isn't installed here: \`${worker.command}\` is not on PATH (see \`rex-pack workers\`)`);
   }
   const startDir = realpathSync(resolve(opts.workdir));
@@ -279,6 +282,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
       // The parent agent is already working here, so a worker joining it shares that intent.
       inParentFolder: !wt && startDir === realpathSync(ctx.cwd ?? process.cwd()),
       trustHooks: opts.trustHooks ?? false,
+      located,
       ...(opts.launchTimeoutMs !== undefined ? { timeoutMs: opts.launchTimeoutMs } : {}),
     });
     if (!started.ok && started.status === "launching" && started.block !== null) {
@@ -790,6 +794,9 @@ function parentStopped(ctx: Ctx, job: Job): boolean {
   }
 }
 
+/** The longest delay a Node timer accepts; a longer one fires after 1 ms with a TimeoutOverflowWarning. */
+const MAX_TIMER_MS = 0x7fffffff;
+
 export interface ResumeOptions {
   /** How long the replacement host may take to start. Ignored when `deadline` is set. */
   timeoutMs?: number;
@@ -835,16 +842,32 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
     if (transport.name === "host") job = reconcileAcceptance(ctx, job, transport);
     const notResumed = (decision: ResumeDecision, reason: string, row: Job = job, live?: LiveObservation): ResumeResult =>
       ({ job: row, action: decision.action, resumed: false, reason, ...(live ? { live } : {}) });
-    /** A liveness check bounded by the caller's deadline and signal (manual mode); null when they ended it first. */
-    const within = async <T>(work: Promise<T>): Promise<T | null> => {
-      if (!bounded || (opts.deadline === undefined && !opts.signal)) return await work;
+    /**
+     * A read (liveness, a pane lookup) bounded by the caller's deadline and signal (manual mode);
+     * null when they ended it first. The read starts only while time remains, and a read that loses
+     * the race keeps a rejection handler, so a late failure is never an unhandled rejection.
+     */
+    const within = async <T>(start: () => Promise<T>): Promise<T | null> => {
+      if (!bounded || (opts.deadline === undefined && !opts.signal)) return await start();
       if (ended() !== null) return null;
+      const work = start();
+      work.catch(() => undefined);
       let timer: NodeJS.Timeout | undefined;
       let onAbort: (() => void) | undefined;
       const stop = new Promise<null>((resolve) => {
-        if (opts.deadline !== undefined) timer = setTimeout(() => resolve(null), Math.max(0, opts.deadline - Date.now()));
+        const deadline = opts.deadline;
+        if (deadline !== undefined) {
+          // Node timers overflow past 2^31-1 ms (a `30d` budget): arm in steps until the deadline.
+          const arm = (): void => {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) resolve(null);
+            else timer = setTimeout(arm, Math.min(remaining, MAX_TIMER_MS));
+          };
+          arm();
+        }
         onAbort = () => resolve(null);
         opts.signal?.addEventListener("abort", onAbort, { once: true });
+        if (opts.signal?.aborted) resolve(null);
       });
       try {
         return await Promise.race([work, stop]);
@@ -862,11 +885,12 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
       const before = transport.events(job);
       const last = eventsForEpoch(before, transport.observedEpoch(job, before)).findLast((event) => event.type === "turn.ended");
       const exiting = last?.type === "turn.ended" && last.interruptionReason === "provider_exited";
-      let live = await within(transport.live(job));
+      let live = await within(() => transport.live(job));
       const until = Math.min(Date.now() + 15_000, bounded && opts.deadline !== undefined ? opts.deadline : Number.POSITIVE_INFINITY);
       while (exiting && live?.alive === true && Date.now() < until && ended() === null) {
         await new Promise((resolve) => setTimeout(resolve, Math.max(1, Math.min(200, until - Date.now()))));
-        const next = await within(transport.live(job));
+        if (ended() !== null) break;
+        const next = await within(() => transport.live(job));
         if (next === null) break;
         live = next;
       }
@@ -879,7 +903,9 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
         return notResumed({ action: "none", reason: "" }, "the worker's host is still running", job, observeLive(ctx, job, live));
       }
       if (live.alive === null) {
-        return notResumed({ action: "none", reason: "" }, "the worker's host could not be checked (Rex or the host is unreachable); try again");
+        // Requests stay known while the host can't be confirmed gone: report them as status does.
+        return notResumed({ action: "none", reason: "" }, "the worker's host could not be checked (Rex or the host is unreachable); try again",
+          job, observeLive(ctx, job, live));
       }
       // Read the log only now that the host is proven dead: a request or turn it logged while its
       // liveness was being checked is part of what is judged.
@@ -977,7 +1003,10 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
         : { restoreWaitResetAt: decision.resetAt }),
     };
     const oldBlock = job.block_id;
-    const oldOpen = oldBlock !== null && (await paneState(ctx.rex, oldBlock)) === "open";
+    // Rex lookups here hold the job lock (and below, the layout lock): bound them like the rest.
+    const oldState = oldBlock === null ? null : await within(() => paneState(ctx.rex, oldBlock));
+    if (oldBlock !== null && oldState === null) return notResumed({ action: "none", reason: "" }, endedReason(ended() ?? "deadline"));
+    const oldOpen = oldState === "open";
     let layout: () => void;
     try {
       layout = await layoutLock(ctx, bounded ? {
@@ -994,8 +1023,12 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
     try {
       if (!oldOpen) {
         for (const j of ctx.store.list(job.parent_block).reverse()) {
-          if (j.id !== job.id && j.block_id && (await paneState(ctx.rex, j.block_id)) === "open") {
-            anchor = j.block_id;
+          const block = j.block_id;
+          if (j.id === job.id || !block) continue;
+          const state = await within(() => paneState(ctx.rex, block));
+          if (state === null) return notResumed({ action: "none", reason: "" }, endedReason(ended() ?? "deadline"));
+          if (state === "open") {
+            anchor = block;
             split = "below";
             break;
           }

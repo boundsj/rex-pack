@@ -82,14 +82,30 @@ export function rootRecord(records: StatusRecord[]): StatusRecord | null {
 }
 
 /**
- * A Rex JSON reply. A malformed one names the reply, never its text: Node's parser quotes the input
- * it rejects, and that excerpt would reach diagnostics and MCP results.
+ * A malformed Rex JSON reply. Its message is the parser's own, as the CLI has always printed it;
+ * `safeMessage` names the reply without quoting it (the parser quotes the input it rejects), for
+ * MCP results and saved job details.
  */
+export class MalformedReplyError extends SyntaxError {
+  readonly safeMessage: string;
+  constructor(cause: unknown, what: string) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = "SyntaxError";
+    this.safeMessage = `Rex returned malformed ${what} JSON`;
+  }
+}
+
+/** An error's text for a saved detail or an MCP result: a malformed reply is named, never quoted. */
+export function safeReplyText(error: unknown): string {
+  if (error instanceof MalformedReplyError) return error.safeMessage;
+  return error instanceof Error ? error.message : String(error);
+}
+
 function parseReply(text: string, what: string): unknown {
   try {
     return JSON.parse(text);
-  } catch {
-    throw new Error(`Rex returned malformed ${what} JSON`);
+  } catch (error) {
+    throw new MalformedReplyError(error, what);
   }
 }
 

@@ -673,15 +673,62 @@ const MARKDOWN_SECRET_PATTERNS: Array<[RegExp, string]> = [
 const EMBEDDED_URL = urlPattern();
 
 /**
- * A `)` or `]` ends a URL when only closing punctuation comes before whitespace, another Markdown
- * link (`[`, `(`), or the end: `[a](https://h/1#a)[b](https://h/2#b)` is two links. Anywhere else
- * it stays part of the URL, so a query after it (`https://h/p)?sig=abc`) is still dropped.
+ * Outside a Markdown link destination (handled in `redactUrls`), a `)` or `]` ends a URL when only
+ * closing punctuation comes before whitespace, a `[`, or the end, and a `]` also before a `(`
+ * (`[https://h/x](...)`). Anywhere else it stays part of the URL, so a query after it
+ * (`https://h/p)?sig=abc`, `https://h/a(1)(2)?sig=abc`) is still dropped.
  */
 function urlPattern(): RegExp {
-  const end = String.raw`[)\]](?=[)\]}>.,;:!?*_\x60]*(?:[\s\[(]|$))`;
+  const closing = String.raw`[)\]}>.,;:!?*_\x60]*`;
+  const end = String.raw`(?:\)(?=${closing}(?:[\s\[]|$))|\](?=${closing}(?:[\s\[(]|$)))`;
   const hostPath = String.raw`(?:(?!${end})[^\s'"<>?#])*`;
   const tail = String.raw`(?:[?#](?:(?!${end})[^\s'"<>])*)?`;
   return new RegExp(String.raw`\b((?:https?|ssh):\/\/)(?:[^\s'"<>/?#]*@)?(${hostPath})(${tail})`, "gi");
+}
+
+/** A URL already cut at its end: scheme, optional userinfo, host and path, then query and fragment. */
+const WHOLE_URL = /^((?:https?|ssh):\/\/)(?:[^\s'"<>/?#]*@)?([^?#]*)([\s\S]*)$/i;
+
+/**
+ * Where a Markdown link destination that starts at `start` ends: at the `)` that closes the link
+ * (parentheses inside it must balance, as in `[w](https://h/Foo_(bar))`), or at a blank or quote.
+ */
+function destinationEnd(text: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i]!;
+    if (/[\s'"<>]/.test(c)) return i;
+    if (c === "(") depth++;
+    else if (c === ")" && depth-- === 0) return i;
+  }
+  return text.length;
+}
+
+/** Keep scheme, host and path of every embedded URL; in Markdown also a plain anchor and closing punctuation. */
+function redactUrls(text: string, markdown: boolean): string {
+  const keep = (scheme: string, hostPath: string, tail: string): string => {
+    if (!markdown) return scheme + hostPath;
+    const trailer = URL_TRAILER.exec(tail)![0];
+    const core = tail.slice(0, tail.length - trailer.length);
+    return scheme + hostPath + (PLAIN_ANCHOR.test(core) ? core : "") + trailer;
+  };
+  let out = "";
+  let copied = 0;
+  EMBEDDED_URL.lastIndex = 0;
+  for (let m = EMBEDDED_URL.exec(text); m; m = EMBEDDED_URL.exec(text)) {
+    let end = m.index + m[0].length;
+    let parts: [string, string, string] = [m[1]!, m[2]!, m[3]!];
+    if (text.slice(Math.max(0, m.index - 2), m.index) === "](") {
+      // A Markdown link destination ends at the `)` closing the link, whatever follows it.
+      end = destinationEnd(text, m.index);
+      const whole = WHOLE_URL.exec(text.slice(m.index, end));
+      if (whole) parts = [whole[1]!, whole[2]!, whole[3]!];
+    }
+    out += text.slice(copied, m.index) + keep(...parts);
+    copied = end;
+    EMBEDDED_URL.lastIndex = Math.max(end, m.index + 1);
+  }
+  return out + text.slice(copied);
 }
 
 /** Prose or Markdown punctuation that closes around a URL: `[t](https://h/p?q=1).` ends in `).`. */
@@ -708,7 +755,8 @@ function decodesToPair(value: string): boolean {
   const bytes = Buffer.from(value, "base64");
   if (bytes.toString("base64") !== value) return false;
   const decoded = bytes.toString("utf8");
-  return decoded.indexOf(":") > 0 && !decoded.includes("\uFFFD") && !/[\x00-\x1f\x7f]/.test(decoded);
+  // A colon at index 0 is an empty user name (`:password`), still a credential pair.
+  return decoded.includes(":") && !decoded.includes("\uFFFD") && !/[\x00-\x1f\x7f]/.test(decoded);
 }
 
 /** Strip terminal escapes, drop URL credentials, queries and fragments, and mask anything that looks like a credential. */
@@ -726,12 +774,7 @@ export function redactMarkdownSecrets(text: string): string {
 }
 
 function redact(text: string, markdown: boolean): string {
-  let out = text.replace(ANSI, "").replace(EMBEDDED_URL, (_all, scheme: string, hostPath: string, tail: string) => {
-    if (!markdown) return scheme + hostPath;
-    const trailer = URL_TRAILER.exec(tail)![0];
-    const core = tail.slice(0, tail.length - trailer.length);
-    return scheme + hostPath + (PLAIN_ANCHOR.test(core) ? core : "") + trailer;
-  });
+  let out = redactUrls(text.replace(ANSI, ""), markdown);
   for (const [pattern, replacement] of markdown ? MARKDOWN_SECRET_PATTERNS : SECRET_PATTERNS) out = out.replace(pattern, replacement);
   return out.replace(BASIC, (all, gap: string, value: string) => (looksEncoded(value) ? `Basic${gap}${MASK}` : all));
 }

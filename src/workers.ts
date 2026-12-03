@@ -537,7 +537,8 @@ export function resolveCommand(command: string, cwd?: string): string | undefine
 /**
  * The command to run for `command` when it is looked up from `cwd`: a relative path, or a bare
  * name that a relative PATH entry finds, becomes that absolute file, so a check from `cwd` and a
- * process started elsewhere run the same executable. Any other command is returned unchanged.
+ * process started elsewhere run the same executable. Any other command is returned unchanged (a
+ * pane shows it as configured). Use resolveCommand for the file itself, or to learn it is missing.
  */
 export function pinCommand(command: string, cwd?: string): string {
   const base = cwd ?? process.cwd();

@@ -3,7 +3,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { Approvals } from "../config.ts";
+import { Approvals, validArgsValue } from "../config.ts";
 import { cancel, durationMs, followUp, recover, type LaunchOptions } from "../jobs.ts";
 import {
   cleanupJobs, configOp, inspectWorkers, jobStatus, launchAborted, launchJob, playbooksOp, pruneOp, readResult, respondRequest, resumeJob,
@@ -299,6 +299,11 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
       if (action === "unset" && v.value !== undefined) issue.addIssue({ code: "custom", message: "unset takes no value", path: ["value"] });
     }),
   }, (v) => guard(() => {
+    // The CLI reports a malformed args value with the parser's message, which quotes it: refuse it
+    // here first, naming the field only.
+    if (v.action === "set" && v.key !== undefined && v.value !== undefined && /\.args$/.test(v.key) && !validArgsValue(v.value)) {
+      throw new Error("args must be a valid JSON array of strings");
+    }
     const r = configOp(v.action ?? "get", { ...optional("key", v.key), ...optional("value", v.value) }, { loadConfig: caller.config });
     return okResult({ path: r.path, config: maskConfig(r.config) });
   }));
