@@ -3284,13 +3284,17 @@ for (const [keep, settles] of [[true, "done"], [false, "done"], [true, "blocked"
       await delivered.promise;
     };
     const run = await f.call("run", f.launchArgs({ timeout: "2s", keep }));
+    // Captured when the run returns: after the follow-up settles it is always true.
+    const acknowledgedAtReturn = acknowledged;
     assert(follow, "the follow-up was sent");
     const sent = await follow;
     assert.equal(run.isError, undefined, textOf(run));
     assert.equal(sent.isError, undefined, textOf(sent));
     // A settled follow-up means a report to read, which waits for the send's lock. A blocked one
     // has nothing to read or close, so the run answers at once, from the pending command ID.
-    if (settles === "done") assert.equal(acknowledged, true, "the run answered only after the follow-up released its lock");
+    assert.equal(acknowledgedAtReturn, settles === "done", settles === "done"
+      ? "the run answered only after the follow-up released its lock"
+      : "the run answered at once, without the job lock");
     const r = run.structuredContent;
     assert.doesNotMatch(everything(run), /follow-up question/);
     assert.notEqual(r.outcome, "blocked", "never the follow-up's blocked question");
@@ -3780,4 +3784,105 @@ test("R6-4: default CLI run keeps the parser's diagnostic through the pane close
   assert.equal(ran.isError, undefined, textOf(ran));
   assert.equal(ran.structuredContent.job.detail, "Rex returned malformed process JSON");
   assert.doesNotMatch(everything(ran), /FixtureReply|Unexpected token/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Round 8 review findings
+
+for (const keep of [true, false]) {
+  test(`R8-1: a follow-up refused while typing, before its Enter, leaves the run its own report (keep: ${keep})`, async (t) => {
+    const f = await fixture(t);
+    const changed = f.rex.changed.bind(f.rex);
+    const actualType = f.rex.type.bind(f.rex);
+    let original: string | null = null;
+    let follow: Promise<ToolResult> | null = null;
+    let refused = false;
+    f.rex.changed = async (block, ms) => {
+      const [first] = f.ctx.store.list();
+      if (!first?.sent_at) return await changed(block, ms);
+      f.rex.changed = changed;
+      original = first.command_id;
+      writeFileSync(resultPath(first), "original report");
+      f.rex.report("done", { app: "codex" });
+      // The follow-up stores its pending command ID, then fails while typing: Enter is never sent.
+      const typing = Promise.withResolvers<void>();
+      f.rex.type = async () => {
+        f.rex.type = actualType;
+        typing.resolve();
+        await sleep(300);
+        refused = true;
+        throw new Error("fixture typing failed before Enter");
+      };
+      follow = f.call("send", { job: first.id, text: "fixture follow-up" });
+      await typing.promise;
+      assert.notEqual(f.ctx.store.get(first.id).pending_command_id, null, "the send's pending ID is stored while it types");
+    };
+    const enters = () => f.rex.calls.filter((call) => call[0] === "key").length;
+    const run = await f.call("run", f.launchArgs({ timeout: "2s", keep }));
+    // Captured when the run returns, not after the follow-up settles.
+    const refusedAtReturn = refused;
+    assert(follow, "the follow-up was sent");
+    const sent = await follow;
+    assert.equal(sent.isError, true);
+    assert.match(textOf(sent), /fixture typing failed before Enter/);
+    assert.equal(enters(), 1, "only the original Enter reached the pane");
+    assert.equal(refusedAtReturn, true, "the run waited for the send's lock before deciding");
+    assert.equal(run.isError, undefined, textOf(run));
+    const r = run.structuredContent;
+    assert.equal(r.outcome, "done");
+    assert.equal(r.job.command_id, original);
+    assert.equal(r.error, undefined, "not superseded");
+    assert.match(r.result, /original report/);
+    assert.match(textOf(run), /original report/);
+    const stored = f.ctx.store.get(r.job.id);
+    assert.equal(stored.command_id, original);
+    assert.equal(stored.pending_command_id, null);
+    assert.equal(f.rex.calls.some((call) => call[0] === "close"), !keep, keep ? "kept open" : "closed by default");
+    assert.equal(f.rex.present, keep);
+  });
+}
+
+test("R8 (R4-2): Bearer followed by a password option in report text masks the option and its value in both result forms", async (t) => {
+  const line = "ran tool --authorization Bearer --password ordinary-placeholder done\n";
+  assert.doesNotMatch(sanitizeText(line), /ordinary-placeholder|--password/);
+  const f = await fixture(t, { turns: [{ report: line }] });
+  const job = await f.launch();
+  assert.equal((await f.call("wait", { jobs: [job.id] })).structuredContent.outcome, "done");
+  const r = await f.call("result", { job: job.id, keep: true });
+  assert.equal(r.isError, undefined, textOf(r));
+  for (const [form, text] of [["content", textOf(r)], ["structuredContent", JSON.stringify(r.structuredContent)]]) {
+    assert.doesNotMatch(text!, /ordinary-placeholder/, form);
+    assert.doesNotMatch(text!, /--password/, `${form} masks the ambiguous operand`);
+  }
+  assert.match(textOf(r), /--authorization Bearer \*\*\* \*\*\* done/);
+});
+
+test("R8-2: a credential option masked as another's value still has its own value masked", async (t) => {
+  const args = ["--auth", "Bearer", "--password", "--token", "plain-secret"];
+  assert.deepEqual(maskArgs(args), ["--auth", "***", "***", "***", "***"]);
+  assert.deepEqual(maskArgs(["--password", "--token", "plain-secret", "next"]), ["--password", "***", "***", "next"]);
+  // basic still treats a separate option as a flag of its own.
+  assert.deepEqual(maskArgs(["--auth", "basic", "--password", "pw", "next"]), ["--auth", "***", "--password", "***", "next"]);
+  assert.equal(maskArgText("run --auth Bearer --password --token plain-secret next"), "run --auth Bearer *** *** *** next");
+  assert.equal(maskArgText("run --password --token plain-secret next"), "run --password *** *** next");
+  assert.equal(maskArgText(JSON.stringify(args)), JSON.stringify(["--auth", "***", "***", "***", "***"]));
+
+  const f = await fixture(t, { turns: [{ report: `ran ${args.join(" ")} next\n` }] });
+  const saved = f.ctx.config;
+  f.ctx.config = { workers: { codex: { transport: "pane", args } } };
+  const config = await f.call("config");
+  assert.equal(config.isError, undefined, textOf(config));
+  for (const [form, text] of [["content", textOf(config)], ["structuredContent", JSON.stringify(config.structuredContent)]]) {
+    assert.doesNotMatch(text!, /plain-secret/, `config ${form}`);
+    assert.doesNotMatch(text!, /--password|--token/, `config ${form} masks both options`);
+  }
+  f.ctx.config = saved;
+  const job = await f.launch();
+  assert.equal((await f.call("wait", { jobs: [job.id] })).structuredContent.outcome, "done");
+  const r = await f.call("result", { job: job.id, keep: true });
+  assert.equal(r.isError, undefined, textOf(r));
+  for (const [form, text] of [["content", textOf(r)], ["structuredContent", JSON.stringify(r.structuredContent)]]) {
+    assert.doesNotMatch(text!, /plain-secret/, `result ${form}`);
+    assert.doesNotMatch(text!, /--password|--token/, `result ${form}`);
+  }
 });

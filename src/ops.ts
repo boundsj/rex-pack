@@ -391,15 +391,17 @@ export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOp
       job: withRequests(job), outcome: outcomeFor([job]), result: null, notices, pruneHint: hint(), error: SUPERSEDED, stage,
     });
     if (job.transport === "pane") {
-      if (observed.command_id !== job.command_id || observed.pending_command_id !== null || followUpPending(ctx, job)) {
-        return superseded();
-      }
+      if (observed.command_id !== job.command_id) return superseded();
       // Still running (the wait timed out or was cancelled): there is no report to read and no
       // settled pane to close, so return the pinned observation without waiting for the job lock.
+      // A follow-up send pending now owns what the pane does next: say so rather than report it.
       const closeDue = !opts.keep && observed.block_id !== null && (["done", "no_result", "error", "exited"] as const).some((s) => s === observed!.status);
       if (observed.status !== "done" && !closeDue) {
+        if (observed.pending_command_id !== null || followUpPending(ctx, job)) return superseded();
         return { job: withRequests(observed), outcome: outcomeFor([observed]), result: null, notices, pruneHint: hint() };
       }
+      // A settled turn: a follow-up send in flight is resolved under the lock below. One refused
+      // before its Enter rolls its pending ID back, so this run still collects its own report.
       // Recheck ownership and read the report under the lock a follow-up send holds, so a send in
       // flight (its Enter delivered, its report written, its command ID not yet stored) can't hand
       // this run the follow-up's report. The lock wait honors the run's deadline and cancellation;

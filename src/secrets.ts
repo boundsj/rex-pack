@@ -78,32 +78,30 @@ function takesValue(word: string): boolean {
  * and their values are kept, so `["--verbose", "--api-key", "v"]` masks only `v`.
  */
 export function maskArgs(args: readonly string[]): string[] {
-  const out: string[] = [];
+  // Which original positions are masked as a credential's value. Every position is still visited,
+  // so a masked value that is itself a credential option (`--auth Bearer --password --token v`)
+  // masks its own value in turn instead of being skipped over.
+  const masked = new Array<boolean>(args.length).fill(false);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
-    const eq = arg.indexOf("=");
-    if (eq > 0) {
-      out.push(isCredentialName(arg.slice(0, eq)) ? `${arg.slice(0, eq)}=${MASK}` : arg);
-      continue;
-    }
-    out.push(arg);
-    if (FLAG.test(arg) && isCredentialName(arg) && i + 1 < args.length) {
-      out.push(MASK);
-      i++;
-      // `--authorization Bearer v`: the scheme word alone is not the credential. After `basic`, a
-      // separate credential flag (`--auth basic --password v`) is left for the next pass, which
-      // masks its value. Anything else, including a dash-prefixed value (`Bearer -tok`), is masked.
-      if (SCHEME.test(args[i]!) && i + 1 < args.length && !afterScheme(args[i]!, args[i + 1]!, i + 2 < args.length)) {
-        out.push(MASK);
-        i++;
-        if (takesValue(args[i]!) && i + 1 < args.length) {
-          out.push(MASK);
-          i++;
-        }
-      }
+    if (arg.indexOf("=") > 0) continue;
+    const option = masked[i] ? takesValue(arg) : FLAG.test(arg) && isCredentialName(arg);
+    if (!option || i + 1 >= args.length) continue;
+    masked[i + 1] = true;
+    // `--authorization Bearer v`: the scheme word alone is not the credential. After `basic`, a
+    // separate credential flag (`--auth basic --password v`) is left for its own visit, which
+    // masks its value. Anything else, including a dash-prefixed value (`Bearer -tok`), is masked.
+    const scheme = args[i + 1]!;
+    if (SCHEME.test(scheme) && i + 2 < args.length && !afterScheme(scheme, args[i + 2]!, i + 3 < args.length)) {
+      masked[i + 2] = true;
+      if (takesValue(args[i + 2]!) && i + 3 < args.length) masked[i + 3] = true;
     }
   }
-  return out;
+  return args.map((arg, i) => {
+    if (masked[i]) return MASK;
+    const eq = arg.indexOf("=");
+    return eq > 0 && isCredentialName(arg.slice(0, eq)) ? `${arg.slice(0, eq)}=${MASK}` : arg;
+  });
 }
 
 /** A JSON array of strings, as launch advice prints saved args. */
@@ -175,8 +173,13 @@ function maskFlagValues(text: string): string {
             VALUE_AT.lastIndex = copied + optionGap.length;
             const value = VALUE_AT.exec(text)?.[0];
             if (value !== undefined) {
+              const valueAt = copied + optionGap.length;
               out += optionGap + masked(value.slice(0, bareLength(value)));
-              copied += optionGap.length + bareLength(value);
+              copied = valueAt + bareLength(value);
+              // `--auth Bearer --password --token v`: a masked value that is itself a credential
+              // option is scanned again from the blank before it, so its own value is masked too.
+              FLAG_AT.lastIndex = takesValue(value) ? valueAt - 1 : copied;
+              continue;
             }
           }
           FLAG_AT.lastIndex = copied;
@@ -186,7 +189,9 @@ function maskFlagValues(text: string): string {
     }
     out += text.slice(copied, valueStart) + masked(value);
     copied = end;
-    FLAG_AT.lastIndex = copied;
+    // `--password --token v`: a masked value that is itself a credential option is scanned again
+    // from the blank before it, so its own value is masked too rather than skipped.
+    FLAG_AT.lastIndex = takesValue(value) && /[ \t]/.test(text[valueStart - 1]!) ? valueStart - 1 : copied;
   }
   return out + text.slice(copied);
 }
