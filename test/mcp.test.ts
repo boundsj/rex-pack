@@ -2788,3 +2788,427 @@ test("R3-11: the sign-in probe's 128 KiB bound counts stdout and stderr together
   assert.deepEqual(await check(80 * 1024), { status: "unverified" }, "80 KiB on each pipe is over the shared bound");
   assert.deepEqual(await check(64 * 1024), { status: "signed_in" }, "64 KiB on each pipe is exactly the bound");
 });
+
+// ---------------------------------------------------------------------------------------------
+// Round 4 review findings
+
+/** Node's own diagnostic for a reply it can't parse, as the CLI has always printed it. */
+const parserMessage = (text: string): string => {
+  try {
+    JSON.parse(text);
+  } catch (error) {
+    return (error as Error).message;
+  }
+  throw new Error("unreachable");
+};
+
+/**
+ * A stub `rex` on PATH whose replies follow FIXTURE_MODE: "split" answers the split with
+ * FixtureReply, "process" answers it with a block but the process query with FixtureReply, and
+ * "send" lists the pane with a running child and a malformed status record.
+ */
+function malformedRex(root: string): string {
+  const bin = join(root, "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "rex"), `#!/bin/sh
+case "$*" in
+  split*) if [ "$FIXTURE_MODE" = "split" ]; then echo FixtureReply; else echo '{"block_ids":["block:r4"]}'; fi ;;
+  *--autostart=false*) echo '{"block":{"block_id":"fixture-parent"}}' ;;
+  *process) if [ "$FIXTURE_MODE" = "send" ]; then echo '{"child":321}'; else echo FixtureReply; fi ;;
+  *program_status) echo FixtureReply ;;
+  *inspect*) if [ "$FIXTURE_MODE" = "send" ]; then exit 0; else exit 3; fi ;;
+  *) exit 0 ;;
+esac
+`, { mode: 0o755 });
+  return bin;
+}
+
+test("R4-1: a structured launch never returns or saves a malformed Rex split or process reply (stdio MCP)", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-r41-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = malformedRex(root);
+  const work = join(root, "work");
+  mkdirSync(work);
+  for (const mode of ["split", "process"]) {
+    const config = join(root, `${mode}.json`);
+    const stateDir = join(root, `${mode}-state`);
+    writeFileSync(config, JSON.stringify({ workers: { codex: { command: process.execPath } } }));
+    const server = new StdioClientTransport({
+      command: process.execPath, args: [join(REPO, "src", "cli.ts"), "mcp"], cwd: work, stderr: "pipe",
+      env: {
+        HOME: root, PATH: `${bin}:/usr/bin:/bin`, REX_BLOCK: "fixture-parent", REX_PACK_CONFIG: config,
+        REX_PACK_STATE_DIR: stateDir, FIXTURE_MODE: mode,
+      },
+    });
+    server.stderr?.resume();
+    const client = new Client({ name: "r4-1", version: "1" });
+    await client.connect(server);
+    try {
+      const call = async (name: string, args: Record<string, unknown>) => (await client.callTool({ name, arguments: args })) as ToolResult;
+      const launched = await call("launch", { worker: "codex", task: "fixture", dir: work, trust: true });
+      assert.equal(launched.isError, undefined, textOf(launched));
+      const job = launched.structuredContent.job;
+      assert.equal(job.transport, "host", mode);
+      assert.equal(job.status, "error", mode);
+      assert.match(job.detail, new RegExp(`Rex returned malformed ${mode} JSON`), mode);
+      assert.doesNotMatch(textOf(launched), /FixtureReply/, `${mode}: launch text`);
+      assert.doesNotMatch(JSON.stringify(launched.structuredContent), /FixtureReply/, `${mode}: launch structured`);
+      const status = await call("status", { job: job.id });
+      assert.equal(status.isError, undefined, textOf(status));
+      assert.doesNotMatch(textOf(status), /FixtureReply/, `${mode}: status text`);
+      assert.doesNotMatch(JSON.stringify(status.structuredContent), /FixtureReply/, `${mode}: status structured`);
+      const store = new Store(join(stateDir, "jobs.sqlite"));
+      try {
+        const saved = store.get(job.id);
+        assert.doesNotMatch(saved.detail ?? "", /FixtureReply/, `${mode}: saved detail`);
+        assert.doesNotMatch(saved.failure?.message ?? "", /FixtureReply/, `${mode}: saved failure`);
+        assert.match(saved.failure?.message ?? "", new RegExp(`Rex returned malformed ${mode} JSON`));
+      } finally {
+        store.close();
+      }
+    } finally {
+      await client.close();
+    }
+  }
+});
+
+test("R4-2: a dash-prefixed credential after an auth scheme word is masked; a separate --password still is too", async (t) => {
+  assert.deepEqual(maskArgs(["--authorization", "Bearer", "-dash-bearer-token"]), ["--authorization", "***", "***"]);
+  assert.deepEqual(maskArgs(["--auth", "basic", "--password", "pw-secret"]), ["--auth", "***", "--password", "***"]);
+  // `--auth-method` names a setting, not a credential (as `--auth-mode` does): only the password is.
+  assert.deepEqual(maskArgs(["--auth-method", "basic", "--password", "pw-secret"]), ["--auth-method", "basic", "--password", "***"]);
+  assert.deepEqual(maskArgs(["--authorization", "Bearer", "-FixtureValue"]), ["--authorization", "***", "***"]);
+  assert.deepEqual(maskArgs(["--authorization", "Bearer", "--password"]), ["--authorization", "***", "***"], "a bare credential flag with no value is the credential");
+  assert.deepEqual(maskArgs(["--auth", "basic", "--password=pw-secret"]), ["--auth", "***", "--password=***"]);
+  assert.deepEqual(maskArgs(["--auth", "basic", "-p", "x"]), ["--auth", "***", "-p", "x"]);
+  assert.equal(maskArgText("run --authorization Bearer -dash-bearer-token now"), "run --authorization Bearer *** now");
+  assert.equal(maskArgText("--auth basic --password pw-secret"), "--auth *** --password ***");
+
+  const f = await fixture(t);
+  for (const args of [["--authorization", "Bearer", "-dash-bearer-token"], ["--auth-method", "basic", "--password", "pw-secret"]]) {
+    f.ctx.config = { workers: { codex: { transport: "pane", args } } };
+    const r = await f.call("config");
+    assert.equal(r.isError, undefined, textOf(r));
+    assert.doesNotMatch(textOf(r), /dash-bearer-token|pw-secret/, `${args.join(" ")}: text`);
+    assert.doesNotMatch(JSON.stringify(r.structuredContent), /dash-bearer-token|pw-secret/, `${args.join(" ")}: structured`);
+  }
+});
+
+test("R4-3: an escaped parenthesis inside a Markdown link destination never keeps its query", async (t) => {
+  const escaped = "[link](https://example.com/foo\\)bar?page=2)";
+  const links = "[a](https://example.com/1#a) [b](https://example.com/2#b)";
+  for (const redact of [redactSecrets, sanitizeText]) {
+    assert.equal(redact(escaped), "[link](https://example.com/foo\\)bar)");
+    assert.equal(redact("[guide](https://example.org/section\\)?page=2)"), "[guide](https://example.org/section\\))");
+    assert.equal(redact("[w](https://h.example/a\\(b?sig=1) x"), "[w](https://h.example/a\\(b) x");
+    assert.equal(redact("https://example.com/a(1)(2)?page=2"), "https://example.com/a(1)(2)");
+  }
+  assert.equal(sanitizeText(links), links);
+
+  const f = await fixture(t);
+  const job = await f.launch();
+  f.ctx.store.update(job.id, { status: "done", finished_at: new Date().toISOString() });
+  writeFileSync(resultPath(f.ctx.store.get(job.id)), `${escaped}\n${links}\nhttps://example.com/a(1)(2)?page=2\n`);
+  const r = await f.call("result", { job: job.id, keep: true });
+  const expected = `[link](https://example.com/foo\\)bar)\n${links}\nhttps://example.com/a(1)(2)\n`;
+  assert.equal(textOf(r), expected);
+  assert.equal(r.structuredContent.text, expected);
+});
+
+test("R4-4: a pane run whose wait ends after a follow-up took over returns no report and keeps the pane", async (t) => {
+  const f = await fixture(t);
+  const changed = f.rex.changed.bind(f.rex);
+  let original: string | null = null;
+  let follow: string | null = null;
+  f.rex.changed = async (block, ms) => {
+    const [first] = f.ctx.store.list();
+    if (!first?.sent_at) return await changed(block, ms);
+    f.rex.changed = changed;
+    original = first.command_id;
+    const sent = await f.call("send", { job: first.id, text: "fixture follow-up" });
+    assert.equal(sent.isError, undefined, textOf(sent));
+    follow = sent.structuredContent.job.command_id;
+    writeFileSync(resultPath(first), "follow-up report");
+    f.rex.report("done", { app: "codex" });
+    const waited = await f.call("wait", { jobs: [first.id], timeout: "1s" });
+    assert.equal(waited.structuredContent.jobs[0].status, "done");
+  };
+  const run = await f.call("run", f.launchArgs({ timeout: "2s" }));
+  assert.equal(run.isError, undefined, textOf(run));
+  assert(original && follow && original !== follow, "the follow-up was a different command");
+  const r = run.structuredContent;
+  assert.equal(r.job.command_id, original, "the run reports its own command");
+  assert.equal(r.result, null, "never the follow-up's report");
+  assert.doesNotMatch(everything(run), /follow-up report/);
+  assert.equal(r.stage, "result");
+  assert.match(r.error, /follow-up turn superseded this run/);
+  assert.equal(f.rex.calls.some((call) => call[0] === "close"), false, "the follow-up's pane is not closed");
+  assert.equal(f.rex.present, true);
+  assert.notEqual(f.ctx.store.get(r.job.id).block_id, null, "the stored pane is kept");
+});
+
+/** A host job whose host is proven dead (its PID is gone), ready for a manual resume. */
+function deadHostJob(store: Store, stateDir: string, work: string, id: string): string {
+  const jobDir = join(stateDir, "jobs", id);
+  const hostDir = join(stateDir, "hosts", id);
+  mkdirSync(jobDir, { recursive: true });
+  mkdirSync(hostDir, { recursive: true });
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const dead = spawnSyncTrue();
+  insertJob(store, stateDir, id, {
+    block_id: "block:old", status: "exited", finished_at: null, transport: "host", turn: 1, host_epoch: 1,
+    event_seq: 3, command_id: "fixture", job_dir: jobDir, workdir: work, sent_at: at, created_at: at, retry_after_interruption: false,
+  } as Partial<Job>);
+  const events = [
+    { type: "host.started", pid: dead, startedAt: at, protocolVersion: 2, epoch: 1 },
+    { type: "session.ready", model: "m", account: null, effective: {}, nativeSessionId: "fixture", accountFingerprint: "a".repeat(64) },
+    { type: "turn.accepted", turn: 1, commandId: "fixture", by: "cli" },
+  ].map((event, i) => JSON.stringify({ ...event, seq: i + 1, at }));
+  writeFileSync(join(hostDir, "events.jsonl"), events.join("\n") + "\n");
+  writeFileSync(join(hostDir, "spec.json"), JSON.stringify({
+    version: 1, epoch: 1, provider: "codex", command: process.execPath, jobId: id, stateDir, hostDir,
+    workdir: work, jobDir, configHome: join(stateDir, "home"), configDirEnv: null, model: "m", effort: null,
+    trust: { folder: true, hooks: true, reason: "fixture" }, cliDecisions: false,
+  }));
+  return hostDir;
+}
+
+/** The PID of a process that has already exited. */
+function spawnSyncTrue(): number {
+  const child = execFileSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" });
+  return Number(child);
+}
+
+test("R4-5: a status read that stalls after the replacement opens releases the job lock at the deadline or cancellation", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-r45-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const work = join(root, "work");
+  mkdirSync(join(stateDir, "jobs"), { recursive: true });
+  mkdirSync(work);
+  const rex = new FakeRex(new FakeClock());
+  const { call, made } = await connect(t, {
+    env: {}, parentBlock: "parent", parentCwd: work, verifyBlock: async () => "open", rexFactory: () => rex,
+    stateDir: () => stateDir, loadConfig: () => ({}), ctxExtras: { clock: rex.clock },
+  });
+  const store = new Store(join(stateDir, "jobs.sqlite"));
+  t.after(() => store.close());
+  const releases: Array<() => void> = [];
+  t.after(() => { for (const release of releases) release(); });
+  const previous = rex.alive.bind(rex);
+  for (const cancel of [false, true]) {
+    const id = cancel ? "cancel-after-open" : "deadline-after-open";
+    const hostDir = deadHostJob(store, stateDir, work, id);
+    let entered!: () => void;
+    const reached = new Promise<void>((resolve) => { entered = resolve; });
+    rex.alive = async (block?: string) => {
+      if (block === "block:old") return await previous();
+      entered();
+      await new Promise<void>((resolve) => releases.push(resolve));
+      return true;
+    };
+    const controller = new AbortController();
+    const started = Date.now();
+    const pending = call("resume", { job: id, timeout: cancel ? "30s" : "160ms" }, { signal: controller.signal })
+      .then((r) => ({ r }), (error: unknown) => ({ error }));
+    await Promise.race([reached, sleep(5000).then(() => { throw new Error("never reached the post-open read"); })]);
+    if (cancel) controller.abort();
+    const outcome = await pending;
+    if (cancel) {
+      assert.ok("error" in outcome, "the client call was cancelled");
+      await made.drain();
+    } else {
+      assert.ok("r" in outcome);
+      const r = outcome.r;
+      assert.equal(r.isError, undefined, textOf(r));
+      assert.equal(r.structuredContent.resumed, true, "the replacement opened: the resume went ahead");
+      assert.match(r.structuredContent.reason, /replacement host readiness timed out \(Rex did not answer\)/);
+    }
+    assert(Date.now() - started < 1500, `${id}: took ${Date.now() - started}ms`);
+    assert.equal(releases.length, cancel ? 2 : 1, "the read is still stalled");
+    assert.equal(existsSync(paneLockDirectory(stateDir, id)), false, `${id}: the job lock is released`);
+    assert.equal(existsSync(join(stateDir, "layout.lock")), false, `${id}: the layout lock is released`);
+    const row = store.get(id);
+    assert.equal(row.host_epoch, 2, `${id}: epoch 2 is kept`);
+    assert.notEqual(row.block_id, "block:old", `${id}: the new pane is recorded`);
+    assert.equal(JSON.parse(readFileSync(join(hostDir, "spec.json"), "utf8")).epoch, 2);
+  }
+  rex.alive = previous;
+});
+
+test("R4-7: pane lookups that lose to the resume deadline kill and reap their rex child", async (t) => {
+  saveEnv(t, "PATH");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-r47-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const work = join(root, "work");
+  const bin = join(root, "bin");
+  for (const dir of [join(stateDir, "jobs"), work, bin]) mkdirSync(dir, { recursive: true });
+  const pids = join(root, "pids");
+  writeFileSync(join(bin, "rex"), [
+    `#!${process.execPath}`,
+    'const fs = require("node:fs");',
+    'if (process.argv.slice(2).join(" ") !== "block inspect block:old") process.exit(3);',
+    `fs.appendFileSync(${JSON.stringify(pids)}, process.pid + "\\n");`,
+    "setTimeout(() => process.exit(3), 5000);",
+  ].join("\n"), { mode: 0o755 });
+  process.env.PATH = `${bin}:${process.env.PATH}`;
+  const { call, made } = await connect(t, {
+    env: {}, parentBlock: "parent", parentCwd: work, verifyBlock: async () => "open",
+    stateDir: () => stateDir, loadConfig: () => ({}),
+  });
+  const store = new Store(join(stateDir, "jobs.sqlite"));
+  t.after(() => store.close());
+  const id = "timed-lookups";
+  deadHostJob(store, stateDir, work, id);
+  for (let i = 0; i < 2; i++) {
+    const started = Date.now();
+    // Long enough to reach the old pane's lookup every time; the lookup itself takes 5 s.
+    const r = await call("resume", { job: id, timeout: "600ms" });
+    assert.match(r.structuredContent?.reason ?? textOf(r), /ran out of time/);
+    assert(Date.now() - started < 2500, `resume ${i}: took ${Date.now() - started}ms`);
+  }
+  await made.drain();
+  const probes = readFileSync(pids, "utf8").trim().split(/\s+/).map(Number);
+  assert.equal(probes.length, 2, "each resume started one lookup");
+  const alive = probes.filter((pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  assert.deepEqual(alive, [], "no rex child (not even an unreaped one) outlives its resume");
+  assert.equal(existsSync(paneLockDirectory(stateDir, id)), false);
+});
+
+test("R4-6: discovery, the sign-in probe, and both transports use one executable lookup", async (t) => {
+  saveEnv(t, "PATH");
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-r46-")));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const server = join(base, "server");
+  const shared = join(base, "shared");
+  const project = join(base, "project");
+  const name = "r4-which-fixture";
+  for (const dir of [join(server, "bin"), join(project, "bin"), shared]) mkdirSync(dir, { recursive: true });
+  for (const path of [join(server, "bin", name), join(project, "bin", name), join(shared, name)]) {
+    writeFileSync(path, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  }
+  const cwd = process.cwd();
+  process.chdir(server);
+  t.after(() => process.chdir(cwd));
+  // The client folder (base) has no bin: the shared copy is what its lookup finds.
+  process.env.PATH = ["bin", shared, "/usr/bin", "/bin"].join(":");
+
+  const rex = new FakeRex(new FakeClock());
+  const opened: OpenPane[] = [];
+  rex.open = async (o) => {
+    opened.push(o);
+    throw new Error("the test stops once the pane command is known");
+  };
+  let config: Config = { workers: { codex: { command: name, transport: "pane" } } };
+  const stateDir = join(base, "state");
+  mkdirSync(join(stateDir, "jobs"), { recursive: true });
+  const { call } = await connect(t, {
+    env: {}, parentBlock: "parent", parentCwd: server, verifyBlock: async () => "open", rexFactory: () => rex,
+    stateDir: () => stateDir, loadConfig: () => config, ctxExtras: { clock: rex.clock },
+  }, { roots: () => [{ uri: pathToFileURL(base).href }] });
+
+  // (a) CLI: the caller's folder (base, no bin) finds the shared copy. The pane runs that file, not
+  // a bare name the pane's own folder (`project`, with its own bin) would resolve to another file.
+  const cliCtx: Ctx = {
+    rex, clock: rex.clock, stateDir, parentBlock: "parent", store: new Store(join(stateDir, "cli.sqlite")), parentIdentity: null,
+    config, cwd: base,
+  };
+  t.after(() => cliCtx.store.close());
+  process.chdir(base);
+  let err = "";
+  const code = await main(["launch", "-w", "codex", "-d", project, "-t", "x", "--trust"], {
+    ctx: () => cliCtx, loadConfig: () => config,
+    stdout: { write: () => true }, stderr: { write: (chunk) => { err += String(chunk); return true; } },
+  });
+  process.chdir(server);
+  assert.notEqual(code, 2, err);
+  assert.equal(opened.length, 1, err);
+  assert.equal(opened[0]!.command, join(shared, name));
+  assert.equal(opened[0]!.dir, project);
+  // MCP looks the command up from the launch folder, and the pane gets that file too.
+  const pane = await call("launch", { worker: "codex", task: "x", trust: true, dir: project });
+  assert.equal(pane.isError, undefined, textOf(pane));
+  assert.equal(opened[1]!.command, join(project, "bin", name));
+
+  // (b) A restricted PATH with no shell on it: workers, its check, and a structured launch agree.
+  process.env.PATH = shared;
+  config = { workers: { codex: { command: name } } };
+  const workers = await call("workers", { dir: project, check: true });
+  assert.equal(workers.isError, undefined, textOf(workers));
+  const summary = workers.structuredContent.workers.find((w: { name: string }) => w.name === "codex");
+  assert.equal(summary.installed, true);
+  assert.notEqual(summary.check?.status, "not_installed");
+  const launched = await call("launch", { worker: "codex", task: "x", trust: true, dir: project });
+  assert.equal(launched.isError, undefined, textOf(launched));
+  const spec = JSON.parse(readFileSync(join(stateDir, "hosts", launched.structuredContent.job.id, "spec.json"), "utf8"));
+  assert.equal(spec.command, join(shared, name));
+});
+
+test("R4-8: the CLI keeps the parser's diagnostic for a malformed split and a malformed status on send; MCP and SQLite never do", async (t) => {
+  saveEnv(t, "PATH", "REX_PACK_CONFIG", "FIXTURE_MODE");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-r48-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = malformedRex(root);
+  const work = join(root, "work");
+  mkdirSync(work);
+  const config = join(root, "config.json");
+  writeFileSync(config, JSON.stringify({ workers: { codex: { command: process.execPath, transport: "pane" } } }));
+  const path = `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`;
+  const stateDir = join(root, "state");
+  const runCli = (args: string[], mode: string) => new Promise<{ code: number | null; out: string; err: string }>((done) => {
+    const child = spawn(process.execPath, [join(REPO, "src", "cli.ts"), ...args], {
+      cwd: work, env: { HOME: root, PATH: path, REX_BLOCK: "fixture-parent", REX_PACK_CONFIG: config, REX_PACK_STATE_DIR: stateDir, FIXTURE_MODE: mode },
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d: Buffer) => { out += d.toString(); });
+    child.stderr.on("data", (d: Buffer) => { err += d.toString(); });
+    child.on("close", (code) => done({ code, out, err }));
+  });
+
+  // Pane split: the CLI's JSON row keeps the parser's diagnostic; the saved row has the safe text.
+  const cli = await runCli(["launch", "-w", "codex", "-d", work, "-t", "fixture", "--trust"], "split");
+  assert.equal(cli.code, 11, cli.err);
+  const row = JSON.parse(cli.out);
+  assert.equal(row.status, "error");
+  assert(row.detail.startsWith(parserMessage("FixtureReply\n")), row.detail);
+  const store = new Store(join(stateDir, "jobs.sqlite"));
+  t.after(() => store.close());
+  assert.doesNotMatch(store.get(row.id).detail ?? "", /FixtureReply/);
+  assert.match(store.get(row.id).detail ?? "", /Rex returned malformed split JSON/);
+  assert.doesNotMatch(readFileSync(join(row.job_dir, "launch.log"), "utf8"), /FixtureReply/, "the launch log keeps the safe text");
+
+  // Send with a malformed status: the CLI prints the parser's diagnostic.
+  store.update(row.id, { block_id: "block:r4", status: "done", sent_at: new Date().toISOString() });
+  const sent = await runCli(["send", row.id, "fixture follow-up"], "send");
+  assert.equal(sent.code, 2);
+  assert.equal(sent.out, "");
+  assert(sent.err.includes(`the prompt was not sent (${parserMessage("FixtureReply\n")})`), sent.err);
+
+  // MCP over the same production adapter (cliRex, the stub on PATH): never the reply's text.
+  process.env.PATH = path;
+  process.env.REX_PACK_CONFIG = config;
+  process.env.FIXTURE_MODE = "send";
+  const { call } = await connect(t, {
+    env: {}, parentBlock: "fixture-parent", parentCwd: work, verifyBlock: async () => "open", stateDir: () => stateDir,
+  });
+  const mcpSend = await call("send", { job: row.id, text: "fixture follow-up" });
+  assert.equal(mcpSend.isError, true);
+  assert.match(textOf(mcpSend), /the prompt was not sent \(Rex returned malformed status JSON\)/);
+  assert.doesNotMatch(everything(mcpSend), /FixtureReply/);
+  process.env.FIXTURE_MODE = "split";
+  const launched = await call("launch", { worker: "codex", task: "fixture", dir: work, trust: true });
+  assert.equal(launched.isError, undefined, textOf(launched));
+  assert.match(launched.structuredContent.job.detail, /Rex returned malformed split JSON/);
+  assert.doesNotMatch(everything(launched), /FixtureReply/);
+  assert.doesNotMatch(everything(await call("status", { job: launched.structuredContent.job.id })), /FixtureReply/);
+  assert.doesNotMatch(store.get(launched.structuredContent.job.id).detail ?? "", /FixtureReply/);
+});

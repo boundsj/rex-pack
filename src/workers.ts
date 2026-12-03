@@ -10,7 +10,6 @@
 // startup dialogs. pi does through an extension rex-pack ships, and runs as a generic agent (no
 // --kind). Any wrapper script or variant of these runs through the config file (`use`).
 
-import { spawnSync } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -510,9 +509,13 @@ export function listWorkers(config: Config, opts: { cwd?: string } = {}): Array<
   });
 }
 
-/** Whether `cmd` runs: found on PATH, or (with a slash) relative to `cwd` (default: this process's folder). */
+/**
+ * Whether `cmd` runs: found on PATH, or (with a slash) relative to `cwd` (default: this process's
+ * folder). The same lookup as launch (resolveCommand), so discovery, the sign-in probe, and both
+ * transports agree on the file, with no shell needed on PATH.
+ */
 export function onPath(cmd: string, cwd?: string): boolean {
-  return spawnSync("sh", ["-c", 'command -v "$1" >/dev/null', "sh", cmd], cwd !== undefined ? { cwd } : {}).status === 0;
+  return resolveCommand(cmd, cwd) !== undefined;
 }
 
 /**

@@ -23,7 +23,11 @@ export interface LaunchSpec {
 
 export type LaunchOutcome =
   | { ok: true; block: string; detail?: string }
-  | { ok: false; block: string | null; status: "blocked" | "exited" | "error" | "launching"; detail: string; failure?: Failure };
+  | {
+    ok: false; block: string | null; status: "blocked" | "exited" | "error" | "launching"; detail: string; failure?: Failure;
+    /** The original error text when `detail` is its safe form, for CLI display only. Never saved. */
+    diagnostic?: string;
+  };
 
 export interface Transport {
   readonly name: "pane" | "host";

@@ -41,10 +41,13 @@ export class PaneTransport implements Transport {
   async launch(job: Job, spec: LaunchSpec): Promise<LaunchOutcome> {
     const { worker, anchor, split, opened, trust, timeoutMs } = spec;
     const args = worker.args(job.job_dir);
+    // The pane runs the file launch located from the caller's folder, never a bare name its own
+    // folder could resolve differently. `worker.command` stays the configured name for display.
+    const executable = spec.located ?? worker.command;
     const preflightDir = worker.adapter.name === "claude"
       ? mkdtempSync(join(dirname(job.job_dir), ".claude-preflight-")) : null;
     const report = preflightDir && join(preflightDir, "failure.json");
-    const pane = report ? claudePaneCommand(worker.command, args, report, worker.speed) : { command: worker.command, args };
+    const pane = report ? claudePaneCommand(executable, args, report, worker.speed) : { command: executable, args };
     let started: LaunchOutcome;
     try {
       const result = await start(this.rex, {
@@ -68,9 +71,16 @@ export class PaneTransport implements Transport {
     } finally {
       if (preflightDir) rmSync(preflightDir, { recursive: true, force: true });
     }
+    // The original error text is for the CLI's display only: the log on disk keeps the safe detail.
+    const diagnostic = !started.ok && "diagnostic" in started ? started.diagnostic : undefined;
+    if (!started.ok && "diagnostic" in started) {
+      const { diagnostic: _omitted, ...safe } = started;
+      started = safe;
+    }
     writeFileSync(join(job.job_dir, "launch.log"), `${worker.command} ${args.join(" ")}\nin ${job.workdir}\n${JSON.stringify(started)}\n`);
     const detail = [started.ok ? "" : started.detail, worker.launchDetail].filter(Boolean).join("; ");
-    return detail ? { ...started, detail } : started;
+    const shown = diagnostic === undefined ? undefined : [diagnostic, worker.launchDetail].filter(Boolean).join("; ");
+    return detail ? { ...started, detail, ...(shown !== undefined ? { diagnostic: shown } : {}) } : started;
   }
 
   async send(job: Job, text: string, _commandId: string): Promise<{ turn: null; sentAt: number }> {

@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileS
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { PromptNotSent, PromptStopped, type Clock } from "./driver.ts";
-import { paneState, type Rex } from "./rex.ts";
+import { paneState, raceRead, type Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
 import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
 import {
@@ -153,6 +153,11 @@ export interface LaunchOptions {
   commandCwd?: string;
   /** Called with the job ID as soon as its row is recorded, before any pane opens. */
   created?: (id: string) => void;
+  /**
+   * Return a failed launch's original error text in the row's detail (the CLI's display), while the
+   * saved row keeps the safe form. Default false: the returned row is the saved one (MCP).
+   */
+  originalDiagnostics?: boolean;
 }
 
 export function transportFor(job: Pick<Job, "transport">, ctx: Ctx): PaneTransport | HostTransport {
@@ -296,13 +301,15 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
       });
     }
     if (!started.ok) {
-      return ctx.store.updateIf(id, guard, {
+      const row = ctx.store.updateIf(id, guard, {
         block_id: started.block,
         status: started.status === "launching" ? "error" : started.status,
         detail: started.detail,
         failure: started.failure ?? null,
         finished_at: started.status === "blocked" ? null : iso(ctx),
       });
+      return opts.originalDiagnostics && started.diagnostic !== undefined && row.detail === started.detail
+        ? { ...row, detail: started.diagnostic } : row;
     }
     let opened = ctx.store.updateIf(id, guard, {
       block_id: started.block,
@@ -332,7 +339,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
       if (e instanceof PromptNotSent) {
         // Nothing reached the pane: keep the launch observable rather than calling it an error.
         return ctx.store.updateIf(id, guard, {
-          detail: [job.detail, e.message].filter(Boolean).join("; "), finished_at: null,
+          detail: [job.detail, e.safeMessage].filter(Boolean).join("; "), finished_at: null,
         });
       }
       const typed = Failure.safeParse(e);
@@ -794,9 +801,6 @@ function parentStopped(ctx: Ctx, job: Job): boolean {
   }
 }
 
-/** The longest delay a Node timer accepts; a longer one fires after 1 ms with a TimeoutOverflowWarning. */
-const MAX_TIMER_MS = 0x7fffffff;
-
 export interface ResumeOptions {
   /** How long the replacement host may take to start. Ignored when `deadline` is set. */
   timeoutMs?: number;
@@ -844,37 +848,15 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
       ({ job: row, action: decision.action, resumed: false, reason, ...(live ? { live } : {}) });
     /**
      * A read (liveness, a pane lookup) bounded by the caller's deadline and signal (manual mode);
-     * null when they ended it first. The read starts only while time remains, and a read that loses
-     * the race keeps a rejection handler, so a late failure is never an unhandled rejection.
+     * null when they ended it first. The read starts only while time remains. A Rex read that loses
+     * the race is cancelled through its signal, and its `rex` child killed and reaped (raceRead).
      */
-    const within = async <T>(start: () => Promise<T>): Promise<T | null> => {
+    const within = async <T>(start: (signal?: AbortSignal) => Promise<T>): Promise<T | null> => {
       if (!bounded || (opts.deadline === undefined && !opts.signal)) return await start();
-      if (ended() !== null) return null;
-      const work = start();
-      work.catch(() => undefined);
-      let timer: NodeJS.Timeout | undefined;
-      let onAbort: (() => void) | undefined;
-      const stop = new Promise<null>((resolve) => {
-        const deadline = opts.deadline;
-        if (deadline !== undefined) {
-          // Node timers overflow past 2^31-1 ms (a `30d` budget): arm in steps until the deadline.
-          const arm = (): void => {
-            const remaining = deadline - Date.now();
-            if (remaining <= 0) resolve(null);
-            else timer = setTimeout(arm, Math.min(remaining, MAX_TIMER_MS));
-          };
-          arm();
-        }
-        onAbort = () => resolve(null);
-        opts.signal?.addEventListener("abort", onAbort, { once: true });
-        if (opts.signal?.aborted) resolve(null);
+      const read = await raceRead(start, {
+        ...(opts.deadline !== undefined ? { deadline: opts.deadline } : {}), ...(opts.signal ? { signal: opts.signal } : {}),
       });
-      try {
-        return await Promise.race([work, stop]);
-      } finally {
-        if (timer) clearTimeout(timer);
-        if (onAbort) opts.signal?.removeEventListener("abort", onAbort);
-      }
+      return read === null ? null : read.value;
     };
     const hostDir = hostDirectory(ctx.stateDir, job.id);
     let events: LogEvent[] = [];
@@ -1004,7 +986,7 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
     };
     const oldBlock = job.block_id;
     // Rex lookups here hold the job lock (and below, the layout lock): bound them like the rest.
-    const oldState = oldBlock === null ? null : await within(() => paneState(ctx.rex, oldBlock));
+    const oldState = oldBlock === null ? null : await within((signal) => paneState(ctx.rex, oldBlock, signal ? { signal } : undefined));
     if (oldBlock !== null && oldState === null) return notResumed({ action: "none", reason: "" }, endedReason(ended() ?? "deadline"));
     const oldOpen = oldState === "open";
     let layout: () => void;
@@ -1025,7 +1007,7 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
         for (const j of ctx.store.list(job.parent_block).reverse()) {
           const block = j.block_id;
           if (j.id === job.id || !block) continue;
-          const state = await within(() => paneState(ctx.rex, block));
+          const state = await within((signal) => paneState(ctx.rex, block, signal ? { signal } : undefined));
           if (state === null) return notResumed({ action: "none", reason: "" }, endedReason(ended() ?? "deadline"));
           if (state === "open") {
             anchor = block;

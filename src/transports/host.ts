@@ -18,7 +18,7 @@ import { chainForRootTurn } from "../host/retry.ts";
 import { renderEvents } from "../host/render.ts";
 import { transportFailure, type Decision, type Failure } from "../host/session.ts";
 import { providers } from "../providers/index.ts";
-import { paneState, type Rex } from "../rex.ts";
+import { paneState, raceRead, safeReplyText, type Rex } from "../rex.ts";
 import { saveScreen } from "../jobfiles.ts";
 import type { Job } from "../store.ts";
 import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../transport.ts";
@@ -383,7 +383,8 @@ export class HostTransport implements Transport {
       }
     } catch (error) {
       await saveScreen(this.rex, job, block);
-      const detail = (error as Error).message;
+      // Saved and handed to MCP: a malformed Rex reply is named, never quoted.
+      const detail = safeReplyText(error);
       return { ok: false, block, status: "error", detail, failure: transportFailure(detail) };
     }
   }
@@ -447,12 +448,21 @@ export class HostTransport implements Transport {
         const started = events.find((event) => event.type === "host.started");
         if (started && events.some((event) => event.type === "session.ready")) return { ok: true, block, epoch };
         const now = Date.now();
-        if ((await this.rex.alive(block)) === false || (started !== undefined && hostLiveness(started) === "dead")) {
+        const stopped = { ok: false, block, epoch, status: "launching", held: false, detail: "stopped waiting for the replacement host to start; look at the pane" } as const;
+        // The replacement is recorded and holds the job lock: a Rex that stops answering here ends
+        // the wait at the caller's deadline or cancellation, never later.
+        const opened = block;
+        const probe = await raceRead((stop) => this.rex.alive(opened, { signal: stop, timeoutMs: Math.max(1, deadline - now) }), {
+          deadline, ...(signal ? { signal } : {}),
+        });
+        if (probe === null) {
+          if (signal?.aborted) return stopped;
+          return { ok: false, block, epoch, status: "launching", held: false, detail: "replacement host readiness timed out (Rex did not answer); look at the pane" };
+        }
+        if (probe.value === false || (started !== undefined && hostLiveness(started) === "dead")) {
           throw new Error(`replacement host epoch ${epoch} failed to start`);
         }
-        if (signal?.aborted) {
-          return { ok: false, block, epoch, status: "launching", held: false, detail: "stopped waiting for the replacement host to start; look at the pane" };
-        }
+        if (signal?.aborted) return stopped;
         if ((!started && now - start >= 30_000) || now >= deadline) {
           const waited = started ? "replacement host readiness timed out" : "replacement host did not start in time";
           return { ok: false, block, epoch, status: "launching", held: false, detail: `${waited}; look at the pane` };
@@ -461,7 +471,7 @@ export class HostTransport implements Transport {
       }
     } catch (error) {
       if (block) await saveScreen(this.rex, job, block);
-      const detail = (error as Error).message;
+      const detail = safeReplyText(error);
       return { ok: false, block, epoch, status: "error", held: false, detail, failure: transportFailure(detail) };
     }
   }

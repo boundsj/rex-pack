@@ -10,7 +10,7 @@ import { HostTransport } from "../src/transports/host.ts";
 import { briefPath, cancel, cleanup, closeSettledPane, followUp, launch, result, resultPath, wait, type Ctx } from "../src/jobs.ts";
 import { prune } from "../src/prune.ts";
 import type { Job } from "../src/store.ts";
-import { PI_REX_STATUS, resolveWorker } from "../src/workers.ts";
+import { PI_REX_STATUS, resolveCommand, resolveWorker } from "../src/workers.ts";
 import type { Config } from "../src/config.ts";
 import { Store } from "../src/store.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
@@ -54,7 +54,8 @@ test("launch opens a pane beside the parent with the worker's args and sends the
   assert.equal(job.block_id, "block:w1");
   assert.equal(job.provider, "agy");
   const o = rex.opened[0]!;
-  assert.deepEqual([o.command, o.dir, o.anchor], ["agy", workdir, "block:parent"]);
+  // The pane runs the file launch located on PATH (R4-6), or the configured name when none is installed.
+  assert.deepEqual([o.command, o.dir, o.anchor], [resolveCommand("agy") ?? "agy", workdir, "block:parent"]);
   assert.deepEqual(argsAfter(o), ["--model", "gemini-4-neon-medium", "--mode", "auto", "--add-dir", job.job_dir]);
   assert.equal(rex.typed, `Read ${briefPath(job)} and do what it says.`);
   assert.deepEqual(rex.calls.at(-1), ["key", "block:w1", "enter"]);
