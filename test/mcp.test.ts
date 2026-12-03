@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import { syncBuiltinESMExports } from "node:module";
 import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -2884,6 +2885,8 @@ test("R4-2: a dash-prefixed credential after an auth scheme word is masked; a se
   assert.deepEqual(maskArgs(["--auth", "basic", "-p", "x"]), ["--auth", "***", "-p", "x"]);
   // A dash-prefixed bearer value that is not itself a credential option name, with text after it.
   assert.equal(maskArgText("run --authorization Bearer -Zm9vYmFyYmF6 now"), "run --authorization Bearer *** now");
+  // A dash-prefixed bearer value that ends in a credential word, with text after it, is still the credential.
+  assert.equal(maskArgText("run --authorization Bearer -dash-bearer-token now"), "run --authorization Bearer *** now");
   assert.equal(maskArgText("--auth basic --password pw-secret"), "--auth *** --password ***");
 
   const f = await fixture(t);
@@ -3332,7 +3335,12 @@ test("R5-1: a diagnostic capture after a failed replacement process query ends a
   assert(took < 1500, `the resume answered at ${took}ms, not after the 5 s capture`);
   assert.doesNotMatch(everything(r), /FixtureReply/);
   assert.equal(existsSync(paneLockDirectory(stateDir, id)), false, "the job lock is released");
-  const captures = existsSync(pids) ? readFileSync(pids, "utf8").trim().split(/\s+/).filter(Boolean).map(Number) : [];
+  // The replacement failed on the malformed process reply, and the diagnostic capture really ran.
+  assert.match(r.structuredContent.reason ?? "", /malformed process JSON/, "the expected replacement failure");
+  assert.match(store.get(id).detail ?? "", /malformed process JSON/);
+  assert(existsSync(pids), "the stub capture started and recorded its PID");
+  const captures = readFileSync(pids, "utf8").trim().split(/\s+/).filter(Boolean).map(Number);
+  assert(captures.length >= 1 && captures.every((pid) => Number.isSafeInteger(pid) && pid > 0), `recorded capture PIDs: ${captures.join(",")}`);
   const alive = captures.filter((pid) => {
     try {
       process.kill(pid, 0);
@@ -3456,4 +3464,235 @@ test("R5-3: an absent PATH searches the platform default; an empty PATH searches
   assert.equal(resolveCommand(tool, root), undefined, "an empty PATH is not the folder");
   delete process.env.PATH;
   assert.equal(resolveCommand("uname", root), "/usr/bin/uname");
+});
+
+
+// ---------------------------------------------------------------------------------------------
+// Round 6 review findings
+
+test("R6 (R4-2): the credential after Bearer, Token, or Digest is always masked; after basic a separate credential option is too", async (t) => {
+  // After Bearer, Token, or Digest the next word is the credential, even one that looks like a credential option.
+  for (const scheme of ["Bearer", "Token", "Digest"]) {
+    assert.deepEqual(maskArgs(["--authorization", scheme, "-dash-bearer-token", "now"]), ["--authorization", "***", "***", "now"], scheme);
+    assert.deepEqual(maskArgs(["--authorization", scheme, "--password", "now"]), ["--authorization", "***", "***", "now"], scheme);
+    assert.equal(maskArgText(`run --authorization ${scheme} -dash-bearer-token now`), `run --authorization ${scheme} *** now`);
+  }
+  assert.equal(maskArgText("run --authorization Bearer -dash-bearer-token now"), "run --authorization Bearer *** now");
+  assert.equal(maskArgText('["--authorization","Bearer","-dash-bearer-token","now"]'), '["--authorization","***","***","now"]');
+  // After basic, a separate credential option with a value is a flag of its own, whose value is masked.
+  assert.deepEqual(maskArgs(["--auth", "basic", "-password", "pw-secret"]), ["--auth", "***", "-password", "***"]);
+  assert.deepEqual(maskArgs(["--auth", "basic", "--password", "pw-secret"]), ["--auth", "***", "--password", "***"]);
+  assert.equal(maskArgText("--auth basic -password pw-secret"), "--auth *** -password ***");
+  // Otherwise the word after basic is its credential.
+  assert.deepEqual(maskArgs(["--auth", "basic", "-dXNlcjpwdw", "now"]), ["--auth", "***", "***", "now"]);
+  assert.deepEqual(maskArgs(["--authorization", "Bearer", "-x"]), ["--authorization", "***", "***"]);
+
+  const f = await fixture(t);
+  for (const [args, sample] of [
+    [["--authorization", "Bearer", "-dash-bearer-token", "now"], /dash-bearer-token/],
+    [["--authorization", "Token", "-dash-bearer-token", "now"], /dash-bearer-token/],
+    [["--auth", "basic", "-password", "pw-secret"], /pw-secret/],
+    [["--authorization", "Bearer", "-x"], /"-x"|Bearer -x/],
+  ] as const) {
+    f.ctx.config = { workers: { codex: { transport: "pane", args: [...args] } } };
+    const r = await f.call("config");
+    assert.equal(r.isError, undefined, textOf(r));
+    assert.doesNotMatch(textOf(r), sample, `${args.join(" ")}: content`);
+    assert.doesNotMatch(JSON.stringify(r.structuredContent), sample, `${args.join(" ")}: structuredContent`);
+  }
+});
+
+for (const keep of [true, false]) {
+  test(`R6 (R4-4): a follow-up whose Enter landed but whose acknowledgment failed still supersedes the run (keep: ${keep})`, async (t) => {
+    const f = await fixture(t);
+    const changed = f.rex.changed.bind(f.rex);
+    let original: string | null = null;
+    let sent: ToolResult | null = null;
+    f.rex.changed = async (block, ms) => {
+      const [first] = f.ctx.store.list();
+      if (!first?.sent_at) return await changed(block, ms);
+      f.rex.changed = changed;
+      original = first.command_id;
+      writeFileSync(resultPath(first), "original report");
+      f.rex.report("done", { app: "codex" });
+      // The follow-up's Enter reaches the pane, which writes its report and settles; then Rex
+      // reports that the key failed.
+      const actualKey = f.rex.key.bind(f.rex);
+      f.rex.key = async (b, key) => {
+        await actualKey(b, key);
+        f.rex.key = actualKey;
+        writeFileSync(resultPath(first), "follow-up report");
+        f.rex.report("done", { app: "codex" });
+        throw new Error("fixture acknowledgement lost after delivery");
+      };
+      sent = await f.call("send", { job: first.id, text: "fixture follow-up" });
+    };
+    const run = await f.call("run", f.launchArgs({ timeout: "2s", keep }));
+    assert(sent, "the follow-up was sent");
+    assert.equal((sent as ToolResult).isError, true, "the caller saw the failed acknowledgment");
+    assert.equal(run.isError, undefined, textOf(run));
+    const r = run.structuredContent;
+    assert.equal(r.job.command_id, original, "the run reports its own command");
+    assert.equal(r.result, null, "never the follow-up's report");
+    assert.doesNotMatch(everything(run), /follow-up report|original report/);
+    assert.equal(r.stage, "result");
+    assert.equal(r.error, SUPERSEDED);
+    assert.equal(f.rex.calls.some((call) => call[0] === "close"), false, "the pane is left open");
+    assert.equal(f.rex.present, true);
+    const stored = f.ctx.store.get(r.job.id);
+    assert.notEqual(stored.block_id, null, "the stored pane is kept");
+    assert.notEqual(stored.pending_command_id, null, "the follow-up's uncertain delivery stays pending");
+  });
+}
+
+test("R6 (R4-4): a follow-up refused before Enter leaves nothing pending", async (t) => {
+  const f = await fixture(t);
+  const job = await f.launch();
+  f.rex.report("done", { app: "codex" });
+  const waited = await f.call("wait", { jobs: [job.id], timeout: "2s" });
+  assert.equal(waited.isError, undefined, textOf(waited));
+  const actualType = f.rex.type.bind(f.rex);
+  f.rex.type = async () => {
+    f.rex.type = actualType;
+    throw new Error("fixture type failed");
+  };
+  const sent = await f.call("send", { job: job.id, text: "fixture follow-up" });
+  assert.equal(sent.isError, true);
+  const stored = f.ctx.store.get(job.id);
+  assert.equal(stored.pending_command_id, null);
+  assert.equal(stored.command_id, job.command_id);
+});
+
+test("R6-1: a pane close whose final SQLite write fails keeps the report already read and names the close stage", async (t) => {
+  const f = await fixture(t);
+  const changed = f.rex.changed.bind(f.rex);
+  f.rex.changed = async (block, ms) => {
+    const [first] = f.ctx.store.list();
+    if (!first?.sent_at) return await changed(block, ms);
+    f.rex.changed = changed;
+    writeFileSync(resultPath(first), "original report");
+    f.rex.report("done", { app: "codex" });
+    const db = new DatabaseSync(join(f.stateDir, "jobs.sqlite"));
+    try {
+      db.exec("CREATE TRIGGER fixture_close_failure BEFORE UPDATE OF block_id ON jobs WHEN NEW.block_id IS NULL BEGIN SELECT RAISE(ABORT, 'fixture close write failed'); END;");
+    } finally {
+      db.close();
+    }
+  };
+  const run = await f.call("run", f.launchArgs({ timeout: "2s" }));
+  assert.equal(run.isError, undefined, textOf(run));
+  const r = run.structuredContent;
+  assert.equal(r.result, "original report");
+  assert.equal(r.stage, "close");
+  assert.match(r.error ?? "", /fixture close write failed/);
+  assert.equal(f.rex.calls.some((call) => call[0] === "close"), true, "the pane close was asked for");
+});
+
+for (const scenario of ["timed out", "cancelled"] as const) {
+  test(`R6-2: a pane run that ${scenario} while running answers without waiting for an unrelated job lock holder`, async (t) => {
+    const f = await fixture(t);
+    const changed = f.rex.changed.bind(f.rex);
+    let release: (() => void) | null = null;
+    let lockedAt = 0;
+    const holdMs = 1500;
+    f.rex.changed = async (block, ms) => {
+      const [first] = f.ctx.store.list();
+      if (!first?.sent_at) return await changed(block, ms);
+      f.rex.changed = changed;
+      // An independent owner holds the job lock for a while.
+      release = await takeLock(paneLockDirectory(f.stateDir, first.id));
+      lockedAt = performance.now();
+      setTimeout(() => release?.(), holdMs);
+      if (scenario === "cancelled") f.made.abortAll();
+      await changed(block, ms);
+    };
+    t.after(async () => {
+      release?.();
+    });
+    const run = await f.call("run", f.launchArgs({ timeout: "100ms", ...(scenario === "cancelled" ? { keep: true } : {}) }));
+    const took = performance.now() - lockedAt;
+    assert(lockedAt > 0, "the lock was taken");
+    assert.equal(run.isError, undefined, textOf(run));
+    assert.equal(run.structuredContent.job.status, "running");
+    assert.equal(run.structuredContent.result, null);
+    assert.equal(run.structuredContent.error, undefined);
+    assert(took < holdMs / 2, `the run answered ${Math.round(took)}ms after the lock was taken, while it was still held`);
+    assert.equal(f.rex.calls.some((call) => call[0] === "close"), false);
+  });
+}
+
+test("R6-2: a pane run collecting a finished report stops waiting for a job lock at its deadline", async (t) => {
+  const f = await fixture(t);
+  const changed = f.rex.changed.bind(f.rex);
+  let release: (() => void) | null = null;
+  f.rex.changed = async (block, ms) => {
+    const [first] = f.ctx.store.list();
+    if (!first?.sent_at) return await changed(block, ms);
+    f.rex.changed = changed;
+    writeFileSync(resultPath(first), "original report");
+    f.rex.report("done", { app: "codex" });
+    release = await takeLock(paneLockDirectory(f.stateDir, first.id));
+  };
+  t.after(() => release?.());
+  const started = performance.now();
+  const run = await f.call("run", f.launchArgs({ timeout: "400ms" }));
+  const took = performance.now() - started;
+  release?.();
+  assert.equal(run.isError, undefined, textOf(run));
+  assert.equal(run.structuredContent.stage, "result");
+  assert.match(run.structuredContent.error ?? "", /timed out waiting for another rex-pack command/);
+  assert(took < 5000, `the run answered at ${Math.round(took)}ms, not after the lock's 60 s bound`);
+});
+
+test("R6-4: default CLI run keeps the parser's diagnostic through the pane close; SQLite and MCP keep the safe text", async (t) => {
+  saveEnv(t, "PATH", "REX_PACK_CONFIG", "FIXTURE_MODE");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-r64-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = malformedRex(root);
+  const work = join(root, "work");
+  mkdirSync(work);
+  const config = join(root, "config.json");
+  writeFileSync(config, JSON.stringify({ workers: { codex: { command: process.execPath } } }));
+  const path = `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`;
+  const stateDir = join(root, "state");
+  const cli = await new Promise<{ code: number | null; out: string; err: string }>((done) => {
+    const child = spawn(process.execPath, [join(REPO, "src", "cli.ts"), "run", "-w", "codex", "-d", work, "-t", "fixture", "--trust"], {
+      cwd: work, env: { HOME: root, PATH: path, REX_BLOCK: "fixture-parent", REX_PACK_CONFIG: config, REX_PACK_STATE_DIR: stateDir, FIXTURE_MODE: "process" },
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d: Buffer) => { out += d.toString(); });
+    child.stderr.on("data", (d: Buffer) => { err += d.toString(); });
+    child.on("close", (code) => done({ code, out, err }));
+  });
+  assert.equal(cli.code, 11, cli.err);
+  const row = JSON.parse(cli.out);
+  assert.equal(row.transport, "host");
+  assert.equal(row.status, "error");
+  assert.equal(row.block_id, null, "the default run closed the pane");
+  const diagnostic = parserMessage("FixtureReply\n");
+  assert.equal(row.detail, diagnostic, "CLI detail");
+  assert.equal(row.failure?.message, diagnostic, "CLI failure");
+  const db = new Store(join(stateDir, "jobs.sqlite"));
+  try {
+    const saved = db.get(row.id);
+    assert.equal(saved.detail, "Rex returned malformed process JSON");
+    assert.equal(saved.failure?.message, "Rex returned malformed process JSON");
+    assert.equal(saved.block_id, null);
+  } finally {
+    db.close();
+  }
+
+  process.env.PATH = path;
+  process.env.REX_PACK_CONFIG = config;
+  process.env.FIXTURE_MODE = "process";
+  const { call } = await connect(t, {
+    env: {}, parentBlock: "fixture-parent", parentCwd: work, verifyBlock: async () => "open", stateDir: () => stateDir,
+  });
+  const status = await call("status", { job: row.id });
+  assert.doesNotMatch(everything(status), /FixtureReply|Unexpected token/);
+  const ran = await call("run", { worker: "codex", task: "fixture", dir: work, trust: true });
+  assert.equal(ran.isError, undefined, textOf(ran));
+  assert.equal(ran.structuredContent.job.detail, "Rex returned malformed process JSON");
+  assert.doesNotMatch(everything(ran), /FixtureReply|Unexpected token/);
 });

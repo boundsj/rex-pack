@@ -34,6 +34,17 @@ const FLAG = /^--?[A-Za-z]/;
 
 /** An auth scheme word that a credential value can start with: `--authorization Bearer v` masks `v` too. */
 const SCHEME = /^(?:bearer|basic|token|digest)$/i;
+/**
+ * The one scheme word that is also commonly an auth method name (`--auth basic --password v`), so a
+ * credential option after it may be a flag of its own. After `Bearer`, `Token`, or `Digest` the next
+ * word is always the credential, even when it looks like an option (`Bearer -dash-bearer-token`).
+ */
+const METHOD_SCHEME = /^basic$/i;
+
+/** Whether the word after the scheme word `scheme` is a flag of its own rather than its credential. */
+function afterScheme(scheme: string, word: string, hasValue: boolean): boolean {
+  return METHOD_SCHEME.test(scheme) && separateFlag(word, hasValue);
+}
 
 /**
  * Whether `word`, right after an auth scheme word, is a flag of its own rather than the scheme's
@@ -68,10 +79,10 @@ export function maskArgs(args: readonly string[]): string[] {
     if (FLAG.test(arg) && isCredentialName(arg) && i + 1 < args.length) {
       out.push(MASK);
       i++;
-      // `--authorization Bearer v`: the scheme word alone is not the credential. A separate flag
-      // after it (`--auth basic --password v`) is left for the next pass, which masks a credential
-      // flag's value. Anything else, including a dash-prefixed value (`Bearer -tok`), is masked.
-      if (SCHEME.test(args[i]!) && i + 1 < args.length && !separateFlag(args[i + 1]!, i + 2 < args.length)) {
+      // `--authorization Bearer v`: the scheme word alone is not the credential. After `basic`, a
+      // separate credential flag (`--auth basic --password v`) is left for the next pass, which
+      // masks its value. Anything else, including a dash-prefixed value (`Bearer -tok`), is masked.
+      if (SCHEME.test(args[i]!) && i + 1 < args.length && !afterScheme(args[i]!, args[i + 1]!, i + 2 < args.length)) {
         out.push(MASK);
         i++;
       }
@@ -138,8 +149,8 @@ function maskFlagValues(text: string): string {
           continue;
         }
         const nextEnd = end + gap.length + (next?.length ?? 0);
-        // As in maskArgs: only a short flag, or a long credential flag with a value of its own, is separate.
-        const separate = next !== undefined && separateFlag(next, /^[ \t]+[^\s]/.test(text.slice(nextEnd)));
+        // As in maskArgs: only after `basic` can a short flag, or a credential flag with a value of its own, be separate.
+        const separate = next !== undefined && afterScheme(value, next, /^[ \t]+[^\s]/.test(text.slice(nextEnd)));
         if (next !== undefined && !separate) {
           out += text.slice(copied, end + gap.length) + masked(next.slice(0, bareLength(next)));
           copied = end + gap.length + bareLength(next);
