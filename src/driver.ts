@@ -196,6 +196,12 @@ const unreachableNotSent = (error: unknown): PromptNotSent => {
 /** A stop was recorded while the prompt was being typed, so it was not submitted. */
 export class PromptStopped extends Error {}
 
+/** Errors thrown by the submitting Enter itself: Rex may have delivered the key before it failed. */
+const enterUncertain = new WeakSet<object>();
+
+/** Whether `error` came from the Enter that submits a prompt, so the prompt may have been delivered. */
+export const enterMayHaveLanded = (error: unknown): boolean => typeof error === "object" && error !== null && enterUncertain.has(error);
+
 /**
  * Runs the final stop check and the keystroke that submits or approves, as one critical section
  * shared with the code that records a stop. A stop is then recorded either before the check (and
@@ -256,7 +262,13 @@ export async function send(
       return await dispatch(async () => {
         if (isStopped?.()) throw new PromptStopped("the job was stopped while its prompt was typed, so it was not submitted");
         const at = clock.now();
-        await rex.key(block, "enter");
+        try {
+          await rex.key(block, "enter");
+        } catch (error) {
+          // Rex may have delivered the key before the failure: the prompt's delivery is unknown.
+          if (typeof error === "object" && error !== null) enterUncertain.add(error);
+          throw error;
+        }
         return at;
       });
     }

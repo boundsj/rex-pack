@@ -366,8 +366,10 @@ export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOp
   let stage: RunStage = "wait";
   let observed: ObservedJob | null = null;
   let text: string | null = null;
+  const timeout = timeoutArg(opts);
+  const deadline = Date.now() + durationMs(timeout ?? "540s");
   try {
-    observed = await wait(ctx, job, timeoutArg(opts), opts.signal);
+    observed = await wait(ctx, job, timeout, opts.signal);
     stage = "result";
     // A pane row that moved on to another command (a follow-up sent meanwhile) describes that work:
     // the shared report file and the pane are the follow-up's now. Read and close nothing.
@@ -376,12 +378,26 @@ export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOp
     });
     if (job.transport === "pane") {
       if (observed.command_id !== job.command_id) return superseded();
+      // Still running (the wait timed out or was cancelled): there is no report to read and no
+      // settled pane to close, so return the pinned observation without waiting for the job lock.
+      const closeDue = !opts.keep && observed.block_id !== null && (["done", "no_result", "error", "exited"] as const).some((s) => s === observed!.status);
+      if (observed.status !== "done" && !closeDue) {
+        return { job: withRequests(observed), outcome: outcomeFor([observed]), result: null, notices, pruneHint: hint() };
+      }
       // Recheck ownership and read the report under the lock a follow-up send holds, so a send in
       // flight (its Enter delivered, its report written, its command ID not yet stored) can't hand
-      // this run the follow-up's report.
-      const collected = await collectPaneTurn(ctx, job, observed, opts.keep === true);
+      // this run the follow-up's report. The lock wait honors the run's deadline and cancellation;
+      // once cancelled, a free lock is still taken (one try) so a finished report is not lost.
+      const collected = await collectPaneTurn(ctx, job, observed, opts.keep === true, opts.signal?.aborted
+        ? { deadline: Date.now() }
+        : { deadline, ...(opts.signal ? { signal: opts.signal } : {}) });
       if (collected.superseded) return superseded();
       text = collected.text;
+      if (collected.closeError !== undefined) {
+        stage = "close";
+        observed = collected.job;
+        throw collected.closeError;
+      }
       return { job: withRequests(collected.job), outcome: outcomeFor([collected.job]), result: text, notices, pruneHint: hint() };
     }
     text = observed.status === "done" ? result(ctx, observed).text : null;

@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { PromptNotSent, PromptStopped, type Clock } from "./driver.ts";
+import { enterMayHaveLanded, PromptNotSent, PromptStopped, type Clock } from "./driver.ts";
 import { paneState, raceRead, type Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
 import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
@@ -695,9 +695,33 @@ async function submit(
     }
   }
 
-  const { turn, sentAt } = await transport.send(job, text, commandId);
-  return ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: job.event_seq }, {
-    status: "running", turn, command_id: commandId, event_seq: job.event_seq + 1,
+  if (!opts.steer) {
+    const { turn, sentAt } = await transport.send(job, text, commandId);
+    return ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: job.event_seq }, {
+      status: "running", turn, command_id: commandId, event_seq: job.event_seq + 1,
+      sent_at: new Date(sentAt).toISOString(), finished_at: null, failure: null, detail,
+      speed: null, speed_note: null,
+    });
+  }
+
+  // A pane follow-up records its command ID as pending before Enter can be delivered, so a run that
+  // still waits to collect the previous turn sees that the pane's next report is not its own.
+  const pending = ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: job.event_seq }, { pending_command_id: commandId });
+  if (pending.pending_command_id !== commandId) throw new Error(`job ${job.id} changed while its follow-up was being prepared; try again`);
+  let sentAt: number;
+  try {
+    ({ sentAt } = await transport.send(pending, text, commandId));
+  } catch (error) {
+    // Refused before Enter: nothing reached the worker, so nothing is pending. A failure of Enter
+    // itself may come after Rex delivered the key: the follow-up may be running, so it stays pending.
+    if (!enterMayHaveLanded(error)) {
+      ctx.store.updateIf(job.id, { turn: pending.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: commandId },
+        { pending_command_id: null });
+    }
+    throw error;
+  }
+  return ctx.store.updateIf(job.id, { turn: pending.turn, maxSeq: pending.event_seq, pendingCommandId: commandId }, {
+    status: "running", turn: null, command_id: commandId, event_seq: pending.event_seq + 1, pending_command_id: null,
     sent_at: new Date(sentAt).toISOString(), finished_at: null, failure: null, detail,
     speed: null, speed_note: null,
   });
@@ -1259,18 +1283,25 @@ export async function closeSettledPane(ctx: Ctx, observed: ObservedJob): Promise
  * the run's command with no send pending; otherwise the turn was superseded and nothing is read or
  * closed. Unless `keep`, the settled pane is closed under the same lock.
  */
-export async function collectPaneTurn(ctx: Ctx, launched: Job, observed: ObservedJob, keep: boolean): Promise<
-  { superseded: true } | { superseded: false; job: ObservedJob; text: string | null }
+export async function collectPaneTurn(
+  ctx: Ctx, launched: Job, observed: ObservedJob, keep: boolean, lockOpts: { deadline?: number; signal?: AbortSignal } = {},
+): Promise<
+  { superseded: true } | { superseded: false; job: ObservedJob; text: string | null; closeError?: unknown }
 > {
-  const release = await takeLock(paneLockDirectory(ctx.stateDir, launched.id));
+  const release = await takeLock(paneLockDirectory(ctx.stateDir, launched.id), lockOpts);
   try {
     const current = ctx.store.get(launched.id);
     if (current.command_id !== launched.command_id || current.pending_command_id !== null || observed.command_id !== launched.command_id) {
       return { superseded: true };
     }
     const text = observed.status === "done" ? result(ctx, observed).text : null;
-    const job = keep ? observed : (await closeSettledPaneLocked(ctx, observed)).job;
-    return { superseded: false, job, text };
+    if (keep) return { superseded: false, job: observed, text };
+    try {
+      return { superseded: false, job: (await closeSettledPaneLocked(ctx, observed)).job, text };
+    } catch (closeError) {
+      // The report was already read: a failed close (or its final write) never costs the caller it.
+      return { superseded: false, job: observed, text, closeError };
+    }
   } finally {
     release();
   }
@@ -1310,12 +1341,14 @@ async function closeSettledPaneLocked(ctx: Ctx, observed: ObservedJob) {
   }
 
   const stopped = await stopJob(ctx, job, { deliberate: false, ...(transport.name === "host" ? { observedEpoch } : {}) });
-  const withPane = (row: Job) => ({ ...observed, block_id: row.block_id, detail: row.detail });
   if (stopped.stop === "unconfirmed") {
-    return { job: withPane(stopped.job), pane: "unconfirmed" as const, reason: stopped.note };
+    // The stored note says why the pane may still be open.
+    return { job: { ...observed, block_id: stopped.job.block_id, detail: stopped.job.detail }, pane: "unconfirmed" as const, reason: stopped.note };
   }
   const closed = ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: job.event_seq, statuses: settled }, { block_id: null });
-  return { job: withPane(closed), pane: existed ? "closed" as const : "none" as const, reason: null };
+  // Only the pane changed: the caller's detail and failure stand, including the CLI's display copy
+  // of a parser diagnostic, which SQLite and MCP never hold.
+  return { job: { ...observed, block_id: closed.block_id }, pane: existed ? "closed" as const : "none" as const, reason: null };
 }
 
 export async function cleanupDone(ctx: Ctx, id: string): Promise<CleanupResult> {
