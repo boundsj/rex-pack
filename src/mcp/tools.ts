@@ -6,7 +6,7 @@ import { z } from "zod";
 import { Approvals } from "../config.ts";
 import { cancel, durationMs, followUp, recover, type LaunchOptions } from "../jobs.ts";
 import {
-  cleanupJobs, configOp, inspectWorkers, jobStatus, launchJob, playbooksOp, pruneOp, readResult, respondRequest, resumeJob,
+  cleanupJobs, configOp, inspectWorkers, jobStatus, launchAborted, launchJob, playbooksOp, pruneOp, readResult, respondRequest, resumeJob,
   runJob, usageOp, waitJobs, type DecisionInput,
 } from "../ops.ts";
 import { DEFAULT_PRUNE_AGE } from "../prune.ts";
@@ -23,6 +23,8 @@ export const TOOL_NAMES = [
 const DEFAULT_WAIT = "540s";
 
 const text = z.string().min(1);
+/** Text with at least one non-blank character; valid text is passed on exactly as given. */
+const nonBlank = z.string().refine((value) => value.trim().length > 0, { message: "must not be empty or only whitespace" });
 const Duration = z.string().refine((value) => {
   try {
     return Number.isFinite(durationMs(value));
@@ -34,9 +36,11 @@ const Seq = z.int().min(1).optional().describe("The request's sequence number (d
 const JobIds = z.array(text).min(1);
 
 const launchShape = {
-  worker: text.describe("Worker name, a built-in (claude, codex, agy, grok, muse, pi) or a configured one; see the workers tool"),
-  task: text.describe("The complete brief for the worker"),
-  dir: z.string().optional().describe("Folder the worker runs in; relative to the client's first root, else the server's folder"),
+  worker: nonBlank.describe("Worker name, a built-in (claude, codex, agy, grok, muse, pi) or a configured one; see the workers tool"),
+  task: nonBlank.describe("The complete brief for the worker"),
+  dir: z.string().optional().describe(
+    "Folder the worker runs in; relative to the client's first root, else the server's folder. A relative configured worker command is found from here too, as in the workers tool",
+  ),
   model: z.string().optional(),
   effort: z.string().optional(),
   speed: z.string().optional(),
@@ -51,15 +55,21 @@ const launchShape = {
 
 type LaunchInput = z.infer<z.ZodObject<typeof launchShape>>;
 
-async function launchOptions(caller: CallerContext, v: LaunchInput): Promise<LaunchOptions> {
+/** Launch options for one call. Throws, before anything is recorded, once `signal` has aborted. */
+async function launchOptions(caller: CallerContext, v: LaunchInput, signal: AbortSignal): Promise<LaunchOptions> {
   const retry: RetryOverrides = {
     ...(v.retry_usage_limits !== undefined ? { usageLimits: v.retry_usage_limits } : {}),
     ...(v.retry_after_interruption !== undefined ? { afterInterruption: v.retry_after_interruption } : {}),
   };
+  const workdir = await resolveDir(caller, v.dir, signal);
+  // Cancelled (or the server is shutting down) while the client's roots were being read: start nothing.
+  if (signal.aborted) throw launchAborted(signal);
   return {
     worker: v.worker,
     task: v.task,
-    workdir: await resolveDir(caller, v.dir),
+    workdir,
+    // The workers tool checks a relative command from the same folder, so the two agree.
+    commandCwd: workdir,
     ...(v.model ? { model: v.model } : {}),
     ...(v.effort !== undefined ? { effort: v.effort } : {}),
     ...(v.speed !== undefined ? { speed: v.speed } : {}),
@@ -75,23 +85,29 @@ async function launchOptions(caller: CallerContext, v: LaunchInput): Promise<Lau
 const optional = <K extends string, V>(key: K, value: V | null | undefined, keep = true) =>
   (value !== undefined && value !== null && keep ? { [key]: value } : {}) as Partial<Record<K, V>>;
 
-/** Turn a thrown error into an MCP error result. */
-async function guard(fn: () => Promise<CallToolResult> | CallToolResult): Promise<CallToolResult> {
-  try {
-    return await fn();
-  } catch (error) {
-    return errResult(error);
-  }
-}
-
 export interface ToolEnv {
   caller: CallerContext;
   deps: McpDeps;
   /** Aborts every in-flight wait when the server shuts down. */
   shutdown: AbortSignal;
+  /** Called with every tool call as it starts, so shutdown can let it finish. */
+  track?: (call: Promise<unknown>) => void;
 }
 
-export function registerTools(server: McpServer, { caller, deps, shutdown }: ToolEnv): void {
+export function registerTools(server: McpServer, { caller, deps, shutdown, track }: ToolEnv): void {
+  /** Turn a thrown error into an MCP error result, and let shutdown see the call until it settles. */
+  const guard = (fn: () => Promise<CallToolResult> | CallToolResult): Promise<CallToolResult> => {
+    const call = (async () => {
+      try {
+        return await fn();
+      } catch (error) {
+        return errResult(error);
+      }
+    })();
+    track?.(call);
+    return call;
+  };
+
   const heartbeat = <T>(extra: ToolExtra, label: string, fn: () => Promise<T>) =>
     withProgressHeartbeat(extra, { ...(deps.progressIntervalMs !== undefined ? { intervalMs: deps.progressIntervalMs } : {}), label }, fn);
 
@@ -99,11 +115,16 @@ export function registerTools(server: McpServer, { caller, deps, shutdown }: Too
     title: "Launch a worker",
     description: "Open a worker pane, send the brief, and return the job without waiting. A job that failed to start still has a durable job ID.",
     inputSchema: z.strictObject(launchShape),
-  }, (v) => guard(async () => {
-    const opts = await launchOptions(caller, v);
+  }, (v, extra) => guard(async () => {
+    const signal = callSignal(extra, shutdown);
+    const opts = await launchOptions(caller, v, signal);
     return await withCtx(caller, async (ctx) => {
-      const { job, notices, pruneHint } = await launchJob(ctx, opts);
-      return okResult({ job, ...optional("notices", notices, notices.length > 0), ...optional("prune_hint", pruneHint) });
+      const r = await launchJob(ctx, opts, { pruneHint: true, signal });
+      // A launch that stopped after its row was recorded still returns that durable job, never a bare error.
+      return okResult({
+        job: r.job, ...optional("launch_error", r.error), ...optional("notices", r.notices, r.notices.length > 0),
+        ...optional("prune_hint", r.pruneHint),
+      });
     });
   }));
 
@@ -130,11 +151,12 @@ export function registerTools(server: McpServer, { caller, deps, shutdown }: Too
     }),
   }, (v, extra) => guard(async () => {
     const { timeout, keep, ...launchInput } = v;
-    const opts = await launchOptions(caller, launchInput);
+    const signal = callSignal(extra, shutdown);
+    const opts = await launchOptions(caller, launchInput, signal);
     return await withCtx(caller, (ctx) => heartbeat(extra, `running ${v.worker}`, async () => {
-      const r = await runJob(ctx, opts, { timeout: timeout ?? DEFAULT_WAIT, keep: keep === true, signal: callSignal(extra, shutdown) });
+      const r = await runJob(ctx, opts, { timeout: timeout ?? DEFAULT_WAIT, keep: keep === true, signal, pruneHint: true });
       return okResult({
-        outcome: r.outcome, job: r.job, result: r.result,
+        outcome: r.outcome, job: r.job, result: r.result, ...optional("launch_error", r.error),
         ...optional("notices", r.notices, r.notices.length > 0), ...optional("prune_hint", r.pruneHint),
       });
     }));
@@ -148,7 +170,7 @@ export function registerTools(server: McpServer, { caller, deps, shutdown }: Too
     const status = await jobStatus(ctx, v.job, { events: v.events === true });
     if (status.kind === "events") return okResult({ job_id: status.job_id, events: status.events }, status.events);
     const { job, pane, requests, failure } = status.status;
-    return okResult({ job, pane: projectPane(pane), requests, failure });
+    return okResult({ job, pane: projectPane(pane, job.transport), requests, failure });
   })));
 
   server.registerTool("result", {
@@ -158,9 +180,9 @@ export function registerTools(server: McpServer, { caller, deps, shutdown }: Too
   }, (v) => guard(() => withCtx(caller, async (ctx) => {
     const r = readResult(ctx, v.job, { keep: v.keep === true });
     if (r.text === null) return errResult(`no result yet for ${v.job} (status ${r.job.status})`);
-    const out = okResult({ job: r.job, text: r.text }, r.text);
-    await r.closePane();
-    return out;
+    // The report is already read; closing never fails the call. Return the job as it now stands.
+    const job = await r.closePane();
+    return okResult({ job, text: r.text }, r.text);
   })));
 
   server.registerTool("send", {
@@ -244,7 +266,10 @@ export function registerTools(server: McpServer, { caller, deps, shutdown }: Too
   server.registerTool("workers", {
     title: "List workers",
     description: "Workers and their models. check probes sign-in without starting a turn.",
-    inputSchema: z.strictObject({ check: z.boolean().optional(), dir: z.string().optional() }),
+    inputSchema: z.strictObject({
+      check: z.boolean().optional(),
+      dir: z.string().optional().describe("Folder a relative configured command is found from; relative to the client's first root, else the server's folder"),
+    }),
   }, (v) => guard(async () => {
     const config = caller.config();
     const cwd = await resolveDir(caller, v.dir);
@@ -266,9 +291,7 @@ export function registerTools(server: McpServer, { caller, deps, shutdown }: Too
       if (action === "unset" && v.value !== undefined) issue.addIssue({ code: "custom", message: "unset takes no value", path: ["value"] });
     }),
   }, (v) => guard(() => {
-    const r = configOp(v.action ?? "get", { ...optional("key", v.key), ...optional("value", v.value) }, {
-      ...(deps.loadConfig ? { loadConfig: deps.loadConfig } : {}),
-    });
+    const r = configOp(v.action ?? "get", { ...optional("key", v.key), ...optional("value", v.value) }, { loadConfig: caller.config });
     return okResult({ path: r.path, config: maskConfig(r.config) });
   }));
 
@@ -288,9 +311,7 @@ export function registerTools(server: McpServer, { caller, deps, shutdown }: Too
     }),
   }, (v) => guard(async () => {
     const cwd = await resolveDir(caller, v.dir);
-    const base = {
-      cwd, ...optional("playbooksDir", deps.playbooksDir), ...optional("loadConfig", deps.loadConfig),
-    };
+    const base = { cwd, ...optional("playbooksDir", deps.playbooksDir), loadConfig: caller.config };
     const out = v.action === "remove"
       ? playbooksOp("remove", { ...base, name: v.name!, global: v.global === true })
       : playbooksOp("list", base);
@@ -321,7 +342,7 @@ export function registerTools(server: McpServer, { caller, deps, shutdown }: Too
     inputSchema: z.strictObject({ older_than: Duration.optional(), dry_run: z.boolean().optional() }),
   }, (v) => guard(async () => {
     const report = await pruneOp({ olderThanMs: durationMs(v.older_than ?? DEFAULT_PRUNE_AGE), dryRun: v.dry_run === true }, {
-      parentBlock: caller.parentBlock, ...optional("loadConfig", deps.loadConfig),
+      parentBlock: caller.parentBlock, loadConfig: caller.config,
     });
     return okResult({ ...report });
   }));

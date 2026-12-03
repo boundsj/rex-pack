@@ -78,27 +78,40 @@ interface ProbeRun {
   error?: Error;
 }
 
-/** Run a short probe without blocking the event loop: no stdin, captured output, killed at the timeout. */
+/**
+ * Run a short probe without blocking the event loop: no stdin, captured output. The timeout bounds
+ * the whole probe, pipes included: a helper the command left running with its output open can't
+ * hold the answer past it. On timeout the child is killed, its pipes released, and the run reports
+ * a timeout error.
+ */
 function probe(command: string, args: string[], opts: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number; maxBuffer: number }): Promise<ProbeRun> {
   return new Promise((done) => {
     let stdout = "";
     let stderr = "";
     let error: Error | undefined;
     let finished = false;
+    let timer: NodeJS.Timeout | undefined;
+    let child: ReturnType<typeof spawn>;
     const finish = (run: ProbeRun) => {
       if (finished) return;
       finished = true;
+      if (timer) clearTimeout(timer);
       done(run);
     };
-    let child;
     try {
-      child = spawn(command, args, {
-        env: opts.env, cwd: opts.cwd, timeout: opts.timeoutMs, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "pipe"],
-      });
+      child = spawn(command, args, { env: opts.env, cwd: opts.cwd, stdio: ["ignore", "pipe", "pipe"] });
     } catch (e) {
       finish({ status: null, signal: null, stdout, stderr, error: e instanceof Error ? e : new Error(String(e)) });
       return;
     }
+    timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      // Stop collecting now: whoever else holds these pipes keeps them, but not this process's wait.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      finish({ status: null, signal: "SIGKILL", stdout, stderr, error: new Error("probe timed out") });
+    }, opts.timeoutMs);
     const collect = (which: "stdout" | "stderr") => (chunk: string) => {
       if (which === "stdout") stdout += chunk;
       else stderr += chunk;
@@ -107,8 +120,11 @@ function probe(command: string, args: string[], opts: { env: NodeJS.ProcessEnv; 
         child.kill("SIGKILL");
       }
     };
-    child.stdout.setEncoding("utf8").on("data", collect("stdout"));
-    child.stderr.setEncoding("utf8").on("data", collect("stderr"));
+    child.stdout!.setEncoding("utf8").on("data", collect("stdout"));
+    child.stderr!.setEncoding("utf8").on("data", collect("stderr"));
+    // A destroyed pipe can report an error after the timeout; it changes nothing.
+    child.stdout!.on("error", () => undefined);
+    child.stderr!.on("error", () => undefined);
     child.on("error", (e) => finish({ status: null, signal: null, stdout, stderr, error: e }));
     child.on("close", (status, signal) => finish({ status, signal, stdout, stderr, ...(error ? { error } : {}) }));
   });
@@ -123,7 +139,9 @@ export interface WorkerCheck {
  * Probe whether a worker is signed in without starting a turn. Null for workers rex-pack can't probe.
  * A relative configured command is resolved from `cwd` (default: this process's working folder).
  */
-export async function checkWorker(worker: Worker, opts: { installed?: boolean; cwd?: string } = {}): Promise<WorkerCheck | null> {
+export async function checkWorker(
+  worker: Worker, opts: { installed?: boolean; cwd?: string; timeoutMs?: number } = {},
+): Promise<WorkerCheck | null> {
   const provider = worker.adapter.name;
   if (provider !== "claude" && provider !== "codex" && provider !== "grok" && provider !== "muse") return null;
   const sdk = provider === "claude" ? { sdkInstalled: sdkInstalled() } : {};
@@ -140,7 +158,7 @@ export async function checkWorker(worker: Worker, opts: { installed?: boolean; c
   }
   const run = await probe(command, claude ? ["auth", "status", "--json"] : provider === "muse" ? ["usage"] : ["login", "status"], {
     env: claude ? claudeEnvironment(claudeConfigDirEnv()) : process.env,
-    cwd: tmpdir(), timeoutMs: provider === "muse" ? 20_000 : 5_000, maxBuffer: 128 * 1024,
+    cwd: tmpdir(), timeoutMs: opts.timeoutMs ?? (provider === "muse" ? 20_000 : 5_000), maxBuffer: 128 * 1024,
   });
   if (run.error || run.signal) return { status: "unverified", ...sdk };
   if (claude) {
@@ -171,25 +189,66 @@ export async function inspectWorkers(config: Config, opts: { check?: boolean; cw
 
 export interface LaunchJobResult {
   job: Job;
-  /** Advice about saved settings, in the order launch gave it. Also passed to `opts.notice` as it arrives. */
+  /**
+   * Advice about saved settings, in the order launch gave it, with credential args masked. The
+   * runnable, unmasked advice goes only to `opts.notice` as it arrives.
+   */
   notices: string[];
   /** A one-line hint to prune old state once it is large, else null. Never fails the launch. */
   pruneHint: string | null;
+  /**
+   * Why the launch stopped after its job row was recorded (the row is returned as it stands, with
+   * its pane if one opened), else absent. The job may still be launching: wait or status settles it.
+   */
+  error?: string;
 }
 
-async function launchCollecting(ctx: Ctx, opts: LaunchOptions): Promise<{ job: Job; notices: string[] }> {
+export interface LaunchJobOptions {
+  /** Compute the prune hint (it scans the state folder). Default false. */
+  pruneHint?: boolean;
+  /** Refuse to start (no row, no pane) once this has aborted. */
+  signal?: AbortSignal;
+}
+
+/** The error to throw when a call was cancelled before it started a launch. */
+export const launchAborted = (signal: AbortSignal): Error =>
+  signal.reason instanceof Error ? signal.reason : new Error("cancelled before the launch started");
+
+async function launchCollecting(
+  ctx: Ctx, opts: LaunchOptions, signal?: AbortSignal,
+): Promise<{ job: Job; notices: string[]; error?: string }> {
+  // Nothing has been recorded or opened yet: a cancelled call starts nothing.
+  if (signal?.aborted) throw launchAborted(signal);
   const notices: string[] = [];
-  const job = await launch(ctx, {
-    ...opts,
-    notice: (message) => {
-      notices.push(message);
-      opts.notice?.(message);
-    },
-  });
-  return { job, notices };
+  let created: string | null = null;
+  try {
+    const job = await launch(ctx, {
+      ...opts,
+      notice: (message, masked) => {
+        notices.push(masked);
+        opts.notice?.(message, masked);
+      },
+      created: (id) => {
+        created = id;
+        opts.created?.(id);
+      },
+    });
+    return { job, notices };
+  } catch (error) {
+    if (created === null) throw error;
+    // The row exists (and a pane may be open): hand back its durable ID so a caller never launches twice.
+    let job: Job;
+    try {
+      job = ctx.store.get(created);
+    } catch {
+      throw error;
+    }
+    return { job, notices, error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
-function safePruneHint(ctx: Ctx): string | null {
+/** A hint to prune old state once it is large, else null. Never throws. */
+export function safePruneHint(ctx: Ctx): string | null {
   try {
     return pruneHint(ctx.stateDir);
   } catch {
@@ -198,10 +257,13 @@ function safePruneHint(ctx: Ctx): string | null {
   }
 }
 
-/** Open a worker pane and send the brief. */
-export async function launchJob(ctx: Ctx, opts: LaunchOptions): Promise<LaunchJobResult> {
-  const { job, notices } = await launchCollecting(ctx, opts);
-  return { job, notices, pruneHint: safePruneHint(ctx) };
+/**
+ * Open a worker pane and send the brief. An error after the job row was recorded is returned in
+ * `error` with that row, not thrown.
+ */
+export async function launchJob(ctx: Ctx, opts: LaunchOptions, o: LaunchJobOptions = {}): Promise<LaunchJobResult> {
+  const { job, notices, error } = await launchCollecting(ctx, opts, o.signal);
+  return { job, notices, pruneHint: o.pruneHint ? safePruneHint(ctx) : null, ...(error !== undefined ? { error } : {}) };
 }
 
 export interface WaitJobsOptions extends TimeoutOption {
@@ -242,7 +304,10 @@ export async function waitJobs(ctx: Ctx, ids: string[], opts: WaitJobsOptions = 
 export interface RunJobOptions extends TimeoutOption {
   /** Leave the settled pane open for a follow-up. */
   keep?: boolean;
+  /** Before the launch: start nothing. After it: stop waiting and report the job as it stands. */
   signal?: AbortSignal;
+  /** Compute the prune hint (it scans the state folder). Default false. */
+  pruneHint?: boolean;
 }
 
 export interface RunJobResult extends LaunchJobResult {
@@ -254,11 +319,16 @@ export interface RunJobResult extends LaunchJobResult {
 
 /** Launch, wait, read the report of the observed turn, and close that settled pane unless `keep`. */
 export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOptions = {}): Promise<RunJobResult> {
-  const { job, notices } = await launchCollecting(ctx, launchOpts);
+  const { job, notices, error } = await launchCollecting(ctx, launchOpts, opts.signal);
+  const hint = () => (opts.pruneHint ? safePruneHint(ctx) : null);
+  if (error !== undefined) {
+    // The launch stopped partway: report the recorded job as it stands rather than wait on it.
+    return { job: withRequests(job), outcome: outcomeFor([job]), result: null, notices, pruneHint: hint(), error };
+  }
   const observed = await wait(ctx, job, timeoutArg(opts), opts.signal);
   const text = observed.status === "done" ? result(ctx, observed).text : null;
   const finished = opts.keep ? observed : (await closeSettledPane(ctx, observed)).job;
-  return { job: withRequests(finished), outcome: outcomeFor([finished]), result: text, notices, pruneHint: safePruneHint(ctx) };
+  return { job: withRequests(finished), outcome: outcomeFor([finished]), result: text, notices, pruneHint: hint() };
 }
 
 // --- status, result, requests, resume, cleanup ---------------------------------------------
@@ -278,17 +348,18 @@ export interface ReadResult {
   /** The report, or null when there is none yet. */
   text: string | null;
   /**
-   * Close the settled pane unless `keep` or there is no report. Best effort: never rejects. Call it
-   * after the report is delivered, so a pane that will not close can't cost the caller the report.
+   * Close the settled pane unless `keep` or there is no report, and return the job as it then
+   * stands (`block_id` null once its pane closed). Best effort: never rejects. Call it after the
+   * report is delivered, so a pane that will not close can't cost the caller the report.
    */
-  closePane: () => Promise<void>;
+  closePane: () => Promise<Job>;
 }
 
 export function readResult(ctx: Ctx, id: string, opts: { keep?: boolean } = {}): ReadResult {
   const r = result(ctx, id);
-  const closePane = async () => {
-    if (opts.keep || r.text === null) return;
-    await closeSettledPane(ctx, r.job).catch(() => undefined);
+  const closePane = async (): Promise<Job> => {
+    if (opts.keep || r.text === null) return r.job;
+    return await closeSettledPane(ctx, r.job).then((closed) => closed.job, () => r.job);
   };
   return { job: r.job, text: r.text, closePane };
 }
@@ -342,9 +413,20 @@ export interface ResumeJobOptions extends TimeoutOption {
   signal?: AbortSignal;
 }
 
-export type ResumeJobResult =
-  | { resumed: false; job: Job; action: ResumeResult["action"]; reason: string | null; outcome: Outcome }
-  | { resumed: true; job: JobWithRequests; action: ResumeResult["action"]; reason: null; outcome: Outcome };
+export interface ResumeJobResult {
+  resumed: boolean;
+  /**
+   * The job as observed. When a live worker refused the resume, its live status and pending
+   * requests (as status reports them), so a blocked worker is not shown as merely running.
+   */
+  job: JobWithRequests;
+  action: ResumeResult["action"];
+  /** Why nothing was resumed, or why a resumed replacement is still starting; else null. */
+  reason: string | null;
+  outcome: Outcome;
+}
+
+const ACTIVE: readonly string[] = ["launching", "running", "blocked", "waiting"];
 
 /** Resume an interrupted worker in a new pane, then wait for it; one deadline covers both. */
 export async function resumeJob(ctx: Ctx, id: string, opts: ResumeJobOptions = {}): Promise<ResumeJobResult> {
@@ -352,10 +434,20 @@ export async function resumeJob(ctx: Ctx, id: string, opts: ResumeJobOptions = {
   const deadline = opts.deadline ?? Date.now() + (opts.timeoutMs ?? durationMs(timeout ?? "540s"));
   const outcome = await resume(ctx, id, { mode: "manual", deadline, ...(opts.signal ? { signal: opts.signal } : {}) });
   if (!outcome.resumed) {
-    return { resumed: false, job: outcome.job, action: outcome.action, reason: outcome.reason, outcome: outcomeFor([outcome.job]) };
+    let job: JobWithRequests = withRequests(outcome.job);
+    if (ACTIVE.includes(outcome.job.status)) {
+      // Still active (a live host refused): report it the way status does, with its open requests.
+      try {
+        const live = await liveStatus(ctx, id);
+        job = { ...live.job, requests: live.requests };
+      } catch {
+        // The stored row is still the best answer.
+      }
+    }
+    return { resumed: false, job, action: outcome.action, reason: outcome.reason, outcome: outcomeFor([job]) };
   }
   const observed = await wait(ctx, outcome.job, `${Math.max(0, deadline - Date.now())}ms`, opts.signal);
-  return { resumed: true, job: withRequests(observed), action: outcome.action, reason: null, outcome: outcomeFor([observed]) };
+  return { resumed: true, job: withRequests(observed), action: outcome.action, reason: outcome.reason, outcome: outcomeFor([observed]) };
 }
 
 /**
@@ -478,17 +570,30 @@ const REX_BLOCK_MISSING = "REX_BLOCK is not set: run inside a Rex pane (or prefi
 export function pruneCtx(dryRun: boolean, deps: { parentBlock?: string; loadConfig?: typeof loadConfig } = {}): Ctx | null {
   const parentBlock = deps.parentBlock ?? process.env.REX_BLOCK;
   if (!parentBlock) throw new Error(REX_BLOCK_MISSING);
-  // "link/" would make lstat follow the link, so check the last component without trailing separators.
-  const root = stateRoot().replace(/(.)\/+$/, "$1");
+  const root = stateEntry(stateRoot());
   const entry = lstatSync(root, { throwIfNoEntry: false });
   if (!entry) return null;
   if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`${root} is not a plain folder; nothing was pruned`);
   const stateDir = realpathSync(root);
   const db = join(stateDir, "jobs.sqlite");
   if (!existsSync(db)) return null;
-  return {
-    store: dryRun ? Store.readOnly(db) : new Store(db), rex: cliRex(parentBlock), stateDir, parentBlock, config: (deps.loadConfig ?? loadConfig)(),
-  };
+  // Everything that can fail comes before the database is opened, so a failure leaves nothing open.
+  const config = (deps.loadConfig ?? loadConfig)();
+  const rex = cliRex(parentBlock);
+  return { store: dryRun ? Store.readOnly(db) : new Store(db), rex, stateDir, parentBlock, config };
+}
+
+/**
+ * The configured folder's own entry, spelled so lstat looks at it rather than through it: "link/",
+ * "link/." and "link/./" all name the link's target, so trailing separators and "." components go.
+ */
+export function stateEntry(path: string): string {
+  let out = path;
+  for (let prev = ""; prev !== out;) {
+    prev = out;
+    out = out.replace(/(.)\/+$/, "$1").replace(/(.)\/\.$/, "$1");
+  }
+  return out;
 }
 
 /**

@@ -11,7 +11,7 @@ import { Approvals, loadConfig } from "./config.ts";
 import type { RetryOverrides } from "./workers.ts";
 import {
   cleanupJobs, configOp, exitFor, inspectWorkers, jobStatus, launchJob, playbooksOp, pruneOp, readResult, respondRequest,
-  resumeJob, runJob, usageOp, usageTimeoutMs, waitJobs, UsageOpError, type DecisionInput,
+  resumeJob, runJob, safePruneHint, usageOp, usageTimeoutMs, waitJobs, UsageOpError, type DecisionInput,
 } from "./ops.ts";
 import { Store } from "./store.ts";
 import { chartOptions, renderUsageChart, usage } from "./usage/index.ts";
@@ -321,13 +321,21 @@ async function dispatch(
         ...(Object.keys(retry).length ? { retry } : {}),
       };
       if (cmd === "launch") {
-        const { job, pruneHint } = await launchJob(c, opts);
+        const { job, error } = await launchJob(c, opts);
         print(job);
+        if (error !== undefined) stderr.write(`rex-pack: the launch of ${job.id} stopped: ${error}\n`);
+        // The receipt comes first: the hint scans the state folder.
+        const pruneHint = safePruneHint(c);
         if (pruneHint) stderr.write(pruneHint + "\n");
+        if (error !== undefined) return 1;
         return exitFor([job]) === 124 ? 0 : exitFor([job]);
       }
       const run = await runJob(c, opts, { ...(v.timeout !== undefined ? { timeout: v.timeout } : {}), keep: v.keep === true });
       print(run.job);
+      if (run.error !== undefined) {
+        stderr.write(`rex-pack: the launch of ${run.job.id} stopped: ${run.error}\n`);
+        return 1;
+      }
       if (run.result) stdout.write("\n" + run.result);
       return exitFor([run.job]);
     }
@@ -415,7 +423,9 @@ async function dispatch(
       const deadline = Date.now() + durationMs(v.timeout ?? "540s");
       const outcome = await resumeJob(context(), id, { deadline });
       if (!outcome.resumed) {
-        print({ ...outcome.job, action: outcome.action, resumed: false, reason: outcome.reason });
+        // The CLI's refusal prints the row without a requests list, as it always has.
+        const { requests: _requests, ...job } = outcome.job;
+        print({ ...job, action: outcome.action, resumed: false, reason: outcome.reason });
         if (outcome.job.status === "done") return 0;
         stderr.write(`rex-pack: ${id} was not resumed: ${outcome.reason ?? outcome.action}\n`);
         return 1;

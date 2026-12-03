@@ -2,56 +2,18 @@
 // a client shows and the structure an agent reads can never disagree about what was redacted.
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Config } from "../config.ts";
-import { redactSecrets } from "../update/types.ts";
+import { maskArgs, maskArgText } from "../secrets.ts";
+import { redactMarkdownSecrets } from "../update/types.ts";
 
-const MASK = "***";
-/** A flag or variable name that carries a credential. */
-const SECRET_NAME = /(token|secret|key|password|passwd|auth|bearer|credential|cookie)/i;
-const FLAG_WORD = String.raw`--?[A-Za-z0-9][\w.-]*`;
-const VALUE = String.raw`[^\s"',\]\}]+`;
+export { maskArgs, maskArgText } from "../secrets.ts";
 
-/** `--api-key=v`, `-token=v`, and `API_KEY=v` style pairs inside one piece of text. */
-const FLAG_EQUALS = new RegExp(String.raw`(^|[\s"'\[,(])(${FLAG_WORD})=(${VALUE})`, "g");
-/** `--api-key v` with a space between flag and value. */
-const FLAG_SPACE = new RegExp(String.raw`(^|[\s"'\[,(])(${FLAG_WORD})([ \t]+)(?!-)(${VALUE})`, "g");
-/** `"--api-key","v"` inside a JSON array (as launch migration advice prints saved args). */
-const FLAG_JSON_PAIR = new RegExp(String.raw`(["'])(${FLAG_WORD})\1(\s*,\s*)(["'])((?:\\.|(?!\4).)*)\4`, "g");
-/** `GITHUB_TOKEN=v` environment-style assignments. */
-const ENV_PAIR = new RegExp(String.raw`(^|[\s"'\[,(])([A-Za-z_][A-Za-z0-9_]*)=(${VALUE})`, "g");
-
-/** Mask credential-bearing flag/value and NAME=value pairs in free text. */
-export function maskArgText(text: string): string {
-  return text
-    .replace(FLAG_JSON_PAIR, (all, q, flag: string, sep, q2, value: string) =>
-      SECRET_NAME.test(flag) && !flag.includes("=") && value !== MASK ? `${q}${flag}${q}${sep}${q2}${MASK}${q2}` : all)
-    .replace(FLAG_EQUALS, (all, pre, flag: string) => (SECRET_NAME.test(flag) ? `${pre}${flag}=${MASK}` : all))
-    .replace(FLAG_SPACE, (all, pre, flag: string, gap) => (SECRET_NAME.test(flag) ? `${pre}${flag}${gap}${MASK}` : all))
-    .replace(ENV_PAIR, (all, pre, name: string) => (SECRET_NAME.test(name) ? `${pre}${name}=${MASK}` : all));
-}
-
-/** Mask credential values in an argv-style list: `--flag=v`, `--flag v` pairs, and `NAME=v`. */
-export function maskArgs(args: readonly string[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    const eq = arg.indexOf("=");
-    if (eq > 0) {
-      out.push(SECRET_NAME.test(arg.slice(0, eq)) ? `${arg.slice(0, eq)}=${MASK}` : arg);
-      continue;
-    }
-    out.push(arg);
-    const next = args[i + 1];
-    if (/^--?[A-Za-z]/.test(arg) && SECRET_NAME.test(arg) && next !== undefined && !next.startsWith("-")) {
-      out.push(MASK);
-      i++;
-    }
-  }
-  return out;
-}
-
-/** Redact one string: terminal escapes, URL credentials and queries, known token shapes, and secret flags. */
+/**
+ * Redact one string: terminal escapes, URL credentials and queries, known token shapes, and secret
+ * flags. Markdown around a URL (a link's closing parenthesis, a sentence's period) and a plain
+ * in-page anchor such as `#tests` are kept.
+ */
 export function sanitizeText(text: string): string {
-  return maskArgText(redactSecrets(text));
+  return maskArgText(redactMarkdownSecrets(text));
 }
 
 /** Deep copy with every string sanitized. Object keys and non-string values are kept. Never mutates its input. */
@@ -81,26 +43,40 @@ export function maskConfig(config: Config): Config {
 }
 
 const PANE_FIELDS = ["state", "kind", "app", "effective_app", "msg", "updated_at", "alive", "unreachable"] as const;
+const HOST_FIELDS = ["alive", "unreachable"] as const;
 const OUTCOME_FIELDS = [
   "status", "detail", "turn", "seq", "epoch", "model", "speed", "speedNote", "resetAt", "waitReason",
-  "interruptionReason", "heldForInspection", "continuationTurn", "failure",
+  "interruptionReason", "heldForInspection", "continuationTurn",
 ] as const;
+const FAILURE_FIELDS = ["class", "message", "code", "retryable", "resetAt"] as const;
 
+const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** Only scalar values: a field that should hold a string or number never smuggles a nested object out. */
 function pick(source: Record<string, unknown>, fields: readonly string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const field of fields) if (source[field] !== undefined) out[field] = source[field];
+  for (const field of fields) {
+    const value = source[field];
+    if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") out[field] = value;
+  }
   return out;
 }
 
 /**
- * Only the public fields of a live pane record: a pane status file can carry arbitrary extra keys,
- * and those are not passed through. Host requests and outcomes are reported separately by status.
+ * Only the public fields of a live pane record, chosen by the job's transport. A pane worker's
+ * status file can carry arbitrary extra keys, including one named like a host outcome: none of them
+ * pass. A host's turn outcome keeps its typed fields, and its failure only class, message, code,
+ * retryable, and resetAt. Host requests are reported separately by status.
  */
-export function projectPane(pane: unknown): Record<string, unknown> | null {
-  if (pane === null || typeof pane !== "object") return null;
-  const record = pane as Record<string, unknown>;
-  const out = pick(record, PANE_FIELDS);
-  if (record.outcome !== null && typeof record.outcome === "object") out.outcome = pick(record.outcome as Record<string, unknown>, OUTCOME_FIELDS);
+export function projectPane(pane: unknown, transport: "pane" | "host"): Record<string, unknown> | null {
+  if (!isRecord(pane)) return null;
+  if (transport === "pane") return pick(pane, PANE_FIELDS);
+  const out = pick(pane, HOST_FIELDS);
+  if (isRecord(pane.outcome)) {
+    const outcome = pick(pane.outcome, OUTCOME_FIELDS);
+    if (isRecord(pane.outcome.failure)) outcome.failure = pick(pane.outcome.failure, FAILURE_FIELDS);
+    out.outcome = outcome;
+  }
   return out;
 }
 

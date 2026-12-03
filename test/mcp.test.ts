@@ -15,10 +15,13 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ListRootsRequestSchema, ProgressNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { main } from "../src/cli.ts";
 import type { Config } from "../src/config.ts";
-import { hostDirectory, socketFor, stopRecordPath } from "../src/host/hoststate.ts";
+import { hostDirectory, paneLockDirectory, socketFor, stopRecordPath, takeLock } from "../src/host/hoststate.ts";
 import type { LogEvent } from "../src/host/protocol.ts";
 import { resultPath, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
 import { firstRootDir, type McpDeps } from "../src/mcp/context.ts";
+import { maskArgs, maskArgText, projectPane, sanitizeText } from "../src/mcp/format.ts";
+import { checkWorker, stateEntry } from "../src/ops.ts";
+import { resolveWorker } from "../src/workers.ts";
 import { withProgressHeartbeat } from "../src/mcp/progress.ts";
 import { createRexPackMcpServer, INSTRUCTIONS, SKILL_URI } from "../src/mcp/server.ts";
 import { TOOL_NAMES } from "../src/mcp/tools.ts";
@@ -85,10 +88,10 @@ function saveEnv(t: TestContext, ...keys: string[]) {
 }
 
 /** A client connected in memory to a server built from `deps`, collecting progress notifications. */
-async function connect(t: TestContext, deps: McpDeps, opts: { roots?: () => unknown[] } = {}) {
+async function connect(t: TestContext, deps: McpDeps, opts: { roots?: () => unknown[] | Promise<unknown[]> } = {}) {
   const made = await createRexPackMcpServer(deps);
   const client = new Client({ name: "mcp-test", version: "0.0.0" }, { capabilities: opts.roots ? { roots: {} } : {} });
-  if (opts.roots) client.setRequestHandler(ListRootsRequestSchema, async () => ({ roots: opts.roots!() }) as never);
+  if (opts.roots) client.setRequestHandler(ListRootsRequestSchema, async () => ({ roots: await opts.roots!() }) as never);
   const progress: Progress[] = [];
   client.setNotificationHandler(ProgressNotificationSchema, (n) => {
     progress.push({ ...(n.params as Omit<Progress, "at">), at: Date.now() });
@@ -116,7 +119,7 @@ interface FixtureOptions {
   config?: Config;
   /** The server's own folder (default: the work folder). */
   parentCwd?: string;
-  roots?: () => unknown[];
+  roots?: () => unknown[] | Promise<unknown[]>;
   progressIntervalMs?: number;
   /** Read the real config file (REX_PACK_CONFIG) instead of ctx.config. */
   realConfig?: boolean;
@@ -1605,4 +1608,404 @@ test("stdio: stdin EOF during an active wait aborts the wait and exits 0 with no
     after.close();
   }
   assert.equal(existsSync(stopRecordPath(join(s.root, "state"), "held")), false);
+});
+
+// ---------------------------------------------------------------------------------------------
+// 10. Round 1 review regressions
+
+test("R1-1: argv masking keeps ordinary flags and masks credential values, quoted or dash-prefixed", () => {
+  assert.deepEqual(
+    maskArgs(["--verbose", "--api-key", "v1", "--password", "-dash-secret", "--max-tokens", "4096", "--author", "alice",
+      "--auth-mode", "oauth", "OPENAI_API_KEY=v2", "MAX_TOKENS=5", "-c", "api_key=v3", "--token=v4"]),
+    ["--verbose", "--api-key", "***", "--password", "***", "--max-tokens", "4096", "--author", "alice",
+      "--auth-mode", "oauth", "OPENAI_API_KEY=***", "MAX_TOKENS=5", "-c", "api_key=***", "--token=***"],
+  );
+  assert.equal(maskArgText('args ["--verbose","--api-key","hunter2"] were read'), 'args ["--verbose","--api-key","***"] were read');
+  assert.equal(maskArgText(`'["--password","-dash-secret"]'`), `'["--password","***"]'`);
+  const text = sanitizeText(`ran --api-key "hunter2 two" --token='hunter2' --verbose --access-token hunter2 --password -dash-secret`);
+  assert.equal(text, `ran --api-key "***" --token='***' --verbose --access-token *** --password ***`);
+});
+
+test("R1-1: launch advice after an ordinary flag is masked in notices, the job detail, status, and ls", async (t) => {
+  const f = await fixture(t);
+  f.ctx.config = {
+    workers: { codex: { transport: "pane", args: ["-c", "service_tier=priority", "--verbose", "--api-key", "hunter2", "--password", "-dash-secret"] } },
+  };
+  const leaks = (r: ToolResult, what: string) => {
+    noSecrets(r, what);
+    assert.doesNotMatch(everything(r), /dash-secret/, `${what} leaked the dash-prefixed value`);
+  };
+  const r = await f.call("launch", f.launchArgs());
+  assert.equal(r.isError, undefined, textOf(r));
+  leaks(r, "launch");
+  assert.match(r.structuredContent.notices[0], /\["--verbose","--api-key","\*\*\*","--password","\*\*\*"\]/);
+  const id = r.structuredContent.job.id;
+  assert.match(r.structuredContent.job.detail, /were read as speed priority/);
+  assert.doesNotMatch(f.ctx.store.get(id).detail ?? "", /hunter2|dash-secret/, "the stored detail is masked at the source");
+  leaks(await f.call("status", { job: id }), "status");
+  leaks(await f.call("ls", { all: true }), "ls");
+  // The terminal still gets advice it can run.
+  assert.match((await f.cli(["launch", "-w", "codex", "-d", f.workdir, "-t", "x", "--trust"])).err, /hunter2/);
+});
+
+test("R1-2: a pane status file's outcome is never projected; a host failure keeps only its typed fields", async (t) => {
+  const f = await fixture(t);
+  const job = await f.launch();
+  f.rex.rec = {
+    state: "idle", app: "codex", updated_at: "2026-01-01T00:00:01Z",
+    outcome: { status: "error", failure: { class: "provider", message: "m", secret: "opaque-pw" }, extra: "opaque-pw" },
+  } as never;
+  const r = await f.call("status", { job: job.id });
+  assert.equal(r.isError, undefined, textOf(r));
+  assert.doesNotMatch(everything(r), /opaque-pw/);
+  assert.equal("outcome" in r.structuredContent.pane, false);
+  assert.deepEqual(projectPane({
+    alive: true, extra: "opaque-pw", requests: [{ id: "r" }],
+    outcome: {
+      status: "error", detail: "d", turn: 1, nested: { a: "opaque-pw" }, model: { value: "opaque-pw" },
+      failure: { class: "provider", message: "m", code: null, retryable: false, secret: "opaque-pw", resetAt: { x: "opaque-pw" } },
+    },
+  }, "host"), { alive: true, outcome: { status: "error", detail: "d", turn: 1, failure: { class: "provider", message: "m", code: null, retryable: false } } });
+});
+
+test("R1-3: an error after the split returns the durable job and its pane instead of a bare error", async (t) => {
+  const f = await fixture(t);
+  f.rex.status = async () => JSON.parse("not a status record");
+  for (const tool of ["launch", "run"] as const) {
+    const before = f.ctx.store.list().length;
+    const r = await f.call(tool, f.launchArgs(tool === "run" ? { timeout: "1s" } : {}));
+    assert.equal(r.isError, undefined, textOf(r));
+    const job = r.structuredContent.job;
+    assert.match(r.structuredContent.launch_error, /JSON/);
+    assert.equal(f.ctx.store.list().length, before + 1);
+    const stored = f.ctx.store.get(job.id);
+    assert.equal(stored.status, "launching", "delivery is unknown, so the row stays launching");
+    assert(stored.block_id, "the pane that opened is recorded");
+    assert.equal(job.block_id, stored.block_id);
+    if (tool === "run") assert.equal(r.structuredContent.outcome, "running");
+  }
+  const cli = await f.cli(["launch", "-w", "codex", "-d", f.workdir, "-t", "x", "--trust"]);
+  assert.equal(cli.code, 1);
+  assert.equal(typeof JSON.parse(cli.out).id, "string", "the CLI prints the job too");
+});
+
+test("R1-4: cancelling run or launch while roots/list is pending starts nothing; after the launch began, the worker keeps running", async (t) => {
+  let roots: () => unknown[] | Promise<unknown[]> = () => [];
+  const f = await fixture(t, undefined, undefined, { roots: () => roots() });
+  for (const tool of ["run", "launch"] as const) {
+    const asked = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<unknown[]>();
+    roots = () => { asked.resolve(); return reply.promise; };
+    const cancel = new AbortController();
+    const pending = f.call(tool, { worker: "codex", task: "x", trust: true, ...(tool === "run" ? { timeout: "0ms", keep: true } : {}) },
+      { signal: cancel.signal });
+    await asked.promise;
+    cancel.abort();
+    await assert.rejects(pending, /abort/i);
+    reply.resolve([{ uri: pathToFileURL(f.workdir).href }]);
+    await f.made.drain();
+    assert.equal(f.ctx.store.list().length, 0, `${tool}: no job after a cancelled call`);
+  }
+
+  // Cancelled once the launch has begun: the launch completes and the worker is left running.
+  const opening = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const open = f.rex.open.bind(f.rex);
+  f.rex.open = async (o) => { opening.resolve(); await gate.promise; return await open(o); };
+  const cancel = new AbortController();
+  const pending = f.call("run", f.launchArgs({ timeout: "30s" }), { signal: cancel.signal });
+  await opening.promise;
+  cancel.abort();
+  await assert.rejects(pending, /abort/i);
+  gate.resolve();
+  await f.made.drain();
+  const [job] = f.ctx.store.list();
+  assert(job && job.block_id, "the launched job keeps its pane");
+  assert.notEqual(job.status, "cancelled");
+  assert.equal(existsSync(stopRecordPath(f.stateDir, job.id)), false);
+});
+
+test("R1-5: stdin EOF during a delayed split finishes the launch, releases layout.lock, aborts observation, and exits 0", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-drain-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "work"));
+  mkdirSync(join(root, "state", "jobs"), { recursive: true });
+  const script = join(root, "server.ts");
+  const src = (path: string) => JSON.stringify(pathToFileURL(join(REPO, path)).href);
+  writeFileSync(script, `
+import { writeFileSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
+import { runMcpServer } from ${src("src/mcp/index.ts")};
+import { FakeClock, FakeRex } from ${src("test/fake-rex.ts")};
+const root = process.argv[2];
+const clock = new FakeClock();
+const rex = new FakeRex(clock);
+const open = rex.open.bind(rex);
+rex.open = async (o) => { writeFileSync(root + "/split-started", ""); await sleep(1500); return await open(o); };
+const usage = (_config, o) => new Promise((_, reject) => o.signal.addEventListener("abort", () => reject(new Error("aborted"))));
+process.exitCode = await runMcpServer({
+  env: {}, parentBlock: "parent", parentCwd: root + "/work", stateDir: () => root + "/state", verifyBlock: async () => "open",
+  rexFactory: () => rex, loadConfig: () => ({ workers: { codex: { transport: "pane" } } }), usage,
+  ctxExtras: { clock, skipInstallCheck: true },
+});
+`);
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", script, root], { cwd: root, stdio: ["pipe", "pipe", "pipe"] });
+  const exited = once(child, "exit") as Promise<[number | null, NodeJS.Signals | null]>;
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+  let stderr = "";
+  child.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
+  const frames: Array<Record<string, any>> = [];
+  let buffer = "";
+  child.stdout.on("data", (d: Buffer) => {
+    buffer += d.toString();
+    for (let i = buffer.indexOf("\n"); i >= 0; i = buffer.indexOf("\n")) {
+      frames.push(JSON.parse(buffer.slice(0, i)));
+      buffer = buffer.slice(i + 1);
+    }
+  });
+  const send = (frame: object) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+  send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "drain", version: "0" } } });
+  await until(() => frames.find((f) => f.id === 1), "initialize reply", 15_000);
+  send({ method: "notifications/initialized" });
+  send({ id: 2, method: "tools/call", params: { name: "usage", arguments: {} } });
+  send({ id: 3, method: "tools/call", params: { name: "launch", arguments: { worker: "codex", task: "x", dir: join(root, "work"), trust: true } } });
+  await until(() => existsSync(join(root, "split-started")), "the split to start", 15_000);
+  assert(existsSync(join(root, "state", "layout.lock")), "the launch holds the layout lock during the split");
+  child.stdin.end();
+  const [code, signal] = await Promise.race([exited, sleep(15_000).then(() => { throw new Error(`no exit: ${stderr}`); })]);
+  assert.deepEqual({ code, signal }, { code: 0, signal: null }, stderr);
+  const usageReply = frames.find((f) => f.id === 2);
+  assert.equal(usageReply?.result?.isError, true, "the usage call was aborted, not left hanging");
+  const launched = frames.find((f) => f.id === 3)?.result?.structuredContent?.job;
+  assert(launched, `the launch replied with its job: ${JSON.stringify(frames)}`);
+  assert.equal(existsSync(join(root, "state", "layout.lock")), false, "layout.lock was released");
+  const store = Store.readOnly(join(root, "state", "jobs.sqlite"));
+  try {
+    const row = store.get(launched.id);
+    assert.equal(row.block_id, "block:w1", "the opened pane is recorded");
+    assert.notEqual(row.status, "launching");
+  } finally {
+    store.close();
+  }
+});
+
+test("R1-6: a relative wrapper under the first root is found the same way by workers and by a launch without dir", async (t) => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-wrapper-")));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const project = join(base, "project");
+  const parent = join(base, "parent");
+  mkdirSync(join(project, "tools"), { recursive: true });
+  mkdirSync(parent);
+  const wrapper = join(project, "tools", "codex");
+  writeFileSync(wrapper, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const rex = new FakeRex(new FakeClock());
+  let config: Config = { workers: { codex: { command: "./tools/codex", transport: "pane" } } };
+  const stateDir = join(base, "state");
+  mkdirSync(join(stateDir, "jobs"), { recursive: true });
+  // No skipInstallCheck: the pane launch's own install check runs.
+  const { call } = await connect(t, {
+    env: {}, parentBlock: "parent", parentCwd: parent, verifyBlock: async () => "open", rexFactory: () => rex,
+    stateDir: () => stateDir, loadConfig: () => config, ctxExtras: { clock: rex.clock },
+  }, { roots: () => [{ uri: pathToFileURL(project).href }] });
+  const codex = (r: ToolResult) => r.structuredContent.workers.find((w: { name: string }) => w.name === "codex");
+  assert.equal(codex(await call("workers")).installed, true);
+  const pane = await call("launch", { worker: "codex", task: "x", trust: true });
+  assert.equal(pane.isError, undefined, textOf(pane));
+  assert.equal(rex.opened[0]!.command, wrapper, "the pane runs the file the check found");
+  // From the parent's folder neither finds it.
+  assert.equal(codex(await call("workers", { dir: parent })).installed, false);
+  const elsewhere = await call("launch", { worker: "codex", task: "x", trust: true, dir: parent });
+  assert.equal(elsewhere.isError, true);
+  assert.match(textOf(elsewhere), /isn't installed here/);
+
+  // A structured launch gets the same resolved file.
+  config = { workers: { codex: { command: "./tools/codex" } } };
+  const seen: string[] = [];
+  t.mock.method(HostTransport.prototype, "launch", async (_job: Job, spec: { worker: { command: string } }) => {
+    seen.push(spec.worker.command);
+    return { ok: false, block: null, status: "error", detail: "stopped by the test" };
+  });
+  const host = await call("launch", { worker: "codex", task: "x", trust: true });
+  assert.equal(host.isError, undefined, textOf(host));
+  assert.deepEqual(seen, [wrapper]);
+});
+
+test("R1-7: a manual resume ends at its deadline or cancellation while the job's lock is held, and while a provider exits", async (t) => {
+  const f = await fixture(t);
+  const job = await f.launch();
+  const lock = paneLockDirectory(f.stateDir, job.id);
+  const release = await takeLock(lock);
+  try {
+    let started = Date.now();
+    const timed = await f.call("resume", { job: job.id, timeout: "100ms" });
+    assert(Date.now() - started < 1000, `took ${Date.now() - started}ms`);
+    assert.equal(timed.isError, undefined, textOf(timed));
+    assert.equal(timed.structuredContent.resumed, false);
+    assert.match(timed.structuredContent.reason, /ran out of time/);
+
+    const cancel = new AbortController();
+    const pending = f.call("resume", { job: job.id, timeout: "30s" }, { signal: cancel.signal });
+    await sleep(100);
+    cancel.abort();
+    await assert.rejects(pending, /abort/i);
+    started = Date.now();
+    await f.made.drain();
+    assert(Date.now() - started < 1000, "the server stopped waiting for the lock once the client cancelled");
+  } finally {
+    release();
+  }
+  assert.equal(existsSync(lock), false, "no resume took the lock after it gave up");
+
+  // A host whose provider exited but which still answers alive: the grace period ends at the deadline.
+  const host = insertJob(f.ctx.store, f.root, "exiting-host", {
+    transport: "host", status: "running", turn: 1, host_epoch: 1, finished_at: null, job_dir: join(f.stateDir, "jobs", "exiting-host"),
+  });
+  let polls = 0;
+  t.mock.method(HostTransport.prototype, "events", () => [{ type: "turn.ended", turn: 1, interruptionReason: "provider_exited" }]);
+  t.mock.method(HostTransport.prototype, "live", async () => { polls++; return { alive: true, requests: [] }; });
+  const started = Date.now();
+  const exiting = await f.call("resume", { job: host.id, timeout: "150ms" });
+  assert.equal(exiting.isError, undefined, textOf(exiting));
+  assert(Date.now() - started < 1500, `took ${Date.now() - started}ms with a 150ms deadline (${polls} polls)`);
+  assert.equal(exiting.structuredContent.resumed, false);
+});
+
+test("R1-8: a resume refused by a live host reports its blocked status and pending requests, like status", async (t) => {
+  const f = await fixture(t);
+  const host = insertJob(f.ctx.store, f.root, "live-host", {
+    transport: "host", status: "running", turn: 1, host_epoch: 1, finished_at: null, job_dir: join(f.stateDir, "jobs", "live-host"),
+  });
+  const request = { id: "r1", seq: 1, turn: 1, blocking: true, kind: "command", title: "Continue?" };
+  t.mock.method(HostTransport.prototype, "events", () => []);
+  t.mock.method(HostTransport.prototype, "live", async () => ({ alive: true, requests: [request] }));
+  const status = await f.call("status", { job: host.id });
+  assert.equal(status.structuredContent.job.status, "blocked");
+  const refused = await f.call("resume", { job: host.id });
+  assert.equal(refused.isError, undefined, textOf(refused));
+  assert.equal(refused.structuredContent.resumed, false);
+  assert.equal(refused.structuredContent.outcome, "blocked");
+  assert.equal(refused.structuredContent.job.status, "blocked");
+  assert.deepEqual(refused.structuredContent.job.requests.map((r: { id: string }) => r.id), ["r1"]);
+  // The CLI's refusal keeps its shape: no requests list.
+  const cli = await f.cli(["resume", host.id]);
+  assert.equal(cli.code, 1);
+  assert.equal("requests" in JSON.parse(cli.out), false);
+});
+
+test("R1-9: a clean report keeps prose, ordinary flags, and Markdown links; credentials are still masked", async (t) => {
+  const f = await fixture(t);
+  const job = await f.launch();
+  f.ctx.store.update(job.id, { status: "done", finished_at: new Date().toISOString() });
+  const clean = [
+    "Basic checks passed.",
+    "Basic JavaScript and internationalization work.",
+    "Use --max-tokens 4096 with --author alice and --auth-mode oauth.",
+    "See [tests](https://example.com/page#tests).",
+    "And (https://example.com/a/b), then [L10](https://example.com/f.ts#L10-L20).",
+  ].join("\n") + "\n";
+  writeFileSync(resultPath(f.ctx.store.get(job.id)), clean);
+  const r = await f.call("result", { job: job.id, keep: true });
+  assert.equal(r.isError, undefined, textOf(r));
+  assert.equal(textOf(r), clean);
+  assert.equal(r.structuredContent.text, clean);
+  assert.equal(sanitizeText("[x](https://h.example/p?sig=abc). And https://h.example/#access_token=abc"), "[x](https://h.example/p). And https://h.example/");
+  assert.equal(sanitizeText("Authorization: Basic dXNlcjpwYXNz"), "Authorization: ***");
+  assert.equal(sanitizeText("curl with Basic dXNlcjpwYXNz now"), "curl with Basic *** now");
+  assert.equal(sanitizeText("Basic YWxhZGRpbjpvcGVuc2VzYW1l"), "Basic ***");
+});
+
+test("R1-10: an unparseable config file never reaches a tool result", async (t) => {
+  saveEnv(t, "REX_PACK_CONFIG");
+  const f = await fixture(t, undefined, undefined, { realConfig: true });
+  const path = join(f.root, "config.json");
+  process.env.REX_PACK_CONFIG = path;
+  writeFileSync(path, '{"workers": PlainMarkerValue_R1, "x": 1}');
+  for (const [tool, args] of [["usage", {}], ["config", {}], ["workers", {}], ["launch", f.launchArgs()], ["ls", {}], ["playbooks", {}]] as const) {
+    const r = await f.call(tool, args);
+    assert.equal(r.isError, true, tool);
+    assert.doesNotMatch(everything(r), /PlainMarker/, `${tool} echoed the file`);
+    assert.match(textOf(r), /invalid rex-pack config/, tool);
+    assert(textOf(r).includes(path), tool);
+  }
+});
+
+test("R1-11/R1-17: prune opens no database when the config can't load, and refuses a linked state folder spelled with /.", async (t) => {
+  saveEnv(t, "REX_PACK_STATE_DIR");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-prune-r1-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const state = join(root, "state");
+  mkdirSync(join(state, "jobs"), { recursive: true });
+  new Store(join(state, "jobs.sqlite")).close();
+  process.env.REX_PACK_STATE_DIR = state;
+  const { call } = await connect(t, {
+    env: {}, parentBlock: "parent", parentCwd: root, verifyBlock: async () => "open",
+    loadConfig: () => { throw new Error("broken config"); },
+  });
+  const readOnly = t.mock.method(Store, "readOnly");
+  const failed = await call("prune", { dry_run: true });
+  assert.equal(failed.isError, true);
+  assert.match(textOf(failed), /invalid rex-pack config/);
+  assert.equal(readOnly.mock.callCount(), 0, "the database was never opened");
+  readOnly.mock.restore();
+
+  assert.equal(stateEntry("/a/link/."), "/a/link");
+  assert.equal(stateEntry("/a/link/./"), "/a/link");
+  assert.equal(stateEntry("/a/link//"), "/a/link");
+  assert.equal(stateEntry("/"), "/");
+  symlinkSync(state, join(root, "link"));
+  for (const spelling of ["link/.", "link/./", "link/"]) {
+    process.env.REX_PACK_STATE_DIR = join(root, spelling);
+    const linked = await call("prune", { dry_run: true });
+    assert.equal(linked.isError, true, spelling);
+    assert.match(textOf(linked), /is not a plain folder; nothing was pruned/, spelling);
+  }
+});
+
+test("R1-12: a malformed roots entry is skipped, not a reason to ignore the valid ones after it", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-roots-r1-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const valid = join(root, "valid");
+  mkdirSync(valid);
+  const { made } = await connect(t, { env: {}, parentBlock: "parent", verifyBlock: async () => "open", parentCwd: root }, {
+    roots: () => [null, "file:///", 7, { name: "no uri" }, { uri: pathToFileURL(valid).href }],
+  });
+  assert.equal(await firstRootDir(made.server), valid);
+  assert.equal(await made.caller!.resolveDefaultDir(), valid);
+});
+
+test("R1-13: result returns the job with no pane once it closed the pane", async (t) => {
+  const f = await fixture(t, { turns: [{ report: "done" }] });
+  const job = await f.launch();
+  await f.call("wait", { jobs: [job.id] });
+  const r = await f.call("result", { job: job.id });
+  assert.equal(r.isError, undefined, textOf(r));
+  assert.equal(f.ctx.store.get(job.id).block_id, null);
+  assert.equal(r.structuredContent.job.block_id, null);
+});
+
+test("R1-14: a blank task or worker is refused before anything launches", async (t) => {
+  const f = await fixture(t);
+  for (const tool of ["launch", "run"] as const) {
+    for (const args of [{ task: " \n\t" }, { worker: "  " }]) {
+      const r = await f.call(tool, f.launchArgs(args));
+      assert.equal(r.isError, true, `${tool} ${JSON.stringify(args)}`);
+    }
+  }
+  assert.equal(f.ctx.store.list().length, 0);
+  const kept = await f.call("launch", f.launchArgs({ task: "  indented\n\ttask  " }));
+  assert.equal(kept.isError, undefined, textOf(kept));
+});
+
+test("R1-15: a sign-in check ends at its timeout even when a helper keeps the output pipe open", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-probe-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const wrapper = join(root, "codex");
+  // Exits at once and succeeds, but leaves a helper holding stdout for 4 seconds.
+  writeFileSync(wrapper, "#!/bin/sh\n/bin/sleep 4 &\nexit 0\n", { mode: 0o755 });
+  const worker = resolveWorker("codex", { workers: { codex: { command: wrapper } } });
+  const started = Date.now();
+  const check = await checkWorker(worker, { installed: true, timeoutMs: 300 });
+  const took = Date.now() - started;
+  assert.deepEqual(check, { status: "unverified" });
+  assert(took < 2000, `took ${took}ms with a 300ms timeout`);
 });

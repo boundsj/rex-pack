@@ -11,8 +11,9 @@ user's request and synthesize the results; rex-pack only runs jobs.
 
 **MCP tools.** If `rex-pack` MCP tools (`mcp__rex-pack__*`) are available in this session, prefer
 them over shelling out. They run the same code and safety rules, avoid shell quoting and sandbox
-limits, and keep long `wait`, `run`, and `resume` calls alive with progress every 15 seconds. Each
-tool matches the CLI command of the same name (`launch`, `wait`, `run`, `status`, `result`,
+limits, and send a progress notification every 15 seconds during `wait`, `run`, and `resume` when
+the client asks for progress. That keeps a long call alive past a shorter request timeout only if
+the client resets its timer on progress and allows enough total time. Each tool matches the CLI command of the same name (`launch`, `wait`, `run`, `status`, `result`,
 `send`, `resume`, `recover`, `approve`, `deny`, `answer`, `cancel`, `cleanup`, `ls`, `workers`,
 `config`, `playbooks`, `usage`, `prune`), so the guidance below applies with flags as arguments.
 Pass `dir` when the job belongs in another folder; it defaults to the client's root or the

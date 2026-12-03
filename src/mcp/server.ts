@@ -32,6 +32,12 @@ export interface RexPackMcpServer {
   caller: CallerContext | null;
   /** Abort every in-flight wait, run, resume, and usage call (server shutdown). */
   abortAll: () => void;
+  /**
+   * Resolves once no tool call is in flight. After abortAll, observation ends at once; a call that
+   * is changing durable state (a launch opening its pane, a store write, a lock release) finishes
+   * first, so shutdown never leaves a half-recorded job or a held lock.
+   */
+  drain: () => Promise<void>;
 }
 
 export async function createRexPackMcpServer(deps: McpDeps = {}): Promise<RexPackMcpServer> {
@@ -41,11 +47,24 @@ export async function createRexPackMcpServer(deps: McpDeps = {}): Promise<RexPac
   const verified = parentBlock !== "" && (await (deps.verifyBlock ?? verifyBlock)(parentBlock)) === "open";
   const shutdown = new AbortController();
   const abortAll = () => shutdown.abort();
+  const active = new Set<Promise<unknown>>();
+  const track = (call: Promise<unknown>) => {
+    active.add(call);
+    void call.finally(() => active.delete(call)).catch(() => undefined);
+  };
+  const drain = async () => {
+    do {
+      while (active.size) await Promise.allSettled([...active]);
+      // The SDK sends a settled call's reply a few promise steps later: let it go out before the
+      // caller closes the transport, which would otherwise drop it.
+      await new Promise((resolve) => setImmediate(resolve));
+    } while (active.size);
+  };
   const info = { name: "rex-pack", version: deps.version ?? packageVersion() };
 
   if (!verified) {
     // No instructions, tools, or resources: the server advertises no capabilities beyond the protocol's own.
-    return { server: new McpServer(info), verified: false, caller: null, abortAll };
+    return { server: new McpServer(info), verified: false, caller: null, abortAll, drain };
   }
 
   const server = new McpServer(info, { instructions: INSTRUCTIONS });
@@ -58,8 +77,8 @@ export async function createRexPackMcpServer(deps: McpDeps = {}): Promise<RexPac
     mimeType: "text/markdown",
   }, (uri) => ({ contents: [{ uri: uri.href, mimeType: "text/markdown", text: readFileSync(SKILL_FILE, "utf8") }] }));
 
-  registerTools(server, { caller, deps, shutdown: shutdown.signal });
-  return { server, verified: true, caller, abortAll };
+  registerTools(server, { caller, deps, shutdown: shutdown.signal, track });
+  return { server, verified: true, caller, abortAll, drain };
 }
 
 /**

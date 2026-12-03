@@ -9,8 +9,8 @@ import { paneState, type Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
 import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
 import {
-  dispatchLockDirectory, eventsForEpoch, hostDirectory, hostLiveness, paneLockDirectory, readStopIntent, snapshot, takeLock, withLeaseLock,
-  writeStopIntent, type StopIntent,
+  dispatchLockDirectory, eventsForEpoch, hostDirectory, hostLiveness, LockWaitEnded, paneLockDirectory, readStopIntent, snapshot, takeLock,
+  withLeaseLock, writeStopIntent, type StopIntent,
 } from "./host/hoststate.ts";
 import { evaluateResume, recentAutoResumeCount, reserveAutoResume, type ResumeDecision } from "./host/resume.ts";
 
@@ -131,8 +131,11 @@ export interface LaunchOptions {
   effort?: string;
   /** Speed (service tier) to pass through. Omit to use the saved default. */
   speed?: string;
-  /** Receives advice about saved settings, such as args that should move to a config field. */
-  notice?: (message: string) => void;
+  /**
+   * Receives advice about saved settings, such as args that should move to a config field: the
+   * runnable message for the terminal, and the same advice with credential args masked.
+   */
+  notice?: (message: string, masked: string) => void;
   approvals?: Approvals;
   label?: string;
   /** Confirm the worker's folder-trust dialog when it names workdir (only for a directory made for the task or the user's own project). */
@@ -143,6 +146,13 @@ export interface LaunchOptions {
   launchTimeoutMs?: number;
   /** Retry settings from launch flags. Omitted fields fall back to the saved config, then true. */
   retry?: RetryOverrides;
+  /**
+   * The folder a relative configured command (such as ./bin/wrapper) is found from, resolved once
+   * here and used by both the install check and the launch. Default: this process's working folder.
+   */
+  commandCwd?: string;
+  /** Called with the job ID as soon as its row is recorded, before any pane opens. */
+  created?: (id: string) => void;
 }
 
 export function transportFor(job: Pick<Job, "transport">, ctx: Ctx): PaneTransport | HostTransport {
@@ -177,8 +187,12 @@ export function durationMs(d: string): number {
 
 /** Open a worker pane, wait until it is ready, and send it the brief. Returns the job record. */
 export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
-  const worker = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort, opts.approvals, opts.speed, opts.retry);
-  if (worker.migration) opts.notice?.(worker.migration);
+  const resolved = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort, opts.approvals, opts.speed, opts.retry);
+  // A relative command is resolved once, so the install check and the launch use the same file.
+  const worker = resolved.command.includes("/")
+    ? { ...resolved, command: resolve(opts.commandCwd ?? process.cwd(), resolved.command) }
+    : resolved;
+  if (worker.migration) opts.notice?.(worker.migration, worker.maskedMigration ?? worker.migration);
   const transport = transportFor({ transport: worker.transport === "structured" ? "host" : "pane" }, ctx);
   if (transport.name === "pane" && !ctx.skipInstallCheck && !onPath(worker.command)) {
     throw new Error(`${worker.adapter.label} isn't installed here: \`${worker.command}\` is not on PATH (see \`rex-pack workers\`)`);
@@ -237,6 +251,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   };
   writeFileSync(briefPath(job), renderBrief(opts.task, job));
   ctx.store.insert(job);
+  opts.created?.(id);
 
   // Layout: you on the left, workers in one column on the right, in launch order. The lock makes
   // parallel launches take turns, so each sees the pane opened before it.
@@ -791,7 +806,25 @@ export interface ResumeOptions {
  */
 export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Promise<ResumeResult> {
   const mode = opts.mode ?? "manual";
-  const release = await takeLock(paneLockDirectory(ctx.stateDir, ctx.store.get(id).id));
+  // A manual resume answers within its caller's deadline and stops when its caller goes away: the
+  // lock wait, the provider-exit grace period, and the takeover itself are all bounded by both.
+  const bounded = mode === "manual";
+  const ended = (): "deadline" | "aborted" | null => {
+    if (!bounded) return null;
+    if (opts.signal?.aborted) return "aborted";
+    return opts.deadline !== undefined && Date.now() >= opts.deadline ? "deadline" : null;
+  };
+  const endedReason = (why: "deadline" | "aborted") =>
+    why === "aborted" ? "the resume was cancelled before a replacement started" : "the resume ran out of time before a replacement started";
+  let release: () => void;
+  try {
+    release = await takeLock(paneLockDirectory(ctx.stateDir, ctx.store.get(id).id), bounded ? {
+      ...(opts.deadline !== undefined ? { deadline: opts.deadline } : {}), ...(opts.signal ? { signal: opts.signal } : {}),
+    } : {});
+  } catch (error) {
+    if (!(error instanceof LockWaitEnded)) throw error;
+    return { job: ctx.store.get(id), action: "none", resumed: false, reason: `${endedReason(error.why)}: another rex-pack command holds this job` };
+  }
   try {
     let job = ctx.store.get(id);
     const transport = transportFor(job, ctx);
@@ -808,8 +841,9 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
       const last = eventsForEpoch(before, transport.observedEpoch(job, before)).findLast((event) => event.type === "turn.ended");
       const exiting = last?.type === "turn.ended" && last.interruptionReason === "provider_exited";
       let live = await transport.live(job);
-      for (const until = Date.now() + 15_000; exiting && live.alive === true && Date.now() < until;) {
-        await new Promise((resolve) => setTimeout(resolve, 200));
+      const until = Math.min(Date.now() + 15_000, bounded && opts.deadline !== undefined ? opts.deadline : Number.POSITIVE_INFINITY);
+      while (exiting && live.alive === true && Date.now() < until && ended() === null) {
+        await new Promise((resolve) => setTimeout(resolve, Math.max(1, Math.min(200, until - Date.now()))));
         live = await transport.live(job);
       }
       if (live.alive === true) return notResumed({ action: "none", reason: "" }, "the worker's host is still running");
@@ -884,6 +918,9 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
         break;
     }
     if (transport.name !== "host") return notResumed(decision, "pane workers can't be resumed", hold("pane workers can't be resumed"));
+    // The caller's deadline passed or it went away while this waited: open nothing it can't see.
+    const stopped = ended();
+    if (stopped !== null) return notResumed({ action: "none", reason: "" }, endedReason(stopped));
     // B13: an automatic attempt is reserved, durably, before anything opens.
     if (mode === "auto") {
       const reserved = reserveAutoResume(hostDir);
