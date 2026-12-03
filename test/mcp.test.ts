@@ -3248,8 +3248,8 @@ test("R5 (R4-2): a single-dash credential option and a terminal short bearer val
   }
 });
 
-for (const keep of [true, false]) {
-  test(`R5 (R4-4): a pane run never reads a report while a follow-up send is in flight (keep: ${keep})`, async (t) => {
+for (const [keep, settles] of [[true, "done"], [false, "done"], [true, "blocked"], [false, "blocked"]] as const) {
+  test(`R5 (R4-4): a pane run never reads a report while a follow-up send is in flight (keep: ${keep}, follow-up ${settles})`, async (t) => {
     const f = await fixture(t);
     const actualKey = f.rex.key.bind(f.rex);
     const changed = f.rex.changed.bind(f.rex);
@@ -3269,8 +3269,13 @@ for (const keep of [true, false]) {
       f.rex.key = async (b, key) => {
         await actualKey(b, key);
         f.rex.key = actualKey;
-        writeFileSync(resultPath(first), "follow-up report");
-        f.rex.report("done", { app: "codex" });
+        if (settles === "done") {
+          writeFileSync(resultPath(first), "follow-up report");
+          f.rex.report("done", { app: "codex" });
+        } else {
+          // R7-1: the follow-up stops on a question before its acknowledgment arrives.
+          f.rex.report("blocked", { app: "codex", msg: "follow-up question" });
+        }
         delivered.resolve();
         await sleep(300);
         acknowledged = true;
@@ -3283,8 +3288,12 @@ for (const keep of [true, false]) {
     const sent = await follow;
     assert.equal(run.isError, undefined, textOf(run));
     assert.equal(sent.isError, undefined, textOf(sent));
-    assert.equal(acknowledged, true, "the run answered only after the follow-up released its lock");
+    // A settled follow-up means a report to read, which waits for the send's lock. A blocked one
+    // has nothing to read or close, so the run answers at once, from the pending command ID.
+    if (settles === "done") assert.equal(acknowledged, true, "the run answered only after the follow-up released its lock");
     const r = run.structuredContent;
+    assert.doesNotMatch(everything(run), /follow-up question/);
+    assert.notEqual(r.outcome, "blocked", "never the follow-up's blocked question");
     assert.equal(r.job.command_id, original, "the run reports its own command");
     assert.notEqual(sent.structuredContent.job.command_id, original);
     assert.equal(r.result, null, "never the follow-up's report");
@@ -3474,7 +3483,10 @@ test("R6 (R4-2): the credential after Bearer, Token, or Digest is always masked;
   // After Bearer, Token, or Digest the next word is the credential, even one that looks like a credential option.
   for (const scheme of ["Bearer", "Token", "Digest"]) {
     assert.deepEqual(maskArgs(["--authorization", scheme, "-dash-bearer-token", "now"]), ["--authorization", "***", "***", "now"], scheme);
-    assert.deepEqual(maskArgs(["--authorization", scheme, "--password", "now"]), ["--authorization", "***", "***", "now"], scheme);
+    // R7 (R4-2): a separate password option after the scheme word is masked, and so is its value.
+    assert.deepEqual(maskArgs(["--authorization", scheme, "--password", "now"]), ["--authorization", "***", "***", "***"], scheme);
+    assert.deepEqual(maskArgs(["--auth", scheme, "--password", "pw", "next"]), ["--auth", "***", "***", "***", "next"], scheme);
+    assert.equal(maskArgText(`run --auth ${scheme} --password pw next`), `run --auth ${scheme} *** *** next`);
     assert.equal(maskArgText(`run --authorization ${scheme} -dash-bearer-token now`), `run --authorization ${scheme} *** now`);
   }
   assert.equal(maskArgText("run --authorization Bearer -dash-bearer-token now"), "run --authorization Bearer *** now");
@@ -3500,6 +3512,27 @@ test("R6 (R4-2): the credential after Bearer, Token, or Digest is always masked;
     assert.doesNotMatch(textOf(r), sample, `${args.join(" ")}: content`);
     assert.doesNotMatch(JSON.stringify(r.structuredContent), sample, `${args.join(" ")}: structuredContent`);
   }
+});
+
+test("R7 (R4-2): config masks both a password option after Digest or Bearer and its value, in both response forms", async (t) => {
+  const f = await fixture(t);
+  for (const args of [
+    ["--auth", "Digest", "--password", "ordinary-placeholder"],
+    ["--authorization", "Bearer", "--password", "ordinary-placeholder"],
+  ]) {
+    f.ctx.config = { workers: { codex: { transport: "pane", args } } };
+    const r = await f.call("config");
+    assert.equal(r.isError, undefined, textOf(r));
+    for (const [form, text] of [["content", textOf(r)], ["structuredContent", JSON.stringify(r.structuredContent)]]) {
+      assert.doesNotMatch(text!, /ordinary-placeholder/, `${args.join(" ")}: ${form}`);
+      assert.doesNotMatch(text!, /--password/, `${args.join(" ")}: ${form} masks the ambiguous operand`);
+    }
+  }
+  // Basic keeps the option and masks its value.
+  f.ctx.config = { workers: { codex: { transport: "pane", args: ["--auth", "basic", "--password", "ordinary-placeholder"] } } };
+  const basic = await f.call("config");
+  assert.doesNotMatch(textOf(basic), /ordinary-placeholder/);
+  assert.doesNotMatch(JSON.stringify(basic.structuredContent), /ordinary-placeholder/);
 });
 
 for (const keep of [true, false]) {
@@ -3562,6 +3595,58 @@ test("R6 (R4-4): a follow-up refused before Enter leaves nothing pending", async
   assert.equal(stored.pending_command_id, null);
   assert.equal(stored.command_id, job.command_id);
 });
+
+for (const keep of [true, false]) {
+  test(`R7 (R4-4): a retry refused while blocked keeps an earlier unresolved send pending, so the run is superseded (keep: ${keep})`, async (t) => {
+    const f = await fixture(t);
+    const changed = f.rex.changed.bind(f.rex);
+    let original: string | null = null;
+    let firstPending: string | null = null;
+    let retry: ToolResult | null = null;
+    f.rex.changed = async (block, ms) => {
+      const [first] = f.ctx.store.list();
+      if (!first?.sent_at) return await changed(block, ms);
+      f.rex.changed = changed;
+      original = first.command_id;
+      writeFileSync(resultPath(first), "original report");
+      f.rex.report("done", { app: "codex" });
+      // The first follow-up's Enter lands and the worker stops on a question; then Rex reports
+      // that the key failed, so its delivery is unresolved.
+      const actualKey = f.rex.key.bind(f.rex);
+      f.rex.key = async (b, key) => {
+        await actualKey(b, key);
+        f.rex.key = actualKey;
+        f.rex.report("blocked", { app: "codex", msg: "follow-up question" });
+        throw new Error("fixture acknowledgement lost after delivery");
+      };
+      const sent = await f.call("send", { job: first.id, text: "fixture follow-up" });
+      assert.equal(sent.isError, true, "the caller saw the failed acknowledgment");
+      firstPending = f.ctx.store.get(first.id).pending_command_id;
+      assert.notEqual(firstPending, null, "the first follow-up stays pending");
+      // A retry is refused before Enter because the worker is blocked.
+      retry = await f.call("send", { job: first.id, text: "fixture follow-up" });
+      assert.equal(f.ctx.store.get(first.id).pending_command_id, firstPending, "the refused retry restores the earlier pending ID");
+      // The first follow-up then finishes and writes its report.
+      writeFileSync(resultPath(first), "follow-up report");
+      f.rex.report("done", { app: "codex" });
+    };
+    const run = await f.call("run", f.launchArgs({ timeout: "2s", keep }));
+    assert(retry, "the retry was sent");
+    assert.equal((retry as ToolResult).isError, true, "the retry was refused");
+    assert.equal(run.isError, undefined, textOf(run));
+    const r = run.structuredContent;
+    assert.equal(r.job.command_id, original, "the run reports its own command");
+    assert.equal(r.result, null, "never the follow-up's report");
+    assert.doesNotMatch(everything(run), /follow-up report|original report/);
+    assert.equal(r.stage, "result");
+    assert.equal(r.error, SUPERSEDED);
+    assert.equal(f.rex.calls.some((call) => call[0] === "close"), false, "the pane is left open");
+    assert.equal(f.rex.present, true);
+    const stored = f.ctx.store.get(r.job.id);
+    assert.notEqual(stored.block_id, null, "the stored pane is kept");
+    assert.equal(stored.pending_command_id, firstPending, "the first follow-up's uncertain delivery stays pending");
+  });
+}
 
 test("R6-1: a pane close whose final SQLite write fails keeps the report already read and names the close stage", async (t) => {
   const f = await fixture(t);

@@ -706,17 +706,21 @@ async function submit(
 
   // A pane follow-up records its command ID as pending before Enter can be delivered, so a run that
   // still waits to collect the previous turn sees that the pane's next report is not its own.
+  // An earlier send whose Enter may have landed (its acknowledgment failed) stays pending until it
+  // is settled. A retry refused before Enter restores that ID rather than erasing it.
+  const prevPending = job.pending_command_id;
   const pending = ctx.store.updateIf(job.id, { turn: job.turn, maxSeq: job.event_seq }, { pending_command_id: commandId });
   if (pending.pending_command_id !== commandId) throw new Error(`job ${job.id} changed while its follow-up was being prepared; try again`);
   let sentAt: number;
   try {
     ({ sentAt } = await transport.send(pending, text, commandId));
   } catch (error) {
-    // Refused before Enter: nothing reached the worker, so nothing is pending. A failure of Enter
+    // Refused before Enter: this send reached nothing, so the row goes back to what was pending
+    // before it (null, or an earlier send whose delivery is still unresolved). A failure of Enter
     // itself may come after Rex delivered the key: the follow-up may be running, so it stays pending.
     if (!enterMayHaveLanded(error)) {
       ctx.store.updateIf(job.id, { turn: pending.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: commandId },
-        { pending_command_id: null });
+        { pending_command_id: prevPending });
     }
     throw error;
   }

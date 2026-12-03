@@ -355,6 +355,20 @@ export interface RunJobResult extends LaunchJobResult {
 /** Why a pane run returns no report: a follow-up took over the pane before this run's report was read. */
 export const SUPERSEDED = "a follow-up turn superseded this run before its report was collected; its report and pane belong to the follow-up now";
 
+/**
+ * Whether the stored pane row has moved on from the launched command, or carries a follow-up send
+ * whose delivery is pending: either way the pane's next report is not this run's. Read without the
+ * job lock; an unreadable row is left to the locked recheck.
+ */
+function followUpPending(ctx: Ctx, launched: Job): boolean {
+  try {
+    const fresh = ctx.store.get(launched.id);
+    return fresh.command_id !== launched.command_id || fresh.pending_command_id !== null;
+  } catch {
+    return false;
+  }
+}
+
 /** Launch, wait, read the report of the observed turn, and close that settled pane unless `keep`. */
 export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOptions = {}): Promise<RunJobResult> {
   const { job, notices, error } = await launchCollecting(ctx, launchOpts, opts.signal, opts.receipt === true);
@@ -377,7 +391,9 @@ export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOp
       job: withRequests(job), outcome: outcomeFor([job]), result: null, notices, pruneHint: hint(), error: SUPERSEDED, stage,
     });
     if (job.transport === "pane") {
-      if (observed.command_id !== job.command_id) return superseded();
+      if (observed.command_id !== job.command_id || observed.pending_command_id !== null || followUpPending(ctx, job)) {
+        return superseded();
+      }
       // Still running (the wait timed out or was cancelled): there is no report to read and no
       // settled pane to close, so return the pinned observation without waiting for the job lock.
       const closeDue = !opts.keep && observed.block_id !== null && (["done", "no_result", "error", "exited"] as const).some((s) => s === observed!.status);
