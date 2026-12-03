@@ -81,6 +81,8 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack playbooks                         Every saved playbook, its repo, whether it applies and wins
                                              here, and any errors (dir: ~/.config/rex-pack/playbooks)
   rex-pack playbook remove NAME [--global]   Delete the playbook file that wins here (--global: the global one)
+  rex-pack mcp                               Serve these commands as MCP tools over stdio (for an agent's MCP
+                                             client). Outside a Rex pane it serves no tools.
 
 Workers run on their CLI's own default model unless -m or a saved default picks one.
 Workers use automatic approval review where supported. Use --approvals ask to ask a person first.
@@ -457,6 +459,17 @@ async function dispatch(
       const report = await pruneOp({ olderThanMs, dryRun }, context === ctx ? {} : { ctx: context });
       print(report);
       return report.errors.length ? 1 : 0;
+    }
+
+    case "mcp": {
+      const { values } = parseArgs({ args: rest, strict: true, allowPositionals: false, options: { help: { type: "boolean", short: "h" } } });
+      if (values.help) {
+        stdout.write("rex-pack mcp: serve rex-pack's commands as MCP tools over stdio. Outside a Rex pane it serves no tools.\n");
+        return 0;
+      }
+      // Loaded only here, so other commands don't pay for the MCP SDK.
+      const { runMcpServer } = await import("./mcp/index.ts");
+      return await runMcpServer();
     }
 
     case "ls": {
