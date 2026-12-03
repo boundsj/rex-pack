@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { cliRex } from "./rex.ts";
 import { emptyReport, prune, pruneHint, type PruneReport } from "./prune.ts";
 import {
@@ -14,7 +14,7 @@ import { configPath, loadConfig, saveConfig, setField, type Config } from "./con
 import type { Decision } from "./host/session.ts";
 import { AcpSession } from "./providers/acp.ts";
 import { checkClaudeAuthStatus, claudeConfigDirEnv, claudeEnvironment } from "./providers/claude-auth.ts";
-import { grokAcp, listWorkers, onPath, resolveWorker, type Worker } from "./workers.ts";
+import { grokAcp, listWorkers, onPath, pinCommand, resolveWorker, type Worker } from "./workers.ts";
 import { listPlaybooks, playbooksDir, removePlaybook, type PlaybookListing, type PlaybookRemoval } from "./playbooks.ts";
 import { Store, type Job } from "./store.ts";
 import { MAX_USAGE_TIMEOUT_MS, MIN_USAGE_TIMEOUT_MS, UsageSelectionError, usage } from "./usage/index.ts";
@@ -86,47 +86,50 @@ interface ProbeRun {
  */
 function probe(command: string, args: string[], opts: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number; maxBuffer: number }): Promise<ProbeRun> {
   return new Promise((done) => {
-    let stdout = "";
-    let stderr = "";
-    let error: Error | undefined;
+    // Raw bytes, so the bound is counted in bytes (as spawnSync's maxBuffer is), not decoded characters.
+    const chunks: Record<"stdout" | "stderr", Buffer[]> = { stdout: [], stderr: [] };
+    const sizes = { stdout: 0, stderr: 0 };
     let finished = false;
     let timer: NodeJS.Timeout | undefined;
     let child: ReturnType<typeof spawn>;
-    const finish = (run: ProbeRun) => {
+    const text = (which: "stdout" | "stderr") => Buffer.concat(chunks[which]).toString("utf8");
+    const finish = (run: Omit<ProbeRun, "stdout" | "stderr">) => {
       if (finished) return;
       finished = true;
       if (timer) clearTimeout(timer);
-      done(run);
+      done({ ...run, stdout: text("stdout"), stderr: text("stderr") });
+    };
+    /** Stop now: kill the child and release its pipes, which a helper it left behind may still hold. */
+    const abandon = (signal: NodeJS.Signals | null, error: Error) => {
+      child.kill("SIGKILL");
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      finish({ status: null, signal, error });
     };
     try {
       child = spawn(command, args, { env: opts.env, cwd: opts.cwd, stdio: ["ignore", "pipe", "pipe"] });
     } catch (e) {
-      finish({ status: null, signal: null, stdout, stderr, error: e instanceof Error ? e : new Error(String(e)) });
+      finish({ status: null, signal: null, error: e instanceof Error ? e : new Error(String(e)) });
       return;
     }
-    timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      // Stop collecting now: whoever else holds these pipes keeps them, but not this process's wait.
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      child.unref();
-      finish({ status: null, signal: "SIGKILL", stdout, stderr, error: new Error("probe timed out") });
-    }, opts.timeoutMs);
-    const collect = (which: "stdout" | "stderr") => (chunk: string) => {
-      if (which === "stdout") stdout += chunk;
-      else stderr += chunk;
-      if (!error && (stdout.length > opts.maxBuffer || stderr.length > opts.maxBuffer)) {
-        error = new Error(`${which} maxBuffer exceeded`);
-        child.kill("SIGKILL");
+    timer = setTimeout(() => abandon("SIGKILL", new Error("probe timed out")), opts.timeoutMs);
+    const collect = (which: "stdout" | "stderr") => (chunk: Buffer) => {
+      if (finished) return;
+      sizes[which] += chunk.length;
+      if (sizes[which] > opts.maxBuffer) {
+        abandon(null, new Error(`${which} maxBuffer exceeded`));
+        return;
       }
+      chunks[which].push(chunk);
     };
-    child.stdout!.setEncoding("utf8").on("data", collect("stdout"));
-    child.stderr!.setEncoding("utf8").on("data", collect("stderr"));
-    // A destroyed pipe can report an error after the timeout; it changes nothing.
+    child.stdout!.on("data", collect("stdout"));
+    child.stderr!.on("data", collect("stderr"));
+    // A destroyed pipe can report an error after the probe ended; it changes nothing.
     child.stdout!.on("error", () => undefined);
     child.stderr!.on("error", () => undefined);
-    child.on("error", (e) => finish({ status: null, signal: null, stdout, stderr, error: e }));
-    child.on("close", (status, signal) => finish({ status, signal, stdout, stderr, ...(error ? { error } : {}) }));
+    child.on("error", (e) => finish({ status: null, signal: null, error: e }));
+    child.on("close", (status, signal) => finish({ status, signal }));
   });
 }
 
@@ -148,7 +151,8 @@ export async function checkWorker(
   const installed = opts.installed ?? onPath(worker.command, opts.cwd);
   if (!installed) return { status: "not_installed", ...sdk };
   const claude = provider === "claude";
-  const command = worker.command.includes("/") ? resolve(opts.cwd ?? process.cwd(), worker.command) : worker.command;
+  // The probe runs from a scratch folder: pin the file the lookup from `cwd` found.
+  const command = pinCommand(worker.command, opts.cwd);
   if (provider === "grok") {
     const workdir = tmpdir();
     const session = new AcpSession({ command, workdir, jobDir: workdir, model: null, effort: null, approvals: "auto" }, {
@@ -208,6 +212,22 @@ export interface LaunchJobOptions {
   pruneHint?: boolean;
   /** Refuse to start (no row, no pane) once this has aborted. */
   signal?: AbortSignal;
+  /**
+   * Once the job row exists, return it with a safe `error` instead of throwing (MCP: the caller
+   * gets a durable job ID to follow, never a reason to launch again). Default false: throw the
+   * original error, as the CLI always has.
+   */
+  receipt?: boolean;
+}
+
+/**
+ * An error message safe to hand an MCP client: a JSON parse failure is named, never quoted (Node's
+ * parser echoes the input it rejects, and that excerpt can carry a credential with no recognizable
+ * prefix). Other messages pass through for the result formatter to redact.
+ */
+export function safeErrorMessage(error: unknown): string {
+  if (error instanceof SyntaxError) return "a reply could not be parsed (malformed JSON; its text is not shown)";
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** The error to throw when a call was cancelled before it started a launch. */
@@ -215,7 +235,7 @@ export const launchAborted = (signal: AbortSignal): Error =>
   signal.reason instanceof Error ? signal.reason : new Error("cancelled before the launch started");
 
 async function launchCollecting(
-  ctx: Ctx, opts: LaunchOptions, signal?: AbortSignal,
+  ctx: Ctx, opts: LaunchOptions, signal?: AbortSignal, receipt = false,
 ): Promise<{ job: Job; notices: string[]; error?: string }> {
   // Nothing has been recorded or opened yet: a cancelled call starts nothing.
   if (signal?.aborted) throw launchAborted(signal);
@@ -235,7 +255,7 @@ async function launchCollecting(
     });
     return { job, notices };
   } catch (error) {
-    if (created === null) throw error;
+    if (created === null || !receipt) throw error;
     // The row exists (and a pane may be open): hand back its durable ID so a caller never launches twice.
     let job: Job;
     try {
@@ -243,7 +263,7 @@ async function launchCollecting(
     } catch {
       throw error;
     }
-    return { job, notices, error: error instanceof Error ? error.message : String(error) };
+    return { job, notices, error: safeErrorMessage(error) };
   }
 }
 
@@ -258,11 +278,11 @@ export function safePruneHint(ctx: Ctx): string | null {
 }
 
 /**
- * Open a worker pane and send the brief. An error after the job row was recorded is returned in
- * `error` with that row, not thrown.
+ * Open a worker pane and send the brief. With `receipt`, an error after the job row was recorded
+ * is returned in `error` with that row, not thrown.
  */
 export async function launchJob(ctx: Ctx, opts: LaunchOptions, o: LaunchJobOptions = {}): Promise<LaunchJobResult> {
-  const { job, notices, error } = await launchCollecting(ctx, opts, o.signal);
+  const { job, notices, error } = await launchCollecting(ctx, opts, o.signal, o.receipt === true);
   return { job, notices, pruneHint: o.pruneHint ? safePruneHint(ctx) : null, ...(error !== undefined ? { error } : {}) };
 }
 
@@ -308,27 +328,61 @@ export interface RunJobOptions extends TimeoutOption {
   signal?: AbortSignal;
   /** Compute the prune hint (it scans the state folder). Default false. */
   pruneHint?: boolean;
+  /**
+   * Once the job row exists, a failure (in the launch, the wait, the report read, or the pane
+   * close) returns the job with a safe `error` and its `stage` instead of throwing, so the caller
+   * can follow the job with status or result rather than run it again. Default false (the CLI).
+   */
+  receipt?: boolean;
 }
+
+/** Where a run that recorded its job stopped: the launch itself, or collecting its outcome. */
+export type RunStage = "launch" | "wait" | "result" | "close";
 
 export interface RunJobResult extends LaunchJobResult {
   job: JobWithRequests;
   outcome: Outcome;
   /** The worker's report when the job is done, else null. */
   result: string | null;
+  /** With `error`: the step that failed. "launch" means the launch stopped partway. */
+  stage?: RunStage;
 }
 
 /** Launch, wait, read the report of the observed turn, and close that settled pane unless `keep`. */
 export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOptions = {}): Promise<RunJobResult> {
-  const { job, notices, error } = await launchCollecting(ctx, launchOpts, opts.signal);
+  const { job, notices, error } = await launchCollecting(ctx, launchOpts, opts.signal, opts.receipt === true);
   const hint = () => (opts.pruneHint ? safePruneHint(ctx) : null);
   if (error !== undefined) {
     // The launch stopped partway: report the recorded job as it stands rather than wait on it.
-    return { job: withRequests(job), outcome: outcomeFor([job]), result: null, notices, pruneHint: hint(), error };
+    return { job: withRequests(job), outcome: outcomeFor([job]), result: null, notices, pruneHint: hint(), error, stage: "launch" };
   }
-  const observed = await wait(ctx, job, timeoutArg(opts), opts.signal);
-  const text = observed.status === "done" ? result(ctx, observed).text : null;
-  const finished = opts.keep ? observed : (await closeSettledPane(ctx, observed)).job;
-  return { job: withRequests(finished), outcome: outcomeFor([finished]), result: text, notices, pruneHint: hint() };
+  let stage: RunStage = "wait";
+  let observed: ObservedJob | null = null;
+  let text: string | null = null;
+  try {
+    observed = await wait(ctx, job, timeoutArg(opts), opts.signal);
+    stage = "result";
+    text = observed.status === "done" ? result(ctx, observed).text : null;
+    stage = "close";
+    const finished = opts.keep ? observed : (await closeSettledPane(ctx, observed)).job;
+    return { job: withRequests(finished), outcome: outcomeFor([finished]), result: text, notices, pruneHint: hint() };
+  } catch (failure) {
+    if (!opts.receipt) throw failure;
+    // The job exists and may be done: hand back its ID and the observation this run pinned, so the
+    // caller retries result or status for it instead of launching the work again.
+    let current: ObservedJob = observed ?? job;
+    if (observed === null) {
+      try {
+        current = ctx.store.get(job.id);
+      } catch {
+        // The launch's own row is still the best answer.
+      }
+    }
+    return {
+      job: withRequests(current), outcome: outcomeFor([current]), result: text, notices, pruneHint: hint(),
+      error: safeErrorMessage(failure), stage,
+    };
+  }
 }
 
 // --- status, result, requests, resume, cleanup ---------------------------------------------
@@ -417,16 +471,17 @@ export interface ResumeJobResult {
   resumed: boolean;
   /**
    * The job as observed. When a live worker refused the resume, its live status and pending
-   * requests (as status reports them), so a blocked worker is not shown as merely running.
+   * requests (as status reports them, from the check that refused it), so a blocked worker is not
+   * shown as merely running.
    */
   job: JobWithRequests;
+  /** The stored row the resume was judged from (what the CLI's refusal prints). */
+  row: Job;
   action: ResumeResult["action"];
   /** Why nothing was resumed, or why a resumed replacement is still starting; else null. */
   reason: string | null;
   outcome: Outcome;
 }
-
-const ACTIVE: readonly string[] = ["launching", "running", "blocked", "waiting"];
 
 /** Resume an interrupted worker in a new pane, then wait for it; one deadline covers both. */
 export async function resumeJob(ctx: Ctx, id: string, opts: ResumeJobOptions = {}): Promise<ResumeJobResult> {
@@ -434,20 +489,15 @@ export async function resumeJob(ctx: Ctx, id: string, opts: ResumeJobOptions = {
   const deadline = opts.deadline ?? Date.now() + (opts.timeoutMs ?? durationMs(timeout ?? "540s"));
   const outcome = await resume(ctx, id, { mode: "manual", deadline, ...(opts.signal ? { signal: opts.signal } : {}) });
   if (!outcome.resumed) {
-    let job: JobWithRequests = withRequests(outcome.job);
-    if (ACTIVE.includes(outcome.job.status)) {
-      // Still active (a live host refused): report it the way status does, with its open requests.
-      try {
-        const live = await liveStatus(ctx, id);
-        job = { ...live.job, requests: live.requests };
-      } catch {
-        // The stored row is still the best answer.
-      }
-    }
-    return { resumed: false, job, action: outcome.action, reason: outcome.reason, outcome: outcomeFor([job]) };
+    // A live host that refused: report it from the check that refused it, the way status does. No
+    // second look: that could outlast the caller's deadline.
+    const job: JobWithRequests = outcome.live ? { ...outcome.live.job, requests: outcome.live.requests } : withRequests(outcome.job);
+    return { resumed: false, job, row: outcome.job, action: outcome.action, reason: outcome.reason, outcome: outcomeFor([job]) };
   }
   const observed = await wait(ctx, outcome.job, `${Math.max(0, deadline - Date.now())}ms`, opts.signal);
-  return { resumed: true, job: withRequests(observed), action: outcome.action, reason: outcome.reason, outcome: outcomeFor([observed]) };
+  return {
+    resumed: true, job: withRequests(observed), row: outcome.job, action: outcome.action, reason: outcome.reason, outcome: outcomeFor([observed]),
+  };
 }
 
 /**

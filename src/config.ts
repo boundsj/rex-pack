@@ -104,11 +104,23 @@ export function setField(config: Config, key: string, value: string | undefined)
   } else {
     if (!(FIELDS as readonly string[]).includes(field)) throw new Error(`unknown field "${field}" (fields: ${FIELDS.join(", ")})`);
     if (value === undefined) delete entry[field];
-    else entry[field] = field === "args" ? JSON.parse(value) : value;
+    else entry[field] = field === "args" ? parseArgsValue(value) : value;
   }
   if (Object.keys(entry).length) workers[name] = WorkerConfig.parse(entry);
   else delete workers[name];
   return { ...config, workers };
+}
+
+/** A saved `args` value. A malformed one is named, never quoted: it can carry a credential. */
+function parseArgsValue(value: string): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error("args must be a valid JSON array of strings");
+  }
+  if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) throw new Error("args must be a valid JSON array of strings");
+  return parsed;
 }
 
 /** Set or remove one retry field. Returns undefined when nothing is left, so no empty `retry: {}` stays behind. */

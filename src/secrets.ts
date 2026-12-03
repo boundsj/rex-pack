@@ -5,7 +5,7 @@ export const MASK = "***";
 
 /** A last name word that by itself names a credential: `--token`, `--client-secret`, `GITHUB_TOKEN`. */
 const CREDENTIAL_WORDS = new Set([
-  "token", "secret", "password", "passwd", "passphrase", "bearer", "credential", "credentials", "cookie", "apikey", "auth", "pat",
+  "token", "secret", "password", "passwd", "passphrase", "bearer", "credential", "credentials", "cookie", "apikey", "auth", "authorization", "pat",
 ]);
 /** Words that make a trailing `key` a credential: `--api-key`, `AWS_SECRET_ACCESS_KEY`, `--private-key`. */
 const KEY_QUALIFIERS = new Set(["api", "access", "private", "secret", "client", "auth", "signing", "encryption", "license", "master", "session"]);
@@ -32,6 +32,9 @@ export function isCredentialName(name: string): boolean {
 
 const FLAG = /^--?[A-Za-z]/;
 
+/** An auth scheme word that a credential value can start with: `--authorization Bearer v` masks `v` too. */
+const SCHEME = /^(?:bearer|basic|token|digest)$/i;
+
 /**
  * Mask credential values in an argv-style list: `--api-key=v`, `NAME=v`, and the element after a
  * credential flag even when it starts with a dash (`["--password", "-dash-secret"]`). Other flags
@@ -50,6 +53,11 @@ export function maskArgs(args: readonly string[]): string[] {
     if (FLAG.test(arg) && isCredentialName(arg) && i + 1 < args.length) {
       out.push(MASK);
       i++;
+      // `--authorization Bearer v`: the scheme word alone is not the credential.
+      if (SCHEME.test(args[i]!) && i + 1 < args.length) {
+        out.push(MASK);
+        i++;
+      }
     }
   }
   return out;
@@ -57,14 +65,27 @@ export function maskArgs(args: readonly string[]): string[] {
 
 /** A JSON array of strings, as launch advice prints saved args. */
 const JSON_STRING_ARRAY = /\[\s*(?:"(?:[^"\\\n]|\\.)*"\s*(?:,\s*"(?:[^"\\\n]|\\.)*"\s*)*)?\]/g;
-/** A flag followed by `=` or blanks, where its value starts. */
-const FLAG_AT = /(^|[\s"'\[,(;&|])(--?[A-Za-z][\w.-]*)(=|[ \t]+)/g;
+/** A flag followed by `=` or blanks, where its value starts. A Markdown code span may open right before it. */
+const FLAG_AT = /(^|[\s"'`\[,(;&|])(--?[A-Za-z][\w.-]*)(=|[ \t]+)/g;
 /** A flag value: quoted (the quotes are kept), or a bare run up to a delimiter. */
 const VALUE_AT = /"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s"',\]\}]+/y;
 /** `NAME=value` environment-style assignments. */
-const ENV_PAIR = /(^|[\s"'\[,(;&|])([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s"',\]\}]+)/g;
+const ENV_PAIR = /(^|[\s"'`\[,(;&|])([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s"',\]\}]+)/g;
 
 const masked = (value: string): string => (value[0] === '"' || value[0] === "'" ? `${value[0]}${MASK}${value[0]}` : MASK);
+
+/** Markdown that closes around a value (a code span's backtick, a link's or aside's bracket), then sentence punctuation. */
+const CLOSING_MARKUP = /[`)\]]+[.,;:!?]*$/;
+
+/**
+ * The length of a bare value without the Markdown that closes around it: `` `--api-key v` ``,
+ * `` (`--token=v`) ``, and `` `API_KEY=v`. `` keep their closing markup. A quoted value is whole.
+ */
+function bareLength(value: string): number {
+  if (value[0] === '"' || value[0] === "'") return value.length;
+  const closing = CLOSING_MARKUP.exec(value);
+  return closing && closing.index > 0 ? closing.index : value.length;
+}
 
 /** Mask credential flag values in free text, one flag at a time, never consuming the next flag's name. */
 function maskFlagValues(text: string): string {
@@ -81,13 +102,34 @@ function maskFlagValues(text: string): string {
     }
     const valueStart = m.index + m[0].length;
     VALUE_AT.lastIndex = valueStart;
-    const value = VALUE_AT.exec(text)?.[0];
+    const found = VALUE_AT.exec(text)?.[0];
+    const value = found?.slice(0, bareLength(found));
     if (value === undefined || value === MASK || value === `"${MASK}"` || value === `'${MASK}'`) {
       FLAG_AT.lastIndex = Math.max(nameEnd, valueStart);
       continue;
     }
+    const end = valueStart + value.length;
+    // `--authorization Bearer v`: mask the credential after the scheme word as well.
+    if (SCHEME.test(value)) {
+      const gap = /^[ \t]+/.exec(text.slice(end))?.[0];
+      if (gap) {
+        VALUE_AT.lastIndex = end + gap.length;
+        const next = VALUE_AT.exec(text)?.[0];
+        if (next === MASK || next === `"${MASK}"` || next === `'${MASK}'`) {
+          // Already masked after its scheme word (`Bearer ***`): nothing left to hide.
+          FLAG_AT.lastIndex = end + gap.length + next.length;
+          continue;
+        }
+        if (next !== undefined && !FLAG.test(next)) {
+          out += text.slice(copied, end + gap.length) + masked(next.slice(0, bareLength(next)));
+          copied = end + gap.length + bareLength(next);
+          FLAG_AT.lastIndex = copied;
+          continue;
+        }
+      }
+    }
     out += text.slice(copied, valueStart) + masked(value);
-    copied = valueStart + value.length;
+    copied = end;
     FLAG_AT.lastIndex = copied;
   }
   return out + text.slice(copied);
@@ -107,5 +149,9 @@ export function maskArgText(text: string): string {
     return out.some((item, i) => item !== parsed[i]) ? JSON.stringify(out) : all;
   });
   return maskFlagValues(arrays)
-    .replace(ENV_PAIR, (all, pre: string, name: string, value: string) => (isCredentialName(name) ? `${pre}${name}=${masked(value)}` : all));
+    .replace(ENV_PAIR, (all, pre: string, name: string, value: string) => {
+      if (!isCredentialName(name)) return all;
+      const keep = bareLength(value);
+      return `${pre}${name}=${masked(value.slice(0, keep))}${value.slice(keep)}`;
+    });
 }

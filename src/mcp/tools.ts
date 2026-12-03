@@ -82,6 +82,10 @@ async function launchOptions(caller: CallerContext, v: LaunchInput, signal: Abor
   };
 }
 
+/** The error for a call cancelled before its change was made. */
+const cancelledBefore = (signal: AbortSignal, what: string): Error =>
+  signal.reason instanceof Error ? signal.reason : new Error(`cancelled before ${what}`);
+
 const optional = <K extends string, V>(key: K, value: V | null | undefined, keep = true) =>
   (value !== undefined && value !== null && keep ? { [key]: value } : {}) as Partial<Record<K, V>>;
 
@@ -119,7 +123,7 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
     const signal = callSignal(extra, shutdown);
     const opts = await launchOptions(caller, v, signal);
     return await withCtx(caller, async (ctx) => {
-      const r = await launchJob(ctx, opts, { pruneHint: true, signal });
+      const r = await launchJob(ctx, opts, { pruneHint: true, signal, receipt: true });
       // A launch that stopped after its row was recorded still returns that durable job, never a bare error.
       return okResult({
         job: r.job, ...optional("launch_error", r.error), ...optional("notices", r.notices, r.notices.length > 0),
@@ -154,9 +158,13 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
     const signal = callSignal(extra, shutdown);
     const opts = await launchOptions(caller, launchInput, signal);
     return await withCtx(caller, (ctx) => heartbeat(extra, `running ${v.worker}`, async () => {
-      const r = await runJob(ctx, opts, { timeout: timeout ?? DEFAULT_WAIT, keep: keep === true, signal, pruneHint: true });
+      const r = await runJob(ctx, opts, { timeout: timeout ?? DEFAULT_WAIT, keep: keep === true, signal, pruneHint: true, receipt: true });
+      // After the job row exists, every failure comes back with the job: a launch that stopped
+      // partway as launch_error, a failed wait, report read, or pane close as error with its stage.
+      const collecting = r.error !== undefined && r.stage !== undefined && r.stage !== "launch";
       return okResult({
-        outcome: r.outcome, job: r.job, result: r.result, ...optional("launch_error", r.error),
+        outcome: r.outcome, job: r.job, result: r.result, ...optional("launch_error", r.error, !collecting),
+        ...optional("error", r.error, collecting), ...optional("stage", r.stage, collecting),
         ...optional("notices", r.notices, r.notices.length > 0), ...optional("prune_hint", r.pruneHint),
       });
     }));
@@ -270,9 +278,9 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
       check: z.boolean().optional(),
       dir: z.string().optional().describe("Folder a relative configured command is found from; relative to the client's first root, else the server's folder"),
     }),
-  }, (v) => guard(async () => {
+  }, (v, extra) => guard(async () => {
     const config = caller.config();
-    const cwd = await resolveDir(caller, v.dir);
+    const cwd = await resolveDir(caller, v.dir, callSignal(extra, shutdown));
     return okResult({ workers: await inspectWorkers(config, { check: v.check === true, cwd }) });
   }));
 
@@ -309,13 +317,14 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
       }
       if (v.action === "remove" && !v.name) issue.addIssue({ code: "custom", message: "remove needs a name", path: ["name"] });
     }),
-  }, (v) => guard(async () => {
-    const cwd = await resolveDir(caller, v.dir);
+  }, (v, extra) => guard(async () => {
+    const signal = callSignal(extra, shutdown);
+    const cwd = await resolveDir(caller, v.dir, signal);
     const base = { cwd, ...optional("playbooksDir", deps.playbooksDir), loadConfig: caller.config };
-    const out = v.action === "remove"
-      ? playbooksOp("remove", { ...base, name: v.name!, global: v.global === true })
-      : playbooksOp("list", base);
-    return okResult({ ...out });
+    if (v.action !== "remove") return okResult({ ...playbooksOp("list", base) });
+    // Cancelled (or the server is shutting down) while the client's roots were read: delete nothing.
+    if (signal.aborted) throw cancelledBefore(signal, "the playbook was removed");
+    return okResult({ ...playbooksOp("remove", { ...base, name: v.name!, global: v.global === true }) });
   }));
 
   server.registerTool("usage", {
@@ -328,7 +337,7 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
     }),
   }, (v, extra) => guard(async () => {
     const config = caller.config();
-    const cwd = await resolveDir(caller, v.dir);
+    const cwd = await resolveDir(caller, v.dir, callSignal(extra, shutdown));
     const report = await usageOp(config, {
       ...optional("workers", v.workers), ...optional("timeout", v.timeout), cwd,
       ...optional("env", deps.env), ...optional("usage", deps.usage), signal: callSignal(extra, shutdown),

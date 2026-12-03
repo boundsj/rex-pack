@@ -73,6 +73,8 @@ export type ResumeOutcome =
     ok: false; block: string | null; epoch: number | null; status: "error" | "launching";
     /** The takeover must wait for a person: the earlier provider may still run, or the new one refused the session. */
     held: boolean; detail: string; failure?: Failure;
+    /** The caller's deadline passed or it went away before anything changed: no spec rewrite, no pane. */
+    ended?: "deadline" | "aborted";
   };
 
 /** The command line that runs a host from `specFile`. */
@@ -93,6 +95,11 @@ export interface ResumeOpen {
   deadline?: number;
   /** Stop waiting for readiness when this aborts; the replacement keeps starting by itself. */
   signal?: AbortSignal;
+  /**
+   * Checked right before the spec is rewritten and the pane opened: a non-null answer (the caller's
+   * deadline passed or it went away) ends the takeover with nothing changed.
+   */
+  ended?: () => "deadline" | "aborted" | null;
 }
 
 /** Interruptions that came from the host or provider going away, which rex-pack may resume. */
@@ -387,7 +394,7 @@ export class HostTransport implements Transport {
    * rewritten atomically with the new epoch and plan; the new host claims the epoch itself. Returns
    * once the new epoch has started and its provider is ready; reconciliation continues in the host.
    */
-  async resume(job: Job, plan: ResumePlan, { anchor, split, opened, timeoutMs, deadline: until, signal }: ResumeOpen): Promise<ResumeOutcome> {
+  async resume(job: Job, plan: ResumePlan, { anchor, split, opened, timeoutMs, deadline: until, signal, ended }: ResumeOpen): Promise<ResumeOutcome> {
     const hostDir = this.directory(job);
     const refuse = (detail: string, held = false): ResumeOutcome => ({ ok: false, block: null, epoch: null, status: "error", held, detail });
     const view = this.view(job);
@@ -405,6 +412,12 @@ export class HostTransport implements Transport {
       if (!(await reapGroup(group))) return refuse(`the earlier provider process group ${group.pgid} is still running`, true);
     }
     if (this.superseded(job, view.epoch)) return refuse("a newer host epoch took over");
+    // Last moment to give up cleanly: from here the spec gets a new epoch and a pane opens.
+    const stop = ended?.() ?? null;
+    if (stop !== null) {
+      const detail = stop === "aborted" ? "the resume was cancelled before a replacement started" : "the resume ran out of time before a replacement started";
+      return { ok: false, block: null, epoch: null, status: "error", held: false, detail, ended: stop };
+    }
     const file = join(hostDir, "spec.json");
     const previous = HostSpec.parse(JSON.parse(readFileSync(file, "utf8")));
     const epoch = Math.max(view.epoch, ...claimedEpochs(hostDir)) + 1;
