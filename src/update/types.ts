@@ -779,8 +779,13 @@ export function redactMarkdownSecrets(text: string): string {
   return redact(text, true);
 }
 
+/** Remove terminal escape sequences (colors, cursor moves, OSC titles and links). */
+export function stripTerminalEscapes(text: string): string {
+  return text.replace(ANSI, "");
+}
+
 function redact(text: string, markdown: boolean): string {
-  let out = redactUrls(text.replace(ANSI, ""), markdown);
+  let out = redactUrls(stripTerminalEscapes(text), markdown);
   for (const [pattern, replacement] of markdown ? MARKDOWN_SECRET_PATTERNS : SECRET_PATTERNS) out = out.replace(pattern, replacement);
   return out.replace(BASIC, (all, gap: string, value: string) => (looksEncoded(value) ? `Basic${gap}${MASK}` : all));
 }

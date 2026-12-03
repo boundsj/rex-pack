@@ -3837,6 +3837,9 @@ for (const keep of [true, false]) {
     const stored = f.ctx.store.get(r.job.id);
     assert.equal(stored.command_id, original);
     assert.equal(stored.pending_command_id, null);
+    // R9-3: the receipt carries the pending state verified under the lock, not the stale observation.
+    assert.equal(r.job.pending_command_id, null, "structuredContent lists no pending follow-up");
+    assert.equal(JSON.parse(textOf(run)).job.pending_command_id, null, "content lists no pending follow-up");
     assert.equal(f.rex.calls.some((call) => call[0] === "close"), !keep, keep ? "kept open" : "closed by default");
     assert.equal(f.rex.present, keep);
   });
@@ -3885,4 +3888,75 @@ test("R8-2: a credential option masked as another's value still has its own valu
     assert.doesNotMatch(text!, /plain-secret/, `result ${form}`);
     assert.doesNotMatch(text!, /--password|--token/, `result ${form}`);
   }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Round 9 review findings
+
+for (const keep of [true, false]) {
+  test(`R9-1: a collection lock timeout while a delivered follow-up finished reports the launch, not the follow-up (keep: ${keep})`, async (t) => {
+    const f = await fixture(t);
+    const changed = f.rex.changed.bind(f.rex);
+    let launched: Job | null = null;
+    let follow: Promise<ToolResult> | null = null;
+    const delivered = Promise.withResolvers<void>();
+    const acknowledge = Promise.withResolvers<void>();
+    t.after(() => acknowledge.resolve());
+    f.rex.changed = async (block, ms) => {
+      const [first] = f.ctx.store.list();
+      if (!first?.sent_at) return await changed(block, ms);
+      f.rex.changed = changed;
+      launched = first;
+      writeFileSync(resultPath(first), "original report");
+      f.rex.report("done", { app: "codex" });
+      // The follow-up's Enter lands and its turn finishes, but Rex acknowledges the key only after
+      // the run's deadline: the send holds the job lock throughout, its command ID unsaved.
+      const actualKey = f.rex.key.bind(f.rex);
+      f.rex.key = async (b, key) => {
+        await actualKey(b, key);
+        f.rex.key = actualKey;
+        writeFileSync(resultPath(first), "follow-up report");
+        f.rex.report("done", { app: "codex", msg: "second turn finished" });
+        delivered.resolve();
+        await acknowledge.promise;
+      };
+      follow = f.call("send", { job: first.id, text: "fixture follow-up" });
+      await delivered.promise;
+    };
+    const run = await f.call("run", f.launchArgs({ timeout: "250ms", keep }));
+    acknowledge.resolve();
+    assert(follow, "the follow-up was sent");
+    const sent = await follow;
+    assert.equal(sent.isError, undefined, textOf(sent));
+    assert.equal(run.isError, undefined, textOf(run));
+    const start = launched as Job | null;
+    assert(start, "the launch row was captured");
+    for (const [form, r] of [["structuredContent", run.structuredContent], ["content", JSON.parse(textOf(run))]] as const) {
+      assert.equal(r.stage, "result", form);
+      assert.match(r.error ?? "", /timed out waiting for another rex-pack command/, `${form}: the lock deadline is kept`);
+      assert.equal(r.result, null, `${form}: no report`);
+      assert.equal(r.job.command_id, start.command_id, `${form}: the run's own command`);
+      assert.equal(r.job.status, start.status, `${form}: the launch status`);
+      assert.equal(r.job.detail, start.detail, `${form}: the launch detail`);
+      assert.notEqual(r.job.detail, "second turn finished", `${form}: never the follow-up's detail`);
+      assert.notEqual(r.outcome, "done", `${form}: never the follow-up's completion`);
+    }
+    assert.doesNotMatch(everything(run), /second turn finished|follow-up report|original report/);
+    assert.equal(f.rex.calls.some((call) => call[0] === "close"), false, "the follow-up's pane is left open");
+  });
+}
+
+test("R9-2: terminal color right before a quoted credential value never leaves it visible in either result form", async (t) => {
+  const line = 'ran tool --password \x1b[31m"secret-val"\x1b[0m done\n';
+  assert.doesNotMatch(sanitizeText(line), /secret-val|\x1b/);
+  const f = await fixture(t, { turns: [{ report: line }] });
+  const job = await f.launch();
+  assert.equal((await f.call("wait", { jobs: [job.id] })).structuredContent.outcome, "done");
+  const r = await f.call("result", { job: job.id, keep: true });
+  assert.equal(r.isError, undefined, textOf(r));
+  for (const [form, text] of [["content", textOf(r)], ["structuredContent", JSON.stringify(r.structuredContent)]]) {
+    assert.doesNotMatch(text!, /secret-val/, form);
+    assert.doesNotMatch(text!, /\x1b|\\u001b/, `${form}: terminal escapes stripped`);
+  }
+  assert.match(textOf(r), /ran tool --password "\*\*\*" done/);
 });

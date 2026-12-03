@@ -427,6 +427,13 @@ export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOp
     // The job exists and may be done: hand back its ID and the observation this run pinned, so the
     // caller retries result or status for it instead of launching the work again.
     let current: ObservedJob = observed ?? job;
+    // Collection failed before ownership was verified (the job lock timed out, say) while a
+    // follow-up is pending or has taken over: the observation may be the follow-up's turn, so
+    // report the launch as it stood rather than credit this run with the follow-up's outcome.
+    if (stage === "result" && text === null && observed !== null && job.transport === "pane"
+      && (observed.pending_command_id !== null || followUpPending(ctx, job))) {
+      current = job;
+    }
     if (observed === null) {
       try {
         const fresh = ctx.store.get(job.id);
