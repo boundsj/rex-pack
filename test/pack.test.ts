@@ -7,9 +7,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { readEvents } from "../src/host/eventlog.ts";
 import { socketFor } from "../src/host/hoststate.ts";
 import { HostSpec } from "../src/host/protocol.ts";
+import { TOOL_NAMES } from "../src/mcp/tools.ts";
 import { CLAUDE_SDK_VERSION } from "../src/providers/claude-errors.ts";
 
 test("packed CLI and host work before and after installing the optional Claude SDK", async (t) => {
@@ -53,6 +56,7 @@ printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstPa
     return JSON.parse(output).find((worker: { name: string }) => worker.name === "claude").check;
   };
   assert.deepEqual(check(), { status: "signed_in", sdkInstalled: false });
+  await checkInstalledMcp(root, cli, install, env);
 
   const jobId = "pack-fixture";
   const stateDir = join(root, "state");
@@ -94,3 +98,48 @@ printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstPa
     rmSync(socketFor(hostDir, jobId), { force: true });
   }
 });
+
+/**
+ * The installed `rex-pack mcp`, without the optional Claude SDK: a fake `rex` confirms the pane, so
+ * the server serves all 19 tools and reads the packed skill file, then exits by itself on stdin EOF.
+ */
+async function checkInstalledMcp(root: string, cli: string, install: string, env: Record<string, string>) {
+  const rexBin = join(root, "mcp-rex");
+  mkdirSync(rexBin);
+  const block = "block:pack-parent";
+  writeFileSync(join(rexBin, "rex"), `#!/bin/sh
+[ "$*" = "block inspect --autostart=false --json -- ${block}" ] || exit 3
+printf '%s\\n' '{"block":{"block_id":"${block}"}}'
+`, { mode: 0o700 });
+  const transport = new StdioClientTransport({
+    command: cli, args: ["mcp"], cwd: root, stderr: "pipe",
+    env: { ...env, PATH: `${rexBin}:${env.PATH}`, REX_BLOCK: block, REX_PACK_STATE_DIR: join(root, "mcp-state") },
+  });
+  let stderr = "";
+  transport.stderr?.on("data", (d: Buffer) => { stderr += d.toString(); });
+  const client = new Client({ name: "pack-test", version: "0.0.0" });
+  const errors: Error[] = [];
+  client.onerror = (e) => errors.push(e);
+  await client.connect(transport);
+  const child = (transport as unknown as { _process: import("node:child_process").ChildProcess })._process;
+  const exited = once(child, "exit");
+  const signals: unknown[] = [];
+  const kill = child.kill.bind(child);
+  child.kill = (signal?: NodeJS.Signals | number) => { signals.push(signal); return kill(signal); };
+  try {
+    const tools = (await client.listTools()).tools.map((tool) => tool.name);
+    assert.deepEqual([...tools].sort(), [...TOOL_NAMES].sort(), stderr);
+    assert.equal(tools.length, 19);
+    const read = await client.readResource({ uri: "skill://rex-pack/SKILL.md" });
+    const packed = readFileSync(join(install, "skills", "rex-pack", "SKILL.md"), "utf8");
+    assert.equal((read.contents[0] as { text: string }).text, packed);
+    assert(packed.length > 0);
+    const ls = await client.callTool({ name: "ls", arguments: {} });
+    assert.deepEqual(ls.structuredContent, { jobs: [] });
+    assert.deepEqual(errors, []);
+  } finally {
+    await client.close();
+  }
+  const [code, signal] = await exited;
+  assert.deepEqual({ code, signal, signals }, { code: 0, signal: null, signals: [] }, stderr);
+}
