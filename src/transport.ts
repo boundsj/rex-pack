@@ -14,6 +14,11 @@ export interface LaunchSpec {
   /** The worker runs in the folder the parent agent ran rex-pack from. */
   inParentFolder?: boolean;
   timeoutMs?: number;
+  /**
+   * The executable launch already located for `worker.command` from the caller's folder, or null
+   * when it found none. When set, the transport uses it as is and never looks the command up again.
+   */
+  located?: string | null;
 }
 
 export type LaunchOutcome =

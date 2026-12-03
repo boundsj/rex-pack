@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cliRex } from "./rex.ts";
+import { cliRex, MalformedReplyError } from "./rex.ts";
 import { emptyReport, prune, pruneHint, type PruneReport } from "./prune.ts";
 import {
   cleanup, cleanupDone, closeSettledPane, durationMs, eventTranscript, launch, liveStatus, requestFor, result, resume, stateRoot, wait,
@@ -14,7 +14,7 @@ import { configPath, loadConfig, saveConfig, setField, type Config } from "./con
 import type { Decision } from "./host/session.ts";
 import { AcpSession } from "./providers/acp.ts";
 import { checkClaudeAuthStatus, claudeConfigDirEnv, claudeEnvironment } from "./providers/claude-auth.ts";
-import { grokAcp, listWorkers, onPath, pinCommand, resolveWorker, type Worker } from "./workers.ts";
+import { grokAcp, listWorkers, onPath, pinCommand, resolveCommand, resolveWorker, type Worker } from "./workers.ts";
 import { listPlaybooks, playbooksDir, removePlaybook, type PlaybookListing, type PlaybookRemoval } from "./playbooks.ts";
 import { Store, type Job } from "./store.ts";
 import { MAX_USAGE_TIMEOUT_MS, MIN_USAGE_TIMEOUT_MS, UsageSelectionError, usage } from "./usage/index.ts";
@@ -88,7 +88,8 @@ function probe(command: string, args: string[], opts: { env: NodeJS.ProcessEnv; 
   return new Promise((done) => {
     // Raw bytes, so the bound is counted in bytes (as spawnSync's maxBuffer is), not decoded characters.
     const chunks: Record<"stdout" | "stderr", Buffer[]> = { stdout: [], stderr: [] };
-    const sizes = { stdout: 0, stderr: 0 };
+    // One bound for both pipes together, as spawnSync's maxBuffer effectively was for a probe.
+    let size = 0;
     let finished = false;
     let timer: NodeJS.Timeout | undefined;
     let child: ReturnType<typeof spawn>;
@@ -116,9 +117,9 @@ function probe(command: string, args: string[], opts: { env: NodeJS.ProcessEnv; 
     timer = setTimeout(() => abandon("SIGKILL", new Error("probe timed out")), opts.timeoutMs);
     const collect = (which: "stdout" | "stderr") => (chunk: Buffer) => {
       if (finished) return;
-      sizes[which] += chunk.length;
-      if (sizes[which] > opts.maxBuffer) {
-        abandon(null, new Error(`${which} maxBuffer exceeded`));
+      size += chunk.length;
+      if (size > opts.maxBuffer) {
+        abandon(null, new Error(`output maxBuffer exceeded (${which})`));
         return;
       }
       chunks[which].push(chunk);
@@ -151,8 +152,8 @@ export async function checkWorker(
   const installed = opts.installed ?? onPath(worker.command, opts.cwd);
   if (!installed) return { status: "not_installed", ...sdk };
   const claude = provider === "claude";
-  // The probe runs from a scratch folder: pin the file the lookup from `cwd` found.
-  const command = pinCommand(worker.command, opts.cwd);
+  // The probe runs from a scratch folder: run the very file the lookup from `cwd` found.
+  const command = resolveCommand(worker.command, opts.cwd) ?? pinCommand(worker.command, opts.cwd);
   if (provider === "grok") {
     const workdir = tmpdir();
     const session = new AcpSession({ command, workdir, jobDir: workdir, model: null, effort: null, approvals: "auto" }, {
@@ -226,6 +227,7 @@ export interface LaunchJobOptions {
  * prefix). Other messages pass through for the result formatter to redact.
  */
 export function safeErrorMessage(error: unknown): string {
+  if (error instanceof MalformedReplyError) return error.safeMessage;
   if (error instanceof SyntaxError) return "a reply could not be parsed (malformed JSON; its text is not shown)";
   return error instanceof Error ? error.message : String(error);
 }
@@ -373,7 +375,10 @@ export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOp
     let current: ObservedJob = observed ?? job;
     if (observed === null) {
       try {
-        current = ctx.store.get(job.id);
+        const fresh = ctx.store.get(job.id);
+        // A row that moved on to another command or turn (a follow-up sent meanwhile) describes
+        // that work, not this run's: keep the launch observation then.
+        if (fresh.command_id === job.command_id && (job.turn === null || fresh.turn === job.turn)) current = fresh;
       } catch {
         // The launch's own row is still the best answer.
       }

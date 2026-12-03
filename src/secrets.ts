@@ -53,8 +53,9 @@ export function maskArgs(args: readonly string[]): string[] {
     if (FLAG.test(arg) && isCredentialName(arg) && i + 1 < args.length) {
       out.push(MASK);
       i++;
-      // `--authorization Bearer v`: the scheme word alone is not the credential.
-      if (SCHEME.test(args[i]!) && i + 1 < args.length) {
+      // `--authorization Bearer v`: the scheme word alone is not the credential. A following flag
+      // (`--auth basic --password v`) is not its value: the next pass masks that flag's own value.
+      if (SCHEME.test(args[i]!) && i + 1 < args.length && !FLAG.test(args[i + 1]!)) {
         out.push(MASK);
         i++;
       }

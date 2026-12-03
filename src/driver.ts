@@ -4,7 +4,7 @@
 import { homedir } from "node:os";
 import { isAbsolute, normalize, relative } from "node:path";
 import type { Kind } from "./workers.ts";
-import { paneState, type Rex, type StatusRecord } from "./rex.ts";
+import { paneState, safeReplyText, type Rex, type StatusRecord } from "./rex.ts";
 
 export interface Clock {
   now(): number;
@@ -101,7 +101,7 @@ export async function start(rex: Rex, o: StartOptions, clock: Clock = realClock)
     block = await rex.open({ dir: o.dir, label: o.label, command: o.command, args: o.args, anchor: o.anchor, ...(o.split ? { split: o.split } : {}) });
   } catch (e) {
     o.opened?.("");
-    return { ok: false, block: null, status: "error", detail: (e as Error).message };
+    return { ok: false, block: null, status: "error", detail: safeReplyText(e) };
   }
   o.opened?.(block);
   const deadline = clock.now() + (o.timeoutMs ?? 120_000);
@@ -209,7 +209,7 @@ export async function send(
   try {
     rec = await rex.status(block);
   } catch (error) {
-    throw new PromptNotSent(`${UNREACHABLE}; the prompt was not sent (${(error as Error).message})`);
+    throw new PromptNotSent(`${UNREACHABLE}; the prompt was not sent (${safeReplyText(error)})`);
   }
   // codex reports working from its start until its first turn ends: only its working line means busy.
   let busy = rec?.state === "blocked";
@@ -221,7 +221,7 @@ export async function send(
         screen = await rex.screen(block);
       } catch (error) {
         // Nothing has been typed yet, so a failed look is an unsent prompt, not a failed one.
-        throw new PromptNotSent(`${UNREACHABLE}; the prompt was not sent (${(error as Error).message})`);
+        throw new PromptNotSent(`${UNREACHABLE}; the prompt was not sent (${safeReplyText(error)})`);
       }
       busy = /esc to interrupt/i.test(screen);
     }
