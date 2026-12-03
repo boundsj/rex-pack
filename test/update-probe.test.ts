@@ -3381,3 +3381,30 @@ test("execTargetGuarded with ignoreInUse runs even when busy, while still enforc
     h.cleanup();
   }
 });
+
+test("restart recognizes Rex's real client-connection --if-idle refusal and SIGTERM handoff during forced restart", async () => {
+  // Real Rex refusal wording when another Rex client (e.g. Rex.app) is connected with 0 sessions.
+  const h = restartHarness([status("old")], {
+    stop: { exitCode: 1, stderr: "Error: the server has 0 sessions and 1 other client connection, so it was not stopped\n" },
+  });
+  const r = await restartRexServer(h.deps, {
+    serviceManager: "systemd-user", serviceVerified: true, expectedHostId: "host-1", expectedVersion: "1.0.0-preview.1",
+    previousInstanceId: "old", forceActiveSessions: false, timeoutMs: 5_000,
+  });
+  assert.equal(r.status, "skipped_active_sessions");
+
+  // Forced remote restart whose temporary session exits 143 (SIGTERM) when the server restarts still polls and succeeds.
+  const h2 = restartHarness([status("new", "1.0.0-preview.1")]);
+  const r2 = await restartRexServer({
+    ...h2.deps,
+    boundRestart: async (req) => {
+      assert.equal(req.mode, "restart");
+      return { status: "handed_off", note: null, token: "tok1" };
+    },
+  }, {
+    serviceManager: "launchd", serviceVerified: true, expectedHostId: "host-1", expectedVersion: "1.0.0-preview.1",
+    previousInstanceId: "old", forceActiveSessions: true, timeoutMs: 5_000,
+  });
+  assert.equal(r2.status, "restarted");
+  assert.equal(r2.rexVersion, "1.0.0-preview.1");
+});

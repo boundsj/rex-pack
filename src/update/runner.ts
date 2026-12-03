@@ -932,7 +932,7 @@ async function runRexServerTarget(run: HostRun, target: TargetPlan, ctx: ExecCon
     return planToResult(target, { ...skipBase, status: "skipped", reason, note });
   };
 
-  let allowForceRestart = false;
+  let allowForceRestart = Boolean(opts.yes && opts.forceRexRestart);
   if (busy) {
     if (opts.yes && !opts.forceRexRestart) {
       return notTouched("active_sessions", `${busyNote}; not updated (use --force-rex-restart to update anyway)`, "active sessions");

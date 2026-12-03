@@ -1977,7 +1977,7 @@ function firstLine(text: string): string {
  * A positive refusal from `server stop --if-idle` because something is using the server. Only Rex's
  * own refusal wording counts; a bare word such as "busy" can be part of a hostname in a transport error.
  */
-const IDLE_REFUSAL = /\bnot idle\b|\bserver is in use\b|\bactive sessions?\b|\bsessions? (?:are |is )?(?:running|open|active|attached)\b|\brefus(?:ed|ing) to stop\b/i;
+const IDLE_REFUSAL = /\bnot idle\b|\bserver is in use\b|\bactive sessions?\b|\bsessions? (?:are |is )?(?:running|open|active|attached)\b|\brefus(?:ed|ing) to stop\b|\bthe server has \d+ (?:sessions?|other client connections?)\b|\bother client connections?\b.*not stopped/i;
 /** A lost connection, which says nothing about whether the server stopped. */
 const TRANSPORT_ERROR = /connection (?:reset|refused|closed|lost|aborted)|broken pipe|\bEOF\b|unexpected end|transport|disconnect|socket (?:closed|hang up)|ECONNRESET|EPIPE|timed? ?out/i;
 
@@ -2300,7 +2300,7 @@ expired && finish expired
 s_rc=$?
 case $s_rc in 0) finish stopped ;; 4) finish too_old ;; esac
 # Only Rex's own idle refusal is a refusal; a lost connection or any other failure is an error.
-if grep -Eiq 'not idle|server is in use|active sessions?|sessions? (are |is )?(running|open|active|attached)|refus(ed|ing) to stop' "$result.out" 2>/dev/null; then
+if grep -Eiq 'not idle|server is in use|active sessions?|sessions? (are |is )?(running|open|active|attached)|refus(ed|ing) to stop|the server has [0-9]+ (sessions?|other client connections?)|other client connections?.*not stopped' "$result.out" 2>/dev/null; then
   finish refused
 fi
 finish error
@@ -2971,11 +2971,16 @@ export class RexRemoteRunner extends BaseRunner {
       case BOUND_EXIT.busy: return out("busy");
       case BOUND_EXIT.unsupported: return out("unsupported");
       case BOUND_EXIT.tooLate: return out("too_late");
-      default:
-        // A dropped connection is expected when a supervisor restart takes the session down with it,
-        // and says nothing either way about a scheduled stop: poll and read the outcome back.
-        if (r.exitCode === null && !r.timedOut) return out(req.mode === "restart" ? "handed_off" : "scheduled");
+      default: {
+        // A dropped connection or termination signal (SIGHUP/SIGKILL/SIGTERM) is expected when a
+        // supervisor restart takes the server and its session down with it, and a dropped connection
+        // says nothing either way about a scheduled stop: poll and verify the live instance.
+        const killedByRestart = req.mode === "restart" && (r.exitCode === 129 || r.exitCode === 137 || r.exitCode === 143);
+        if ((r.exitCode === null || r.transportError !== undefined || killedByRestart) && !r.timedOut) {
+          return out(req.mode === "restart" ? "handed_off" : "scheduled");
+        }
         return out("failed");
+      }
     }
   }
 
