@@ -1298,13 +1298,16 @@ export async function collectPaneTurn(
     if (current.command_id !== launched.command_id || current.pending_command_id !== null || observed.command_id !== launched.command_id) {
       return { superseded: true };
     }
-    const text = observed.status === "done" ? result(ctx, observed).text : null;
-    if (keep) return { superseded: false, job: observed, text };
+    // The observation predates the lock: a follow-up refused before its Enter has since rolled its
+    // pending ID back. Report the pending state verified under the lock, not the stale one.
+    const verified: ObservedJob = { ...observed, pending_command_id: current.pending_command_id };
+    const text = verified.status === "done" ? result(ctx, verified).text : null;
+    if (keep) return { superseded: false, job: verified, text };
     try {
-      return { superseded: false, job: (await closeSettledPaneLocked(ctx, observed)).job, text };
+      return { superseded: false, job: (await closeSettledPaneLocked(ctx, verified)).job, text };
     } catch (closeError) {
       // The report was already read: a failed close (or its final write) never costs the caller it.
-      return { superseded: false, job: observed, text, closeError };
+      return { superseded: false, job: verified, text, closeError };
     }
   } finally {
     release();
