@@ -383,9 +383,11 @@ export class HostTransport implements Transport {
       }
     } catch (error) {
       await saveScreen(this.rex, job, block);
-      // Saved and handed to MCP: a malformed Rex reply is named, never quoted.
+      // Saved and handed to MCP: a malformed Rex reply is named, never quoted. The CLI that
+      // launched still shows the parser's own text (`diagnostic`, never saved).
       const detail = safeReplyText(error);
-      return { ok: false, block, status: "error", detail, failure: transportFailure(detail) };
+      const diagnostic = error instanceof Error ? error.message : String(error);
+      return { ok: false, block, status: "error", detail, failure: transportFailure(detail), ...(diagnostic !== detail ? { diagnostic } : {}) };
     }
   }
 
@@ -433,30 +435,46 @@ export class HostTransport implements Transport {
     if (late) return late;
     writeFileAtomic(file, JSON.stringify(spec) + "\n", 0o600);
     let block: string | null = null;
+    let deadline = until ?? Date.now() + (timeoutMs ?? 90_000);
+    // Diagnostic captures share the resume's budget and cancellation: the job lock is held here.
+    const bounds = { deadline, ...(signal ? { signal } : {}) };
     try {
       block = await this.rex.open({ dir: spec.workdir, label: job.label, command: process.execPath, args: hostArgs(file), anchor, split });
       opened(block, epoch);
       const start = Date.now();
-      const deadline = until ?? start + (timeoutMs ?? 90_000);
+      deadline = until ?? start + (timeoutMs ?? 90_000);
+      bounds.deadline = deadline;
       for (;;) {
         const events = eventsForEpoch(this.events(job), epoch);
         const failed = events.find((event) => event.type === "session.failed");
         if (failed) {
-          await saveScreen(this.rex, job, block);
+          await saveScreen(this.rex, job, block, bounds);
           return { ok: false, block, epoch, status: "error", held: true, detail: failed.failure.message, failure: failed.failure };
         }
         const started = events.find((event) => event.type === "host.started");
         if (started && events.some((event) => event.type === "session.ready")) return { ok: true, block, epoch };
         const now = Date.now();
         const stopped = { ok: false, block, epoch, status: "launching", held: false, detail: "stopped waiting for the replacement host to start; look at the pane" } as const;
+        if (signal?.aborted) return stopped;
+        // The budget ran out between polls (or before the first): an ordinary startup timeout, not
+        // a Rex that failed to answer, since no process query is running.
+        if (now >= deadline) {
+          return { ok: false, block, epoch, status: "launching", held: false, detail: "replacement host did not become ready before the deadline; look at the pane" };
+        }
         // The replacement is recorded and holds the job lock: a Rex that stops answering here ends
         // the wait at the caller's deadline or cancellation, never later.
         const opened = block;
-        const probe = await raceRead((stop) => this.rex.alive(opened, { signal: stop, timeoutMs: Math.max(1, deadline - now) }), {
-          deadline, ...(signal ? { signal } : {}),
-        });
+        let asked = false;
+        const probe = await raceRead((stop) => {
+          asked = true;
+          return this.rex.alive(opened, { signal: stop, timeoutMs: Math.max(1, deadline - now) });
+        }, { deadline, ...(signal ? { signal } : {}) });
         if (probe === null) {
           if (signal?.aborted) return stopped;
+          // Only a process query that started and then stalled blames Rex.
+          if (!asked) {
+            return { ok: false, block, epoch, status: "launching", held: false, detail: "replacement host did not become ready before the deadline; look at the pane" };
+          }
           return { ok: false, block, epoch, status: "launching", held: false, detail: "replacement host readiness timed out (Rex did not answer); look at the pane" };
         }
         if (probe.value === false || (started !== undefined && hostLiveness(started) === "dead")) {
@@ -470,7 +488,7 @@ export class HostTransport implements Transport {
         await pause(Math.max(0, Math.min(100, deadline - now)), signal);
       }
     } catch (error) {
-      if (block) await saveScreen(this.rex, job, block);
+      if (block) await saveScreen(this.rex, job, block, bounds);
       const detail = safeReplyText(error);
       return { ok: false, block, epoch, status: "error", held: false, detail, failure: transportFailure(detail) };
     }
