@@ -62,6 +62,17 @@ function separateFlag(word: string, hasValue: boolean): boolean {
 }
 
 /**
+ * Whether `word`, taken (and masked) as the credential after a scheme word, is also an identifiable
+ * credential option that takes the next word as its value: `--password`, `--api-token`, or a
+ * one-word `-password`. Its value is masked too, so neither the ambiguous word nor what may be the
+ * option's value is ever shown (`--auth Digest --password v`). A multi-word single-dash word such as
+ * `-dash-bearer-token` reads as a credential, not an option, so the word after it is kept.
+ */
+function takesValue(word: string): boolean {
+  return (/^--[A-Za-z][\w.-]*$/.test(word) || /^-[A-Za-z]+$/.test(word)) && isCredentialName(word);
+}
+
+/**
  * Mask credential values in an argv-style list: `--api-key=v`, `NAME=v`, and the element after a
  * credential flag even when it starts with a dash (`["--password", "-dash-secret"]`). Other flags
  * and their values are kept, so `["--verbose", "--api-key", "v"]` masks only `v`.
@@ -85,6 +96,10 @@ export function maskArgs(args: readonly string[]): string[] {
       if (SCHEME.test(args[i]!) && i + 1 < args.length && !afterScheme(args[i]!, args[i + 1]!, i + 2 < args.length)) {
         out.push(MASK);
         i++;
+        if (takesValue(args[i]!) && i + 1 < args.length) {
+          out.push(MASK);
+          i++;
+        }
       }
     }
   }
@@ -154,6 +169,16 @@ function maskFlagValues(text: string): string {
         if (next !== undefined && !separate) {
           out += text.slice(copied, end + gap.length) + masked(next.slice(0, bareLength(next)));
           copied = end + gap.length + bareLength(next);
+          // `--auth Digest --password v`: the masked word is also a credential option, so its value goes too.
+          const optionGap = takesValue(next) ? /^[ \t]+/.exec(text.slice(copied))?.[0] : undefined;
+          if (optionGap) {
+            VALUE_AT.lastIndex = copied + optionGap.length;
+            const value = VALUE_AT.exec(text)?.[0];
+            if (value !== undefined) {
+              out += optionGap + masked(value.slice(0, bareLength(value)));
+              copied += optionGap.length + bareLength(value);
+            }
+          }
           FLAG_AT.lastIndex = copied;
           continue;
         }
