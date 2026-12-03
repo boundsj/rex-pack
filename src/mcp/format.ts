@@ -3,6 +3,7 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Config } from "../config.ts";
 import { maskArgs, maskArgText } from "../secrets.ts";
+import { safeErrorMessage } from "../ops.ts";
 import { redactMarkdownSecrets } from "../update/types.ts";
 
 export { maskArgs, maskArgText } from "../secrets.ts";
@@ -90,7 +91,8 @@ export function okResult(structured: Record<string, unknown>, text?: string): Ca
 }
 
 export function errorMessage(error: unknown): string {
-  return sanitizeText(error instanceof Error ? error.message : String(error));
+  // A JSON parse failure quotes the input it rejected: name it instead (safeErrorMessage).
+  return sanitizeText(safeErrorMessage(error));
 }
 
 /** A failed call: bad arguments, an unknown job, a refused action, or a Rex/runtime error. */

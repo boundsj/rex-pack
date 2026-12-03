@@ -12,7 +12,7 @@
 
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
-import { delimiter, resolve } from "node:path";
+import { delimiter, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { workerConfig, type Approvals, type Config, type WorkerConfig } from "./config.ts";
 import type { HostSpec } from "./host/protocol.ts";
@@ -515,10 +515,15 @@ export function onPath(cmd: string, cwd?: string): boolean {
   return spawnSync("sh", ["-c", 'command -v "$1" >/dev/null', "sh", cmd], cwd !== undefined ? { cwd } : {}).status === 0;
 }
 
-/** The executable `command` names: a path (relative to `cwd`, default this process's folder) or a PATH entry. */
+/**
+ * The executable `command` names: a path (relative to `cwd`, default this process's folder) or a
+ * PATH entry. A relative PATH entry (`bin`, or an empty one) is found from `cwd` too, as a shell
+ * started there would find it.
+ */
 export function resolveCommand(command: string, cwd?: string): string | undefined {
-  const candidates = command.includes("/") ? [resolve(cwd ?? process.cwd(), command)] : (process.env.PATH ?? "").split(delimiter)
-    .map((directory) => resolve(directory, command));
+  const base = cwd ?? process.cwd();
+  const candidates = command.includes("/") ? [resolve(base, command)] : (process.env.PATH ?? "").split(delimiter)
+    .map((directory) => resolve(base, directory, command));
   return candidates.find((candidate) => {
     try {
       accessSync(candidate, constants.X_OK);
@@ -527,4 +532,27 @@ export function resolveCommand(command: string, cwd?: string): string | undefine
       return false;
     }
   });
+}
+
+/**
+ * The command to run for `command` when it is looked up from `cwd`: a relative path, or a bare
+ * name that a relative PATH entry finds, becomes that absolute file, so a check from `cwd` and a
+ * process started elsewhere run the same executable. Any other command is returned unchanged.
+ */
+export function pinCommand(command: string, cwd?: string): string {
+  const base = cwd ?? process.cwd();
+  if (command.includes("/")) return resolve(base, command);
+  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+    const candidate = resolve(base, directory, command);
+    let runs = false;
+    try {
+      accessSync(candidate, constants.X_OK);
+      runs = statSync(candidate).isFile();
+    } catch {
+      runs = false;
+    }
+    // The first PATH entry that has it wins, as in a shell. Only a relative entry needs pinning.
+    if (runs) return isAbsolute(directory) ? command : candidate;
+  }
+  return command;
 }

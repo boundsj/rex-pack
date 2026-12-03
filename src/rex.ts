@@ -81,6 +81,18 @@ export function rootRecord(records: StatusRecord[]): StatusRecord | null {
   return roots[0] ?? null;
 }
 
+/**
+ * A Rex JSON reply. A malformed one names the reply, never its text: Node's parser quotes the input
+ * it rejects, and that excerpt would reach diagnostics and MCP results.
+ */
+function parseReply(text: string, what: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`Rex returned malformed ${what} JSON`);
+  }
+}
+
 /** The real Rex, scoped to the session that holds `session` (a session or block ID). */
 export function cliRex(session: string): Rex {
   return {
@@ -89,20 +101,21 @@ export function cliRex(session: string): Rex {
         "split", "-b", o.anchor, "--split", o.split ?? "right", "--focus=false", "--json",
         "--label", o.label, "--cwd", o.dir, "--", o.command, ...o.args,
       ]);
-      const id = (JSON.parse(out) as { block_ids?: string[] }).block_ids?.[0];
+      const id = (parseReply(out, "split") as { block_ids?: string[] } | null)?.block_ids?.[0];
       if (!id) throw new Error("rex split returned no block ID");
       return id;
     },
     async status(block) {
       const r = await run(["block", "call", "-b", block, "program_status"]);
       if (r.code !== 0) return null;
-      const parsed = z.object({ records: z.array(StatusRecord).default([]) }).safeParse(JSON.parse(r.stdout));
+      const parsed = z.object({ records: z.array(StatusRecord).default([]) }).safeParse(parseReply(r.stdout, "status"));
       return parsed.success ? rootRecord(parsed.data.records) : null;
     },
     async alive(block) {
       const r = await run(["block", "call", "-b", block, "process"]);
       if (r.code !== 0) return null;
-      const p = JSON.parse(r.stdout) as { last_exit?: unknown; child?: unknown };
+      const p = parseReply(r.stdout, "process") as { last_exit?: unknown; child?: unknown } | null;
+      if (p === null || typeof p !== "object") return null;
       return p.last_exit == null && p.child != null;
     },
     screen: (block) => ok(["capture", "-b", block, "--trim", "--unwrap"]),

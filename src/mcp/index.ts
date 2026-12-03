@@ -23,8 +23,9 @@ export async function runMcpServer(deps: McpDeps = {}): Promise<number> {
     closing = true;
     process.stdin.off("end", shutdown);
     process.stdin.off("close", shutdown);
-    process.off("SIGINT", shutdown);
-    process.off("SIGTERM", shutdown);
+    // The signal handlers stay installed (and idempotent) until the drain ends: an SDK client's
+    // close() ends stdin, then sends SIGTERM two seconds later. Removing them now would let that
+    // SIGTERM kill a split in progress while it holds layout.lock.
     // A client that already went away can't take a late reply: never crash writing one.
     process.stdout.on("error", () => undefined);
     abortAll();
@@ -33,6 +34,8 @@ export async function runMcpServer(deps: McpDeps = {}): Promise<number> {
       process.stdin.pause();
       await drain();
       await server.close().catch(() => undefined);
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
       // Every call has settled. Only a stray handle (a slow rex child) could still hold the process.
       setTimeout(() => process.exit(0), 2_000).unref();
       finish(0);

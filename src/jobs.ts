@@ -18,7 +18,7 @@ export { takeLock } from "./host/hoststate.ts";
 import type { LogEvent, PendingRequest } from "./host/protocol.ts";
 import { Failure, type Decision } from "./host/session.ts";
 import { briefPath, resultPath, screenPath } from "./jobfiles.ts";
-import { CLI_DEFAULT, onPath, resolveWorker, type RetryOverrides } from "./workers.ts";
+import { CLI_DEFAULT, onPath, pinCommand, resolveWorker, type RetryOverrides } from "./workers.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";
 import {
   chainState, deadHostReason, HostTransport, providerExitUnconfirmed, undeliveredRequests, type HostTurnOutcome, type ResumePlan,
@@ -94,7 +94,7 @@ You are a worker launched by another coding agent through rex-pack. Do the task 
 
 ## Task
 
-${task.trim()}
+${task.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd()}
 
 ## Report (required)
 
@@ -188,10 +188,9 @@ export function durationMs(d: string): number {
 /** Open a worker pane, wait until it is ready, and send it the brief. Returns the job record. */
 export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   const resolved = resolveWorker(opts.worker, ctx.config, opts.model, opts.effort, opts.approvals, opts.speed, opts.retry);
-  // A relative command is resolved once, so the install check and the launch use the same file.
-  const worker = resolved.command.includes("/")
-    ? { ...resolved, command: resolve(opts.commandCwd ?? process.cwd(), resolved.command) }
-    : resolved;
+  // A relative command, or a bare one a relative PATH entry finds, is resolved once from the lookup
+  // folder, so the install check, the probe, and the launch all use the same file.
+  const worker = { ...resolved, command: pinCommand(resolved.command, opts.commandCwd) };
   if (worker.migration) opts.notice?.(worker.migration, worker.maskedMigration ?? worker.migration);
   const transport = transportFor({ transport: worker.transport === "structured" ? "host" : "pane" }, ctx);
   if (transport.name === "pane" && !ctx.skipInstallCheck && !onPath(worker.command)) {
@@ -765,6 +764,11 @@ export interface ResumeResult {
   resumed: boolean;
   /** Why nothing was resumed, in plain words; null when resumed. */
   reason: string | null;
+  /**
+   * When a live host refused the resume: the job as that liveness check observed it, with its
+   * pending requests, the way status reports them. The stored row stays in `job`.
+   */
+  live?: LiveObservation;
 }
 
 /** The job whose pane launched this one: the ID kept at launch, else (older rows) the pane match now. */
@@ -829,8 +833,26 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
     let job = ctx.store.get(id);
     const transport = transportFor(job, ctx);
     if (transport.name === "host") job = reconcileAcceptance(ctx, job, transport);
-    const notResumed = (decision: ResumeDecision, reason: string, row: Job = job): ResumeResult =>
-      ({ job: row, action: decision.action, resumed: false, reason });
+    const notResumed = (decision: ResumeDecision, reason: string, row: Job = job, live?: LiveObservation): ResumeResult =>
+      ({ job: row, action: decision.action, resumed: false, reason, ...(live ? { live } : {}) });
+    /** A liveness check bounded by the caller's deadline and signal (manual mode); null when they ended it first. */
+    const within = async <T>(work: Promise<T>): Promise<T | null> => {
+      if (!bounded || (opts.deadline === undefined && !opts.signal)) return await work;
+      if (ended() !== null) return null;
+      let timer: NodeJS.Timeout | undefined;
+      let onAbort: (() => void) | undefined;
+      const stop = new Promise<null>((resolve) => {
+        if (opts.deadline !== undefined) timer = setTimeout(() => resolve(null), Math.max(0, opts.deadline - Date.now()));
+        onAbort = () => resolve(null);
+        opts.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      try {
+        return await Promise.race([work, stop]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (onAbort) opts.signal?.removeEventListener("abort", onAbort);
+      }
+    };
     const hostDir = hostDirectory(ctx.stateDir, job.id);
     let events: LogEvent[] = [];
     if (transport.name === "host") {
@@ -840,13 +862,22 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
       const before = transport.events(job);
       const last = eventsForEpoch(before, transport.observedEpoch(job, before)).findLast((event) => event.type === "turn.ended");
       const exiting = last?.type === "turn.ended" && last.interruptionReason === "provider_exited";
-      let live = await transport.live(job);
+      let live = await within(transport.live(job));
       const until = Math.min(Date.now() + 15_000, bounded && opts.deadline !== undefined ? opts.deadline : Number.POSITIVE_INFINITY);
-      while (exiting && live.alive === true && Date.now() < until && ended() === null) {
+      while (exiting && live?.alive === true && Date.now() < until && ended() === null) {
         await new Promise((resolve) => setTimeout(resolve, Math.max(1, Math.min(200, until - Date.now()))));
-        live = await transport.live(job);
+        const next = await within(transport.live(job));
+        if (next === null) break;
+        live = next;
       }
-      if (live.alive === true) return notResumed({ action: "none", reason: "" }, "the worker's host is still running");
+      if (live === null) {
+        const why = ended();
+        return notResumed({ action: "none", reason: "" }, endedReason(why ?? "deadline"));
+      }
+      if (live.alive === true) {
+        // Report the live host the way status does (blocked with its requests), from this one check.
+        return notResumed({ action: "none", reason: "" }, "the worker's host is still running", job, observeLive(ctx, job, live));
+      }
       if (live.alive === null) {
         return notResumed({ action: "none", reason: "" }, "the worker's host could not be checked (Rex or the host is unreachable); try again");
       }
@@ -947,7 +978,15 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
     };
     const oldBlock = job.block_id;
     const oldOpen = oldBlock !== null && (await paneState(ctx.rex, oldBlock)) === "open";
-    const layout = await layoutLock(ctx);
+    let layout: () => void;
+    try {
+      layout = await layoutLock(ctx, bounded ? {
+        ...(opts.deadline !== undefined ? { deadline: opts.deadline } : {}), ...(opts.signal ? { signal: opts.signal } : {}),
+      } : {});
+    } catch (error) {
+      if (!(error instanceof LockWaitEnded)) throw error;
+      return notResumed({ action: "none", reason: "" }, `${endedReason(error.why)}: another rex-pack command holds the layout lock`);
+    }
     let anchor = oldOpen ? oldBlock! : ctx.parentBlock;
     let split: "right" | "below" = oldOpen ? "below" : "right";
     let opened: Job | null = null;
@@ -963,7 +1002,7 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
         }
       }
       outcome = await transport.resume(job, plan, {
-        anchor, split,
+        anchor, split, ended,
         ...(opts.deadline !== undefined ? { deadline: opts.deadline } : opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
         ...(opts.signal ? { signal: opts.signal } : {}),
         opened: (block, newEpoch) => {
@@ -981,6 +1020,8 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
       layout();
     }
     if (!outcome.ok) {
+      // Ended before the takeover changed anything: the row, spec, and epoch are as they were.
+      if (outcome.ended) return notResumed({ action: "none", reason: "" }, endedReason(outcome.ended));
       if (opened && outcome.status === "launching" && !outcome.held) {
         // The replacement is open and still starting: the resume went ahead. The caller's deadline
         // (or abort) ended the wait for its readiness, not the takeover.
@@ -1060,6 +1101,20 @@ export async function liveStatus(ctx: Ctx, id: string) {
 
   job = reconcilePendingLaunch(ctx, reconcileAcceptance(ctx, job, transport), transport);
   const pane = await transport.live(job);
+  const { job: observed, requests } = observeLive(ctx, job, pane);
+  return { job: observed, pane, requests, failure: observed.failure };
+}
+
+type HostLive = Awaited<ReturnType<HostTransport["live"]>>;
+
+/** A host job as one liveness check shows it, with the pending requests of its turn. */
+export interface LiveObservation {
+  job: Job;
+  requests: HostLive["requests"];
+}
+
+/** How status reads one liveness check: a turn outcome the row hasn't caught up with, or blocked on a request. */
+function observeLive(ctx: Ctx, job: Job, pane: HostLive): LiveObservation {
   const requests = pane.requests.filter((request) => request.turn === job.turn);
   const outcome = pane.outcome;
   const active = activeTurn.some((status) => status === job.status);
@@ -1071,7 +1126,7 @@ export async function liveStatus(ctx: Ctx, id: string) {
     if (blocked) observed = { ...job, status: "blocked", detail: "waiting for a response" };
     else if (job.status === "blocked") observed = { ...job, status: "running", detail: null };
   }
-  return { job: observed, pane, requests: active && !outcome ? requests : [], failure: observed.failure };
+  return { job: observed, requests: active && !outcome ? requests : [] };
 }
 
 export function eventTranscript(ctx: Ctx, id: string): string {
@@ -1276,6 +1331,6 @@ export async function cleanup(ctx: Ctx, id: string, force = false): Promise<Clea
   return { id, pane, worktree: "removed", reason: check.integrated ? check.reason : `forced: ${check.reason}` };
 }
 
-function layoutLock(ctx: Ctx): Promise<() => void> {
-  return takeLock(join(ctx.stateDir, "layout.lock"));
+function layoutLock(ctx: Ctx, opts: { deadline?: number; signal?: AbortSignal } = {}): Promise<() => void> {
+  return takeLock(join(ctx.stateDir, "layout.lock"), opts);
 }

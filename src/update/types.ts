@@ -634,11 +634,34 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/\bxox[abprs]-[A-Za-z0-9-]{8,}/g, MASK],
   [/\bAKIA[0-9A-Z]{16}\b/g, MASK],
   [/\b(?:sk|pk)[-_][A-Za-z0-9_-]{8,}/g, MASK],
-  // key=value and key: value for secret-looking keys, including quoted JSON keys.
+  // key=value and key: value for secret-looking keys, including quoted JSON keys. A quoted value is
+  // consumed whole, spaces included (`"password": "two words"`), before a bare value is.
   [
-    /\b((?:[A-Za-z0-9]+[_.-])*(?:token|secret|password|passwd|api[_-]?key|apikey|access[_-]?key|auth))\b(["']?)(\s*[=:]\s*)(["']?)(?!\*\*\*)[^\s"'&,;}]+/gi,
-    `$1$2$3$4${MASK}`,
+    /\b((?:[A-Za-z0-9]+[_.-])*(?:token|secret|password|passwd|api[_-]?key|apikey|access[_-]?key|auth))\b(["']?)(\s*[=:]\s*)"(?!\*\*\*")(?:[^"\\\r\n]|\\.)*"/gi,
+    `$1$2$3"${MASK}"`,
   ],
+  [
+    /\b((?:[A-Za-z0-9]+[_.-])*(?:token|secret|password|passwd|api[_-]?key|apikey|access[_-]?key|auth))\b(["']?)(\s*[=:]\s*)'(?!\*\*\*')[^'\r\n]*'/gi,
+    `$1$2$3'${MASK}'`,
+  ],
+  [BARE_SECRET_VALUE(false), `$1$2$3$4${MASK}`],
+];
+
+/**
+ * An unquoted value of a secret-looking key. In Markdown a backtick ends it too, so a code span
+ * such as `` `API_KEY=v` `` keeps its closing backtick.
+ */
+function BARE_SECRET_VALUE(markdown: boolean): RegExp {
+  const value = markdown ? String.raw`[^\s"'&,;}\x60]+` : String.raw`[^\s"'&,;}]+`;
+  return new RegExp(
+    String.raw`\b((?:[A-Za-z0-9]+[_.-])*(?:token|secret|password|passwd|api[_-]?key|apikey|access[_-]?key|auth))\b(["']?)(\s*[=:]\s*)(["']?)(?!\*\*\*)` + value,
+    "gi",
+  );
+}
+
+/** The same patterns, with the Markdown-aware bare value. */
+const MARKDOWN_SECRET_PATTERNS: Array<[RegExp, string]> = [
+  ...SECRET_PATTERNS.slice(0, -1), [BARE_SECRET_VALUE(true), `$1$2$3$4${MASK}`],
 ];
 
 /**
@@ -647,7 +670,19 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
  * log line can never carry URL credentials or a signed query
  * (`https://user:pass@host/path?sig=abc#frag` -> `https://host/path`).
  */
-const EMBEDDED_URL = /\b((?:https?|ssh):\/\/)(?:[^\s'"<>/?#]*@)?([^\s'"<>?#]*)((?:[?#][^\s'"<>]*)?)/gi;
+const EMBEDDED_URL = urlPattern();
+
+/**
+ * A `)` or `]` ends a URL when only closing punctuation comes before whitespace, another Markdown
+ * link (`[`, `(`), or the end: `[a](https://h/1#a)[b](https://h/2#b)` is two links. Anywhere else
+ * it stays part of the URL, so a query after it (`https://h/p)?sig=abc`) is still dropped.
+ */
+function urlPattern(): RegExp {
+  const end = String.raw`[)\]](?=[)\]}>.,;:!?*_\x60]*(?:[\s\[(]|$))`;
+  const hostPath = String.raw`(?:(?!${end})[^\s'"<>?#])*`;
+  const tail = String.raw`(?:[?#](?:(?!${end})[^\s'"<>])*)?`;
+  return new RegExp(String.raw`\b((?:https?|ssh):\/\/)(?:[^\s'"<>/?#]*@)?(${hostPath})(${tail})`, "gi");
+}
 
 /** Prose or Markdown punctuation that closes around a URL: `[t](https://h/p?q=1).` ends in `).`. */
 const URL_TRAILER = /[)\]}>.,;:!?*_`]*$/;
@@ -661,7 +696,20 @@ const PLAIN_ANCHOR = /^#[\w.~\/-]*$/;
  */
 const BASIC = /\bBasic(\s+)([A-Za-z0-9+/]+={0,2})(?![A-Za-z0-9+/=])/gi;
 const looksEncoded = (value: string): boolean =>
-  value.length >= 8 && (/[0-9+/=]/.test(value) || (value.match(/[a-z][A-Z]/g)?.length ?? 0) >= 2);
+  (value.length >= 8 && (/[0-9+/=]/.test(value) || (value.match(/[a-z][A-Z]/g)?.length ?? 0) >= 2)) || decodesToPair(value);
+
+/**
+ * Whether `value` is canonical base64 for a printable `user:password` pair, as Basic credentials
+ * are, however short (`ZGVtbzph` is `demo:a`). An English word is never canonical base64 of
+ * printable text containing a colon, so "Basic checks" and "Basic auth" stay prose.
+ */
+function decodesToPair(value: string): boolean {
+  if (value.length < 4 || value.length % 4 !== 0) return false;
+  const bytes = Buffer.from(value, "base64");
+  if (bytes.toString("base64") !== value) return false;
+  const decoded = bytes.toString("utf8");
+  return decoded.indexOf(":") > 0 && !decoded.includes("\uFFFD") && !/[\x00-\x1f\x7f]/.test(decoded);
+}
 
 /** Strip terminal escapes, drop URL credentials, queries and fragments, and mask anything that looks like a credential. */
 export function redactSecrets(text: string): string {
@@ -684,7 +732,7 @@ function redact(text: string, markdown: boolean): string {
     const core = tail.slice(0, tail.length - trailer.length);
     return scheme + hostPath + (PLAIN_ANCHOR.test(core) ? core : "") + trailer;
   });
-  for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement);
+  for (const [pattern, replacement] of markdown ? MARKDOWN_SECRET_PATTERNS : SECRET_PATTERNS) out = out.replace(pattern, replacement);
   return out.replace(BASIC, (all, gap: string, value: string) => (looksEncoded(value) ? `Basic${gap}${MASK}` : all));
 }
 
