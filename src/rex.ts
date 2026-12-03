@@ -160,3 +160,52 @@ export function cliRex(session: string): Rex {
     },
   };
 }
+
+/** What `rex block inspect` said about a block: listed, gone (exit 3), or no trustworthy answer. */
+export type BlockVerification = "open" | "gone" | "unknown";
+
+/** How one `rex block inspect` run ended. */
+export interface VerifyBlockRun {
+  status: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  error?: Error;
+}
+
+/**
+ * Arguments for checking a block without side effects: `--autostart=false` keeps a stale REX_BLOCK
+ * from starting a dormant Rex Server, and `--` keeps an option-shaped value from being read as a flag.
+ */
+export function buildVerifyBlockArgs(block: string): string[] {
+  return ["block", "inspect", "--autostart=false", "--json", "--", block];
+}
+
+/** "open" only when Rex exits 0 and names this exact block; exit 3 is "gone"; anything else is "unknown". */
+export function classifyVerifyBlockResult(block: string, res: VerifyBlockRun): BlockVerification {
+  if (res.error || res.signal) return "unknown";
+  if (res.status === 3) return "gone";
+  if (res.status !== 0) return "unknown";
+  try {
+    const parsed = JSON.parse(res.stdout) as { block?: { block_id?: unknown } } | null;
+    return parsed?.block?.block_id === block ? "open" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** Ask Rex whether `block` exists, never autostarting Rex. Resolves; never rejects. */
+export function verifyBlock(block: string, opts: { rexBin?: string; timeoutMs?: number } = {}): Promise<BlockVerification> {
+  return new Promise((done) => {
+    const child = execFile(opts.rexBin ?? "rex", buildVerifyBlockArgs(block), {
+      encoding: "utf8", timeout: opts.timeoutMs ?? 5_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024,
+    }, (err, stdout) => {
+      let res: VerifyBlockRun;
+      if (!err) res = { status: 0, signal: null, stdout };
+      else if (typeof err.code === "number") res = { status: err.code, signal: (err.signal as NodeJS.Signals | null | undefined) ?? null, stdout };
+      else if (err.signal) res = { status: null, signal: err.signal as NodeJS.Signals, stdout };
+      else res = { status: null, signal: null, stdout, error: err };
+      done(classifyVerifyBlockResult(block, res));
+    });
+    child.stdin?.end();
+  });
+}

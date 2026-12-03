@@ -1,25 +1,20 @@
 #!/usr/bin/env node
 // rex-pack CLI: launch workers, wait for them, read their results. Output is JSON unless noted.
 import { parseArgs } from "node:util";
-import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { z } from "zod";
 import { cliRex } from "./rex.ts";
-import { DEFAULT_PRUNE_AGE, emptyReport, prune, pruneHint } from "./prune.ts";
+import { DEFAULT_PRUNE_AGE } from "./prune.ts";
+import { cancel, defaultStateDir, durationMs, followUp, recover, type Ctx, type LaunchOptions } from "./jobs.ts";
+import { Approvals, loadConfig } from "./config.ts";
+import type { RetryOverrides } from "./workers.ts";
 import {
-  cancel, cleanup, cleanupDone, closeSettledPane, defaultStateDir, durationMs, stateRoot, eventTranscript, followUp, launch, liveStatus, recover,
-  requestFor, result, resume, wait, type Ctx, type LaunchOptions, type ObservedJob,
-} from "./jobs.ts";
-import { Approvals, configPath, loadConfig, saveConfig, setField } from "./config.ts";
-import type { Decision } from "./host/session.ts";
-import { AcpSession } from "./providers/acp.ts";
-import { checkClaudeAuthStatus, claudeConfigDirEnv, claudeEnvironment } from "./providers/claude-auth.ts";
-import { grokAcp, listWorkers, resolveWorker, type RetryOverrides } from "./workers.ts";
-import { listPlaybooks, playbooksDir, removePlaybook } from "./playbooks.ts";
-import { Store, type Job } from "./store.ts";
-import { MAX_USAGE_TIMEOUT_MS, MIN_USAGE_TIMEOUT_MS, UsageSelectionError, chartOptions, renderUsageChart, usage } from "./usage/index.ts";
+  cleanupJobs, configOp, exitFor, inspectWorkers, jobStatus, launchJob, playbooksOp, pruneOp, readResult, respondRequest,
+  resumeJob, runJob, usageOp, usageTimeoutMs, waitJobs, UsageOpError, type DecisionInput,
+} from "./ops.ts";
+import { Store } from "./store.ts";
+import { chartOptions, renderUsageChart, usage } from "./usage/index.ts";
 import {
   DEFAULT_TARGET_TIMEOUT_MS, createLiveDisplay, executeUpdates, parseHostsFilter, parseOnlyFilter, planUpdates, renderPlan,
   resolveConfiguredTargets, resolveRenderOptions, toPublicUpdatePlan, toPublicUpdateReport, UpdateError,
@@ -107,34 +102,6 @@ function ctx(): Ctx {
   return { store: new Store(join(stateDir, "jobs.sqlite")), rex: cliRex(parentBlock), stateDir, parentBlock, config: loadConfig() };
 }
 
-/**
- * The context for prune, which must not create or migrate state. Null when there is no state yet.
- * The configured folder itself must not be a link, checked before anything resolves it.
- */
-function pruneCtx(dryRun: boolean): Ctx | null {
-  const parentBlock = process.env.REX_BLOCK;
-  if (!parentBlock) throw new Error("REX_BLOCK is not set: run inside a Rex pane (or prefix with REX_BLOCK=…)");
-  // "link/" would make lstat follow the link, so check the last component without trailing separators.
-  const root = stateRoot().replace(/(.)\/+$/, "$1");
-  const entry = lstatSync(root, { throwIfNoEntry: false });
-  if (!entry) return null;
-  if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`${root} is not a plain folder; nothing was pruned`);
-  const stateDir = realpathSync(root);
-  const db = join(stateDir, "jobs.sqlite");
-  if (!existsSync(db)) return null;
-  return { store: dryRun ? Store.readOnly(db) : new Store(db), rex: cliRex(parentBlock), stateDir, parentBlock, config: loadConfig() };
-}
-
-function exitFor(jobs: Pick<Job, "status">[]): number {
-  if (jobs.some((j) => j.status === "blocked")) return 10;
-  if (jobs.some((j) => ["error", "no_result", "exited", "cancelled"].includes(j.status))) return 11;
-  if (jobs.some((j) => j.status === "waiting")) return 12;
-  if (jobs.some((j) => j.status === "running" || j.status === "launching")) return 124;
-  return 0;
-}
-
-const withRequests = (job: ObservedJob) => ({ ...job, requests: job.requests ?? [] });
-
 function parseAnswers(input: string): Record<string, string> {
   try {
     return z.record(z.string(), z.string()).parse(JSON.parse(input));
@@ -200,48 +167,6 @@ interface CliDeps {
   update?: UpdateCliDeps;
 }
 
-function sdkInstalled(): boolean {
-  try {
-    import.meta.resolve("@anthropic-ai/claude-agent-sdk");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function checkWorker(worker: ReturnType<typeof resolveWorker>, installed: boolean) {
-  const provider = worker.adapter.name;
-  if (provider !== "claude" && provider !== "codex" && provider !== "grok" && provider !== "muse") return null;
-  const sdk = provider === "claude" ? { sdkInstalled: sdkInstalled() } : {};
-  if (!installed) return { status: "not_installed", ...sdk };
-  const claude = provider === "claude";
-  const command = worker.command.includes("/") ? resolve(worker.command) : worker.command;
-  if (provider === "grok") {
-    const workdir = tmpdir();
-    const probe = new AcpSession({ command, workdir, jobDir: workdir, model: null, effort: null, approvals: "auto" }, {
-      emit: () => {}, request: async () => ({ kind: "cancel" }), policyDecision: () => {},
-    }, grokAcp);
-    return { status: await probe.checkAuth() };
-  }
-  const probe = spawnSync(command, claude ? ["auth", "status", "--json"] : provider === "muse" ? ["usage"] : ["login", "status"], {
-    env: claude ? claudeEnvironment(claudeConfigDirEnv()) : process.env,
-    cwd: tmpdir(), encoding: "utf8", timeout: provider === "muse" ? 20_000 : 5_000,
-    killSignal: "SIGKILL", maxBuffer: 128 * 1024,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (probe.error || probe.signal) return { status: "unverified", ...sdk };
-  if (claude) {
-    const signedIn = probe.status === 0 && !checkClaudeAuthStatus(probe.stdout);
-    return { status: signedIn ? "signed_in" : "unverified", ...sdk };
-  }
-  if (probe.status === 0) return { status: "signed_in" };
-  const output = `${probe.stdout}\n${probe.stderr}`;
-  const signedOut = provider === "muse"
-    ? /muse usage: not logged in/i.test(output) && !/couldn't read your saved .*credentials/i.test(output)
-    : /^Not logged in\.?$/im.test(output);
-  return { status: signedOut ? "signed_out" : "unverified" };
-}
-
 export async function main(argv: string[], deps: CliDeps = {}): Promise<number> {
   const stdout = deps.stdout ?? process.stdout;
   const stderr = deps.stderr ?? process.stderr;
@@ -263,11 +188,7 @@ async function dispatch(
     case "workers":
     case "providers": {
       const { values } = parseArgs({ args: rest, options: { check: { type: "boolean" } } });
-      const config = readConfig();
-      const workers = listWorkers(config);
-      print(values.check ? await Promise.all(workers.map(async (worker) => ({
-        ...worker, check: await checkWorker(resolveWorker(worker.name, config), worker.installed),
-      }))) : workers);
+      print(await inspectWorkers(readConfig(), { check: values.check === true }));
       return 0;
     }
 
@@ -284,16 +205,11 @@ async function dispatch(
       }
       const { values, positionals } = parsed;
       let timeoutMs: number | undefined;
-      if (values.timeout !== undefined) {
-        try {
-          timeoutMs = durationMs(values.timeout);
-        } catch {
-          timeoutMs = Number.NaN;
-        }
-        if (!Number.isFinite(timeoutMs) || timeoutMs < MIN_USAGE_TIMEOUT_MS || timeoutMs > MAX_USAGE_TIMEOUT_MS) {
-          stderr.write("rex-pack: usage: --timeout must be between 100ms and 10m\n");
-          return 2;
-        }
+      try {
+        timeoutMs = usageTimeoutMs(values.timeout);
+      } catch {
+        stderr.write("rex-pack: usage: --timeout must be between 100ms and 10m\n");
+        return 2;
       }
       let config;
       try {
@@ -310,11 +226,12 @@ async function dispatch(
       process.on("SIGINT", onSigint);
       process.on("SIGTERM", onSigterm);
       try {
-        const report = await (deps.usage ?? usage)(config, {
-          ...(positionals.length ? { names: positionals } : {}),
+        const report = await usageOp(config, {
+          workers: positionals,
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           env,
           signal: controller.signal,
+          usage: deps.usage ?? usage,
         });
         if (interrupted) return interrupted;
         if (values.json) print(report);
@@ -325,7 +242,7 @@ async function dispatch(
         return 0;
       } catch (error) {
         if (interrupted) return interrupted;
-        if (error instanceof UsageSelectionError) {
+        if (error instanceof UsageOpError && error.kind === "unknown_worker") {
           stderr.write("rex-pack: usage: unknown worker\n");
           return 2;
         }
@@ -342,23 +259,17 @@ async function dispatch(
 
     case "config": {
       const [sub, key, ...value] = rest;
-      if (sub === undefined) {
-        print({ path: configPath(), config: readConfig() });
-        return 0;
-      }
-      if ((sub !== "set" && sub !== "unset") || !key || (sub === "set" ? !value.length : value.length)) {
+      if (sub !== undefined && sub !== "set" && sub !== "unset") {
         throw new Error("usage: rex-pack config [set WORKER.FIELD VALUE | unset WORKER[.FIELD]]");
       }
-      const next = setField(readConfig(), key, sub === "set" ? value.join(" ") : undefined);
-      saveConfig(next);
-      print({ path: configPath(), config: next });
+      print(configOp(sub ?? "get", { ...(key !== undefined ? { key } : {}), ...(value.length ? { value: value.join(" ") } : {}) }, { loadConfig: readConfig }));
       return 0;
     }
 
     case "playbooks": {
       const { positionals } = parseArgs({ args: rest, allowPositionals: true, options: {} });
       if (positionals.length) throw new Error("usage: rex-pack playbooks");
-      print(listPlaybooks({ dir: deps.playbooksDir ?? playbooksDir(), cwd: deps.cwd ?? process.cwd(), config: readConfig() }));
+      print(playbooksOp("list", { ...(deps.playbooksDir !== undefined ? { playbooksDir: deps.playbooksDir } : {}), cwd: deps.cwd ?? process.cwd(), loadConfig: readConfig }));
       return 0;
     }
 
@@ -367,8 +278,8 @@ async function dispatch(
         args: rest, allowPositionals: true, options: { global: { type: "boolean" } },
       });
       if (sub !== "remove" || !name || extra.length) throw new Error("usage: rex-pack playbook remove NAME [--global]");
-      print(removePlaybook({
-        dir: deps.playbooksDir ?? playbooksDir(), cwd: deps.cwd ?? process.cwd(), config: readConfig(),
+      print(playbooksOp("remove", {
+        ...(deps.playbooksDir !== undefined ? { playbooksDir: deps.playbooksDir } : {}), cwd: deps.cwd ?? process.cwd(), loadConfig: readConfig,
         name, global: v.global === true,
       }));
       return 0;
@@ -407,23 +318,16 @@ async function dispatch(
         ...(v.worktree ? { worktree: true } : {}),
         ...(Object.keys(retry).length ? { retry } : {}),
       };
-      const job = await launch(c, opts);
       if (cmd === "launch") {
+        const { job, pruneHint } = await launchJob(c, opts);
         print(job);
-        try {
-          const hint = pruneHint(c.stateDir);
-          if (hint) stderr.write(hint + "\n");
-        } catch {
-          // A hint is never worth failing a launch over.
-        }
+        if (pruneHint) stderr.write(pruneHint + "\n");
         return exitFor([job]) === 124 ? 0 : exitFor([job]);
       }
-      const observed = await wait(c, job, v.timeout);
-      const text = observed.status === "done" ? result(c, observed).text : null;
-      const finished = v.keep ? observed : (await closeSettledPane(c, observed)).job;
-      print(withRequests(finished));
-      if (text) stdout.write("\n" + text);
-      return exitFor([finished]);
+      const run = await runJob(c, opts, { ...(v.timeout !== undefined ? { timeout: v.timeout } : {}), keep: v.keep === true });
+      print(run.job);
+      if (run.result) stdout.write("\n" + run.result);
+      return exitFor([run.job]);
     }
 
     case "wait": {
@@ -431,16 +335,12 @@ async function dispatch(
         args: rest, allowPositionals: true, options: { timeout: { type: "string" }, close: { type: "boolean" } },
       });
       if (!positionals.length) throw new Error("wait needs at least one JOB");
-      const c = context();
       // As soon as one job needs attention (blocked) or is waiting out a usage limit, stop waiting
       // for the others and report every job as it stands now.
-      const attention = new AbortController();
-      const jobs = await Promise.all(positionals.map(async (id) => {
-        const observed = await wait(c, id, v.timeout, attention.signal);
-        if (observed.status === "blocked" || observed.status === "waiting") attention.abort();
-        return v.close ? (await closeSettledPane(c, observed)).job : observed;
-      }));
-      print(jobs.map(withRequests));
+      const { jobs } = await waitJobs(context(), positionals, {
+        ...(v.timeout !== undefined ? { timeout: v.timeout } : {}), close: v.close === true,
+      });
+      print(jobs);
       return exitFor(jobs);
     }
 
@@ -449,11 +349,10 @@ async function dispatch(
         args: rest, allowPositionals: true, options: { events: { type: "boolean" } },
       });
       if (!id || extra.length) throw new Error("status needs JOB");
-      const c = context();
-      if (values.events) {
-        const transcript = eventTranscript(c, id);
-        if (transcript) stdout.write(transcript + "\n");
-      } else print(await liveStatus(c, id));
+      const status = await jobStatus(context(), id, { events: values.events === true });
+      if (status.kind === "events") {
+        if (status.events) stdout.write(status.events + "\n");
+      } else print(status.status);
       return 0;
     }
 
@@ -469,29 +368,16 @@ async function dispatch(
       if ((cmd !== "answer" && (words.length || values.json !== undefined)) || (cmd !== "deny" && values.message !== undefined)) {
         throw new Error(`invalid options for ${cmd}`);
       }
-      const { job, request, respond } = requestFor(context(), id, req);
-      const seq = values.seq === undefined ? request.seq : Number(values.seq);
-      if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("--seq needs a positive integer");
-      let decision: Decision = { kind: "approve" };
-      let note: string | undefined;
-      if (cmd === "deny") {
-        const message = values.message;
-        const noMessage = job.provider === "codex" && request.method !== "execCommandApproval" && request.method !== "applyPatchApproval";
-        decision = { kind: "deny", ...(message !== undefined && !noMessage ? { message } : {}) };
-        if (message !== undefined && noMessage) note = "Codex denied the request. This request type does not carry denial text.";
-      } else if (cmd === "answer") {
-        if (values.json !== undefined) {
-          if (words.length) throw new Error("answer takes TEXT or --json");
-          decision = { kind: "answer", answers: parseAnswers(values.json) };
-        } else {
-          const question = request.questions?.[0];
-          if (!question || request.questions?.length !== 1 || !words.length) {
-            throw new Error("answer needs TEXT for a single question or --json with question IDs");
+      const input: DecisionInput = cmd === "deny"
+        ? { kind: "deny", ...(values.message !== undefined ? { message: values.message } : {}) }
+        : cmd === "answer"
+          ? {
+            kind: "answer",
+            ...(words.length ? { text: words.join(" ") } : {}),
+            ...(values.json !== undefined ? { answers: () => parseAnswers(values.json!) } : {}),
           }
-          decision = { kind: "answer", answers: { [question.id]: words.join(" ") } };
-        }
-      }
-      print({ request: await respond(decision, seq), ...(note ? { note } : {}) });
+          : { kind: "approve" };
+      print(await respondRequest(context(), id, req, input, values.seq === undefined ? undefined : Number(values.seq)));
       return 0;
     }
 
@@ -500,15 +386,14 @@ async function dispatch(
         args: rest, allowPositionals: true, options: { keep: { type: "boolean" } },
       });
       if (!id) throw new Error("result needs JOB");
-      const c = context();
-      const r = result(c, id);
+      const r = readResult(context(), id, { keep: v.keep === true });
       if (r.text === null) {
         stderr.write(`rex-pack: no result yet for ${id} (status ${r.job.status})\n`);
         return 1;
       }
       stdout.write(r.text);
       // The report is already out. A pane that will not close must not change this command's outcome.
-      if (!v.keep) await closeSettledPane(c, r.job).catch(() => undefined);
+      await r.closePane();
       return 0;
     }
 
@@ -526,17 +411,15 @@ async function dispatch(
       if (!id || extra.length) throw new Error("resume needs JOB");
       // One deadline covers the replacement's startup and the wait that follows it.
       const deadline = Date.now() + durationMs(v.timeout ?? "540s");
-      const c = context();
-      const outcome = await resume(c, id, { mode: "manual", deadline });
+      const outcome = await resumeJob(context(), id, { deadline });
       if (!outcome.resumed) {
         print({ ...outcome.job, action: outcome.action, resumed: false, reason: outcome.reason });
         if (outcome.job.status === "done") return 0;
         stderr.write(`rex-pack: ${id} was not resumed: ${outcome.reason ?? outcome.action}\n`);
         return 1;
       }
-      const observed = await wait(c, outcome.job, `${Math.max(0, deadline - Date.now())}ms`);
-      print({ ...withRequests(observed), action: outcome.action, resumed: true, reason: null });
-      return exitFor([observed]);
+      print({ ...outcome.job, action: outcome.action, resumed: true, reason: null });
+      return exitFor([outcome.job]);
     }
 
     case "recover": {
@@ -557,19 +440,11 @@ async function dispatch(
       const { values: v, positionals } = parseArgs({
         args: rest, allowPositionals: true, options: { force: { type: "boolean" }, done: { type: "boolean" } },
       });
-      const c = context();
-      const ids = positionals.length
-        ? positionals
-        : c.store.list(c.parentBlock).filter((j) => j.block_id || (!v.done && j.branch)).map((j) => j.id);
-      const out = [];
-      if (v.done) {
-        for (const id of ids) out.push(await cleanupDone(c, id));
-        print(out);
-        return out.some((r) => r.pane === "unconfirmed") ? 1 : 0;
-      }
-      for (const id of ids) out.push(await cleanup(c, id, v.force ?? false));
-      print(out);
-      return out.some((r) => r.worktree === "kept") ? 1 : 0;
+      const { results, incomplete } = await cleanupJobs(context(), {
+        ...(positionals.length ? { jobs: positionals } : {}), done: v.done === true, force: v.force ?? false,
+      });
+      print(results);
+      return incomplete ? 1 : 0;
     }
 
     case "prune": {
@@ -578,14 +453,8 @@ async function dispatch(
       });
       const olderThanMs = durationMs(v["older-than"] ?? DEFAULT_PRUNE_AGE);
       const dryRun = v["dry-run"] ?? false;
-      const owned = context === ctx;
-      const c = owned ? pruneCtx(dryRun) : context();
-      let report;
-      try {
-        report = c ? await prune(c, { olderThanMs, dryRun }) : emptyReport(Date.now() - olderThanMs, dryRun);
-      } finally {
-        if (owned) c?.store.close();
-      }
+      // The CLI's own context would create state; prune opens a no-create one and closes it.
+      const report = await pruneOp({ olderThanMs, dryRun }, context === ctx ? {} : { ctx: context });
       print(report);
       return report.errors.length ? 1 : 0;
     }
