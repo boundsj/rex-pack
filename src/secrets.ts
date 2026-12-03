@@ -1,0 +1,111 @@
+// Which flag and variable names carry a credential, and masking their values in argv lists and
+// free text. Shared by launch advice (src/workers.ts) and every MCP result (src/mcp/format.ts).
+
+export const MASK = "***";
+
+/** A last name word that by itself names a credential: `--token`, `--client-secret`, `GITHUB_TOKEN`. */
+const CREDENTIAL_WORDS = new Set([
+  "token", "secret", "password", "passwd", "passphrase", "bearer", "credential", "credentials", "cookie", "apikey", "auth", "pat",
+]);
+/** Words that make a trailing `key` a credential: `--api-key`, `AWS_SECRET_ACCESS_KEY`, `--private-key`. */
+const KEY_QUALIFIERS = new Set(["api", "access", "private", "secret", "client", "auth", "signing", "encryption", "license", "master", "session"]);
+/** Joined spellings: `--accesstoken`, `--apisecret`, `--secretkey`. Plurals such as `tokens` never match. */
+const JOINED = /(token|secret|password|passwd|apikey|accesskey|secretkey|privatekey)$/;
+
+/** The lowercase words of a flag or variable name: `--maxTokens` and `MAX_TOKENS` are both [max, tokens]. */
+function nameWords(name: string): string[] {
+  return name.replace(/^-+/, "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+/**
+ * Whether a flag (`--api-key`) or variable name (`OPENAI_API_KEY`) carries a credential. Judged by
+ * its last word, so ordinary settings that merely contain such a word are not: `--max-tokens`,
+ * `--author`, `--auth-mode`, `--keyboard`, `--token-limit`.
+ */
+export function isCredentialName(name: string): boolean {
+  const words = nameWords(name);
+  const last = words.at(-1);
+  if (last === undefined) return false;
+  if (CREDENTIAL_WORDS.has(last) || JOINED.test(last)) return true;
+  return last === "key" && (words.length === 1 || KEY_QUALIFIERS.has(words.at(-2)!));
+}
+
+const FLAG = /^--?[A-Za-z]/;
+
+/**
+ * Mask credential values in an argv-style list: `--api-key=v`, `NAME=v`, and the element after a
+ * credential flag even when it starts with a dash (`["--password", "-dash-secret"]`). Other flags
+ * and their values are kept, so `["--verbose", "--api-key", "v"]` masks only `v`.
+ */
+export function maskArgs(args: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    const eq = arg.indexOf("=");
+    if (eq > 0) {
+      out.push(isCredentialName(arg.slice(0, eq)) ? `${arg.slice(0, eq)}=${MASK}` : arg);
+      continue;
+    }
+    out.push(arg);
+    if (FLAG.test(arg) && isCredentialName(arg) && i + 1 < args.length) {
+      out.push(MASK);
+      i++;
+    }
+  }
+  return out;
+}
+
+/** A JSON array of strings, as launch advice prints saved args. */
+const JSON_STRING_ARRAY = /\[\s*(?:"(?:[^"\\\n]|\\.)*"\s*(?:,\s*"(?:[^"\\\n]|\\.)*"\s*)*)?\]/g;
+/** A flag followed by `=` or blanks, where its value starts. */
+const FLAG_AT = /(^|[\s"'\[,(;&|])(--?[A-Za-z][\w.-]*)(=|[ \t]+)/g;
+/** A flag value: quoted (the quotes are kept), or a bare run up to a delimiter. */
+const VALUE_AT = /"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s"',\]\}]+/y;
+/** `NAME=value` environment-style assignments. */
+const ENV_PAIR = /(^|[\s"'\[,(;&|])([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s"',\]\}]+)/g;
+
+const masked = (value: string): string => (value[0] === '"' || value[0] === "'" ? `${value[0]}${MASK}${value[0]}` : MASK);
+
+/** Mask credential flag values in free text, one flag at a time, never consuming the next flag's name. */
+function maskFlagValues(text: string): string {
+  let out = "";
+  let copied = 0;
+  FLAG_AT.lastIndex = 0;
+  for (let m = FLAG_AT.exec(text); m; m = FLAG_AT.exec(text)) {
+    const [, pre, name] = m;
+    const nameEnd = m.index + pre!.length + name!.length;
+    if (!isCredentialName(name!)) {
+      // Resume right after the name, so a following flag (`--verbose --api-key v`) is still seen.
+      FLAG_AT.lastIndex = nameEnd;
+      continue;
+    }
+    const valueStart = m.index + m[0].length;
+    VALUE_AT.lastIndex = valueStart;
+    const value = VALUE_AT.exec(text)?.[0];
+    if (value === undefined || value === MASK || value === `"${MASK}"` || value === `'${MASK}'`) {
+      FLAG_AT.lastIndex = Math.max(nameEnd, valueStart);
+      continue;
+    }
+    out += text.slice(copied, valueStart) + masked(value);
+    copied = valueStart + value.length;
+    FLAG_AT.lastIndex = copied;
+  }
+  return out + text.slice(copied);
+}
+
+/** Mask credential-bearing argv arrays, flag/value pairs (quoted or not), and NAME=value pairs in free text. */
+export function maskArgText(text: string): string {
+  const arrays = text.replace(JSON_STRING_ARRAY, (all) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(all);
+    } catch {
+      return all;
+    }
+    if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) return all;
+    const out = maskArgs(parsed);
+    return out.some((item, i) => item !== parsed[i]) ? JSON.stringify(out) : all;
+  });
+  return maskFlagValues(arrays)
+    .replace(ENV_PAIR, (all, pre: string, name: string, value: string) => (isCredentialName(name) ? `${pre}${name}=${masked(value)}` : all));
+}

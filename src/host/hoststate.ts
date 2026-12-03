@@ -731,14 +731,39 @@ const LOCK_STALE_MS = 30_000;
  * liveness can't be checked, keeps the lock however long it takes. Release removes the directory
  * only while the token is still ours.
  */
-export async function takeLock(dir: string): Promise<LockRelease> {
+/** A lock wait that ended at the caller's own deadline or cancellation, not the lock's 60s bound. */
+export class LockWaitEnded extends Error {
+  readonly why: "deadline" | "aborted";
+  constructor(why: "deadline" | "aborted") {
+    super(why === "aborted" ? "cancelled while waiting for another rex-pack command on this job" : "timed out waiting for another rex-pack command on this job");
+    this.name = "LockWaitEnded";
+    this.why = why;
+  }
+}
+
+/**
+ * Take a lock directory, waiting up to 60s for its holder. With `deadline` (ms since the epoch) or
+ * `signal`, the wait also ends there, with a LockWaitEnded error; the lock is never held after that.
+ */
+export async function takeLock(dir: string, opts: { deadline?: number; signal?: AbortSignal } = {}): Promise<LockRelease> {
   const deadline = Date.now() + 60_000;
   const token = randomUUID();
   for (;;) {
+    if (opts.signal?.aborted) throw new LockWaitEnded("aborted");
     if (tryLock(dir, token, false)) return lockRelease(dir, token);
     recoverIfStale(dir, LOCK_STALE_MS);
     if (Date.now() > deadline) throw new Error(`could not take the pane lock ${dir}`);
-    await new Promise((r) => setTimeout(r, 100));
+    if (opts.deadline !== undefined && Date.now() >= opts.deadline) throw new LockWaitEnded("deadline");
+    const pause = Math.max(1, Math.min(100, opts.deadline === undefined ? 100 : opts.deadline - Date.now()));
+    await new Promise<void>((r) => {
+      const timer = setTimeout(done, pause);
+      function done() {
+        clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", done);
+        r();
+      }
+      opts.signal?.addEventListener("abort", done, { once: true });
+    });
   }
 }
 

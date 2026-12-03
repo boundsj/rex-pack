@@ -230,7 +230,8 @@ Never hardcode a `REX_BLOCK` value: it has to be the pane the agent is actually 
 - **Nothing outside Rex.** If `REX_BLOCK` is unset or Rex doesn't know that pane, the server
   starts empty: no tools, no instructions, no context cost.
 - **Long waits stay alive.** `wait`, `run`, and `resume` send a progress notification every 15
-  seconds when the client asks for them, so a long job doesn't hit the client's request timeout.
+  seconds when the client asks for progress, keeping long calls alive past shorter request timeouts
+  when the client resets its timeout on progress and allows enough total time.
 - **MCP or CLI?** Prefer MCP when the agent's harness limits shell commands or sandboxes away the
   keychain and local sockets (Codex as the parent, for example), or when you want typed inputs and
   results. The CLI and skill keep working the same way alongside it.

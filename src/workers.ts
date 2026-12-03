@@ -16,6 +16,7 @@ import { delimiter, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { workerConfig, type Approvals, type Config, type WorkerConfig } from "./config.ts";
 import type { HostSpec } from "./host/protocol.ts";
+import { maskArgs } from "./secrets.ts";
 
 export const CLAUDE_WORKER = fileURLToPath(new URL("../libexec/claude-worker", import.meta.url));
 /** Pi extension that reports Pi's state to Rex (Pi has no built-in Rex status). */
@@ -205,8 +206,10 @@ export interface Worker {
   approvals: Approvals;
   transport: "pane" | "structured";
   launchDetail: string | null;
-  /** Advice about args that were read as settings, or null. Also part of launchDetail. */
+  /** Advice about args that were read as settings, or null. Carries the saved args as runnable commands. */
   migration: string | null;
+  /** The same advice with credential args masked, as kept in launchDetail and shown outside the terminal. */
+  maskedMigration: string | null;
   retry: RetryPolicy;
   /** Args after `--` for the driver. */
   args: (jobDir: string) => string[];
@@ -357,18 +360,19 @@ function configuredSettings(name: string, provider: string, config?: WorkerConfi
   return { effort, speed, args: remaining, effortPairs, speedPairs };
 }
 
-function migrationAdvice(owner: string, m: Migrated): string | null {
+function migrationAdvice(owner: string, m: Migrated, mask = false): string | null {
   const effort = m.effortPairs.length && m.effort ? m.effort : undefined;
   const speed = m.speedPairs.length && m.speed ? m.speed : undefined;
   if (!effort && !speed) return null;
-  const pairs = JSON.stringify([...m.effortPairs, ...m.speedPairs].flat());
+  const shown = (args: string[]) => (mask ? maskArgs(args) : args);
+  const pairs = JSON.stringify(shown([...m.effortPairs, ...m.speedPairs].flat()));
   const read = [effort ? `effort ${effort}` : "", speed ? `speed ${speed}` : ""].filter(Boolean).join(" and ");
   const argsKey = shellArgument(`${owner}.args`);
   const commands = [
     ...(effort ? [`rex-pack config set ${shellArgument(`${owner}.effort`)} ${shellArgument(effort)}`] : []),
     ...(speed ? [`rex-pack config set ${shellArgument(`${owner}.speed`)} ${shellArgument(speed)}`] : []),
     m.args.length
-      ? `rex-pack config set ${argsKey} ${shellArgument(JSON.stringify(m.args))}`
+      ? `rex-pack config set ${argsKey} ${shellArgument(JSON.stringify(shown(m.args)))}`
       : `rex-pack config unset ${argsKey}`,
   ];
   return `${owner}: args ${pairs} were read as ${read}; run: ${commands.join(" && ")}`;
@@ -420,11 +424,14 @@ export function resolveWorker(
   if (supportsStructured && requested === "structured" && saved.args.length) {
     detail.push(`${key}: additional args require the pane transport`);
   }
-  const advice = [
-    migrationAdvice(key, saved),
-    key !== base.name ? migrationAdvice(base.name, baseSettings) : null,
+  const adviceFor = (mask: boolean) => [
+    migrationAdvice(key, saved, mask),
+    key !== base.name ? migrationAdvice(base.name, baseSettings, mask) : null,
   ].filter((m): m is string => m !== null);
-  detail.push(...advice);
+  const advice = adviceFor(false);
+  const maskedAdvice = adviceFor(true);
+  // The job record keeps the masked copy: it is shown by status and ls, where nobody needs to run it.
+  detail.push(...maskedAdvice);
   const effortArgs = base.effortArgs;
   if (pickedEffort === "") throw new Error("effort must not be empty");
   if (pickedEffort && !effortArgs) {
@@ -454,6 +461,7 @@ export function resolveWorker(
     transport,
     launchDetail: detail.join("; ") || null,
     migration: advice.join("; ") || null,
+    maskedMigration: maskedAdvice.join("; ") || null,
     retry: pickedRetry,
     args: (jobDir) => {
       // Options go before a `--` end-of-options separator in the saved args. Speed comes last so it wins.

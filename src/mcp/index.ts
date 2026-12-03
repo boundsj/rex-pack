@@ -7,9 +7,13 @@ import { createRexPackMcpServer } from "./server.ts";
 export { createRexPackMcpServer, INSTRUCTIONS, SKILL_URI, type RexPackMcpServer } from "./server.ts";
 export { TOOL_NAMES } from "./tools.ts";
 
-/** Serve until stdin ends or SIGINT/SIGTERM. Resolves with the exit code (0) once the server closed. */
+/**
+ * Serve until stdin ends or SIGINT/SIGTERM. Resolves with the exit code (0) once the server closed.
+ * Shutdown aborts observation (wait, run's wait, resume, usage) at once, then lets every in-flight
+ * call finish changing durable state and release its locks before the server closes.
+ */
 export async function runMcpServer(deps: McpDeps = {}): Promise<number> {
-  const { server, abortAll } = await createRexPackMcpServer(deps);
+  const { server, abortAll, drain } = await createRexPackMcpServer(deps);
   const transport = new StdioServerTransport();
   let finish!: (code: number) => void;
   const done = new Promise<number>((resolve) => { finish = resolve; });
@@ -21,14 +25,18 @@ export async function runMcpServer(deps: McpDeps = {}): Promise<number> {
     process.stdin.off("close", shutdown);
     process.off("SIGINT", shutdown);
     process.off("SIGTERM", shutdown);
+    // A client that already went away can't take a late reply: never crash writing one.
+    process.stdout.on("error", () => undefined);
     abortAll();
-    void server.close().catch(() => undefined).finally(() => {
+    void (async () => {
       // Stop reading so a still-open stdin (after a signal) doesn't keep the process alive.
       process.stdin.pause();
-      // If a stray handle (a slow rex child) would keep the process alive, exit anyway.
+      await drain();
+      await server.close().catch(() => undefined);
+      // Every call has settled. Only a stray handle (a slow rex child) could still hold the process.
       setTimeout(() => process.exit(0), 2_000).unref();
       finish(0);
-    });
+    })();
   };
   process.stdin.on("end", shutdown);
   process.stdin.on("close", shutdown);

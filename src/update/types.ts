@@ -625,7 +625,7 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/\b((?:Proxy-)?Authorization)(\s*:\s*)[^\r\n]*/gi, `$1$2${MASK}`],
   [/\b((?:Set-)?Cookie)(\s*:\s*)[^\r\n]*/gi, `$1$2${MASK}`],
   [/\b(X-API-Key|X-Auth-Token|Api-Key)(\s*:\s*)[^\s,;]+/gi, `$1$2${MASK}`],
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi, `$1 ${MASK}`],
+  [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{4,}/gi, `$1 ${MASK}`],
   // Well-known token formats.
   [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, MASK],
   [/\bgithub_pat_[A-Za-z0-9_]{16,}/g, MASK],
@@ -647,13 +647,45 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
  * log line can never carry URL credentials or a signed query
  * (`https://user:pass@host/path?sig=abc#frag` -> `https://host/path`).
  */
-const EMBEDDED_URL = /\b((?:https?|ssh):\/\/)(?:[^\s'"<>/?#]*@)?([^\s'"<>?#]*)(?:[?#][^\s'"<>]*)?/gi;
+const EMBEDDED_URL = /\b((?:https?|ssh):\/\/)(?:[^\s'"<>/?#]*@)?([^\s'"<>?#]*)((?:[?#][^\s'"<>]*)?)/gi;
+
+/** Prose or Markdown punctuation that closes around a URL: `[t](https://h/p?q=1).` ends in `).`. */
+const URL_TRAILER = /[)\]}>.,;:!?*_`]*$/;
+/** A plain in-page anchor (`#tests`, `#L10-L20`): no `=` or `&`, so no parameters. */
+const PLAIN_ANCHOR = /^#[\w.~\/-]*$/;
+
+/**
+ * `Basic` followed by something shaped like base64 credentials, not by an ordinary word: at least
+ * eight characters with a digit, `+`, `/`, or `=`, or with mixed case inside (`dXNlcjpwYXNz`).
+ * "Basic checks passed." and "Basic JavaScript" are prose. An `Authorization:` header is masked whole above.
+ */
+const BASIC = /\bBasic(\s+)([A-Za-z0-9+/]+={0,2})(?![A-Za-z0-9+/=])/gi;
+const looksEncoded = (value: string): boolean =>
+  value.length >= 8 && (/[0-9+/=]/.test(value) || (value.match(/[a-z][A-Z]/g)?.length ?? 0) >= 2);
 
 /** Strip terminal escapes, drop URL credentials, queries and fragments, and mask anything that looks like a credential. */
 export function redactSecrets(text: string): string {
-  let out = text.replace(ANSI, "").replace(EMBEDDED_URL, "$1$2");
+  return redact(text, false);
+}
+
+/**
+ * redactSecrets for Markdown a person reads: a URL keeps the punctuation that closes around it and
+ * a plain in-page anchor, so a link such as `[tests](https://h/guide#tests).` survives intact.
+ * Credentials, queries, and parameter-bearing fragments are still dropped.
+ */
+export function redactMarkdownSecrets(text: string): string {
+  return redact(text, true);
+}
+
+function redact(text: string, markdown: boolean): string {
+  let out = text.replace(ANSI, "").replace(EMBEDDED_URL, (_all, scheme: string, hostPath: string, tail: string) => {
+    if (!markdown) return scheme + hostPath;
+    const trailer = URL_TRAILER.exec(tail)![0];
+    const core = tail.slice(0, tail.length - trailer.length);
+    return scheme + hostPath + (PLAIN_ANCHOR.test(core) ? core : "") + trailer;
+  });
   for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement);
-  return out;
+  return out.replace(BASIC, (all, gap: string, value: string) => (looksEncoded(value) ? `Basic${gap}${MASK}` : all));
 }
 
 // ---------------------------------------------------------------------------------------------------
