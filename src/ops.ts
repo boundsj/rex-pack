@@ -410,6 +410,15 @@ export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOp
         ? { deadline: Date.now() }
         : { deadline, ...(opts.signal ? { signal: opts.signal } : {}) });
       if (collected.superseded) return superseded();
+      if (collected.readError !== undefined) {
+        // Ownership was verified under the lock before the read failed: report this run's own
+        // settled turn, not the launch row the unverified-ownership fallback below would use.
+        if (!opts.receipt) throw collected.readError;
+        return {
+          job: withRequests(collected.job), outcome: outcomeFor([collected.job]), result: null, notices, pruneHint: hint(),
+          error: safeErrorMessage(collected.readError), stage,
+        };
+      }
       text = collected.text;
       if (collected.closeError !== undefined) {
         stage = "close";

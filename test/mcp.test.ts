@@ -3960,3 +3960,55 @@ test("R9-2: terminal color right before a quoted credential value never leaves i
   }
   assert.match(textOf(r), /ran tool --password "\*\*\*" done/);
 });
+
+// ---------------------------------------------------------------------------------------------
+// Round 10 review findings
+
+for (const keep of [true, false]) {
+  test(`R10-1: a report read that fails after ownership is verified reports the run's own done turn (keep: ${keep})`, async (t) => {
+    const f = await fixture(t);
+    const changed = f.rex.changed.bind(f.rex);
+    const actualType = f.rex.type.bind(f.rex);
+    let original: string | null = null;
+    let follow: Promise<ToolResult> | null = null;
+    f.rex.changed = async (block, ms) => {
+      const [first] = f.ctx.store.list();
+      if (!first?.sent_at) return await changed(block, ms);
+      f.rex.changed = changed;
+      original = first.command_id;
+      // A directory at the report path: reading it fails with EISDIR once ownership is verified.
+      mkdirSync(resultPath(first), { recursive: true });
+      f.rex.report("done", { app: "codex" });
+      // The follow-up stores its pending command ID, then fails while typing: Enter is never sent.
+      const typing = Promise.withResolvers<void>();
+      f.rex.type = async () => {
+        f.rex.type = actualType;
+        typing.resolve();
+        await sleep(300);
+        throw new Error("fixture typing failed before Enter");
+      };
+      follow = f.call("send", { job: first.id, text: "fixture follow-up" });
+      await typing.promise;
+      assert.notEqual(f.ctx.store.get(first.id).pending_command_id, null, "the send's pending ID is stored while it types");
+    };
+    const run = await f.call("run", f.launchArgs({ timeout: "2s", keep }));
+    assert(follow, "the follow-up was sent");
+    const sent = await follow;
+    assert.equal(sent.isError, true);
+    assert.equal(f.rex.calls.filter((call) => call[0] === "key").length, 1, "only the original Enter reached the pane");
+    assert.equal(run.isError, undefined, textOf(run));
+    for (const [form, r] of [["structuredContent", run.structuredContent], ["content", JSON.parse(textOf(run))]] as const) {
+      assert.equal(r.job.command_id, original, `${form}: the original command`);
+      assert.equal(r.job.status, "done", `${form}: the verified status, not the launch row`);
+      assert.equal(r.outcome, "done", `${form}: outcome`);
+      assert.equal(r.job.pending_command_id, null, `${form}: no pending follow-up`);
+      assert.equal(r.result, null, `${form}: no report`);
+      assert.equal(r.stage, "result", `${form}: stage`);
+      assert.match(r.error, /EISDIR/, `${form}: the read error`);
+    }
+    const stored = f.ctx.store.get(run.structuredContent.job.id);
+    assert.equal(stored.status, "done");
+    assert.equal(stored.pending_command_id, null);
+    assert.equal(f.rex.calls.some((call) => call[0] === "close"), false, "a failed read never closes the pane");
+  });
+}

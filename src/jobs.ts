@@ -1290,7 +1290,9 @@ export async function closeSettledPane(ctx: Ctx, observed: ObservedJob): Promise
 export async function collectPaneTurn(
   ctx: Ctx, launched: Job, observed: ObservedJob, keep: boolean, lockOpts: { deadline?: number; signal?: AbortSignal } = {},
 ): Promise<
-  { superseded: true } | { superseded: false; job: ObservedJob; text: string | null; closeError?: unknown }
+  | { superseded: true }
+  | { superseded: false; job: ObservedJob; text: string | null; closeError?: unknown; readError?: undefined }
+  | { superseded: false; job: ObservedJob; text: null; readError: unknown; closeError?: undefined }
 > {
   const release = await takeLock(paneLockDirectory(ctx.stateDir, launched.id), lockOpts);
   try {
@@ -1301,7 +1303,14 @@ export async function collectPaneTurn(
     // The observation predates the lock: a follow-up refused before its Enter has since rolled its
     // pending ID back. Report the pending state verified under the lock, not the stale one.
     const verified: ObservedJob = { ...observed, pending_command_id: current.pending_command_id };
-    const text = verified.status === "done" ? result(ctx, verified).text : null;
+    let text: string | null;
+    try {
+      text = verified.status === "done" ? result(ctx, verified).text : null;
+    } catch (readError) {
+      // Ownership is verified: the caller reports this run's own settled turn with the read error,
+      // never the launch row. The pane stays open so the report can still be retried.
+      return { superseded: false, job: verified, text: null, readError };
+    }
     if (keep) return { superseded: false, job: verified, text };
     try {
       return { superseded: false, job: (await closeSettledPaneLocked(ctx, verified)).job, text };
