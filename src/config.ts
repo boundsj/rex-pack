@@ -41,10 +41,19 @@ export const WorkerConfig = z.strictObject({
 });
 export type WorkerConfig = z.infer<typeof WorkerConfig>;
 
+/** HTTP MCP server settings. Edited by hand only: `setField` (and so the MCP config tool) never touches them. */
+export const McpConfig = z.strictObject({
+  /** Folder a remote caller's relative `dir` resolves against. A leading `~/` means the home folder. */
+  defaultDir: z.string().min(1).optional(),
+});
+export type McpConfig = z.infer<typeof McpConfig>;
+
 export const Config = z.strictObject({
   workers: z.record(z.string(), WorkerConfig).optional(),
   /** Retry settings for every worker. */
   retry: RetryConfig.optional(),
+  /** HTTP MCP server settings. */
+  mcp: McpConfig.optional(),
 });
 export type Config = z.infer<typeof Config>;
 

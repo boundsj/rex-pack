@@ -411,8 +411,11 @@ function claimedByRow(ctx: Ctx, dir: string): boolean {
  */
 export async function prune(ctx: Ctx, { olderThanMs, dryRun }: { olderThanMs: number; dryRun: boolean }): Promise<PruneReport> {
   checkRoots(ctx.stateDir);
-  // A Rex that can't answer would make every pane look closed.
-  if (await paneState(ctx.rex, ctx.parentBlock) !== "open") {
+  // A Rex that can't answer would make every pane look closed. A Rex with its own reachability
+  // probe (HTTP mode, whose parent is not a pane) answers that directly.
+  const rexUp = ctx.rex.reachable ? await ctx.rex.reachable() : (await paneState(ctx.rex, ctx.parentBlock)) === "open";
+  if (!rexUp) {
+    if (ctx.rex.reachable) throw new Error("Rex Server did not answer, so open worker panes can't be checked; nothing was pruned");
     throw new Error(`Rex did not confirm this pane (${ctx.parentBlock}) exists, so open worker panes can't be checked; nothing was pruned`);
   }
   const cutoff = (ctx.now?.() ?? new Date()).getTime() - olderThanMs;
