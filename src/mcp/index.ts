@@ -6,6 +6,10 @@ import { createRexPackMcpServer } from "./server.ts";
 
 export { createRexPackMcpServer, INSTRUCTIONS, SKILL_URI, type RexPackMcpServer } from "./server.ts";
 export { TOOL_NAMES } from "./tools.ts";
+export {
+  HttpConfigError, isLoopbackHost, runMcpHttpServer, startMcpHttpServer,
+  type HttpSession, type McpHttpDeps, type McpHttpOptions, type McpHttpServer,
+} from "./http.ts";
 
 /**
  * Serve until stdin ends or SIGINT/SIGTERM. Resolves with the exit code (0) once the server closed.
