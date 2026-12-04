@@ -1,15 +1,19 @@
 // Who is calling and where: the parent pane, its durable identity, the folder trust is judged from,
-// and the folder a job runs in by default. Transport-agnostic so a future HTTP transport can fill it
-// from a header instead of the environment without touching the tool handlers.
-import { statSync } from "node:fs";
+// and the folder a job runs in by default. Transport-agnostic: stdio fills it from the environment,
+// HTTP from the server's default folder and a per-MCP-session Rex session.
+import { realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { configPath, loadConfig as defaultLoadConfig, type Config } from "../config.ts";
 import { defaultStateDir, type Ctx } from "../jobs.ts";
-import { cliRex, type BlockVerification, type Rex } from "../rex.ts";
-import { Store } from "../store.ts";
+import { pruneCtx } from "../ops.ts";
+import {
+  cliRex, inspectSession, sessionRex, type BlockVerification, type HttpRexSessionState, type Rex, type RexSessionInfo, type SessionRexOptions,
+} from "../rex.ts";
+import { Store, type Job } from "../store.ts";
 import type { usage } from "../usage/index.ts";
 
 /** Everything the server reads from its surroundings, injectable for tests. */
@@ -21,6 +25,8 @@ export interface McpDeps {
   parentBlock?: string;
   verifyBlock?: (block: string) => Promise<BlockVerification>;
   rexFactory?: (parentBlock: string) => Rex;
+  /** HTTP mode: build the session-aware Rex (default: sessionRex). Ignored when rexFactory is set. */
+  sessionRexFactory?: (state: HttpRexSessionState, opts: SessionRexOptions) => Rex;
   /** The state folder (default: defaultStateDir(), which creates it). Only tools that need jobs call it. */
   stateDir?: () => string;
   loadConfig?: () => Config;
@@ -48,6 +54,24 @@ export interface CallerContext {
   openCtx: () => { ctx: Ctx; close: () => void };
   /** The saved config. A file that can't be read or parsed is a ConfigReadError naming only the file. */
   config: () => Config;
+
+  // ---- HTTP only: every field below is undefined for stdio, so stdio behaves exactly as before. ----
+
+  /** Tools accept a `session` argument naming an existing Rex session. */
+  allowSessionArg?: boolean;
+  /** What a relative `dir` is relative to, for tool descriptions (default: the client's first root, else the server's folder). */
+  dirDescription?: string;
+  /** The Rex session this MCP session works in, once created or attached. */
+  activeSession?: () => RexSessionInfo | null;
+  /** A job context whose panes open in the named, already open Rex session. Throws if it is not open. */
+  openCtxForSession?: (sessionArg: string) => Promise<{ ctx: Ctx; target: RexSessionInfo; close: () => void }>;
+  /** The named Rex session, which must be open. */
+  resolveSessionTarget?: (sessionArg: string) => Promise<RexSessionInfo>;
+  /**
+   * The no-create prune context (read-only for a dry run) with a Rex that confirms the server by
+   * itself, since the HTTP parent is not a pane. null when there is no state folder or job database.
+   */
+  openPruneCtx?: (dryRun: boolean) => { ctx: Ctx; close: () => void } | null;
 }
 
 /** The config file could not be read or parsed. The message never carries the file's contents. */
@@ -138,6 +162,120 @@ export function stdioCaller(server: McpServer, deps: McpDeps = {}): CallerContex
       return { ctx, close: () => store.close() };
     },
   };
+}
+
+/**
+ * The HTTP server's default folder: `defaultDir` option, else REX_PACK_MCP_DEFAULT_DIR, else
+ * config `mcp.defaultDir`, else ~/Developer when it is a folder, else the home folder. Never the
+ * process's working folder. A leading `~` means the home folder. A configured folder that is
+ * missing or not a folder is an error naming it. The result is the canonical real path.
+ */
+export function resolveHttpDefaultDir(
+  opts: { defaultDir?: string; env?: NodeJS.ProcessEnv; config?: Config; homeDir?: string } = {},
+): string {
+  const home = opts.homeDir ?? homedir();
+  const env = opts.env ?? process.env;
+  const sources: Array<[string, string | undefined]> = [
+    ["--default-dir", opts.defaultDir],
+    ["REX_PACK_MCP_DEFAULT_DIR", env.REX_PACK_MCP_DEFAULT_DIR],
+    ["config mcp.defaultDir", opts.config?.mcp?.defaultDir],
+  ];
+  const expand = (path: string) => (path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path);
+  for (const [source, raw] of sources) {
+    if (raw === undefined || raw.trim() === "") continue;
+    const path = resolve(expand(raw));
+    if (!isDir(path)) throw new Error(`default folder ${raw} (from ${source}) does not exist or is not a folder`);
+    return realpathSync(path);
+  }
+  const developer = join(home, "Developer");
+  return realpathSync(resolve(isDir(developer) ? developer : home));
+}
+
+export interface HttpCallerOptions {
+  /** The MCP session's ID; jobs launched without an attached pane belong to `mcp:<id>`. */
+  mcpSessionId: string;
+  /** The server's verified default folder (resolveHttpDefaultDir). */
+  defaultDir: string;
+  /** This MCP session's Rex state, shared by every call in it. */
+  rexState: HttpRexSessionState;
+  inspectSession?: typeof inspectSession;
+}
+
+/** Jobs launched over HTTP: their parent is a synthetic `mcp:` parent, never a pane. */
+export const httpLaunched = (job: Job): boolean => job.parent_block.startsWith("mcp:");
+
+/**
+ * The HTTP caller: identity from the MCP session (or the pane attached at initialize), folder from
+ * the server's default folder. It never asks the client for roots and never uses the server's own
+ * working folder, so no worker gets the parent-folder trust exception.
+ */
+export function httpCaller(_server: McpServer, opts: HttpCallerOptions, deps: McpDeps = {}): CallerContext {
+  const { mcpSessionId, defaultDir, rexState } = opts;
+  const synthetic = `mcp:${mcpSessionId}`;
+  const parentBlock = rexState.attachedBlockId ?? synthetic;
+  const identity = () => rexState.session?.sessionId ?? synthetic;
+  const readConfig = safeConfigLoader(deps.loadConfig ?? (() => defaultLoadConfig()));
+  const inspect = opts.inspectSession ?? inspectSession;
+  const makeRex = (o: SessionRexOptions = {}): Rex =>
+    deps.rexFactory ? deps.rexFactory(parentBlock) : (deps.sessionRexFactory ?? sessionRex)(rexState, o);
+
+  const resolveSessionTarget = async (sessionArg: string): Promise<RexSessionInfo> => {
+    const info = await inspect(sessionArg);
+    if (info.status === "open") return { sessionId: info.sessionId, sessionLabel: info.sessionLabel };
+    throw new Error(info.status === "gone"
+      ? `Rex session ${sessionArg} was not found`
+      : `Rex could not say whether session ${sessionArg} is open; is Rex Server running?`);
+  };
+
+  const open = (rex: () => Rex, parentIdentity: string): { ctx: Ctx; close: () => void } => {
+    // Everything that can fail comes before the store is opened, so a failure leaves nothing open.
+    const config = readConfig();
+    const r = rex();
+    const stateDir = (deps.stateDir ?? defaultStateDir)();
+    const store = new Store(join(stateDir, "jobs.sqlite"));
+    const ctx: Ctx = {
+      store, rex: r, stateDir, parentBlock, config, parentIdentity,
+      // No working folder: no worker counts as joining the parent's folder.
+      cwd: null,
+      // Every HTTP-launched job belongs to any HTTP caller, so recover works across reconnects.
+      owns: httpLaunched,
+      ...deps.ctxExtras,
+    };
+    return { ctx, close: () => store.close() };
+  };
+
+  const caller: CallerContext = {
+    parentBlock,
+    get parentIdentity() {
+      return identity();
+    },
+    // Reported only; ctx.cwd is null in HTTP mode.
+    parentCwd: defaultDir,
+    // Never roots/list and never process.cwd(): the server's own default folder, which must still exist.
+    resolveDefaultDir: async () => {
+      if (!isDir(defaultDir)) throw new Error(`the server's default folder ${defaultDir} no longer exists or is not a folder`);
+      return defaultDir;
+    },
+    config: readConfig,
+    openCtx: () => open(() => makeRex(), identity()),
+    allowSessionArg: true,
+    dirDescription: "relative to the server's default folder",
+    activeSession: () => rexState.session,
+    resolveSessionTarget,
+    openCtxForSession: async (sessionArg) => {
+      const target = await resolveSessionTarget(sessionArg);
+      const made = open(() => makeRex({ targetSession: target, explicitSession: true }), target.sessionId);
+      return { ...made, target };
+    },
+    openPruneCtx: (dryRun) => {
+      // pruneCtx opens nothing when the state folder or database is missing, and checks the config first.
+      // The Rex is built first so nothing can fail once the database is open.
+      const rex = makeRex();
+      const ctx = pruneCtx(dryRun, { parentBlock, loadConfig: readConfig });
+      return ctx ? { ctx: { ...ctx, rex }, close: () => ctx.store.close() } : null;
+    },
+  };
+  return caller;
 }
 
 /** A tool's `dir` resolved against this call's default folder. */

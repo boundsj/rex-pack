@@ -1,11 +1,12 @@
-// The rex-pack MCP server. It serves tools only to a caller in a Rex pane that Rex confirms is
-// open; anywhere else it is an empty server, so a client outside Rex sees no tools at all.
+// The rex-pack MCP server. Over stdio it serves tools only to a caller in a Rex pane that Rex
+// confirms is open; anywhere else it is an empty server, so a client outside Rex sees no tools at
+// all. Over HTTP the transport authenticates the caller, so every MCP session gets the tools.
 import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { verifyBlock } from "../rex.ts";
-import { stdioCaller, type CallerContext, type McpDeps } from "./context.ts";
+import { httpCaller, stdioCaller, type CallerContext, type HttpCallerOptions, type McpDeps } from "./context.ts";
 import { sanitizeText } from "./format.ts";
-import { registerTools } from "./tools.ts";
+import { registerTools, type ToolEnv } from "./tools.ts";
 
 export const INSTRUCTIONS =
   "Delegate bounded tasks to coding-agent workers in Rex panes; read resource skill://rex-pack/SKILL.md before launching jobs or using playbooks.";
@@ -40,11 +41,8 @@ export interface RexPackMcpServer {
   drain: () => Promise<void>;
 }
 
-export async function createRexPackMcpServer(deps: McpDeps = {}): Promise<RexPackMcpServer> {
-  const env = deps.env ?? process.env;
-  const parentBlock = deps.parentBlock ?? env.REX_BLOCK?.trim() ?? "";
-  // No pane to check: don't run rex at all.
-  const verified = parentBlock !== "" && (await (deps.verifyBlock ?? verifyBlock)(parentBlock)) === "open";
+/** Shutdown bookkeeping shared by both transports: abort every observation, and wait for calls to settle. */
+function lifecycle() {
   const shutdown = new AbortController();
   const abortAll = () => shutdown.abort();
   const active = new Set<Promise<unknown>>();
@@ -60,6 +58,30 @@ export async function createRexPackMcpServer(deps: McpDeps = {}): Promise<RexPac
       await new Promise((resolve) => setImmediate(resolve));
     } while (active.size);
   };
+  return { shutdown, abortAll, track, drain };
+}
+
+/** Register the redaction hook, the skill resource, and all 19 tools for `caller`. */
+export function wireMcpServer(
+  server: McpServer, caller: CallerContext, deps: McpDeps, shutdown: AbortSignal, track: NonNullable<ToolEnv["track"]>,
+): void {
+  sanitizeToolErrors(server);
+
+  server.registerResource("rex-pack-skill", SKILL_URI, {
+    title: "rex-pack skill",
+    description: "How to delegate tasks, pick workers, handle approvals, and use playbooks with rex-pack",
+    mimeType: "text/markdown",
+  }, (uri) => ({ contents: [{ uri: uri.href, mimeType: "text/markdown", text: readFileSync(SKILL_FILE, "utf8") }] }));
+
+  registerTools(server, { caller, deps, shutdown, track });
+}
+
+export async function createRexPackMcpServer(deps: McpDeps = {}): Promise<RexPackMcpServer> {
+  const env = deps.env ?? process.env;
+  const parentBlock = deps.parentBlock ?? env.REX_BLOCK?.trim() ?? "";
+  // No pane to check: don't run rex at all.
+  const verified = parentBlock !== "" && (await (deps.verifyBlock ?? verifyBlock)(parentBlock)) === "open";
+  const { shutdown, abortAll, track, drain } = lifecycle();
   const info = { name: "rex-pack", version: deps.version ?? packageVersion() };
 
   if (!verified) {
@@ -69,15 +91,19 @@ export async function createRexPackMcpServer(deps: McpDeps = {}): Promise<RexPac
 
   const server = new McpServer(info, { instructions: INSTRUCTIONS });
   const caller = stdioCaller(server, { ...deps, parentBlock });
-  sanitizeToolErrors(server);
+  wireMcpServer(server, caller, deps, shutdown.signal, track);
+  return { server, verified: true, caller, abortAll, drain };
+}
 
-  server.registerResource("rex-pack-skill", SKILL_URI, {
-    title: "rex-pack skill",
-    description: "How to delegate tasks, pick workers, handle approvals, and use playbooks with rex-pack",
-    mimeType: "text/markdown",
-  }, (uri) => ({ contents: [{ uri: uri.href, mimeType: "text/markdown", text: readFileSync(SKILL_FILE, "utf8") }] }));
-
-  registerTools(server, { caller, deps, shutdown: shutdown.signal, track });
+/**
+ * One MCP server for one HTTP MCP session. There is no pane gate: the HTTP transport has already
+ * authenticated the caller, and jobs belong to the MCP session (or the pane attached at initialize).
+ */
+export function createRexPackHttpMcpServer(httpOpts: HttpCallerOptions, deps: McpDeps = {}): RexPackMcpServer {
+  const { shutdown, abortAll, track, drain } = lifecycle();
+  const server = new McpServer({ name: "rex-pack", version: deps.version ?? packageVersion() }, { instructions: INSTRUCTIONS });
+  const caller = httpCaller(server, httpOpts, deps);
+  wireMcpServer(server, caller, deps, shutdown.signal, track);
   return { server, verified: true, caller, abortAll, drain };
 }
 

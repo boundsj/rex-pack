@@ -9,9 +9,11 @@ import {
   cleanupJobs, configOp, inspectWorkers, jobStatus, launchAborted, launchJob, playbooksOp, pruneOp, readResult, respondRequest, resumeJob,
   runJob, usageOp, waitJobs, type DecisionInput,
 } from "../ops.ts";
-import { DEFAULT_PRUNE_AGE } from "../prune.ts";
+import { DEFAULT_PRUNE_AGE, emptyReport } from "../prune.ts";
+import type { RexSessionInfo } from "../rex.ts";
+import type { Job } from "../store.ts";
 import type { RetryOverrides } from "../workers.ts";
-import { resolveDir, withCtx, type CallerContext, type McpDeps } from "./context.ts";
+import { httpLaunched, resolveDir, withCtx, type CallerContext, type McpDeps } from "./context.ts";
 import { errResult, maskConfig, okResult, projectPane } from "./format.ts";
 import { callSignal, withProgressHeartbeat, type ToolExtra } from "./progress.ts";
 
@@ -35,12 +37,16 @@ const Duration = z.string().refine((value) => {
 const Seq = z.int().min(1).optional().describe("The request's sequence number (default: the request's own)");
 const JobIds = z.array(text).min(1);
 
+/** What a relative `dir` is relative to over stdio. HTTP callers say so through `caller.dirDescription`. */
+const STDIO_DIR_BASE = "relative to the client's first root, else the server's folder";
+const launchDir = (base: string) => z.string().optional().describe(
+  `Folder the worker runs in; ${base}. A relative configured worker command is found from here too, as in the workers tool`,
+);
+
 const launchShape = {
   worker: nonBlank.describe("Worker name, a built-in (claude, codex, agy, grok, opencode, muse, pi) or a configured one; see the workers tool"),
   task: nonBlank.describe("The complete brief for the worker"),
-  dir: z.string().optional().describe(
-    "Folder the worker runs in; relative to the client's first root, else the server's folder. A relative configured worker command is found from here too, as in the workers tool",
-  ),
+  dir: launchDir(STDIO_DIR_BASE),
   model: z.string().optional(),
   effort: z.string().optional(),
   speed: z.string().optional(),
@@ -89,6 +95,18 @@ const cancelledBefore = (signal: AbortSignal, what: string): Error =>
 const optional = <K extends string, V>(key: K, value: V | null | undefined, keep = true) =>
   (value !== undefined && value !== null && keep ? { [key]: value } : {}) as Partial<Record<K, V>>;
 
+/** A Rex session's ID and label for a reply; nothing at all when there is none (always, over stdio). */
+const sessionFields = (info: RexSessionInfo | null | undefined) =>
+  ({ ...optional("session_id", info?.sessionId), ...optional("session_label", info?.sessionLabel) });
+
+const SessionArg = nonBlank.optional().describe("Target an existing Rex session by ID or label instead of this MCP session's default.");
+
+/**
+ * Over the `session` argument, only HTTP-launched jobs recorded in that Rex session: a local
+ * terminal agent's jobs in the same session are never listed, cleaned up, or recovered remotely.
+ */
+const inSession = (target: RexSessionInfo) => (job: Job): boolean => httpLaunched(job) && job.parent_identity === target.sessionId;
+
 export interface ToolEnv {
   caller: CallerContext;
   deps: McpDeps;
@@ -99,6 +117,15 @@ export interface ToolEnv {
 }
 
 export function registerTools(server: McpServer, { caller, deps, shutdown, track }: ToolEnv): void {
+  // HTTP only: the `session` argument, and `dir` described against the server's default folder.
+  // Over stdio both shapes are exactly the originals.
+  // Typed as always present so handlers can read v.session; over stdio the key is absent and refused.
+  const sessionShape = (caller.allowSessionArg === true ? { session: SessionArg } : {}) as { session: typeof SessionArg };
+  const callLaunchShape = caller.dirDescription ? { ...launchShape, dir: launchDir(caller.dirDescription) } : launchShape;
+  /** A job context for a launch: in the named Rex session, or this caller's own. */
+  const openLaunchCtx = async (session: string | undefined) =>
+    session !== undefined ? await caller.openCtxForSession!(session) : { ...caller.openCtx(), target: null };
+
   /** Turn a thrown error into an MCP error result, and let shutdown see the call until it settles. */
   const guard = (fn: () => Promise<CallToolResult> | CallToolResult): Promise<CallToolResult> => {
     const call = (async () => {
@@ -118,18 +145,24 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
   server.registerTool("launch", {
     title: "Launch a worker",
     description: "Open a worker pane, send the brief, and return the job without waiting. A job that failed to start still has a durable job ID.",
-    inputSchema: z.strictObject(launchShape),
+    inputSchema: z.strictObject({ ...callLaunchShape, ...sessionShape }),
   }, (v, extra) => guard(async () => {
+    const { session, ...launchInput } = v;
     const signal = callSignal(extra, shutdown);
-    const opts = await launchOptions(caller, v, signal);
-    return await withCtx(caller, async (ctx) => {
+    const opts = await launchOptions(caller, launchInput, signal);
+    const { ctx, target, close } = await openLaunchCtx(session);
+    try {
       const r = await launchJob(ctx, opts, { pruneHint: true, signal, receipt: true });
       // A launch that stopped after its row was recorded still returns that durable job, never a bare error.
       return okResult({
         job: r.job, ...optional("launch_error", r.error), ...optional("notices", r.notices, r.notices.length > 0),
         ...optional("prune_hint", r.pruneHint),
+        // Read after the launch, so a Rex session it just created is included.
+        ...sessionFields(target ?? caller.activeSession?.()),
       });
-    });
+    } finally {
+      close();
+    }
   }));
 
   server.registerTool("wait", {
@@ -149,25 +182,32 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
     title: "Run a worker to completion",
     description: "Launch, wait, return the report, and close the settled pane unless keep.",
     inputSchema: z.strictObject({
-      ...launchShape,
+      ...callLaunchShape,
       timeout: Duration.optional().describe("How long to wait (default 540s)"),
       keep: z.boolean().optional().describe("Leave the settled pane open for a follow-up send"),
+      ...sessionShape,
     }),
   }, (v, extra) => guard(async () => {
-    const { timeout, keep, ...launchInput } = v;
+    const { timeout, keep, session, ...launchInput } = v;
     const signal = callSignal(extra, shutdown);
     const opts = await launchOptions(caller, launchInput, signal);
-    return await withCtx(caller, (ctx) => heartbeat(extra, `running ${v.worker}`, async () => {
-      const r = await runJob(ctx, opts, { timeout: timeout ?? DEFAULT_WAIT, keep: keep === true, signal, pruneHint: true, receipt: true });
-      // After the job row exists, every failure comes back with the job: a launch that stopped
-      // partway as launch_error, a failed wait, report read, or pane close as error with its stage.
-      const collecting = r.error !== undefined && r.stage !== undefined && r.stage !== "launch";
-      return okResult({
-        outcome: r.outcome, job: r.job, result: r.result, ...optional("launch_error", r.error, !collecting),
-        ...optional("error", r.error, collecting), ...optional("stage", r.stage, collecting),
-        ...optional("notices", r.notices, r.notices.length > 0), ...optional("prune_hint", r.pruneHint),
+    const { ctx, target, close } = await openLaunchCtx(session);
+    try {
+      return await heartbeat(extra, `running ${v.worker}`, async () => {
+        const r = await runJob(ctx, opts, { timeout: timeout ?? DEFAULT_WAIT, keep: keep === true, signal, pruneHint: true, receipt: true });
+        // After the job row exists, every failure comes back with the job: a launch that stopped
+        // partway as launch_error, a failed wait, report read, or pane close as error with its stage.
+        const collecting = r.error !== undefined && r.stage !== undefined && r.stage !== "launch";
+        return okResult({
+          outcome: r.outcome, job: r.job, result: r.result, ...optional("launch_error", r.error, !collecting),
+          ...optional("error", r.error, collecting), ...optional("stage", r.stage, collecting),
+          ...optional("notices", r.notices, r.notices.length > 0), ...optional("prune_hint", r.pruneHint),
+          ...sessionFields(target ?? caller.activeSession?.()),
+        });
       });
-    }));
+    } finally {
+      close();
+    }
   }));
 
   server.registerTool("status", {
@@ -178,7 +218,11 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
     const status = await jobStatus(ctx, v.job, { events: v.events === true });
     if (status.kind === "events") return okResult({ job_id: status.job_id, events: status.events }, status.events);
     const { job, pane, requests, failure } = status.status;
-    return okResult({ job, pane: projectPane(pane, job.transport), requests, failure });
+    return okResult({
+      job, pane: projectPane(pane, job.transport), requests, failure,
+      // HTTP only, and only what the job already records: no extra Rex probe.
+      ...optional("session_id", caller.allowSessionArg && job.parent_identity?.startsWith("session:") ? job.parent_identity : undefined),
+    });
   })));
 
   server.registerTool("result", {
@@ -214,8 +258,19 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
   server.registerTool("recover", {
     title: "Recover interrupted workers",
     description: "Resume this parent's interrupted claude/codex workers that may resume by themselves.",
-    inputSchema: z.strictObject({}),
-  }, () => guard(() => withCtx(caller, async (ctx) => okResult({ entries: await recover(ctx) }))));
+    inputSchema: z.strictObject({ ...sessionShape }),
+  }, (v) => guard(async () => {
+    if (v.session === undefined) return withCtx(caller, async (ctx) => okResult({ entries: await recover(ctx) }));
+    // Resume in the named session, and only its HTTP-launched jobs: no parent pane or identity of
+    // this caller's own widens the set.
+    const { ctx, target, close } = await caller.openCtxForSession!(v.session);
+    try {
+      const scoped: typeof ctx = { ...ctx, owns: inSession(target), parentBlock: `session-scope:${target.sessionId}`, parentIdentity: null };
+      return okResult({ entries: await recover(scoped) });
+    } finally {
+      close();
+    }
+  }));
 
   const respond = (job: string, request: string, input: DecisionInput, seq: number | undefined) =>
     guard(() => withCtx(caller, async (ctx) => {
@@ -259,24 +314,42 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
       jobs: JobIds.optional(),
       done: z.boolean().optional(),
       force: z.boolean().optional().describe("Remove worktrees even when their changes are not integrated"),
+      ...sessionShape,
+    }).superRefine((v, issue) => {
+      if (v.jobs !== undefined && v.session !== undefined) issue.addIssue({ code: "custom", message: "cleanup takes either jobs or session, not both" });
     }),
-  }, (v) => guard(() => withCtx(caller, async (ctx) => {
-    const r = await cleanupJobs(ctx, { ...optional("jobs", v.jobs), done: v.done === true, force: v.force === true });
-    return okResult({ results: r.results, incomplete: r.incomplete });
-  })));
+  }, (v) => guard(async () => {
+    const target = v.session !== undefined ? await caller.resolveSessionTarget!(v.session) : null;
+    return withCtx(caller, async (ctx) => {
+      // The default selection, applied to the named session's HTTP-launched jobs instead of this caller's.
+      const jobs = target
+        ? ctx.store.list().filter(inSession(target)).filter((j) => j.block_id || (v.done !== true && j.branch)).map((j) => j.id)
+        : v.jobs;
+      const r = await cleanupJobs(ctx, { ...optional("jobs", jobs), done: v.done === true, force: v.force === true });
+      return okResult({ results: r.results, incomplete: r.incomplete });
+    });
+  }));
 
   server.registerTool("ls", {
     title: "List jobs",
     description: "Jobs launched from this pane, or every job with all.",
-    inputSchema: z.strictObject({ all: z.boolean().optional() }),
-  }, (v) => guard(() => withCtx(caller, (ctx) => okResult({ jobs: ctx.store.list(v.all ? undefined : ctx.parentBlock) }))));
+    inputSchema: z.strictObject({ all: z.boolean().optional(), ...sessionShape }).superRefine((v, issue) => {
+      if (v.all === true && v.session !== undefined) issue.addIssue({ code: "custom", message: "ls takes either all or session, not both" });
+    }),
+  }, (v) => guard(async () => {
+    const target = v.session !== undefined ? await caller.resolveSessionTarget!(v.session) : null;
+    return withCtx(caller, (ctx) => {
+      const jobs = target ? ctx.store.list().filter(inSession(target)) : ctx.store.list(v.all ? undefined : ctx.parentBlock);
+      return okResult({ jobs, ...sessionFields(target ?? caller.activeSession?.()) });
+    });
+  }));
 
   server.registerTool("workers", {
     title: "List workers",
     description: "Workers and their models. check probes sign-in without starting a turn.",
     inputSchema: z.strictObject({
       check: z.boolean().optional(),
-      dir: z.string().optional().describe("Folder a relative configured command is found from; relative to the client's first root, else the server's folder"),
+      dir: z.string().optional().describe(`Folder a relative configured command is found from; ${caller.dirDescription ?? STDIO_DIR_BASE}`),
     }),
   }, (v, extra) => guard(async () => {
     const config = caller.config();
@@ -355,9 +428,15 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
     description: "Delete finished jobs older than older_than (default 30d), or list them with dry_run.",
     inputSchema: z.strictObject({ older_than: Duration.optional(), dry_run: z.boolean().optional() }),
   }, (v) => guard(async () => {
-    const report = await pruneOp({ olderThanMs: durationMs(v.older_than ?? DEFAULT_PRUNE_AGE), dryRun: v.dry_run === true }, {
-      parentBlock: caller.parentBlock, loadConfig: caller.config,
-    });
-    return okResult({ ...report });
+    const opts = { olderThanMs: durationMs(v.older_than ?? DEFAULT_PRUNE_AGE), dryRun: v.dry_run === true };
+    if (!caller.openPruneCtx) return okResult({ ...await pruneOp(opts, { parentBlock: caller.parentBlock, loadConfig: caller.config }) });
+    // HTTP: the parent is not a pane, so the context's Rex confirms the server itself.
+    const opened = caller.openPruneCtx(opts.dryRun);
+    if (!opened) return okResult({ ...emptyReport(Date.now() - opts.olderThanMs, opts.dryRun) });
+    try {
+      return okResult({ ...await pruneOp(opts, { ctx: () => opened.ctx }) });
+    } finally {
+      opened.close();
+    }
   }));
 }
