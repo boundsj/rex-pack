@@ -1,6 +1,7 @@
 // The Rex calls rex-pack makes, all through the documented `rex` CLI. Kept behind one interface so
 // tests can stand in a fake Rex, and so a structured transport can replace panes later.
 import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
 
 export const StatusRecord = z.looseObject({
@@ -49,6 +50,29 @@ export interface Rex {
   lookup?(block: string, opts?: RexCallOptions): Promise<PaneLookup>;
   /** Resolve on the next status or exit event for block, or after ms, whichever is first. */
   changed(block: string, ms: number): Promise<void>;
+  /** Confirm Rex Server answers without needing a real parent block (HTTP prune). */
+  reachable?(): Promise<boolean>;
+  /** The Rex session this instance opens panes in, once known (HTTP mode). */
+  sessionId?(): string | null;
+}
+
+/** Where `rex` runs from and with what environment. Defaults: `rex` on PATH, this process's env. */
+export interface RexProcessOptions {
+  env?: NodeJS.ProcessEnv;
+  rexBin?: string;
+}
+
+type RunOptions = RexCallOptions & RexProcessOptions;
+
+/**
+ * The environment without REX_SESSION and REX_BLOCK, so `rex` resolves full block IDs across every
+ * session and session-level calls name their session explicitly (HTTP mode).
+ */
+export function sanitizedRexEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const next = { ...env };
+  delete next.REX_SESSION;
+  delete next.REX_BLOCK;
+  return next;
 }
 
 export type PaneLookup = "open" | "gone" | "unknown";
@@ -121,15 +145,16 @@ export async function raceRead<T>(
  * Run `rex`. With a signal or timeout, a cancelled child is killed (SIGKILL) and reported as a
  * failed run, and the call settles only once the child has exited, so no `rex` process outlives it.
  */
-function run(args: string[], input?: string, opts: RexCallOptions = {}): Promise<{ code: number; stdout: string; stderr: string }> {
+function run(args: string[], input?: string, opts: RunOptions = {}): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     let result: { code: number; stdout: string; stderr: string } | null = null;
     let exited = false;
     const finish = (): void => {
       if (result && (exited || child.pid === undefined)) resolve(result);
     };
-    const child = execFile("rex", args, {
+    const child = execFile(opts.rexBin ?? "rex", args, {
       maxBuffer: 64 * 1024 * 1024, killSignal: "SIGKILL",
+      ...(opts.env ? { env: opts.env } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
       ...(opts.timeoutMs !== undefined ? { timeout: Math.max(1, Math.min(opts.timeoutMs, MAX_TIMER_MS)) } : {}),
     }, (err, stdout, stderr) => {
@@ -145,7 +170,7 @@ function run(args: string[], input?: string, opts: RexCallOptions = {}): Promise
   });
 }
 
-async function ok(args: string[], input?: string, opts?: RexCallOptions): Promise<string> {
+async function ok(args: string[], input?: string, opts?: RunOptions): Promise<string> {
   const r = await run(args, input, opts);
   if (r.code !== 0) throw new Error(`rex ${args[0]} failed: ${r.stderr.trim() || `exit ${r.code}`}`);
   return r.stdout;
@@ -193,53 +218,58 @@ function parseReply(text: string, what: string): unknown {
   }
 }
 
-/** The real Rex, scoped to the session that holds `session` (a session or block ID). */
-export function cliRex(session: string): Rex {
+/**
+ * The real Rex, scoped to the session that holds `session` (a session or block ID). An empty
+ * `session` scopes `rex events` to the watched block's own session. `proc` picks the `rex` binary
+ * and its environment (default: `rex` on PATH with this process's env).
+ */
+export function cliRex(session: string, proc: RexProcessOptions = {}): Rex {
+  const with_ = (opts?: RexCallOptions): RunOptions => ({ ...proc, ...opts });
   return {
     async open(o) {
       const out = await ok([
         "split", "-b", o.anchor, "--split", o.split ?? "right", "--focus=false", "--json",
         "--label", o.label, "--cwd", o.dir, "--", o.command, ...o.args,
-      ]);
-      const id = (parseReply(out, "split") as { block_ids?: string[] } | null)?.block_ids?.[0];
-      if (!id) throw new Error("rex split returned no block ID");
-      return id;
+      ], undefined, with_());
+      return firstBlockId(out, "split");
     },
     async status(block) {
-      const r = await run(["block", "call", "-b", block, "program_status"]);
+      const r = await run(["block", "call", "-b", block, "program_status"], undefined, with_());
       if (r.code !== 0) return null;
       const parsed = z.object({ records: z.array(StatusRecord).default([]) }).safeParse(parseReply(r.stdout, "status"));
       return parsed.success ? rootRecord(parsed.data.records) : null;
     },
     async alive(block, opts) {
-      const r = await run(["block", "call", "-b", block, "process"], undefined, opts);
+      const r = await run(["block", "call", "-b", block, "process"], undefined, with_(opts));
       if (r.code !== 0) return null;
       const p = parseReply(r.stdout, "process") as { last_exit?: unknown; child?: unknown } | null;
       if (p === null || typeof p !== "object") return null;
       return p.last_exit == null && p.child != null;
     },
-    screen: (block, opts) => ok(["capture", "-b", block, "--trim", "--unwrap"], undefined, opts),
+    screen: (block, opts) => ok(["capture", "-b", block, "--trim", "--unwrap"], undefined, with_(opts)),
     // Through stdin, so text that starts with "-" is not read as an option.
     async type(block, text) {
-      await ok(["send", "-b", block], text);
+      await ok(["send", "-b", block], text, with_());
     },
     async key(block, key) {
-      await ok(["send-key", "-b", block, key]);
+      await ok(["send-key", "-b", block, key], undefined, with_());
     },
     async close(block) {
-      await run(["block", "close", block]);
+      await run(["block", "close", block], undefined, with_());
     },
     async exists(block, opts) {
-      return (await run(["block", "inspect", block], undefined, opts)).code === 0;
+      return (await run(["block", "inspect", block], undefined, with_(opts))).code === 0;
     },
     async lookup(block, opts) {
       // rex exits 3 for a target it can't find; other failures (no server, 4, a cancelled read) prove nothing.
-      const { code } = await run(["block", "inspect", block], undefined, opts);
+      const { code } = await run(["block", "inspect", block], undefined, with_(opts));
       return code === 0 ? "open" : code === 3 ? "gone" : "unknown";
     },
     changed(block, ms) {
       return new Promise((resolve) => {
-        const child = spawn("rex", ["events", "-s", session, "--json"], { stdio: ["ignore", "pipe", "ignore"] });
+        const child = spawn(proc.rexBin ?? "rex", ["events", "-s", session || block, "--json"], {
+          stdio: ["ignore", "pipe", "ignore"], ...(proc.env ? { env: proc.env } : {}),
+        });
         const done = () => {
           clearTimeout(timer);
           child.kill();
@@ -272,6 +302,14 @@ export function cliRex(session: string): Rex {
       });
     },
   };
+}
+
+/** The first new block ID in a `rex split` / `rex run` JSON reply. */
+function firstBlockId(out: string, what: string): string {
+  const id = (parseReply(out, what) as { block_ids?: unknown } | null)?.block_ids;
+  const first = Array.isArray(id) ? id[0] : undefined;
+  if (typeof first !== "string" || !first) throw new Error(`rex ${what} returned no block ID`);
+  return first;
 }
 
 /** What `rex block inspect` said about a block: listed, gone (exit 3), or no trustworthy answer. */
@@ -321,4 +359,187 @@ export function verifyBlock(block: string, opts: { rexBin?: string; timeoutMs?: 
     });
     child.stdin?.end();
   });
+}
+
+// ---- HTTP mode: on-demand Rex sessions ----
+
+/** A Rex session a remote MCP session works in. */
+export interface RexSessionInfo {
+  sessionId: string;
+  sessionLabel: string | null;
+}
+
+/** Per-MCP-session Rex state, mutated as panes open. */
+export interface HttpRexSessionState {
+  /** Attached via X-Rex-Block at initialize, if any. */
+  attachedBlockId: string | null;
+  /** The Rex session created on demand or attached, once known. */
+  session: RexSessionInfo | null;
+}
+
+/** Bounds and process options for an HTTP-mode probe. Probes always run with a sanitized env. */
+export interface RexProbeOptions extends RexProcessOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export type BlockInspection = { status: "open"; blockId: string; sessionId: string | null } | { status: "gone" | "unknown" };
+export type SessionInspection =
+  | { status: "open"; sessionId: string; sessionLabel: string | null; focusedBlockId: string | null }
+  | { status: "gone" | "unknown" };
+
+const PROBE_TIMEOUT_MS = 5_000;
+
+function probeOptions(opts: RexProbeOptions): RunOptions {
+  return {
+    env: sanitizedRexEnv(opts.env),
+    timeoutMs: opts.timeoutMs ?? PROBE_TIMEOUT_MS,
+    ...(opts.rexBin ? { rexBin: opts.rexBin } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  };
+}
+
+function parseOrNull(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/** Inspect a block across all sessions, never autostarting Rex. "open" only when Rex names this exact block. */
+export async function inspectBlock(block: string, opts: RexProbeOptions = {}): Promise<BlockInspection> {
+  const r = await run(buildVerifyBlockArgs(block), undefined, probeOptions(opts));
+  const verdict = classifyVerifyBlockResult(block, { status: r.code, signal: null, stdout: r.stdout });
+  if (verdict !== "open") return { status: verdict };
+  const sid = (parseOrNull(r.stdout) as { session_id?: unknown } | null)?.session_id;
+  return { status: "open", blockId: block, sessionId: typeof sid === "string" && sid ? sid : null };
+}
+
+/**
+ * Inspect a session (by ID, label, or a block in it), never autostarting Rex. The focused block is
+ * the active window's `focused_block_id`, or null when the session has no windows.
+ */
+export async function inspectSession(target: string, opts: RexProbeOptions = {}): Promise<SessionInspection> {
+  const r = await run(["session", "inspect", "--autostart=false", "--json", "--", target], undefined, probeOptions(opts));
+  if (r.code === 3) return { status: "gone" };
+  if (r.code !== 0) return { status: "unknown" };
+  const parsed = parseOrNull(r.stdout) as {
+    session_id?: unknown; label?: unknown; active_window_id?: unknown;
+    windows?: Array<{ window_id?: unknown; focused_block_id?: unknown }> | unknown;
+  } | null;
+  if (!parsed || typeof parsed !== "object" || typeof parsed.session_id !== "string" || !parsed.session_id) {
+    return { status: "unknown" };
+  }
+  const windows = Array.isArray(parsed.windows) ? parsed.windows as Array<{ window_id?: unknown; focused_block_id?: unknown }> : [];
+  const active = windows.find((w) => w && w.window_id === parsed.active_window_id);
+  const focused = active?.focused_block_id;
+  return {
+    status: "open",
+    sessionId: parsed.session_id,
+    sessionLabel: typeof parsed.label === "string" && parsed.label ? parsed.label : null,
+    focusedBlockId: typeof focused === "string" && focused ? focused : null,
+  };
+}
+
+/** Whether Rex Server answers, never autostarting it. */
+export async function checkRexReachable(opts: RexProbeOptions = {}): Promise<boolean> {
+  const r = await run(["api", "call", "server.status", "--autostart=false"], undefined, probeOptions(opts));
+  return r.code === 0;
+}
+
+export interface SessionRexOptions extends RexProcessOptions {
+  /** This call's target session (the `session` tool argument). Default: `state.session`. */
+  targetSession?: RexSessionInfo | null;
+  /** The target was named by the caller: a missing session is an error, never recreated. */
+  explicitSession?: boolean;
+  /** Bound for the inspect probes `open` runs. */
+  probeTimeoutMs?: number;
+}
+
+/**
+ * A Rex for HTTP mode: every call runs without REX_SESSION/REX_BLOCK, and `open` creates the Rex
+ * session on demand with the first worker pane, then adds panes to that session.
+ */
+export function sessionRex(state: HttpRexSessionState, opts: SessionRexOptions = {}): Rex {
+  const env = sanitizedRexEnv(opts.env);
+  const proc: RexProcessOptions = { env, ...(opts.rexBin ? { rexBin: opts.rexBin } : {}) };
+  const probe: RexProbeOptions = { ...proc, ...(opts.probeTimeoutMs !== undefined ? { timeoutMs: opts.probeTimeoutMs } : {}) };
+  const base = cliRex("", proc);
+  const target = (): RexSessionInfo | null => opts.targetSession ?? state.session;
+  const paneArgs = (o: OpenPane): string[] => [
+    "--focus=false", "--json", "--label", o.label, "--cwd", o.dir, "--", o.command, ...o.args,
+  ];
+
+  async function create(o: OpenPane): Promise<string> {
+    const label = `rex-pack-${randomBytes(3).toString("hex")}`;
+    const payload = {
+      label,
+      initial_windows: [{
+        layout: {
+          block: {
+            flavor: "com.superlogical.terminal.shell",
+            label: o.label,
+            options: { cwd: o.dir, command: [o.command, ...o.args] },
+          },
+        },
+      }],
+    };
+    const out = await ok(["api", "call", "session.create", "-"], JSON.stringify(payload), proc);
+    const reply = parseReply(out, "session.create") as {
+      session_id?: unknown; label?: unknown; initial_windows?: Array<{ block_ids?: unknown }> | unknown;
+    } | null;
+    const sessionId = reply?.session_id;
+    const windows = Array.isArray(reply?.initial_windows) ? reply.initial_windows as Array<{ block_ids?: unknown }> : [];
+    const ids = windows[0]?.block_ids;
+    const blockId = Array.isArray(ids) ? ids[0] : undefined;
+    if (typeof sessionId !== "string" || !sessionId) throw new Error("rex session.create returned no session ID");
+    if (typeof blockId !== "string" || !blockId) throw new Error("rex session.create returned no block ID");
+    state.session = { sessionId, sessionLabel: typeof reply?.label === "string" && reply.label ? reply.label : label };
+    return blockId;
+  }
+
+  /** Open in an existing session: next to its focused pane, or in a new window. null when Rex says the session is gone. */
+  async function openIn(sid: string, o: OpenPane): Promise<string | null> {
+    const info = await inspectSession(sid, probe);
+    if (info.status === "gone") return null;
+    if (info.status === "open" && info.focusedBlockId) {
+      const r = await run(["split", "-s", sid, "-b", info.focusedBlockId, "--split", "right", ...paneArgs(o)], undefined, proc);
+      if (r.code === 0) return firstBlockId(r.stdout, "split");
+      // The focused pane closed in between: fall back to a new window in the session.
+      if (r.code !== 3) throw new Error(`rex split failed: ${r.stderr.trim() || `exit ${r.code}`}`);
+    }
+    const r = await run(["run", "-s", sid, ...paneArgs(o)], undefined, proc);
+    if (r.code === 3) return null;
+    if (r.code !== 0) throw new Error(`rex run failed: ${r.stderr.trim() || `exit ${r.code}`}`);
+    return firstBlockId(r.stdout, "run");
+  }
+
+  return {
+    ...base,
+    async open(o) {
+      const sid = target()?.sessionId;
+      // Case 1: split next to a sibling pane, but only one in this call's target session.
+      if (sid && o.anchor.startsWith("block:")) {
+        const anchor = await inspectBlock(o.anchor, probe);
+        if (anchor.status === "open" && anchor.sessionId === sid) {
+          return firstBlockId(await ok([
+            "split", "-s", sid, "-b", o.anchor, "--split", o.split ?? "right", ...paneArgs(o),
+          ], undefined, proc), "split");
+        }
+      }
+      // Case 3: a target session exists; add a pane to it.
+      if (sid) {
+        const block = await openIn(sid, o);
+        if (block !== null) return block;
+        if (opts.explicitSession) throw new Error(`Rex session ${opts.targetSession?.sessionLabel ?? sid} was not found`);
+        // The on-demand session was closed in Rex: start a fresh one.
+        if (state.session?.sessionId === sid) state.session = null;
+      }
+      // Case 2: no session yet; create it with this worker as its first pane.
+      return create(o);
+    },
+    reachable: () => checkRexReachable(probe),
+    sessionId: () => target()?.sessionId ?? null,
+  };
 }

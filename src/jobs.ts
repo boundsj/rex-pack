@@ -39,8 +39,13 @@ export interface Ctx {
   skipInstallCheck?: boolean;
   /** Tests override each provider's `cliDecisions` gate for structured launches. */
   hostOptions?: ConstructorParameters<typeof HostTransport>[2];
-  /** The folder the parent agent ran rex-pack from (default: this process's working folder). */
-  cwd?: string;
+  /**
+   * The folder the parent agent ran rex-pack from (default: this process's working folder). null
+   * means the caller has no working folder (HTTP mode), so no worker counts as joining it.
+   */
+  cwd?: string | null;
+  /** Extra ownership rule: jobs this returns true for belong to the caller (HTTP mode). */
+  owns?: (job: Job) => boolean;
   /**
    * The parent's durable identity, kept with each job so a parent that comes back in another pane
    * still finds its children. Default: REX_PACK_PARENT_ID, else REX_SESSION.
@@ -56,6 +61,7 @@ export function parentIdentityOf(ctx: Pick<Ctx, "parentIdentity">): string | nul
 
 /** Whether the caller launched the job: the same parent pane, or the same durable parent identity. */
 function ownedBy(ctx: Ctx, job: Job): boolean {
+  if (ctx.owns?.(job)) return true;
   if (job.parent_block === ctx.parentBlock) return true;
   const identity = parentIdentityOf(ctx);
   return identity !== null && job.parent_identity === identity;
@@ -279,13 +285,17 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
       anchor,
       split,
       opened: (block) => {
-        if (block) ctx.store.updateIf(id, guard, { block_id: block });
+        if (block) {
+          // A Rex that opens panes in its own session (HTTP mode) records it, so a reconnect finds the job.
+          const sid = ctx.rex.sessionId?.();
+          ctx.store.updateIf(id, guard, { block_id: block, ...(sid && sid !== job.parent_identity ? { parent_identity: sid } : {}) });
+        }
         release();
       },
       // A worktree rex-pack just made for this job is a folder made for the task, so trust it.
       trust: !!(opts.trust || wt),
       // The parent agent is already working here, so a worker joining it shares that intent.
-      inParentFolder: !wt && startDir === realpathSync(ctx.cwd ?? process.cwd()),
+      inParentFolder: ctx.cwd !== null && !wt && startDir === realpathSync(ctx.cwd ?? process.cwd()),
       trustHooks: opts.trustHooks ?? false,
       located,
       ...(opts.launchTimeoutMs !== undefined ? { timeoutMs: opts.launchTimeoutMs } : {}),
@@ -1102,8 +1112,10 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
         ...(opts.deadline !== undefined ? { deadline: opts.deadline } : opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
         ...(opts.signal ? { signal: opts.signal } : {}),
         opened: (block, newEpoch) => {
+          const sid = ctx.rex.sessionId?.();
           opened = ctx.store.update(job.id, {
-            block_id: block, host_epoch: newEpoch, turn: decision.sourceTurn,
+            block_id: block, host_epoch: newEpoch,
+            ...(sid && sid !== job.parent_identity ? { parent_identity: sid } : {}), turn: decision.sourceTurn,
             status: decision.action === "restore_wait" ? "waiting" : "running",
             detail: `resumed in host epoch ${newEpoch}`, failure: null, finished_at: null, held_for_inspection: false,
             reset_at: decision.action === "restore_wait" ? decision.resetAt : null,
