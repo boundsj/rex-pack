@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Job } from "../store.ts";
 import type { LogEvent } from "./protocol.ts";
-import { takeLockSync, writeFileAtomic, type StopIntent } from "./hoststate.ts";
+import { hostLockKey, takeLockSync, writeFileAtomic, type StopIntent } from "./hoststate.ts";
 import { validateResetWindow } from "./reset-time.ts";
 import { chainForRootTurn, deterministicContinuationId, supportsAutoRetry } from "./retry.ts";
 
@@ -24,7 +24,8 @@ export function autoResumesPath(hostDir: string): string {
   return join(hostDir, "auto-resumes.json");
 }
 
-const autoResumesLock = (hostDir: string): string => join(hostDir, "auto-resumes.lock");
+// A row in the state folder's locks.sqlite, outside the host folder.
+const autoResumesLock = (hostDir: string) => hostLockKey(hostDir, "auto-resumes.lock");
 
 /** The recorded reservations, or null when the file exists but can't be read as a list of timestamps. */
 function readReservations(hostDir: string): number[] | null {

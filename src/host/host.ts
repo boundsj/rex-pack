@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface, type Key } from "node:readline";
@@ -9,8 +9,8 @@ import { EventLog, readEvents } from "./eventlog.ts";
 import { detectRenderOptions, type RenderOptions } from "./format.ts";
 import {
   claimHostEpoch, dispatchLockDirectory, eventsForEpoch, gitBranch, hostDirectory, isCurrentEpoch, paneLockDirectory, processInfo,
-  publishHostLease, readStopIntent, readTurnInput, reapGroup, snapshot, socketFor, takeLock, turnInputPath, within, writeStopIntent, writeTurnInput,
-  type GroupIdentity,
+  publishHostLease, readStopIntent, readTurnInput, reapGroup, snapshot, socketFor, takeLock, tryTakeLockSync, turnInputPath, within,
+  writeStopIntent, writeTurnInput, type GroupIdentity, type LockRelease,
 } from "./hoststate.ts";
 import {
   createViewState,
@@ -31,7 +31,7 @@ import {
   supportsAutoRetry, TRANSIENT_NUDGE, USAGE_LIMIT_NUDGE,
 } from "./retry.ts";
 import {
-  HostSpec, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type InterruptionReason, type LogEvent, type PendingRequest, type SocketRequest,
+  HOST_PROTOCOL_VERSION, HostSpec, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type InterruptionReason, type LogEvent, type PendingRequest, type SocketRequest,
 } from "./protocol.ts";
 import { RESUME_NUDGE } from "./resume.ts";
 import {
@@ -1458,7 +1458,7 @@ async function runClaimed(
         const release = await takeLock(dispatchLockDirectory(spec.stateDir, spec.jobId));
         // A continuation also holds the parent's dispatch section, the one a parent's stop is recorded
         // in, so that stop lands wholly before this check (and wins) or wholly after the submission.
-        let releaseParent: Awaited<ReturnType<typeof takeLock>> | undefined;
+        let releaseParent: LockRelease | undefined;
         // Whether a stop that ends this turn was recorded: the job's own, or for a continuation its parent's.
         const stopped = () => stopRequested() || (continuation !== undefined && parentStopRequested());
         let starting: ReturnType<ProviderSession["startTurn"]> | undefined;
@@ -1488,16 +1488,21 @@ async function runClaimed(
             endTurn(turn, { status: "interrupted", failure: transportFailure(STOPPED) }, "stop");
             return;
           }
-          // The critical section must still be ours: if the lock was moved aside, a stop may have
-          // been recorded under someone else's copy of it, so the turn is never submitted.
-          if (!release.held()) {
+          // The critical section must still be ours: if our claim was taken over, a stop may have
+          // been recorded under someone else's claim, so the turn is never submitted. Both sections
+          // count: a continuation's parent lock as much as the job's own.
+          if (!release.held() || (releaseParent && !releaseParent.held())) {
             endTurn(turn, { status: "interrupted", failure: transportFailure("lost the dispatch lock before submitting the turn; it was not sent") }, "stop");
             return;
           }
           starting = provider.startTurn(turn.turn, text, commandId);
         } finally {
-          releaseParent?.();
-          release();
+          // Each release is independent and never throws, so neither can skip the other or mask the outcome.
+          try {
+            releaseParent?.();
+          } finally {
+            release();
+          }
         }
         return starting;
       }
@@ -1639,17 +1644,13 @@ async function runClaimed(
   }
 
   function acceptFromPane(text: string): void {
-    const lock = paneLockDirectory(spec.stateDir, spec.jobId);
-    try {
-      mkdirSync(lock);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      throw new Error("The worker pane is busy. Try again if it stays open.");
-    }
+    // The same pane lock CLI sends take, tried once: a CLI send in progress makes the pane busy.
+    const release = tryTakeLockSync(paneLockDirectory(spec.stateDir, spec.jobId));
+    if (!release) throw new Error("The worker pane is busy. Try again if it stays open.");
     try {
       accept(text, randomUUID(), "pane");
     } finally {
-      rmdirSync(lock);
+      release();
     }
   }
 
@@ -1728,7 +1729,7 @@ async function runClaimed(
     }
   });
   applyEvent(log.append({
-    type: "host.started", pid: process.pid, startedAt, protocolVersion: 2, epoch: spec.epoch,
+    type: "host.started", pid: process.pid, startedAt, protocolVersion: HOST_PROTOCOL_VERSION, epoch: spec.epoch,
     ...(socketPath !== join(spec.hostDir, "host.sock") ? { socketPath } : {}),
     ...(spec.resume ? { resumedFromTurn: spec.resume.sourceTurn } : {}),
   }));

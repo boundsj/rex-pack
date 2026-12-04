@@ -3,24 +3,26 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:chil
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   claimedEpochs, claimHostEpoch, dispatchLockDirectory, epochLeasePath, eventsForEpoch, gitBranch, hostDirectory, hostLiveness, isCurrentEpoch,
-  leaseLockDirectory, paneLockDirectory, processInfo, publishHostLease, readHostLease, readStopIntent, socketFor, stopRecordPath, turnInputPath, writeFileAtomic, writeStopIntent, writeTurnInput,
+  leaseLock, paneLockDirectory, processInfo, readLockClaim, publishHostLease, readHostLease, readStopIntent, socketFor, stopRecordPath, turnInputPath, writeFileAtomic, writeStopIntent, writeTurnInput,
 } from "../src/host/hoststate.ts";
 import { EventLog, readEvents, StaleEpochError } from "../src/host/eventlog.ts";
-import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "../src/host/protocol.ts";
+import { HOST_PROTOCOL_VERSION, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "../src/host/protocol.ts";
 import { racer } from "./racer.ts";
+import { backdateClaim, dropClaim, seedClaim } from "./lock-registry.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 import { renderTranscript, statusOsc, type HeaderInfo } from "../src/host/render.ts";
 import { closeSettledPane, followUp, result, takeLock, wait as waitJob, type Ctx } from "../src/jobs.ts";
+import { takeLockSync, tryTakeLockSync } from "../src/host/locks.ts";
 import {
   isUnknownDelivery, recordedSocketIdentity, removeLiveFiles, socketIdentity, UnknownDelivery, writeHostToken,
 } from "../src/host/control.ts";
@@ -79,6 +81,8 @@ function fixture(t: TestContext, script: unknown, options: {
   cliDecisions?: boolean; openTimeout?: number; workdirContainsState?: boolean; deadPane?: boolean; shortPath?: boolean;
   terminal?: boolean; nested?: boolean; cols?: number; env?: Record<string, string>; label?: string; branch?: string | null;
   retry?: { usageLimits: boolean; afterInterruption: boolean };
+  /** The job a continuation's parent lock belongs to (the row's parent_job_id). */
+  parentJobId?: string;
 } = {}) {
   const root = realpathSync(mkdtempSync(options.shortPath ? "/tmp/t2-" : join(tmpdir(), "rex-pack-t2-")));
   const state = join(root, "state");
@@ -95,6 +99,7 @@ function fixture(t: TestContext, script: unknown, options: {
     model: "cli-default", status: "launching", detail: null, created_at: new Date().toISOString(), sent_at: null,
     finished_at: null, transport: "host", turn: null, command_id: null, event_seq: 0, failure: null,
     origin_dir: null, branch: options.branch ?? null, base_commit: null,
+    ...(options.parentJobId ? { parent_job_id: options.parentJobId } : {}),
   };
   const pane = "test-pane";
   let child: ChildProcessWithoutNullStreams | undefined;
@@ -207,12 +212,14 @@ test("launch, exact turn snapshots, deduplication, idle pane follow-up and stale
   assert.equal((await f.wait(row)).status, "done");
   assert.equal(f.report(1), "first");
   assert.equal((await f.send("ignored", row.command_id!)).turn, 1);
+  // A CLI command holds the pane lock: keyboard input is refused, not queued behind it.
   const lock = paneLockDirectory(join(f.root, "state"), f.job.id);
-  mkdirSync(lock);
+  const cli = await takeLock(lock);
   await f.rex.type(f.pane, "follow-up while closing\n");
   await until(() => f.screen().includes("The worker pane is busy") ? true : undefined);
   assert.equal(f.events().filter((event) => event.type === "turn.accepted").length, 1);
-  rmSync(lock, { recursive: true });
+  assert.equal(cli.held(), true, "the refused keyboard send left the CLI's claim alone");
+  cli();
   await f.rex.type(f.pane, "follow-up\n");
   await until(() => f.events().find((event) => event.type === "turn.ended" && event.turn === 2));
   assert.equal(f.report(2), "pane follow-up");
@@ -1642,17 +1649,17 @@ test("steer: a slow followUp keeps the pane lock past 30s and a second caller do
   f.rex.lookup = async () => { probes += 1; if (probes === 1) await gate; return "open"; };
   const first = followUp(ctx, row.id, "B").catch((error: Error) => error);
   await until(() => probes === 1 ? true : undefined);
-  const owner = readFileSync(join(lock, "owner"), "utf8");
-  const old = new Date(Date.now() - 31_000);
-  utimesSync(lock, old, old);
+  backdateClaim(lock, 31_000);
+  const owner = readLockClaim(lock);
+  assert.equal(owner?.pid, process.pid);
   const second = followUp(ctx, row.id, "C").catch((error: Error) => error);
   await sleep(600);
   assert.equal(probes, 1, "the second caller must wait for the live owner");
-  assert.equal(readFileSync(join(lock, "owner"), "utf8"), owner);
+  assert.deepEqual(readLockClaim(lock), owner);
   open();
   const firstOutcome = await first;
   const secondOutcome = await second;
-  assert.equal(existsSync(lock), false, "both callers released");
+  assert.equal(readLockClaim(lock), null, "both callers released");
   // The second caller ran only after the first released. The held steer's outcome is unknown, so it
   // is refused rather than replacing that pending send (D07).
   assert(isUnknownDelivery(firstOutcome), String(firstOutcome));
@@ -1662,40 +1669,42 @@ test("steer: a slow followUp keeps the pane lock past 30s and a second caller do
 
 test("takeLock: a lock left by a dead owner is recovered, and the old owner's release leaves the replacement", async (t) => {
   const dir = join(mkdtempSync(join(tmpdir(), "rex-pack-lock-")), "job.pane.lock");
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dirname(dir), { recursive: true, force: true }));
   const releaseFirst = await takeLock(dir);
+  // The first holder's claim is replaced by one a crashed process left 31s ago.
   const dead = spawnSync(process.execPath, ["-e", ""]);
-  writeFileSync(join(dir, "owner"), `${dead.pid} dead-token\n`);
-  const old = new Date(Date.now() - 31_000);
-  utimesSync(dir, old, old);
+  const deadClaim = seedClaim(dir, { pid: dead.pid!, ageMs: 31_000 });
   const releaseSecond = await takeLock(dir);
-  const replacement = readFileSync(join(dir, "owner"), "utf8");
+  const replacement = readLockClaim(dir);
+  assert.equal(replacement?.claimId, releaseSecond.claimId);
+  assert.notEqual(releaseSecond.claimId, deadClaim);
   releaseFirst();
-  assert.equal(readFileSync(join(dir, "owner"), "utf8"), replacement, "a stale release must not delete the new lock");
+  assert.deepEqual(readLockClaim(dir), replacement, "a stale release must not delete the new lock");
+  assert.equal(releaseSecond.held(), true);
   releaseSecond();
-  assert.equal(existsSync(dir), false);
+  assert.equal(readLockClaim(dir), null);
+  assert.ok(!existsSync(dir), "no lock folder is made");
 });
 
-test("takeLock: a failed owner write removes the new lock directory and throws the write error", async (t) => {
-  const dir = join(mkdtempSync(join(tmpdir(), "rex-pack-lock-")), "job.pane.lock");
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const failure = Object.assign(new Error("disk full"), { code: "ENOSPC" });
-  const real = fs.writeFileSync;
-  const fail = t.mock.method(fs, "writeFileSync", (path: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-    if (String(path) === join(dir, "owner")) throw failure;
-    return (real as (...args: unknown[]) => void)(path, ...rest);
-  });
-  syncBuiltinESMExports();
-  try {
-    await assert.rejects(takeLock(dir), (error) => error === failure);
-  } finally {
-    fail.mock.restore();
-    syncBuiltinESMExports();
-  }
-  assert.equal(existsSync(dir), false, "no ownerless lock is left behind");
+test("takeLock: an unreadable or corrupt registry never grants the lock", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rex-pack-lock-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "job.pane.lock");
+  // Not a database at all.
+  writeFileSync(join(root, "locks.sqlite"), "this is not a SQLite database, just some bytes that fill the header".repeat(20));
+  await assert.rejects(takeLock(dir));
+  assert.throws(() => takeLockSync(dir));
+  assert.throws(() => tryTakeLockSync(dir));
+  // A folder where the file should be.
+  rmSync(join(root, "locks.sqlite"));
+  mkdirSync(join(root, "locks.sqlite"));
+  await assert.rejects(takeLock(dir));
+  rmSync(join(root, "locks.sqlite"), { recursive: true });
+  // Once the registry is sound again the lock works, and the new file is private.
   const release = await takeLock(dir);
+  assert.equal(statSync(join(root, "locks.sqlite")).mode & 0o777, 0o600);
   release();
-  assert.equal(existsSync(dir), false);
+  assert.equal(readLockClaim(dir), null);
 });
 
 test("steer: a send before the session is ready is refused, and the same id stays refused after open", async (t) => {
@@ -2129,7 +2138,7 @@ test("protocol 2: input is saved before acceptance, and accepted, dispatching, s
 
   const started = f.events().find((event) => event.type === "host.started");
   assert(started?.type === "host.started");
-  assert.deepEqual([started.protocolVersion, started.epoch, started.resumedFromTurn], [2, 1, undefined]);
+  assert.deepEqual([started.protocolVersion, started.epoch, started.resumedFromTurn], [3, 1, undefined]);
   const lease = readHostLease(f.hostDir);
   assert.deepEqual([lease?.epoch, lease?.pid, lease?.startedAt, lease?.socketPath],
     [1, started.pid, started.startedAt, join(f.hostDir, "host.sock")]);
@@ -2213,8 +2222,7 @@ test("protocol 2: a host that dies right after acceptance leaves the saved input
 });
 
 test("epoch claims: exclusive per epoch, refused while the previous host lives, and a superseded log can't append", async (t) => {
-  const hostDir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-epoch-")));
-  t.after(() => rmSync(hostDir, { recursive: true, force: true }));
+  const hostDir = tempHostDir(t, "rex-pack-epoch-");
   const me = { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: join(hostDir, "host.sock") };
   // A real, now-dead process stands in for a host that crashed.
   const doomed = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
@@ -2236,7 +2244,7 @@ test("epoch claims: exclusive per epoch, refused while the previous host lives, 
   // The lease never moves back or sideways: republishing epoch 1 is refused.
   assert.throws(() => publishHostLease(hostDir, { ...one, ...dead }), StaleEpochError);
   const log1 = EventLog.open(hostDir, { epoch: 1 });
-  log1.append({ type: "host.started", pid: holder.pid, startedAt: holder.startedAt, protocolVersion: 2, epoch: 1 });
+  log1.append({ type: "host.started", pid: holder.pid, startedAt: holder.startedAt, protocolVersion: 3, epoch: 1 });
   log1.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" });
   log1.append({ type: "request.opened", request: {
     id: "r1", seq: 1, turn: 1, nativeTurnId: "n1", nativeId: "native", method: "fake/command", kind: "command",
@@ -2268,7 +2276,7 @@ test("epoch claims: exclusive per epoch, refused while the previous host lives, 
   const log2 = EventLog.open(hostDir, { epoch: 2 });
   assert.deepEqual([log2.nextSeq, log2.lastTurn, log2.lastRequest, [...log2.seenCommandIds]], [5, 1, 1, ["c1"]]);
   assert.equal(readFileSync(join(hostDir, "events.jsonl"), "utf8").endsWith("}\n"), true);
-  log2.append({ type: "host.started", pid: me.pid, startedAt: me.startedAt, protocolVersion: 2, epoch: 2 });
+  log2.append({ type: "host.started", pid: me.pid, startedAt: me.startedAt, protocolVersion: 3, epoch: 2 });
   assert.deepEqual(readEvents(hostDir).map((event) => event.seq), [1, 2, 3, 4, 5]);
   assert.throws(() => log1.append({ type: "message", nativeTurnId: "n1", text: "still stale" }), StaleEpochError);
 
@@ -2293,8 +2301,7 @@ test("torn-tail repair: any final frame missing its newline is cut, even a valid
     ? JSON.stringify({ seq, at, type: "provider.spawned", ...dead, pgid: dead.pid })
     : JSON.stringify({ seq, at, type: "message", nativeTurnId: "n1", text });
   function folder(log: string) {
-    const hostDir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-torn-")));
-    t.after(() => rmSync(hostDir, { recursive: true, force: true }));
+    const hostDir = tempHostDir(t, "rex-pack-torn-");
     publishHostLease(hostDir, claimHostEpoch(hostDir, 1, { ...dead, socketPath: join(hostDir, "host.sock") }));
     writeFileSync(join(hostDir, "events.jsonl"), log, { mode: 0o600 });
     publishHostLease(hostDir, claimHostEpoch(hostDir, 2, { ...me, socketPath: join(hostDir, "host-e2.sock") }));
@@ -2326,8 +2333,7 @@ test("torn-tail repair: any final frame missing its newline is cut, even a valid
   }
 
   // An earlier epoch that crashed before creating the log: the new epoch creates it.
-  const empty = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-torn-")));
-  t.after(() => rmSync(empty, { recursive: true, force: true }));
+  const empty = tempHostDir(t, "rex-pack-torn-");
   publishHostLease(empty, claimHostEpoch(empty, 1, { ...dead, socketPath: join(empty, "host.sock") }));
   publishHostLease(empty, claimHostEpoch(empty, 2, { ...me, socketPath: join(empty, "host-e2.sock") }));
   assert.equal(EventLog.open(empty, { epoch: 2 }).nextSeq, 1);
@@ -2375,7 +2381,7 @@ test("epoch takeover: a second host continues the log, turn and request numbers,
   const started2 = scoped[0];
   assert(started2?.type === "host.started");
   assert.deepEqual([started2.seq, started2.epoch, started2.protocolVersion, started2.socketPath],
-    [lastSeq + 1, 2, 2, join(f.hostDir, "host-e2.sock")]);
+    [lastSeq + 1, 2, 3, join(f.hostDir, "host-e2.sock")]);
   const group2 = scoped.find((event) => event.type === "provider.spawned");
   assert(group2?.type === "provider.spawned");
   orphan(group2.pgid);
@@ -2441,8 +2447,10 @@ test("fencing: a second epoch can't start beside a live host, and a superseded h
   await once(server, "listening");
   t.after(() => new Promise<void>((done) => server.close(() => done())));
   const identity2 = socketIdentity(socket2)!;
+  // A host of this version records its protocol (3) in its lease; without one it would be fenced as legacy.
   publishHostLease(f.hostDir, {
     epoch: 2, pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: socket2, claimedAt: new Date().toISOString(),
+    protocolVersion: HOST_PROTOCOL_VERSION,
   });
   writeHostToken(f.hostDir, "e".repeat(64));
   writeFileAtomic(join(f.hostDir, "socket-identity"), identity2);
@@ -2546,9 +2554,12 @@ async function liveGroup(t: TestContext) {
   return { pid: child.pid!, pgid: info.pgid, startedAt: info.startedAt };
 }
 
+// Laid out as <root>/hosts/<id>, as a real host folder is, so host locks go to <root>/locks.sqlite.
 function tempHostDir(t: TestContext, prefix = "rex-pack-pr2-") {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "hosts", "job");
+  mkdirSync(dir, { recursive: true });
   return dir;
 }
 
@@ -2579,7 +2590,7 @@ function openEpoch(hostDir: string, epoch: number, identity: { pid: number; star
   const socketPath = join(hostDir, epoch === 1 ? "host.sock" : `host-e${epoch}.sock`);
   publishHostLease(hostDir, claimHostEpoch(hostDir, epoch, { ...identity, socketPath }));
   const log = EventLog.open(hostDir, { epoch });
-  log.append({ type: "host.started", ...identity, protocolVersion: 2, epoch, ...(epoch === 1 ? {} : { socketPath }) }, at);
+  log.append({ type: "host.started", ...identity, protocolVersion: 3, epoch, ...(epoch === 1 ? {} : { socketPath }) }, at);
   return log;
 }
 
@@ -2955,41 +2966,36 @@ test("D03 re-review: a stale-lock reclaimer never moves a live or unverifiable o
   const dir = join(tempHostDir(t, "rex-pack-lock-"), "job.dispatch.lock");
   // A live owner: this process, with its start time recorded.
   const first = await takeLock(dir);
-  const owner = readFileSync(join(dir, "owner"), "utf8");
-  assert.match(owner, /^\d+ \S+\n.+\n$/, "the owner records its start time");
-  const old = new Date(Date.now() - 31_000);
-  utimesSync(dir, old, old);
+  const owner = readLockClaim(dir);
+  assert.equal(owner?.pid, process.pid);
+  assert.match(owner?.startedAt ?? "", /.+/, "the owner records its start time");
+  backdateClaim(dir, 31_000);
   let second: Awaited<ReturnType<typeof takeLock>> | undefined;
   const waiting = takeLock(dir).then((release) => { second = release; return release; });
   await sleep(500);
   assert.equal(second, undefined, "the second caller took a live owner's lock");
-  assert.equal(readFileSync(join(dir, "owner"), "utf8"), owner);
+  assert.equal(readLockClaim(dir)?.claimId, owner?.claimId);
   assert.equal(first.held(), true, "the live owner still holds its lock");
   first();
   (await waiting)();
-  assert.equal(existsSync(dir), false);
+  assert.equal(readLockClaim(dir), null);
 
   // An owner whose liveness can't be checked (a live PID with an untagged start time that matches
   // neither reading) keeps the lock too.
-  mkdirSync(dir);
-  writeFileSync(join(dir, "owner"), `${process.pid} unknown-token\nMon Jan  1 00:00:00 2001\n`);
-  utimesSync(dir, old, old);
+  const unknown = seedClaim(dir, { pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001", ageMs: 31_000 });
   let taken = false;
   const blocked = takeLock(dir).then((release) => { taken = true; return release; });
   await sleep(500);
   assert.equal(taken, false, "a lock whose owner is unknown was reclaimed");
-  assert.equal(readFileSync(join(dir, "owner"), "utf8"), `${process.pid} unknown-token\nMon Jan  1 00:00:00 2001\n`);
-  rmSync(dir, { recursive: true });
+  assert.equal(readLockClaim(dir)?.claimId, unknown);
+  dropClaim(dir);
   (await blocked)();
 });
 
-test("D03 re-review: reclaimers of a dead owner's lock take turns, and a moved lock is no longer held", async (t) => {
+test("D03 re-review: reclaimers of a dead owner's lock take turns, and a lock taken away is no longer held", async (t) => {
   const dir = join(tempHostDir(t, "rex-pack-lock-"), "job.dispatch.lock");
   const dead = await deadIdentity();
-  mkdirSync(dir);
-  writeFileSync(join(dir, "owner"), `${dead.pid} dead-token\n${dead.startedAt}\n`);
-  const old = new Date(Date.now() - 31_000);
-  utimesSync(dir, old, old);
+  seedClaim(dir, { ...dead, ageMs: 31_000 });
   // Several callers race to reclaim it. Only one may hold the lock at a time.
   let holders = 0;
   let overlap = false;
@@ -3003,11 +3009,10 @@ test("D03 re-review: reclaimers of a dead owner's lock take turns, and a moved l
     release();
   }));
   assert.equal(overlap, false, "two callers held the lock at once");
-  // The dispatcher's ownership check sees a lock moved away from it.
+  // The dispatcher's ownership check sees a claim removed from under it.
   const release = await takeLock(dir);
-  renameSync(dir, `${dir}.elsewhere`);
+  dropClaim(dir);
   assert.equal(release.held(), false);
-  rmSync(`${dir}.elsewhere`, { recursive: true });
   release();
 });
 
@@ -3068,7 +3073,7 @@ test("D04 re-review: a later claimant can't publish between an earlier one's che
   const { code, output } = await three.result();
   assert.equal(code, 0, output);
   assert.equal(readHostLease(hostDir)?.epoch, 3, "the lease moved backward");
-  assert.ok(!existsSync(leaseLockDirectory(hostDir)), "the lease lock was released");
+  assert.equal(readLockClaim(leaseLock(hostDir)), null, "the lease lock was released");
 });
 
 test("D06 re-review: takeover counts only committed frames and holds on a torn provider record", async (t) => {

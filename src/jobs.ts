@@ -9,8 +9,8 @@ import { paneState, raceRead, type Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
 import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
 import {
-  dispatchLockDirectory, eventsForEpoch, hostDirectory, hostLiveness, LockWaitEnded, paneLockDirectory, readStopIntent, snapshot, takeLock,
-  withLeaseLock, writeStopIntent, type StopIntent,
+  assertNoLegacyHost, claimedEpochs, eventsForEpoch, hostDirectory, hostLiveness, LegacyHostError, LockWaitEnded, readHostLease, readStopIntent, snapshot, takeJobLock, takeLock, withLeaseLock,
+  writeStopIntent, type StopIntent,
 } from "./host/hoststate.ts";
 import { evaluateResume, recentAutoResumeCount, reserveAutoResume, type ResumeDecision } from "./host/resume.ts";
 
@@ -21,7 +21,7 @@ import { briefPath, resultPath, screenPath } from "./jobfiles.ts";
 import { CLI_DEFAULT, pinCommand, resolveCommand, resolveWorker, type RetryOverrides } from "./workers.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";
 import {
-  chainState, deadHostReason, HostTransport, providerExitUnconfirmed, undeliveredRequests, type HostTurnOutcome, type ResumePlan,
+  chainState, deadHostReason, HostTransport, providerExitUnconfirmed, sentNothing, undeliveredRequests, type HostTurnOutcome, type ResumePlan,
 } from "./transports/host.ts";
 import { PaneTransport, type PaneTurnOutcome } from "./transports/pane.ts";
 import type { TurnOutcome } from "./transport.ts";
@@ -171,7 +171,7 @@ export function transportFor(job: Pick<Job, "transport">, ctx: Ctx): PaneTranspo
  * keystroke that submits or approves. It is held only for that check and one key, never a turn.
  */
 export async function withDispatchLock<T>(ctx: Pick<Ctx, "stateDir">, id: string, work: () => T | Promise<T>): Promise<T> {
-  const release = await takeLock(dispatchLockDirectory(ctx.stateDir, id));
+  const release = await takeJobLock(ctx.stateDir, id, "dispatch");
   try {
     return await work();
   } finally {
@@ -320,7 +320,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     if (transport.name === "host") opened = recordNativeSession(ctx, opened, transport);
     if (opened.status !== "launching") return opened;
 
-    const releasePane = await takeLock(paneLockDirectory(ctx.stateDir, id));
+    const releasePane = await takeJobLock(ctx.stateDir, id, "pane");
     try {
       const current = ctx.store.get(id);
       if (current.status !== "launching") return current;
@@ -336,8 +336,25 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     } catch (e) {
       const current = ctx.store.get(id);
       if (current.pending_command_id && transport.name === "host") return reconcilePendingLaunch(ctx, current, transport);
-      // A stop recorded during the send keeps the row for cancel to settle; it never becomes an error.
+      // A stop recorded during the send keeps the row for cancel to settle; it never becomes an error,
+      // nor "exited" when the stopped host refused the brief and went away.
       if (e instanceof PromptStopped || stopRequested(ctx, current)) return current;
+      // The brief never reached the host (its pending ID was dropped). An explicit refusal (e.g. the
+      // session isn't ready) is not this case: it stays the final error below, with its reason.
+      if (transport.name === "host" && sentNothing(e) && !(e instanceof RejectedOperation)
+        && current.status === "launching" && current.turn === null) {
+        // The host is gone: it exited before accepting the first prompt, as with a pending one it never took.
+        if (transport.hostExited(current)) {
+          return ctx.store.updateIf(id, { turn: null, maxSeq: current.event_seq, statuses: ["launching"] }, {
+            status: "exited", detail: "host exited before accepting the first prompt", finished_at: iso(ctx),
+          });
+        }
+        // The host is alive or unverified: the launch stays observable, never a terminal error.
+        return ctx.store.updateIf(id, { turn: null, maxSeq: current.event_seq, statuses: ["launching"] }, {
+          detail: [current.detail, `the prompt was not sent (${e instanceof Error ? e.message : String(e)})`].filter(Boolean).join("; "),
+          finished_at: null,
+        });
+      }
       if (e instanceof PromptNotSent) {
         // Nothing reached the pane: keep the launch observable rather than calling it an error.
         return ctx.store.updateIf(id, guard, {
@@ -467,6 +484,13 @@ function reconcilePendingLaunch(ctx: Ctx, job: Job, transport: HostTransport): J
   // Read acceptance after confirming exit so a racing send cannot be lost.
   const current = reconcileAcceptance(ctx, job, transport);
   if (current.turn !== null || !current.pending_command_id) return current;
+  // A deliberate stop (cancel or cleanup) was recorded: the host went away because of it, so the
+  // launch is cancelled, never "exited".
+  if (stopRequested(ctx, current)) {
+    return ctx.store.updateIf(job.id, {
+      turn: null, maxSeq: current.event_seq, statuses: ["launching"], pendingCommandId: current.pending_command_id,
+    }, { status: "cancelled", pending_command_id: null, finished_at: iso(ctx), reset_at: null, wait_reason: null });
+  }
   return ctx.store.updateIf(job.id, {
     turn: null, maxSeq: current.event_seq, statuses: ["launching"], pendingCommandId: current.pending_command_id,
   }, {
@@ -519,6 +543,11 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s", sig
   }
 }
 
+/** The host folder's published lease epoch and newest claim epoch, to notice a takeover across an await. */
+function hostOwners(hostDir: string): string {
+  return `${readHostLease(hostDir)?.epoch ?? 0}:${claimedEpochs(hostDir).at(-1) ?? 0}`;
+}
+
 const CRASH_REASONS: readonly string[] = ["host_stopped", "provider_exited", "machine_restarted"];
 
 /** Whether wait or recover may resume the job by itself now. */
@@ -564,6 +593,9 @@ async function waitOnce(ctx: Ctx, target: string | Job, timeout: string, signal?
           : ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: Number.MAX_SAFE_INTEGER, hostEpoch: now }, { host_epoch: now });
         return { done: { ...fenced, requests: [] } };
       }
+      // A newer epoch that has claimed but not yet published owns the job too: this observation
+      // (a shutdown settled as cancelled, say) no longer describes it. The row stands; look again.
+      if (transport.newerClaimant(job, epoch!)) return { done: { ...ctx.store.get(job.id), requests: [] } };
     }
     if (outcome.stale) {
       // No fresh turn status: the row as stored now stands, including a blocked state another waiter
@@ -625,7 +657,7 @@ async function settleUnsentLaunch(ctx: Ctx, job: Job, transport: ReturnType<type
   const unsent = (row: Job) => row.status === "launching" && row.sent_at === null && row.turn === null
     && row.pending_command_id === null && row.block_id !== null;
   if (!unsent(job)) return job;
-  const release = await takeLock(paneLockDirectory(ctx.stateDir, job.id));
+  const release = await takeJobLock(ctx.stateDir, job.id, "pane");
   try {
     const current = ctx.store.get(job.id);
     if (!unsent(current)) return current;
@@ -686,7 +718,9 @@ async function submit(
     } catch (error) {
       // An explicit refusal is final. A lost response, or a reply saying the outcome is unknown,
       // can leave an accepted turn or a steer in the log: the command ID stays pending then.
-      if (error instanceof RejectedOperation && !error.unknown) {
+      // A legacy-host refusal comes before delivery, so it is final too, as is any failure before a
+      // frame may have reached the host (e.g. an EIO reading an epoch claim).
+      if ((error instanceof RejectedOperation && !error.unknown) || error instanceof LegacyHostError || sentNothing(error)) {
         const current = ctx.store.get(job.id);
         ctx.store.updateIf(job.id, { turn: current.turn, maxSeq: Number.MAX_SAFE_INTEGER, pendingCommandId: commandId },
           { pending_command_id: null });
@@ -756,7 +790,7 @@ function assertNotStopped(ctx: Ctx, job: Job): void {
 
 /** Send a follow-up prompt to a finished worker and mark it running again, or add it to a running structured turn. */
 export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job & { steered?: true }> {
-  const release = await takeLock(paneLockDirectory(ctx.stateDir, ctx.store.get(id).id));
+  const release = await takeJobLock(ctx.stateDir, ctx.store.get(id).id, "pane");
   try {
     let job = ctx.store.get(id);
     const transport = transportFor(job, ctx);
@@ -779,11 +813,13 @@ export async function followUp(ctx: Ctx, id: string, text: string): Promise<Job 
     const state = await paneState(ctx.rex, block);
     if (state === "gone") throw new Error(closed());
     if (state === "unknown") throw new Error(unreachable);
+    // The pane lock is still ours (defensive: nothing should take it over while this waited on Rex).
+    if (!release.held()) throw new Error("lost the pane lock before sending");
     try {
       return await submit(ctx, transport, job, text, null, { steer: true });
     } catch (error) {
       // Whether the input was taken is unknown. A closed pane or dead host does not change that.
-      if (isUnknownDelivery(error)) throw error;
+      if (isUnknownDelivery(error) || error instanceof LegacyHostError) throw error;
       if ((await paneState(ctx.rex, block)) === "gone") throw new Error(closed());
       if (transport.name === "host") {
         const live = await transport.live(job);
@@ -863,7 +899,7 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
     why === "aborted" ? "the resume was cancelled before a replacement started" : "the resume ran out of time before a replacement started";
   let release: () => void;
   try {
-    release = await takeLock(paneLockDirectory(ctx.stateDir, ctx.store.get(id).id), bounded ? {
+    release = await takeJobLock(ctx.stateDir, ctx.store.get(id).id, "pane", bounded ? {
       ...(opts.deadline !== undefined ? { deadline: opts.deadline } : {}), ...(opts.signal ? { signal: opts.signal } : {}),
     } : {});
   } catch (error) {
@@ -890,6 +926,8 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
     };
     const hostDir = hostDirectory(ctx.stateDir, job.id);
     let events: LogEvent[] = [];
+    // The host folder's published epoch and newest claim when the log was read, to notice a takeover.
+    let owners = "";
     if (transport.name === "host") {
       // Only a host proven dead is replaced. A live one is still working; an unknown one may be.
       // A host whose provider died exits by itself right after logging it: give it a moment. Only
@@ -923,6 +961,7 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
       // liveness was being checked is part of what is judged.
       events = transport.events(job);
       job = reconcileAcceptance(ctx, ctx.store.get(id), transport);
+      owners = hostOwners(hostDir);
     }
     const latest = opts.sourceTurn !== undefined
       ? events.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === chainState(events, opts.sourceTurn!).turn)
@@ -944,6 +983,18 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
       const host = epoch === null ? undefined : transport.hostIdentity(job);
       const restarted = job.interruption_reason === "machine_restarted" || (host !== undefined && deadHostReason(host) === "machine_restarted");
       if (!providerExited && !restarted) paneGone = (await paneState(ctx.rex, job.block_id)) === "gone";
+    }
+    if (transport.name === "host" && epoch !== null) {
+      // Right before anything judged from the dead epoch's log is applied (a collected report and its
+      // snapshot, a hold, a takeover): the job must still be that epoch's. transport.live() may have
+      // reaped, and the pane lookup awaited Rex, so a host may have claimed or published since. A
+      // legacy host refuses; a newer published lease, a lease or claim that changed since the log was
+      // read, or a live (or unverifiable) claimant of a newer epoch leaves the row as it is.
+      assertNoLegacyHost(ctx.stateDir, job.id);
+      const published = readHostLease(hostDir)?.epoch;
+      if ((published !== undefined && published !== epoch) || hostOwners(hostDir) !== owners || transport.newerClaimant(job, epoch)) {
+        return notResumed({ action: "none", reason: "" }, `a newer host epoch took over job ${job.id}; it was not resumed`);
+      }
     }
     const decision = evaluateResume({
       job, events, stopIntent: readStopIntent(ctx.stateDir, job.id), parentStopped: parentStopped(ctx, job),
@@ -1273,7 +1324,7 @@ export async function closeSettledPane(ctx: Ctx, observed: ObservedJob): Promise
   job: ObservedJob; pane: CleanupResult["pane"]; reason: string | null;
 }> {
   if (!observed.block_id || !settled.includes(observed.status)) return { job: observed, pane: "none", reason: null };
-  const release = await takeLock(paneLockDirectory(ctx.stateDir, observed.id));
+  const release = await takeJobLock(ctx.stateDir, observed.id, "pane");
   try {
     return await closeSettledPaneLocked(ctx, observed);
   } finally {
@@ -1294,7 +1345,7 @@ export async function collectPaneTurn(
   | { superseded: false; job: ObservedJob; text: string | null; closeError?: unknown; readError?: undefined }
   | { superseded: false; job: ObservedJob; text: null; readError: unknown; closeError?: undefined }
 > {
-  const release = await takeLock(paneLockDirectory(ctx.stateDir, launched.id), lockOpts);
+  const release = await takeJobLock(ctx.stateDir, launched.id, "pane", lockOpts);
   try {
     const current = ctx.store.get(launched.id);
     if (current.command_id !== launched.command_id || current.pending_command_id !== null || observed.command_id !== launched.command_id) {
@@ -1368,7 +1419,7 @@ async function closeSettledPaneLocked(ctx: Ctx, observed: ObservedJob) {
 }
 
 export async function cleanupDone(ctx: Ctx, id: string): Promise<CleanupResult> {
-  const release = await takeLock(paneLockDirectory(ctx.stateDir, ctx.store.get(id).id));
+  const release = await takeJobLock(ctx.stateDir, ctx.store.get(id).id, "pane");
   try {
     let job = ctx.store.get(id);
     const transport = transportFor(job, ctx);

@@ -1,13 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync,
+  type Dirent, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync,
   realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import { LogEvent, type HostSpec } from "./protocol.ts";
+import { HOST_PROTOCOL_VERSION, LogEvent, type HostSpec } from "./protocol.ts";
+import { hostLockKey, takeLock, takeLockSync, type LockKey, type LockRelease } from "./locks.ts";
 
 /** A job ID rex-pack could have made: one plain path component. */
 export const isJobId = (id: string): boolean => /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id);
@@ -17,8 +18,12 @@ export function hostDirectory(stateDir: string, id: string): string {
   return join(stateDir, "hosts", id);
 }
 
+/** The job's pane lock: the lock "<job>.pane.lock" in the state folder's locks.sqlite (no folder is made). */
 export const paneLockDirectory = (stateDir: string, jobId: string): string => join(stateDir, `${jobId}.pane.lock`);
-/** Held only while a stop is recorded, or around the final stop check and keystroke of a dispatch. */
+/**
+ * Held only while a stop is recorded, or around the final stop check and keystroke of a dispatch.
+ * Like the pane lock, a row in the state folder's locks.sqlite.
+ */
 export const dispatchLockDirectory = (stateDir: string, jobId: string): string => join(stateDir, `${jobId}.dispatch.lock`);
 
 /** A name that is one path component: not empty, not "." or "..", and without "/", "\\", or NUL. */
@@ -66,6 +71,11 @@ export interface HostLease {
   startedAt: string;
   socketPath: string;
   claimedAt: string;
+  /**
+   * The host protocol of the rex-pack that claimed the epoch (HOST_PROTOCOL_VERSION, 3 or later).
+   * Older versions wrote no such field (and ignore it), so a lease without it may be a protocol-2 host's.
+   */
+  protocolVersion?: number;
 }
 
 export const epochLeasePath = (hostDir: string, epoch: number): string => join(hostDir, "epochs", `${epoch}.lease`);
@@ -92,10 +102,16 @@ function parseLease(text: string): HostLease | null {
       return {
         epoch: value.epoch as number, pid: value.pid as number, startedAt: value.startedAt,
         socketPath: value.socketPath, claimedAt: value.claimedAt,
+        ...(Number.isInteger(value.protocolVersion) && (value.protocolVersion as number) > 0 ? { protocolVersion: value.protocolVersion as number } : {}),
       };
     }
   } catch {}
   return null;
+}
+
+/** Epoch `epoch`'s claim file, or null when that epoch was never claimed. Throws when it can't be read. */
+export function readEpochClaim(hostDir: string, epoch: number): HostLease | null {
+  return readLeaseFile(epochLeasePath(hostDir, epoch));
 }
 
 function readLeaseFile(path: string): HostLease | null {
@@ -138,13 +154,13 @@ const LEGACY_LIVE_FILES = ["events.jsonl", "socket-identity"];
  * also refuses a folder an earlier host (of any protocol) already occupies.
  * The caller still has to publish the lease with publishHostLease once it is ready to own the folder.
  */
-export function claimHostEpoch(hostDir: string, epoch: number, info: Omit<HostLease, "epoch" | "claimedAt"> & { claimedAt?: string }): HostLease {
+export function claimHostEpoch(hostDir: string, epoch: number, info: Omit<HostLease, "epoch" | "claimedAt" | "protocolVersion"> & { claimedAt?: string }): HostLease {
   if (!Number.isInteger(epoch) || epoch < 1) throw new Error("invalid host epoch");
   // Claims and publications take turns under the lease lock, so their checks can't go stale.
   return withLeaseLock(hostDir, () => claimLocked(hostDir, epoch, info));
 }
 
-function claimLocked(hostDir: string, epoch: number, info: Omit<HostLease, "epoch" | "claimedAt"> & { claimedAt?: string }): HostLease {
+function claimLocked(hostDir: string, epoch: number, info: Omit<HostLease, "epoch" | "claimedAt" | "protocolVersion"> & { claimedAt?: string }): HostLease {
   const current = readHostLease(hostDir);
   const claimed = claimedEpochs(hostDir);
   const newest = claimed.at(-1);
@@ -176,8 +192,14 @@ function claimLocked(hostDir: string, epoch: number, info: Omit<HostLease, "epoc
     if (current) candidates.push(current);
     const logged = lastLoggedHost(hostDir);
     if (logged) candidates.push(logged);
+    for (const prev of candidates) if (prev.epoch >= epoch) throw new StaleEpochError(epoch, prev.epoch);
+    // A host of an older (or not yet known) protocol is fenced unless its PID is gone (ESRCH), and
+    // is refused as such ahead of the generic checks below, whether it is verified live or not:
+    // hostLiveness reads a UTC start time that differs from the recorded one as proof of death, but
+    // the same instant spelled another way is still that host. Never supersede what the fence keeps.
+    const fenced = legacyLiveHost(hostDir);
+    if (fenced) throw new LegacyHostError(basename(hostDir), fenced);
     for (const prev of candidates) {
-      if (prev.epoch >= epoch) throw new StaleEpochError(epoch, prev.epoch);
       const liveness = hostLiveness(prev);
       if (liveness !== "dead") throw new Error(`host epoch ${prev.epoch} is ${liveness === "alive" ? "still running" : "not proven stopped"}`);
     }
@@ -189,6 +211,8 @@ function claimLocked(hostDir: string, epoch: number, info: Omit<HostLease, "epoc
   const lease: HostLease = {
     epoch, pid: info.pid, startedAt: info.startedAt, socketPath: info.socketPath,
     claimedAt: info.claimedAt ?? new Date().toISOString(),
+    // This code's own protocol: a host that claimed with it uses the lock registry from its first step.
+    protocolVersion: HOST_PROTOCOL_VERSION,
   };
   // The claim is written whole to a temp file and linked into place, so a crash can never leave an
   // empty or partial claim. link fails with EEXIST if someone else claimed the epoch first.
@@ -716,218 +740,214 @@ export function gitBranch(workdir: string): string | null {
   return null;
 }
 
-/** A lock that is no longer taken: the release function, plus a check that the lock is still ours. */
-export type LockRelease = (() => void) & {
-  /** Whether this lock's directory still holds our owner token, so no reclaimer moved it aside. */
-  held(): boolean;
-};
+export {
+  hostLockKey, LOCK_REGISTRY_FILE, lockKey, LockWaitEnded, pendingReleaseCount, readLockClaim, takeLock, takeLockSync, tryTakeLockSync,
+  type LockKey, type LockRelease, type LockTarget,
+} from "./locks.ts";
 
-const LOCK_STALE_MS = 30_000;
-
-/**
- * Cross-process lock. The lock directory holds an `owner` file with the owner's pid, a token, and
- * the owner's start time. A lock older than 30s is recovered only when its owner is proven dead, or
- * never wrote an owner (a CLI that died between mkdir and the write). A live owner, or one whose
- * liveness can't be checked, keeps the lock however long it takes. Release removes the directory
- * only while the token is still ours.
- */
-/** A lock wait that ended at the caller's own deadline or cancellation, not the lock's 60s bound. */
-export class LockWaitEnded extends Error {
-  readonly why: "deadline" | "aborted";
-  constructor(why: "deadline" | "aborted") {
-    super(why === "aborted" ? "cancelled while waiting for another rex-pack command on this job" : "timed out waiting for another rex-pack command on this job");
-    this.name = "LockWaitEnded";
-    this.why = why;
-  }
+/** A live host this rex-pack must not drive: an older protocol's, or one whose protocol isn't known yet. */
+export interface LegacyHost {
+  pid: number;
+  /** From the epoch's host.started; null when that epoch hasn't logged one (its protocol is unknown). */
+  protocolVersion: number | null;
+  /** Whether the PID was confirmed to be the recorded process (start times match). */
+  verified: boolean;
+  /** Set when the host is a child job's (a continuation that takes this job's dispatch lock). */
+  childJobId?: string;
 }
 
 /**
- * Take a lock directory, waiting up to 60s for its holder. With `deadline` (ms since the epoch) or
- * `signal`, the wait also ends there, with a LockWaitEnded error; the lock is never held after that.
+ * Whether the recorded process may still be running, for fencing: "dead" only when kill(pid, 0)
+ * fails with ESRCH for a valid positive 32-bit PID. A recorded start time never proves death here
+ * (it can be malformed, or another spelling of the same instant); it only decides "alive"
+ * (verified: the start times match) versus "unknown" (a live PID that couldn't be verified).
  */
-export async function takeLock(dir: string, opts: { deadline?: number; signal?: AbortSignal } = {}): Promise<LockRelease> {
-  const deadline = Date.now() + 60_000;
-  const token = randomUUID();
-  for (;;) {
-    if (opts.signal?.aborted) throw new LockWaitEnded("aborted");
-    if (tryLock(dir, token, false)) return lockRelease(dir, token);
-    recoverIfStale(dir, LOCK_STALE_MS);
-    if (Date.now() > deadline) throw new Error(`could not take the pane lock ${dir}`);
-    if (opts.deadline !== undefined && Date.now() >= opts.deadline) throw new LockWaitEnded("deadline");
-    const pause = Math.max(1, Math.min(100, opts.deadline === undefined ? 100 : opts.deadline - Date.now()));
-    await new Promise<void>((r) => {
-      const timer = setTimeout(done, pause);
-      function done() {
-        clearTimeout(timer);
-        opts.signal?.removeEventListener("abort", done);
-        r();
-      }
-      opts.signal?.addEventListener("abort", done, { once: true });
-    });
-  }
-}
-
-/**
- * The same lock, taken synchronously, for short critical sections that must not yield (the lease
- * lock). A missing parent folder is an error, not something to wait out.
- */
-export function takeLockSync(dir: string, { staleMs = 5_000, timeoutMs = 20_000 } = {}): LockRelease {
-  const deadline = Date.now() + timeoutMs;
-  const token = randomUUID();
-  const pause = new Int32Array(new SharedArrayBuffer(4));
-  for (;;) {
-    if (tryLock(dir, token, true)) return lockRelease(dir, token);
-    recoverIfStale(dir, staleMs);
-    if (Date.now() > deadline) throw new Error(`could not take the lock ${dir}`);
-    Atomics.wait(pause, 0, 0, 5);
-  }
-}
-
-function lockRelease(dir: string, token: string): LockRelease {
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    if (readOwner(dir)?.token === token) rmSync(dir, { recursive: true, force: true });
-  };
-  return Object.assign(release, { held: () => !released && readOwner(dir)?.token === token });
-}
-
-// Make the lock directory and record this process as its owner. False while someone else holds it.
-function tryLock(dir: string, token: string, strict: boolean): boolean {
+function fencingLiveness(identity: { pid: unknown; startedAt: unknown }): HostLiveness {
+  const pid = identity.pid;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return "unknown";
   try {
-    mkdirSync(dir);
-  } catch (error) {
-    // Held by someone else, or (for a lenient caller) not creatable yet.
-    if (strict && (error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    return false;
+    if (!signal(pid, 0)) return "dead";
+  } catch {
+    return "unknown";
   }
+  if (typeof identity.startedAt !== "string") return "unknown";
+  return hostLiveness({ pid, startedAt: identity.startedAt }) === "alive" ? "alive" : "unknown";
+}
+
+/**
+ * The job's current host epoch, when it may be running and is not known to use the lock registry:
+ * no host.started with protocol HOST_PROTOCOL_VERSION or later was logged for that epoch (nor, before
+ * it logs one, did its claim record that protocol). The epoch
+ * is the newest of the published lease, the claim files, and the log's host.started events (the
+ * log's last host.started can be a predecessor's while a newer epoch starts up). Such a host may
+ * take lock folders, not registry rows, so nothing may take the job's pane or dispatch lock to drive
+ * it. Every identity recorded for that epoch (lease, claim, host.started) must be proven dead, or
+ * the host is fenced. Null when the folder has no host, or the current host is current or dead.
+ */
+export function legacyLiveHost(hostDir: string): LegacyHost | null {
+  const lease = readHostLease(hostDir);
+  const claimed = claimedEpochs(hostDir);
+  const starts = looseEvents(hostDir).filter((event) => event.type === "host.started");
+  const epochOf = (event: Record<string, unknown>) => (typeof event.epoch === "number" ? event.epoch : 1);
+  const epoch = Math.max(0, lease?.epoch ?? 0, claimed.at(-1) ?? 0, ...starts.map(epochOf));
+  if (epoch === 0) return null;
+  const started = starts.filter((event) => epochOf(event) === epoch).at(-1);
+  const current = lease?.epoch === epoch ? lease : null;
+  const claim = claimed.includes(epoch) ? readLeaseFile(epochLeasePath(hostDir, epoch)) : null;
+  // The epoch's protocol: its host.started's, or before that is logged, the one its claim recorded.
+  // A protocol-2 host records neither, so while it starts up its protocol is unknown and it is fenced.
+  const protocolVersion = started ? (typeof started.protocolVersion === "number" ? started.protocolVersion : 1)
+    : claim?.protocolVersion ?? current?.protocolVersion ?? null;
+  if (protocolVersion !== null && protocolVersion >= HOST_PROTOCOL_VERSION) return null;
+  const identities: { pid: unknown; startedAt: unknown }[] = [];
+  if (current) identities.push(current);
+  if (claim) identities.push(claim);
+  if (started) identities.push({ pid: started.pid, startedAt: started.startedAt });
+  for (const identity of identities) {
+    const liveness = fencingLiveness(identity);
+    if (liveness === "dead") continue;
+    return { pid: typeof identity.pid === "number" ? identity.pid : Number.NaN, protocolVersion, verified: liveness === "alive" };
+  }
+  return null;
+}
+
+/** A command refused because a live host this rex-pack can't coordinate with drives the job (see legacyLiveHost). */
+export class LegacyHostError extends Error {
+  readonly jobId: string;
+  readonly host: LegacyHost;
+  constructor(jobId: string, host: LegacyHost) {
+    const whose = host.childJobId ? `job ${jobId}'s child job ${host.childJobId}` : `job ${jobId}`;
+    const protocol = host.protocolVersion === null ? "an unknown host protocol (it hasn't logged its start yet)" : `host protocol ${host.protocolVersion}`;
+    const pid = Number.isInteger(host.pid) ? `process ${host.pid}` : "a process that can't be identified";
+    super(
+      `${whose}'s host (${pid}, ${protocol}) may be from an older rex-pack ` +
+      `that uses lock folders this version doesn't share, so this command could run at the same time as it. ` +
+      (host.verified
+        ? `Let that host finish, or close its worker pane (or end process ${host.pid}), then try again.`
+        : `Let that host finish or close its worker pane, then try again. Its process could not be verified, so check it before ending anything.`),
+    );
+    this.name = "LegacyHostError";
+    this.jobId = jobId;
+    this.host = host;
+  }
+}
+
+/** Throw LegacyHostError when a live legacy host drives the job (see legacyLiveHost). */
+export function assertNoLegacyHost(stateDir: string, jobId: string): void {
+  if (!isJobId(jobId)) return;
+  const legacy = legacyLiveHost(hostDirectory(stateDir, jobId));
+  if (legacy) throw new LegacyHostError(jobId, legacy);
+}
+
+// A live legacy host of a child job (its spec.json names `jobId` as parentJobId): such a host takes
+// the parent's dispatch lock as a folder, so a stop recorded for the parent couldn't exclude it.
+// A readable spec decides first: one that names no parent, or another parent, is skipped without
+// reading anything else there (an unreadable lease of an unrelated job never blocks this one). A
+// spec that is missing, unreadable, or malformed can't rule this job out: a live legacy host there
+// fences it (fail closed).
+function legacyChildHost(stateDir: string, jobId: string): LegacyHost | null {
+  let entries: Dirent[];
   try {
-    const startedAt = ownStartedAt();
-    writeFileSync(join(dir, "owner"), `${process.pid} ${token}\n${startedAt ? startedAt + "\n" : ""}`);
+    entries = readdirSync(join(stateDir, "hosts"), { withFileTypes: true });
   } catch (error) {
-    // Never proceed holding an ownerless lock that release cannot match.
-    rmSync(dir, { recursive: true, force: true });
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") return null;
     throw error;
   }
-  return true;
-}
-
-let ownStart: string | null | undefined;
-// This process's start time, read once, so a reclaimer can tell this owner from a reused PID.
-function ownStartedAt(): string | null {
-  if (ownStart === undefined) {
+  for (const entry of entries) {
+    const name = entry.name;
+    if (!isJobId(name) || name === jobId) continue;
+    // A plain file or a link (a README, say) is no host's folder: no host can run there, so it
+    // fences nothing. A real folder whose metadata can't be read still fails closed below.
+    if (!entry.isDirectory()) continue;
+    const dir = join(stateDir, "hosts", name);
+    let parent: unknown;
+    let known = false;
     try {
-      ownStart = processInfo(process.pid)?.startedAt ?? null;
+      const spec = JSON.parse(readFileSync(join(dir, "spec.json"), "utf8")) as unknown;
+      if (spec !== null && typeof spec === "object" && !Array.isArray(spec)) {
+        parent = (spec as { parentJobId?: unknown }).parentJobId;
+        // A parent ID that isn't one path component ("", "../other") is malformed, not unrelated.
+        known = parent === undefined || (typeof parent === "string" && isPathComponent(parent));
+      }
     } catch {
-      ownStart = null;
+      // Missing, unreadable, or not JSON: unknown.
     }
+    if (known && parent !== jobId) continue;
+    const legacy = legacyLiveHost(dir);
+    if (legacy) return { ...legacy, childJobId: name };
   }
-  return ownStart;
-}
-
-interface LockOwner { pid: number; token: string; startedAt?: string }
-
-function readOwner(dir: string): LockOwner | null {
-  try {
-    const [first, second] = readFileSync(join(dir, "owner"), "utf8").split("\n");
-    const [pid, token] = (first ?? "").trim().split(" ");
-    if (!pid || !token || !Number.isInteger(Number(pid))) return null;
-    const startedAt = second?.trim();
-    return { pid: Number(pid), token, ...(startedAt ? { startedAt } : {}) };
-  } catch {
-    return null;
-  }
-}
-
-/** "dead" only on proof. An owner record from before start times were recorded falls back to the PID. */
-function ownerLiveness(owner: LockOwner): HostLiveness {
-  if (owner.startedAt) return hostLiveness({ pid: owner.pid, startedAt: owner.startedAt });
-  try {
-    process.kill(owner.pid, 0);
-    return "alive";
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "dead" : "unknown";
-  }
-}
-
-function recoverIfStale(dir: string, staleMs: number): void {
-  try {
-    if (Date.now() - statSync(dir).mtimeMs > staleMs) recoverStaleLock(dir, staleMs);
-  } catch {
-    // Gone already, or changing under us: try to take it again.
-  }
+  return null;
 }
 
 /**
- * Remove an old lock whose owner is proven dead (or that never got an owner). Reclaimers take turns
- * through a gate, and each one checks the lock again inside it: a dead owner can't release, so the
- * lock it checked is the one it moves. A live or unknown owner's lock is never touched.
+ * Take a job's pane or dispatch lock (its registry row; see takeLock), then refuse with
+ * LegacyHostError, giving the row back first, while a live host of an older (or not yet known)
+ * protocol runs the job or, for the dispatch lock, one of its child jobs: such a host takes lock
+ * folders, not registry rows, so driving it from here could overlap its own sends and dispatches.
  */
-function recoverStaleLock(dir: string, staleMs: number): void {
-  const gate = `${dir}.reclaim`;
-  const gateToken = randomUUID();
-  if (!tryLock(gate, gateToken, false)) {
-    // Another reclaimer is at work. A gate left by a dead reclaimer is cleared the same way.
-    const gateOwner = readOwner(gate);
-    try {
-      if (Date.now() - statSync(gate).mtimeMs > staleMs && (!gateOwner || ownerLiveness(gateOwner) === "dead")) {
-        moveAsideIf(gate, gateOwner);
-      }
-    } catch {}
-    return;
-  }
+export async function takeJobLock(
+  stateDir: string,
+  jobId: string,
+  kind: "pane" | "dispatch",
+  opts: { deadline?: number; signal?: AbortSignal } = {},
+): Promise<LockRelease> {
+  const path = kind === "pane" ? paneLockDirectory(stateDir, jobId) : dispatchLockDirectory(stateDir, jobId);
+  const release = await takeLock(path, opts);
   try {
-    if (Date.now() - statSync(dir).mtimeMs <= staleMs) return;
-    const seen = readOwner(dir);
-    if (seen && ownerLiveness(seen) !== "dead") return;
-    moveAsideIf(dir, seen);
-  } finally {
-    if (readOwner(gate)?.token === gateToken) rmSync(gate, { recursive: true, force: true });
-  }
-}
-
-// Move `dir` aside and remove it, unless it changed hands since `seen` was read: then put it back.
-function moveAsideIf(dir: string, seen: LockOwner | null): void {
-  const aside = `${dir}.stale-${randomUUID()}`;
-  renameSync(dir, aside);
-  if (readOwner(aside)?.token !== seen?.token) {
-    try {
-      renameSync(aside, dir);
-      return;
-    } catch {
-      // A newer lock exists. Drop the moved one below.
+    assertNoLegacyHost(stateDir, jobId);
+    // A pane job's ID (an alias) may have spaces: any one path component can be a child's parentJobId.
+    if (kind === "dispatch" && isPathComponent(jobId)) {
+      const child = legacyChildHost(stateDir, jobId);
+      if (child) throw new LegacyHostError(jobId, child);
     }
+  } catch (error) {
+    release();
+    throw error;
   }
-  rmSync(aside, { recursive: true, force: true });
+  return release;
 }
 
-/** The per-host lock that orders lease publication against every check-then-write of the lease. */
-export const leaseLockDirectory = (hostDir: string): string => join(hostDir, "lease.lock");
+/** The per-host lock that orders lease publication against every check-then-write of the lease. Its row lives outside the host folder. */
+export const leaseLock = (hostDir: string): LockKey => hostLockKey(hostDir, "lease.lock");
 
 const heldLeaseLocks = new Map<string, number>();
 
 /**
  * Run `work` holding the host's lease lock. Lease publication takes it too, so nothing published in
- * between can make a check of the lease inside `work` stale. Reentrant within this process.
+ * between can make a check of the lease inside `work` stale. Reentrant within this process. The host
+ * folder must be a folder once the lock is held: a prune that removed it while this caller waited
+ * makes this throw ENOENT (a file in its place, ENOTDIR), so nothing recreates a pruned folder.
  */
 export function withLeaseLock<T>(hostDir: string, work: () => T): T {
-  const dir = leaseLockDirectory(hostDir);
-  const depth = heldLeaseLocks.get(dir) ?? 0;
+  const key = leaseLock(hostDir);
+  const id = `${key.registry}\0${key.name}`;
+  const depth = heldLeaseLocks.get(id) ?? 0;
   if (depth > 0) {
-    heldLeaseLocks.set(dir, depth + 1);
+    heldLeaseLocks.set(id, depth + 1);
     try {
       return work();
     } finally {
-      heldLeaseLocks.set(dir, (heldLeaseLocks.get(dir) ?? 1) - 1);
+      heldLeaseLocks.set(id, (heldLeaseLocks.get(id) ?? 1) - 1);
     }
   }
-  const release = takeLockSync(dir);
-  heldLeaseLocks.set(dir, 1);
+  const release = takeLockSync(key);
+  // Checked under the claim. release() never throws, so the error below is the one the caller sees.
+  let isDirectory: boolean;
+  try {
+    isDirectory = statSync(hostDir).isDirectory();
+  } catch (error) {
+    release();
+    throw error;
+  }
+  if (!isDirectory) {
+    release();
+    throw Object.assign(new Error(`ENOTDIR: not a directory, '${hostDir}'`), { code: "ENOTDIR", syscall: "stat", path: hostDir });
+  }
+  heldLeaseLocks.set(id, 1);
   try {
     return work();
   } finally {
-    heldLeaseLocks.delete(dir);
+    heldLeaseLocks.delete(id);
     release();
   }
 }

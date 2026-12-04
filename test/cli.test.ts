@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { socketIdentity, UnknownDelivery } from "../src/host/control.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -12,7 +14,7 @@ import type { Config } from "../src/config.ts";
 import { randomUUID } from "node:crypto";
 import { HostTransport } from "../src/transports/host.ts";
 import { providers } from "../src/providers/index.ts";
-import { hostDirectory, socketFor, stopRecordPath, turnInputPath, writeStopIntent } from "../src/host/hoststate.ts";
+import { hostDirectory, readHostLease, socketFor, stopRecordPath, turnInputPath, writeStopIntent } from "../src/host/hoststate.ts";
 import { readEvents } from "../src/host/eventlog.ts";
 import { HostSpec, LogEvent } from "../src/host/protocol.ts";
 import { briefPath, resultPath, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
@@ -1871,4 +1873,140 @@ test("P4-02: a parent stopped while its child waits out a usage limit stops the 
   assert.deepEqual(events.filter((event) => event.type === "turn.dispatching").map((event) => event.type === "turn.dispatching" && event.turn), [1]);
   const ended = events.find((event) => event.type === "turn.ended");
   assert(ended?.type === "turn.ended" && ended.status === "interrupted", JSON.stringify(ended));
+});
+
+test("a live host whose token is briefly unavailable keeps the launch launching, never a terminal error (F6)", async (t) => {
+  const f = fixture(t, { turns: [{}] });
+  const original = HostTransport.prototype.send;
+  t.mock.method(HostTransport.prototype, "send", async function (this: HostTransport, job: Job, text: string, id: string) {
+    const token = join(hostDirectory(f.ctx.stateDir, job.id), "token");
+    // The host is ready and alive; its token can't be read while the brief is sent.
+    rmSync(`${token}.away`, { force: true });
+    writeFileSync(`${token}.away`, readFileSync(token));
+    rmSync(token);
+    try {
+      return await original.call(this, job, text, id);
+    } finally {
+      writeFileSync(token, readFileSync(`${token}.away`), { mode: 0o600 });
+    }
+  });
+  const launch = await f.start("launch");
+  const { id } = JSON.parse(launch.out);
+  const row = f.ctx.store.get(id);
+  assert.equal(row.status, "launching", row.detail ?? "");
+  assert.equal(row.finished_at, null);
+  assert.equal(row.pending_command_id, null);
+  assert.equal(row.turn, null);
+  assert.match(row.detail ?? "", /the prompt was not sent/);
+});
+
+test("a cancel recorded while the first send is held open wins over the host exiting: cancelled, never exited (F6)", async (t) => {
+  const f = fixture(t, { turns: [{}] });
+  const originalSend = HostTransport.prototype.send;
+  const originalStop = HostTransport.prototype.stop;
+  let enterStop!: () => void;
+  const stopEntered = new Promise<void>((done) => { enterStop = done; });
+  let openGate!: () => void;
+  const gate = new Promise<void>((done) => { openGate = done; });
+  // cancel's host stop is held until the launch has settled its first send.
+  t.mock.method(HostTransport.prototype, "stop", async function (this: HostTransport, ...args: Parameters<HostTransport["stop"]>) {
+    enterStop();
+    await gate;
+    return originalStop.apply(this, args);
+  });
+  let cancelling: ReturnType<typeof f.run> | undefined;
+  let refusal: unknown;
+  t.mock.method(HostTransport.prototype, "send", async function (this: HostTransport, job: Job, text: string, id: string) {
+    cancelling = f.run(["cancel", job.id]);
+    await stopEntered; // The stop is recorded (file and row) before the host is signalled.
+    try {
+      return await originalSend.call(this, job, text, id);
+    } catch (error) {
+      refusal = error;
+      throw error;
+    } finally {
+      // The host refused the prompt; now it exits.
+      await f.killHost();
+    }
+  });
+  const launch = await f.start("launch");
+  const launched = JSON.parse(launch.out);
+  assert.ok(refusal, "the host accepted the brief despite the recorded stop");
+  assert.notEqual(launched.status, "exited", "a deliberate cancel was settled as exited");
+  assert.notEqual(launched.status, "error");
+  openGate();
+  const cancelled = await cancelling!;
+  assert.equal(cancelled.code, 0, cancelled.err);
+  assert.equal(JSON.parse(cancelled.out).status, "cancelled");
+  assert.equal(f.ctx.store.get(launched.id).status, "cancelled");
+  assert.equal(JSON.parse((await f.run(["wait", launched.id])).out)[0].status, "cancelled");
+});
+
+test("a first prompt the host explicitly refuses (session not ready) is a final launch error, with its pending ID cleared (F6)", async (t) => {
+  const f = fixture(t, { turns: [{}] });
+  const original = HostTransport.prototype.send;
+  const frames: Record<string, unknown>[] = [];
+  t.mock.method(HostTransport.prototype, "send", async function (this: HostTransport, job: Job, text: string, id: string) {
+    // For this send, the job's socket path is a real local socket that reads the frame and refuses it.
+    const hostDir = hostDirectory(f.ctx.stateDir, job.id);
+    // The path the host published, not one recomputed here: the host runs with its own TMPDIR, so
+    // under a long TMPDIR this process's socketFor fallback names a different file.
+    const path = readHostLease(hostDir)?.socketPath;
+    assert.ok(path, "the host published no lease naming its socket");
+    const identityFile = join(hostDir, "socket-identity");
+    const identity = readFileSync(identityFile, "utf8");
+    renameSync(path, `${path}.real`);
+    const server = createServer((socket) => {
+      let buffer = "";
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk: string) => {
+        buffer += chunk;
+        const lf = buffer.indexOf("\n");
+        if (lf < 0) return;
+        frames.push(JSON.parse(buffer.slice(0, lf)));
+        socket.end(JSON.stringify({ ok: false, error: "host session is not ready" }) + "\n");
+      });
+    });
+    server.listen(path);
+    await once(server, "listening");
+    writeFileSync(identityFile, socketIdentity(path)!);
+    try {
+      return await original.call(this, job, text, id);
+    } finally {
+      await new Promise<void>((done) => server.close(() => done()));
+      rmSync(path, { force: true });
+      renameSync(`${path}.real`, path);
+      writeFileSync(identityFile, identity);
+    }
+  });
+  const launch = await f.start("launch");
+  const { id } = JSON.parse(launch.out);
+  assert.equal(frames.filter((frame) => frame.op === "send").length, 1, "the refusing socket never read the prompt");
+  const row = f.ctx.store.get(id);
+  assert.equal(row.status, "error", row.detail ?? "");
+  assert.notEqual(row.finished_at, null);
+  assert.equal(row.pending_command_id, null);
+  assert.match(row.detail ?? "", /host session is not ready/);
+});
+
+test("a first send whose reply is lost, then a recorded cancel and the host exiting, settles cancelled, never exited (F6)", async (t) => {
+  const f = fixture(t, { turns: [{}] });
+  t.mock.method(HostTransport.prototype, "send", async function (this: HostTransport, job: Job) {
+    // The frame went out and its reply was lost (the command stays pending); cancel records its stop,
+    // and the host exits.
+    assert.notEqual(f.ctx.store.get(job.id).pending_command_id, null);
+    writeStopIntent(f.ctx.stateDir, job.id, { requestedAt: new Date().toISOString(), by: "cli_cancel" });
+    await f.killHost();
+    throw new UnknownDelivery("host closed before replying");
+  });
+  const launch = await f.start("launch");
+  const launched = JSON.parse(launch.out);
+  assert.equal(launched.status, "cancelled", launched.detail ?? "");
+  const row = f.ctx.store.get(launched.id);
+  assert.deepEqual([row.status, row.pending_command_id, row.turn], ["cancelled", null, null]);
+  assert.notEqual(row.finished_at, null);
+  for (const action of ["wait", "status"]) {
+    const output = JSON.parse((await f.run([action, launched.id])).out);
+    assert.equal((action === "status" ? output.job : output[0]).status, "cancelled", action);
+  }
 });

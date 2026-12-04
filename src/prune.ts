@@ -3,16 +3,16 @@
 // Every check is read-only, so a dry run changes nothing, and anything prune can't confirm keeps
 // the job. A real run checks each job again under its pane lock, deletes the row only if no column
 // changed, and removes the job's folders after that.
-import { existsSync, lstatSync, readdirSync, realpathSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import { join, relative, resolve, isAbsolute, sep } from "node:path";
 import { recordedSocketIdentity, socketIdentity } from "./host/control.ts";
 import { readEvents } from "./host/eventlog.ts";
 import {
-  claimedEpochs, eventsForEpoch, hostLiveness, isJobId, isPathComponent, paneLockDirectory, readHostLease, stopRecordPath, withLeaseLock, leaseLockDirectory,
+  claimedEpochs, eventsForEpoch, hostLiveness, isJobId, isPathComponent, legacyLiveHost, LegacyHostError, readEpochClaim, readHostLease, stopRecordPath, takeJobLock, withLeaseLock,
   type HostLease,
 } from "./host/hoststate.ts";
 import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "./host/protocol.ts";
-import { nonTerminal, takeLock, worktreeOf, type Ctx } from "./jobs.ts";
+import { nonTerminal, worktreeOf, type Ctx } from "./jobs.ts";
 import { paneState } from "./rex.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";
 import { providerExitUnconfirmed } from "./transports/host.ts";
@@ -127,6 +127,12 @@ interface HostEvidence {
   events: LogEvent[];
   /** The epoch the lease named when the folder was judged (1 for a folder from before leases). */
   epoch: number;
+  /**
+   * The newest epoch any claim file or the lease named when the folder was judged, or 0 when there
+   * was none at all (no host had claimed the folder yet). Kept apart from `epoch`, whose default of 1
+   * can't tell an absent claim from a real epoch-1 one.
+   */
+  newest: number;
   live: string | null;
 }
 
@@ -138,35 +144,115 @@ interface HostEvidence {
 function hostEvidence(hostDir: string): HostEvidence {
   let events: LogEvent[];
   let lease: HostLease | null;
+  let newest: number;
   try {
     lease = readHostLease(hostDir);
+    newest = newestEpoch(hostDir, lease);
   } catch (error) {
-    return { events: [], epoch: 1, live: `host lease can't be read: ${message(error)}` };
+    return { events: [], epoch: 1, newest: 0, live: `host lease can't be read: ${message(error)}` };
   }
   const epoch = lease?.epoch ?? 1;
+  const legacy = legacyHostReason(hostDir);
+  if (legacy) return { events: [], epoch, newest, live: legacy };
+  // A host claims its epoch before it publishes a lease or logs its start: a live claimant of any
+  // protocol owns the folder already.
+  const owner = ownerReason(hostDir) ?? legacyLeaseLockReason(hostDir);
+  if (owner) return { events: [], epoch, newest, live: owner };
   try {
     events = readEvents(hostDir);
   } catch (error) {
-    return { events: [], epoch, live: `host log can't be read: ${message(error)}` };
+    return { events: [], epoch, newest, live: `host log can't be read: ${message(error)}` };
   }
   const epochs = new Set<number>([1]);
   for (const event of events) if (event.type === "host.started") epochs.add(event.epoch);
   if (lease && !events.some((event) => event.type === "host.started" && event.epoch === lease.epoch)) {
     const liveness = hostLiveness(lease);
-    if (liveness === "alive") return { events, epoch, live: `host epoch ${lease.epoch} is still running` };
-    if (liveness === "unknown") return { events, epoch, live: `host epoch ${lease.epoch} could not be confirmed stopped` };
+    if (liveness === "alive") return { events, epoch, newest, live: `host epoch ${lease.epoch} is still running` };
+    if (liveness === "unknown") return { events, epoch, newest, live: `host epoch ${lease.epoch} could not be confirmed stopped` };
   }
   for (const n of [...epochs].sort((a, b) => b - a)) {
     const scoped = eventsForEpoch(events, n);
     const started = scoped.find((event) => event.type === "host.started");
     const liveness = started ? hostLiveness(started) : "dead";
-    if (liveness === "alive") return { events, epoch, live: "host process is still running" };
-    if (liveness === "unknown") return { events, epoch, live: "host process could not be confirmed stopped" };
-    if (providerExitUnconfirmed(scoped)) return { events, epoch, live: "provider exit is unconfirmed" };
+    if (liveness === "alive") return { events, epoch, newest, live: "host process is still running" };
+    if (liveness === "unknown") return { events, epoch, newest, live: "host process could not be confirmed stopped" };
+    if (providerExitUnconfirmed(scoped)) return { events, epoch, newest, live: "provider exit is unconfirmed" };
     const group = scoped.findLast((event) => event.type === "provider.spawned");
-    if (group && groupLive(group)) return { events, epoch, live: `provider process group ${group.pgid} is still running` };
+    if (group && groupLive(group)) return { events, epoch, newest, live: `provider process group ${group.pgid} is still running` };
   }
-  return { events, epoch, live: null };
+  return { events, epoch, newest, live: null };
+}
+
+/**
+ * Why the folder's newest epoch claimant or its published lease owner may still be running (alive,
+ * or not proven stopped), of any protocol, or null when each is proven dead or there is none. A host
+ * claims its epoch before it publishes its lease or logs its start, so its claim is all there is then.
+ */
+function ownerReason(hostDir: string): string | null {
+  try {
+    const owners: HostLease[] = [];
+    const newest = claimedEpochs(hostDir).at(-1);
+    const claim = newest === undefined ? null : readEpochClaim(hostDir, newest);
+    if (claim) owners.push(claim);
+    const lease = readHostLease(hostDir);
+    if (lease) owners.push(lease);
+    for (const owner of owners) {
+      const liveness = hostLiveness(owner);
+      if (liveness === "alive") return `host epoch ${owner.epoch} is still running`;
+      if (liveness === "unknown") return `host epoch ${owner.epoch} could not be confirmed stopped`;
+    }
+  } catch (error) {
+    return `host lease can't be read: ${message(error)}`;
+  }
+  return null;
+}
+
+/**
+ * Why a pre-upgrade host may hold the folder's lease lock, which it took as the folder
+ * `<hostDir>/lease.lock` (its `owner` file: "<pid> <token>" and, on a later line, its start time).
+ * Kept unless the owner's PID is gone (ESRCH): an owner that is live, can't be checked, or was
+ * never written (a host between its mkdir and its write) may still be claiming or publishing.
+ */
+function legacyLeaseLockReason(hostDir: string): string | null {
+  const path = join(hostDir, "lease.lock");
+  try {
+    if (!lstatSync(path, { throwIfNoEntry: false })) return null;
+    let pid = Number.NaN;
+    try {
+      pid = Number(readFileSync(join(path, "owner"), "utf8").split("\n")[0]?.trim().split(" ")[0]);
+    } catch {}
+    if (!Number.isInteger(pid) || pid <= 0) return `a pre-upgrade host's lease lock ${path} has no owner yet`;
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return null;
+    }
+    return `a pre-upgrade host (process ${pid}) may hold the lease lock ${path}`;
+  } catch (error) {
+    return `${path} can't be checked: ${message(error)}`;
+  }
+}
+
+/** The newest epoch the folder's claim files or lease name, or 0 when it has neither. */
+function newestEpoch(hostDir: string, lease: HostLease | null): number {
+  return Math.max(0, lease?.epoch ?? 0, claimedEpochs(hostDir).at(-1) ?? 0);
+}
+
+/**
+ * Why the folder's current host may still be running when it is an older (or not yet known)
+ * protocol's, judged by ESRCH only across its lease, its epoch claims, and its host.started (see
+ * legacyLiveHost): such a host may still be starting, before it publishes a lease or logs its start.
+ * Null when there is none. A folder that can't be read keeps it.
+ */
+function legacyHostReason(hostDir: string): string | null {
+  try {
+    const legacy = legacyLiveHost(hostDir);
+    if (!legacy) return null;
+    const pid = Number.isInteger(legacy.pid) ? `process ${legacy.pid}` : "a process that can't be identified";
+    return `a host from an older rex-pack (${pid}) may still be running`;
+  } catch (error) {
+    return `host folder can't be checked for a running older host: ${message(error)}`;
+  }
 }
 
 /**
@@ -203,7 +289,7 @@ function endStatus(ended: Extract<LogEvent, { type: "turn.ended" }>): JobStatus 
 
 type Verdict =
   | { keep: string; status: JobStatus }
-  | { keep?: undefined; status: JobStatus; at: number; epoch?: number };
+  | { keep?: undefined; status: JobStatus; at: number; epoch?: number; newest?: number };
 
 /** Whether prune may remove this row, and when the job last did anything. Read-only. */
 async function judge(ctx: Ctx, job: Job): Promise<Verdict> {
@@ -221,6 +307,7 @@ async function judge(ctx: Ctx, job: Job): Promise<Verdict> {
 
   let status: JobStatus = job.status;
   let epoch: number | undefined;
+  let newest: number | undefined;
   let at = Math.max(...[job.created_at, job.sent_at, job.finished_at].filter((t) => t !== null).map(Date.parse));
   if (job.transport === "pane" && job.pending_command_id) return keep("a send to this job is unfinished");
   if (job.transport === "host") {
@@ -228,6 +315,7 @@ async function judge(ctx: Ctx, job: Job): Promise<Verdict> {
     const { events, live } = evidence;
     if (live) return keep(live);
     epoch = evidence.epoch;
+    newest = evidence.newest;
     const accepted = events.filter((event) => event.type === "turn.accepted");
     const endOf = (turn: number) => events.find((event) => event.type === "turn.ended" && event.turn === turn);
     let latest = Math.max(job.turn ?? 0, ...accepted.map((event) => event.turn));
@@ -266,7 +354,7 @@ async function judge(ctx: Ctx, job: Job): Promise<Verdict> {
     const entry = lstatSync(dir, { throwIfNoEntry: false });
     if (entry && !entry.isDirectory()) return keep(`${dir} is not a plain folder`, status);
   }
-  return { status, at, ...(epoch !== undefined ? { epoch } : {}) };
+  return { status, at, ...(epoch !== undefined ? { epoch } : {}), ...(newest !== undefined ? { newest } : {}) };
 }
 
 /** The state folder must be canonical, and its jobs, hosts, and stops folders real folders, not links elsewhere. */
@@ -373,7 +461,7 @@ export async function prune(ctx: Ctx, { olderThanMs, dryRun }: { olderThanMs: nu
     const dir = join(hosts, id);
     try {
       if (!lstatSync(dir).isDirectory()) continue;
-      const { events, epoch, live } = hostEvidence(dir);
+      const { events, epoch, newest, live } = hostEvidence(dir);
       // Asked again for each folder: launch writes the row before it makes the host folder.
       if (live || report.jobs.some((j) => j.id === id) || claimedByRow(ctx, dir)) continue;
       if (dryRun) {
@@ -382,14 +470,30 @@ export async function prune(ctx: Ctx, { olderThanMs, dryRun }: { olderThanMs: nu
         report.bytes += bytes;
         continue;
       }
-      try {
-        removeDeadSocket(dir, events, epoch);
-      } catch (error) {
-        // Keep the folder, and with it the socket identity, so a later prune can retry.
-        report.errors.push(`${dir}: its socket could not be removed, so the folder is kept: ${message(error)}`);
-        continue;
-      }
-      const removed = removeTree(dir);
+      // The final checks and the removal happen under the host's lease lock, which a current host
+      // holds to claim or publish, so none can claim the folder between the checks and the removal
+      // (one that waited on the lock then finds no folder: ENOENT). Checked again: a row, a newer
+      // epoch, or a host (pre-upgrade or current) may have claimed the folder since it was judged.
+      // A folder gone before the lock is taken throws ENOENT, which the catch below treats as removed.
+      const removed = withLeaseLock(dir, (): ReturnType<typeof removeTree> | null => {
+        if (claimedByRow(ctx, dir)) return null;
+        // A pre-upgrade host takes its lease lock as a folder inside the host folder, not this
+        // registry row: one that holds it is claiming or publishing right now.
+        if (legacyLeaseLockReason(dir)) return null;
+        if (newerEpoch(dir, epoch, newest) || legacyHostReason(dir) || ownerReason(dir)) return null;
+        try {
+          removeDeadSocket(dir, events, epoch);
+        } catch (error) {
+          // Keep the folder, and with it the socket identity, so a later prune can retry.
+          report.errors.push(`${dir}: its socket could not be removed, so the folder is kept: ${message(error)}`);
+          return null;
+        }
+        // Again right before the removal: a pre-upgrade host doesn't take this lock, so it may have
+        // locked, claimed, or published while the socket was removed.
+        if (legacyLeaseLockReason(dir) || legacyHostReason(dir) || ownerReason(dir)) return null;
+        return removeTree(dir);
+      });
+      if (!removed) continue;
       if (removed.error) report.errors.push(removed.error);
       report.orphan_hosts.push({ id, bytes: removed.freed });
       report.bytes += removed.freed;
@@ -412,13 +516,22 @@ export async function prune(ctx: Ctx, { olderThanMs, dryRun }: { olderThanMs: nu
   return report;
 }
 
-/** Why a host folder judged at `epoch` now belongs to a newer epoch, or null when it does not. */
-function newerEpoch(hostDir: string, epoch: number): string | null {
+/**
+ * Why a host folder judged at `epoch` now belongs to a newer epoch, or null when it does not.
+ * `newest` is the newest claim or lease epoch seen when it was judged (0 for none): a claim that
+ * appeared since, even epoch 1's in a folder that had none, is a host that started after judging.
+ */
+function newerEpoch(hostDir: string, epoch: number, newest: number): string | null {
   try {
-    const lease = readHostLease(hostDir)?.epoch ?? 1;
+    const current = readHostLease(hostDir);
+    const lease = current?.epoch ?? 1;
     if (lease !== epoch) return `host epoch ${lease} took over during prune`;
+    // A claim newer than any seen when judging: an epoch claimed after the judgment. A claim that was
+    // already there (even past the published epoch) was judged then, and its owner is checked on its own.
     const claimed = claimedEpochs(hostDir).at(-1);
-    if (claimed !== undefined && claimed > epoch) return `host epoch ${claimed} claimed the job during prune`;
+    if (claimed !== undefined && claimed > newest) return `host epoch ${claimed} claimed the job during prune`;
+    const now = newestEpoch(hostDir, current);
+    if (now > newest) return `host epoch ${now} claimed the job during prune`;
   } catch (error) {
     return `host lease can't be read: ${message(error)}`;
   }
@@ -432,12 +545,15 @@ async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
   const result = { deleted: false, freed: 0, errors: [] as string[] };
   let release: () => void;
   try {
-    release = await takeLock(paneLockDirectory(ctx.stateDir, id));
+    release = await takeJobLock(ctx.stateDir, id, "pane");
   } catch (error) {
+    // A live host from an older rex-pack fences its job: its own message says what to do.
+    if (error instanceof LegacyHostError) return { ...result, kept: error.message };
     return { ...result, kept: `job is locked by another rex-pack command: ${message(error)}` };
   }
   let job: Job;
   let epoch = 1;
+  let newest = 0;
   try {
     const snapshot = ctx.store.snapshot(id);
     if (!snapshot) return result; // Another prune removed it.
@@ -446,6 +562,7 @@ async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
     if (verdict.keep !== undefined) return { ...result, kept: verdict.keep };
     if (verdict.at >= cutoff) return { ...result, kept: "became active during prune" };
     epoch = verdict.epoch ?? 1;
+    newest = verdict.newest ?? 0;
     // The stop record goes after the row, so its folder must still be a real one before the row does.
     checkRoot(ctx.stateDir, "stops");
     const hostDir = join(ctx.stateDir, "hosts", id);
@@ -455,8 +572,16 @@ async function removeJob(ctx: Ctx, id: string, cutoff: number): Promise<{
     // holds to claim or publish, so no takeover lands between the check and the removal.
     const remove = (): typeof result & { kept?: string } => {
       if (job.transport === "host") {
-        const takeover = newerEpoch(hostDir, epoch);
+        const takeover = newerEpoch(hostDir, epoch, newest);
         if (takeover) return { ...result, kept: takeover };
+        // A pre-upgrade host may have started since judging without leaving anything the epoch
+        // checks above see as newer: fence it here, as the orphan sweep does, right before the row goes.
+        const legacy = legacyHostReason(hostDir);
+        if (legacy) return { ...result, kept: legacy };
+        // And any claimant or lease owner, of any protocol, that isn't proven stopped: a current host
+        // may have claimed (and even published) the very epoch prune judged, since judging.
+        const owner = ownerReason(hostDir);
+        if (owner) return { ...result, kept: owner };
       }
       if (!ctx.store.deleteIfUnchanged(snapshot)) return { ...result, kept: "the row changed during prune" };
       return removeFolders(ctx, job, hostDir, epoch);
@@ -482,9 +607,6 @@ function removeFolders(ctx: Ctx, job: Job, hostDir: string, epoch: number): { de
       result.errors.push(`${hostDir}: its socket could not be removed, so the folder is kept for a later prune: ${message(error)}`);
     }
   }
-  // The lease lock this prune holds lives in the host folder; it is not the job's space.
-  const lock = removeHost ? diskUsage(leaseLockDirectory(hostDir)) : 0;
-  result.freed -= lock;
   for (const dir of removeHost ? [job.job_dir, hostDir] : [job.job_dir]) {
     const removed = removeTree(dir);
     result.freed += removed.freed;
