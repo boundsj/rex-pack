@@ -5,11 +5,11 @@ import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { callControl, RejectedOperation, recordedSocketIdentity, socketIdentity, UnknownDelivery, type ControlOperation } from "../host/control.ts";
+import { callControl, isUnknownDelivery, RejectedOperation, recordedSocketIdentity, socketIdentity, UnknownDelivery, type ControlOperation } from "../host/control.ts";
 import { readEvents } from "../host/eventlog.ts";
 import {
-  claimedEpochs, eventsForEpoch, hostAlive, hostDirectory, hostLiveness, readHostLease, reapGroup, snapshot, snapshotPath, validateState,
-  within, writeFileAtomic, type ProcessIdentity,
+  assertNoLegacyHost, claimedEpochs, LegacyHostError, legacyLiveHost, eventsForEpoch, hostAlive, hostDirectory, hostLiveness, readEpochClaim, readHostLease, reapGroup, snapshot, snapshotPath, validateState,
+  within, writeFileAtomic, type LegacyHost, type ProcessIdentity,
 } from "../host/hoststate.ts";
 import {
   HostSpec, PANE_SHUTDOWN_CODE, PendingRequest, SHUTDOWN_CODE, type InterruptionReason, type LogEvent,
@@ -167,6 +167,16 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
 /** A send whose earlier attempt may have reached an epoch that a newer one has since replaced. */
 class EpochChanged extends UnknownDelivery {}
 
+// Errors from a send that failed before any frame of it may have reached the host.
+const undelivered = new WeakSet<object>();
+
+/**
+ * Whether `error` came from a send none of whose frames may have reached the host (every failure
+ * came before a frame was written: a refused fence, an unreadable epoch claim, no socket). The input
+ * was not delivered, so its command ID need not stay pending.
+ */
+export const sentNothing = (error: unknown): boolean => typeof error === "object" && error !== null && undelivered.has(error);
+
 export class HostTransport implements Transport {
   readonly name = "host";
 
@@ -241,6 +251,29 @@ export class HostTransport implements Transport {
     }
   }
 
+  /**
+   * Whether an epoch newer than `epoch` has been claimed by a host not proven dead, published or not:
+   * a host claims before it publishes, so its claim alone means the job is no longer `epoch`'s. A
+   * claim that can't be read counts.
+   */
+  newerClaimant(job: Pick<Job, "id">, epoch: number): boolean {
+    try {
+      const dir = this.directory(job);
+      return claimedEpochs(dir).some((n) => {
+        if (n <= epoch) return false;
+        const claim = readEpochClaim(dir, n);
+        return claim !== null && hostLiveness(claim) !== "dead";
+      });
+    } catch {
+      return true;
+    }
+  }
+
+  /** Whether the job is still `epoch`'s: no newer published lease, live newer claimant, or live legacy host. */
+  private ownedBy(job: Pick<Job, "id">, epoch: number): boolean {
+    return !this.superseded(job, epoch) && this.legacyHost(job) === null && !this.newerClaimant(job, epoch);
+  }
+
   acceptedCommand(job: Pick<Job, "id">, commandId: string): AcceptedEvent | undefined {
     return this.events(job).find((event): event is AcceptedEvent =>
       event.type === "turn.accepted" && event.commandId === commandId);
@@ -263,7 +296,7 @@ export class HostTransport implements Transport {
 
   hostExited(job: Pick<Job, "id">): boolean {
     const host = this.hostIdentity(job);
-    return host !== undefined && !hostAlive(host);
+    return host !== undefined && !hostAlive(host) && this.legacyHost(job) === null;
   }
 
   transcript(job: Pick<Job, "id">): string {
@@ -401,6 +434,17 @@ export class HostTransport implements Transport {
   async resume(job: Job, plan: ResumePlan, { anchor, split, opened, timeoutMs, deadline: until, signal, ended }: ResumeOpen): Promise<ResumeOutcome> {
     const hostDir = this.directory(job);
     const refuse = (detail: string, held = false): ResumeOutcome => ({ ok: false, block: null, epoch: null, status: "error", held, detail });
+    // A live host of an older (or not yet known) protocol, perhaps one that claimed or published while
+    // the caller looked up the old pane or waited for the old provider group, is refused as such: the
+    // job is still that host's, so nothing here may settle the row. Checked ahead of every refusal
+    // that would (a live owner, a newer epoch, a failed reap): the caller sees LegacyHostError and
+    // leaves the row as it is. A folder that can't be read (EIO, say) throws too, never a refusal
+    // that would settle the row: nothing shows the job's host stopped.
+    const fenced = (): void => {
+      const legacy = legacyLiveHost(hostDir);
+      if (legacy) throw new LegacyHostError(job.id, legacy);
+    };
+    fenced();
     const view = this.view(job);
     const host = this.hostIdentity(job, view);
     if (!host) return refuse("the earlier host never recorded its start, so it can't be proven stopped");
@@ -411,10 +455,16 @@ export class HostTransport implements Transport {
     if (providerExitUnconfirmed(view.scoped)) return refuse("the earlier provider process could not be confirmed exited", true);
     const group = view.scoped.findLast((event) => event.type === "provider.spawned");
     if (group?.type === "provider.spawned" && !groupGone(group.pgid)) {
-      // Recheck the lease right before reaping: a newer epoch's group is never this caller's to stop.
+      // Recheck right before reaping: a legacy host's or a newer epoch's group is never this caller's to stop.
+      fenced();
       if (this.superseded(job, view.epoch)) return refuse("a newer host epoch took over");
-      if (!(await reapGroup(group))) return refuse(`the earlier provider process group ${group.pgid} is still running`, true);
+      const reaped = await reapGroup(group);
+      // The reap awaited: a legacy host that appeared meanwhile is refused as such, even if the reap failed.
+      fenced();
+      if (!reaped) return refuse(`the earlier provider process group ${group.pgid} is still running`, true);
     }
+    // Again after reaping awaited, before the superseded refusal and the spec rewrite.
+    fenced();
     if (this.superseded(job, view.epoch)) return refuse("a newer host epoch took over");
     const giveUp = (): ResumeOutcome | null => {
       const stop = ended?.() ?? null;
@@ -495,13 +545,27 @@ export class HostTransport implements Transport {
   }
 
   async send(job: Job, text: string, commandId: string, { steer = false }: { steer?: boolean } = {}): Promise<z.infer<typeof Acceptance>> {
+    // Set once a request may have reached the host without an answer coming back: only an
+    // UnknownDelivery (callControl reports one only once its frame was written) sets it.
+    let maybeDelivered = false;
+    try {
+      return await this.deliver(job, text, commandId, steer, () => { maybeDelivered = true; }, () => maybeDelivered);
+    } catch (error) {
+      // Nothing may have reached the host (e.g. an EIO reading an epoch claim before the first
+      // frame): the caller can drop the pending command instead of stranding it.
+      if (!maybeDelivered && !isUnknownDelivery(error) && typeof error === "object" && error !== null) undelivered.add(error);
+      throw error;
+    }
+  }
+
+  private async deliver(
+    job: Job, text: string, commandId: string, steer: boolean, markDelivered: () => void, delivered: () => boolean,
+  ): Promise<z.infer<typeof Acceptance>> {
     const existing = this.receipt(job, commandId);
     if (existing) return existing;
     const budget = this.options.sendBudgetMs ?? SEND_BUDGET_MS;
     const end = Date.now() + budget;
     const asked = steer;
-    // Set once a request may have reached the host without an answer coming back.
-    let ambiguous = false;
     // Every attempt goes to the epoch the first one saw. A newer epoch has no record of what the
     // older host may have taken before it died, so resending there could deliver the input twice.
     const pinned = this.observedEpoch(job);
@@ -510,7 +574,7 @@ export class HostTransport implements Transport {
         const view = this.view(job);
         if (view.epoch !== pinned) {
           const message = `a newer host epoch (${view.epoch}) took over from epoch ${pinned} during this send`;
-          if (ambiguous) {
+          if (delivered()) {
             throw new EpochChanged(`rex-pack can't tell whether host epoch ${pinned} got this input (${message}). Don't send it again; read the job's status.`);
           }
           throw new RejectedOperation(`${message}; it was not delivered, send again`);
@@ -518,22 +582,40 @@ export class HostTransport implements Transport {
         const op: ControlOperation = steer
           ? { op: "send", text, commandId, steer: true }
           : { op: "send", text, commandId };
-        return Acceptance.parse(await this.call(job, op, view, Math.max(1, end - Date.now())));
+        // The pinned epoch is the current one: right before delivery, it must not be a live host
+        // of an older (or not yet known) protocol, which may publish while the caller waited.
+        assertNoLegacyHost(this.stateDir, job.id);
+        const reply = await this.call(job, op, view, Math.max(1, end - Date.now()));
+        // The host answered: the frame reached it. Marked before the reply is parsed, so a reply
+        // that fails to parse can never count as undelivered.
+        markDelivered();
+        return Acceptance.parse(reply);
       } catch (error) {
+        // callControl reports UnknownDelivery only once its frame was written: marked before the
+        // receipt is read, so a failed read can never make a written frame count as undelivered.
+        // A failure before that (no socket, refused connection) is not maybeDelivered.
+        if (isUnknownDelivery(error)) markDelivered();
         const receipt = this.receipt(job, commandId);
         if (receipt) return receipt;
         if (error instanceof EpochChanged) throw error;
+        if (error instanceof LegacyHostError) {
+          // No earlier attempt may have reached the host (none was made, or each failed before its
+          // frame was written, e.g. ENOENT or ECONNREFUSED): not delivered, and final.
+          if (!delivered()) throw error;
+          // A retry refused after an earlier frame was written without an answer: that attempt may
+          // have been taken, so the outcome stays unknown and the command stays pending.
+          throw new UnknownDelivery(`rex-pack can't tell whether host epoch ${pinned} got this input (${error.message}). Don't send it again; read the job's status.`);
+        }
         // A host started by an older rex-pack rejects the steer flag. Send once more without it.
         if (steer && error instanceof RejectedOperation && error.message === "invalid host request") {
           steer = false;
           attempt--;
           continue;
         }
-        if (error instanceof UnknownDelivery) ambiguous = true;
         if (error instanceof RejectedOperation) throw error;
         if (attempt >= 1 || Date.now() >= end) {
           // A busy send whose answer was lost is unknown, whatever the last attempt said.
-          if (asked && ambiguous) {
+          if (asked && delivered()) {
             throw new UnknownDelivery(`rex-pack can't tell whether the running turn got this input (${(error as Error).message}). Don't send it again; wait for the turn and read its report.`);
           }
           // Only a busy-send outcome is "unknown". An idle send keeps its plain error and liveness checks.
@@ -555,8 +637,33 @@ export class HostTransport implements Transport {
     } catch {
       const host = this.hostIdentity(job, view);
       if (!host) return "unknown";
-      return hostLiveness(host);
+      const liveness = hostLiveness(host);
+      if (liveness !== "dead") return liveness;
+      // A host of an older (or not yet known) protocol is dead only once its PID is gone (ESRCH):
+      // a recorded start time that doesn't match (e.g. reworded) proves nothing about it.
+      const legacy = this.legacyHost(job);
+      return legacy ? (legacy.verified ? "alive" : "unknown") : "dead";
     }
+  }
+
+  /**
+   * The job's live host of an older (or not yet known) protocol (see legacyLiveHost), or null. A
+   * folder that can't be read counts as one (fail closed): nothing destructive is done to it.
+   */
+  private legacyHost(job: Pick<Job, "id">): LegacyHost | null {
+    try {
+      return legacyLiveHost(this.directory(job));
+    } catch {
+      return { pid: Number.NaN, protocolVersion: null, verified: false };
+    }
+  }
+
+  /**
+   * Proof that `host` exited, good enough to unlink its socket or reap its provider: its recorded
+   * identity is dead, and no live host of an older protocol (judged by ESRCH only) holds the job.
+   */
+  private provenDead(job: Pick<Job, "id">, host: ProcessIdentity): boolean {
+    return hostLiveness(host) === "dead" && this.legacyHost(job) === null;
   }
 
   private terminal(job: Job, events: LogEvent[], turn: number | null = job.turn): HostTurnOutcome | undefined {
@@ -589,7 +696,7 @@ export class HostTransport implements Transport {
 
   private removeDeadSocket(job: Job, view: EpochView): void {
     const started = view.scoped.find((event) => event.type === "host.started");
-    if (!started || hostLiveness(started) !== "dead") return;
+    if (!started || !this.provenDead(job, started)) return;
     // A newer epoch owns the folder: its socket and identity are not this dead host's to remove.
     if (this.superseded(job, view.epoch)) return;
     const directory = this.directory(job);
@@ -627,8 +734,12 @@ export class HostTransport implements Transport {
     // Settle, and reap the provider group, only on proof the host exited: its recorded PID is dead.
     // Without a recorded start, a gone pane or an unreachable Rex proves nothing about the host.
     // A newer epoch may own the job (and a new provider group) by now: never reap for it.
-    const exited = started !== undefined && hostLiveness(started) === "dead" && !this.superseded(job, view.epoch);
-    if (exited && !providerExitUnconfirmed(events) && (!group || await reapGroup(group))) {
+    const exited = started !== undefined && this.provenDead(job, started) && !this.superseded(job, view.epoch);
+    if (exited && !providerExitUnconfirmed(events) && (!group || await reapGroup(group))
+      // The reap awaited: a live legacy host (even one that has only claimed) or a newer epoch that
+      // took the job meanwhile owns it now, so the shutdown no longer settles it.
+      // A newer epoch that has only claimed (not yet published) counts too.
+      && this.ownedBy(job, view.epoch)) {
       this.removeDeadSocket(job, view);
       return {
         ...outcome, status: code === SHUTDOWN_CODE ? "cancelled" : "exited", detail: failure?.message ?? terminal.detail, epoch: view.epoch,
@@ -649,7 +760,7 @@ export class HostTransport implements Transport {
     const endHost = ending.find((event) => event.type === "host.started");
     const current = this.hostIdentity(job, view);
     if (endHost?.type !== "host.started" || !current) return false;
-    if (hostLiveness(endHost) !== "dead" || hostLiveness(current) !== "dead") return false;
+    if (!this.provenDead(job, endHost) || !this.provenDead(job, current)) return false;
     for (const events of [ending, view.scoped]) {
       if (providerExitUnconfirmed(events)) return false;
       const group = events.findLast((event) => event.type === "provider.spawned");
@@ -684,7 +795,7 @@ export class HostTransport implements Transport {
       view = this.view(job);
       // Look again (bounded by the deadline) when the epoch changed, or before cleanup under a newer lease.
       const reobserve = async (): Promise<HostTurnOutcome | undefined> => {
-        if (over()) return { turn: pinned, seq: job.event_seq, status: "running", detail: UNCONFIRMED, requests: [] };
+        if (over()) return { turn: pinned, seq: job.event_seq, status: "running", detail: UNCONFIRMED, requests: [], stale: true };
         await pause(Math.min(100, Math.max(0, deadline - Date.now())), signal);
         return undefined;
       };
@@ -707,20 +818,37 @@ export class HostTransport implements Transport {
       const base = { turn, seq, requests, epoch: view.epoch, ...moved(turn) };
       const blocking = requests.some((request) => request.blocking);
       if (liveness === "dead") {
-        // Recheck the lease right before cleanup: a replacement epoch's group is never this waiter's to reap.
-        if (this.superseded(job, view.epoch)) {
+        // Recheck the lease right before cleanup: a replacement epoch's group is never this waiter's
+        // to reap. Nor is anything while a live host of an older protocol (judged by ESRCH only) has
+        // claimed the job since the probe: its socket stays, its group isn't reaped, and nothing exited.
+        if (!this.ownedBy(job, view.epoch)) {
           const timedOut = await reobserve();
           if (timedOut) return timedOut;
           continue;
         }
         this.removeDeadSocket(job, view);
+        // Again right before reaping: a legacy claim may have appeared during the socket cleanup.
+        if (this.legacyHost(job)) {
+          const timedOut = await reobserve();
+          if (timedOut) return timedOut;
+          continue;
+        }
         const group = events.findLast((event) => event.type === "provider.spawned");
         const reaped = !providerExitUnconfirmed(events) && (!group || await reapGroup(group));
-        const accepted = view.all.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === turn);
+        // The reap awaited: a newer epoch (published or only claimed) or a legacy host may own the
+        // job now, and may have written its own turn's report. Nothing is snapshotted for it.
+        if (!this.ownedBy(job, view.epoch)) {
+          const timedOut = await reobserve();
+          if (timedOut) return timedOut;
+          continue;
+        }
+        // Judged from the log as it is now, not as it was before the reap.
+        const all = this.events(job);
+        const accepted = all.find((event): event is AcceptedEvent => event.type === "turn.accepted" && event.turn === turn);
         // The turn's own snapshot first. The shared result.md belongs to this turn only while no
         // later turn has been accepted: a newer turn may have written it.
         let report = existsSync(this.reportPath(job, turn));
-        const newer = view.all.some((event) => (event.type === "turn.accepted" || event.type === "turn.started") && event.turn > turn);
+        const newer = all.some((event) => (event.type === "turn.accepted" || event.type === "turn.started") && event.turn > turn);
         if (!report && accepted && !newer) {
           report = snapshot(this.directory(job), job.job_dir, turn, Date.parse(accepted.at)) !== null
             || existsSync(this.reportPath(job, turn));
@@ -734,8 +862,9 @@ export class HostTransport implements Transport {
         const reason: InterruptionReason = host ? deadHostReason(host) : "host_stopped";
         await saveScreen(this.rex, job, job.block_id);
         // A replacement may have taken over during the capture: this verdict is then about a dead
-        // epoch, not the job. Look again rather than report it.
-        if (this.superseded(job, view.epoch)) {
+        // epoch, not the job. Look again rather than report it; so too when a live legacy host
+        // claimed the job meanwhile.
+        if (!this.ownedBy(job, view.epoch)) {
           const timedOut = await reobserve();
           if (timedOut) return timedOut;
           continue;
@@ -784,6 +913,9 @@ export class HostTransport implements Transport {
 
   async respond(job: Job, id: string, decision: Decision, seq: number): Promise<PendingRequest> {
     if (decision.kind === "cancel") throw new Error("cancel is reserved for the host");
+    // approve, deny, and answer don't take the pane lock, so they check here, right before the call,
+    // that no live host from an older (or not yet known) protocol is the one they would drive.
+    assertNoLegacyHost(this.stateDir, job.id);
     const view = this.view(job);
     // Only the current epoch's host can answer; an earlier epoch's request died with it.
     const opened = view.scoped.find((event) => event.type === "request.opened" && event.request.id === id);
@@ -801,9 +933,15 @@ export class HostTransport implements Transport {
       await within(async () => {
         const view = this.view(job);
         if (expectedEpoch !== undefined && view.epoch !== expectedEpoch) throw new Error("a newer host epoch took over");
+        // A live host of an older (or not yet known) protocol, which may have published since the
+        // stop was recorded (even before it logged host.started, by its claim or lease), never gets
+        // a shutdown or a pane close from this version.
+        assertNoLegacyHost(this.stateDir, job.id);
         const started = view.scoped.find((event) => event.type === "host.started");
         const shutdownAt = Date.now();
         if (started && hostLiveness(started) !== "dead") {
+          // Again right before delivery.
+          assertNoLegacyHost(this.stateDir, job.id);
           try {
             await this.call(job, { op: "shutdown" }, view);
             // Give the host time to settle requests before Rex sends SIGHUP on close.
@@ -824,7 +962,14 @@ export class HostTransport implements Transport {
           const pane = await paneState(this.rex, job.block_id);
           // Rex could not say whether the pane is open, so closing it can't be confirmed either.
           if (pane === "unknown") throw new Error("pane state is unknown");
-          if (pane === "open") await this.rex.close(job.block_id);
+          // Checked again after the Rex lookup, whatever it found: a legacy host that claimed the
+          // folder meanwhile must get no pane close, no reap, and no confirmed closure.
+          assertNoLegacyHost(this.stateDir, job.id);
+          if (pane === "open") {
+            await this.rex.close(job.block_id);
+            // The close awaited Rex: a legacy host may have published and logged its start meanwhile.
+            assertNoLegacyHost(this.stateDir, job.id);
+          }
         }
         const finalView = this.view(job);
         if (finalView.epoch !== view.epoch) throw new Error("a newer host epoch took over");
@@ -837,16 +982,25 @@ export class HostTransport implements Transport {
           while (hostLiveness(finalHost) !== "dead" && Date.now() < Math.min(deadline - 1000, shutdownAt + 12_000)) await sleep(50);
           if (hostLiveness(finalHost) !== "dead") throw new Error("host exit is unconfirmed");
         }
+        // hostLiveness reads a reworded start time as death; a legacy host is fenced until ESRCH.
+        // Checked after any wait for the host's exit, before its socket or group is touched.
+        assertNoLegacyHost(this.stateDir, job.id);
         this.removeDeadSocket(job, finalView);
         if (providerExitUnconfirmed(finalEvents)) throw new Error("provider exit is unconfirmed");
         if (group && this.superseded(job, finalView.epoch)) throw new Error("a newer host epoch took over");
+        // Immediately before the reap: a legacy host's provider group is never this version's to stop.
+        if (group) assertNoLegacyHost(this.stateDir, job.id);
         if (group && !(await reapGroup(group, Math.max(0, Math.min(2000, (deadline - Date.now() - 100) / 2))))) {
           throw new Error("provider group is still alive");
         }
         if (job.block_id !== null && await paneState(this.rex, job.block_id) !== "gone") throw new Error("pane closure is unconfirmed");
+        // And after that last lookup, before the closure is confirmed.
+        assertNoLegacyHost(this.stateDir, job.id);
       }, 15_000, "host stop timed out");
       return "closed";
-    } catch {
+    } catch (error) {
+      // Refused before anything was delivered: the caller must see why.
+      if (error instanceof LegacyHostError) throw error;
       return "unconfirmed";
     }
   }

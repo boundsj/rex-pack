@@ -86,6 +86,13 @@ export const SocketRequest = z.discriminatedUnion("op", [
 ]);
 export type SocketRequest = z.infer<typeof SocketRequest>;
 
+/**
+ * The protocol a host started by this rex-pack records in host.started. 2: epochs and dispatch
+ * records. 3: the job's pane and dispatch locks live in the lock registry (locks.sqlite), not in lock
+ * folders; a live host below 3 can't see them, so commands refuse to drive it.
+ */
+export const HOST_PROTOCOL_VERSION = 3;
+
 const event = z.strictObject({ seq: sequence, at: z.iso.datetime() });
 const processIdentity = { pid: z.int().positive(), startedAt: z.string() };
 export const LogEvent = z.discriminatedUnion("type", [

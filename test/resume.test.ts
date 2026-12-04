@@ -356,15 +356,18 @@ test("reserveAutoResume reserves atomically up to the cap; the window slides; ma
 });
 
 test("a reservation stamped a moment later than the reserver's clock still counts toward the cap", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "rex-pack-resume-clock-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = mkdtempSync(join(tmpdir(), "rex-pack-resume-clock-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  // Inside a folder of its own: the reservation lock's registry is the host folder's parent.
+  const dir = join(root, "host");
   for (let i = 0; i < AUTO_RESUME_CAP; i++) assert.equal(reserveAutoResume(dir, NOW + 10).allowed, true);
   assert.deepEqual(reserveAutoResume(dir, NOW), { allowed: false, count: AUTO_RESUME_CAP });
 });
 
 test("reservers in separate processes never exceed the cap together", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "rex-pack-resume-race-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = mkdtempSync(join(tmpdir(), "rex-pack-resume-race-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "host");
   const module = new URL("../src/host/resume.ts", import.meta.url).href;
   const script = `const { reserveAutoResume } = await import(${JSON.stringify(module)});
     process.stdout.write(JSON.stringify(reserveAutoResume(${JSON.stringify(dir)})));`;

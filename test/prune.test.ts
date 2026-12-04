@@ -4,6 +4,8 @@ import { once } from "node:events";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +13,9 @@ import { test, type TestContext } from "node:test";
 import { main } from "../src/cli.ts";
 import { socketIdentity } from "../src/host/control.ts";
 import { EventLog } from "../src/host/eventlog.ts";
-import { claimHostEpoch, hostDirectory, processInfo, publishHostLease, stopRecordPath, writeStopIntent } from "../src/host/hoststate.ts";
+import {
+  claimHostEpoch, hostDirectory, leaseLock, LOCK_REGISTRY_FILE, paneLockDirectory, processInfo, publishHostLease, readLockClaim, stopRecordPath, writeStopIntent,
+} from "../src/host/hoststate.ts";
 import { durationMs, type Ctx } from "../src/jobs.ts";
 import { diskUsage, prune, pruneHint } from "../src/prune.ts";
 import { Store, type Job, type JobStatus } from "../src/store.ts";
@@ -44,7 +48,7 @@ function fixture(t: TestContext) {
     writeFileSync(join(dir, "token"), "0".repeat(64));
     const startedAt = alive ? processInfo(process.pid)!.startedAt : "Mon Jan  1 00:00:00 2001 UTC";
     const log = new EventLog(dir);
-    log.append({ type: "host.started", pid: process.pid, startedAt }, at);
+    log.append({ type: "host.started", protocolVersion: 3, pid: process.pid, startedAt }, at);
     return { dir, log };
   }
 
@@ -182,12 +186,22 @@ test("dry run lists what would go and the space, and changes nothing", async (t)
   assert.equal(dry.database, null);
   assert.deepEqual(f.ids(), ["new", "old", "open"]);
   assert(existsSync(old.job_dir) && existsSync(hostDirectory(f.stateDir, "old")) && existsSync(orphan));
+  assert.equal(existsSync(join(f.stateDir, LOCK_REGISTRY_FILE)), false, "a dry run created the lock registry");
+  // Nor any lock folder (the folders an older rex-pack's locks are, which this one also holds).
+  const lockFolders = () => readdirSync(f.stateDir).filter((name) => /\.lock(\.|$)|\.lock\.(stale|released|reclaim)/.test(name));
+  assert.deepEqual(lockFolders(), [], "a dry run made a lock folder");
 
   const real = await run(f.ctx);
   assert.deepEqual(real.jobs, dry.jobs);
   assert.deepEqual(real.orphan_hosts, dry.orphan_hosts);
+  // The lease lock prune held while removing the host folder is not inside it, so nothing is subtracted.
   assert.equal(real.bytes, dry.bytes);
   assert.deepEqual(f.ids(), ["new", "open"]);
+  // The real run took the pane and lease locks in the state folder's registry and released both.
+  assert.equal(readLockClaim(paneLockDirectory(f.stateDir, "old")), null);
+  assert.equal(readLockClaim(leaseLock(hostDirectory(f.stateDir, "old"))), null);
+  // The real run held the pane lock's folder too, and left none behind.
+  assert.deepEqual(lockFolders(), [], "a real prune left a lock folder");
 });
 
 test("removes host folders with no job whose process is gone, and keeps live ones", async (t) => {
@@ -331,7 +345,7 @@ test("review #4: a recent turn from the worker pane keeps an old row", async (t)
   rmSync(join(dir, "events.jsonl"));
   const events = new EventLog(dir);
   const clock = f.ctx.clock as FakeClock;
-  events.append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC" }, ago(clock, 300));
+  events.append({ type: "host.started", protocolVersion: 3, pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC" }, ago(clock, 300));
   events.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" }, ago(clock, 300));
   events.append(ended(1), ago(clock, 300));
   events.append({ type: "turn.accepted", turn: 2, commandId: "c2", by: "pane" }, ago(clock, 1));
@@ -345,7 +359,7 @@ test("review #4: a recent turn from the worker pane keeps an old row", async (t)
   const log2 = join(hostDirectory(f.stateDir, unended.id), "events.jsonl");
   rmSync(log2);
   const e2 = new EventLog(hostDirectory(f.stateDir, unended.id));
-  e2.append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC" }, ago(clock, 300));
+  e2.append({ type: "host.started", protocolVersion: 3, pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC" }, ago(clock, 300));
   e2.append({ type: "turn.accepted", turn: 2, commandId: "c2", by: "pane" }, ago(clock, 299));
   const second = await run(f.ctx, 30, true);
   assert.equal(second.kept.find((k) => k.id === "unended")?.reason, "turn 2 from the worker pane has not ended");
@@ -365,7 +379,7 @@ test("review #5: a dry run writes nothing, removes no socket, and reaps nothing"
   t.after(() => new Promise<void>((done) => server.close(() => done())));
   writeFileSync(join(dir, "socket-identity"), socketIdentity(socket)!);
   const events = new EventLog(dir);
-  events.append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC", socketPath: socket }, ago(clock, 40));
+  events.append({ type: "host.started", protocolVersion: 3, pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC", socketPath: socket }, ago(clock, 40));
   events.append({ type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" }, ago(clock, 40));
   events.append(ended(1), ago(clock, 40));
   events.append({ type: "turn.accepted", turn: 2, commandId: "c2", by: "cli" }, ago(clock, 40));
@@ -609,7 +623,7 @@ test("round 2 F: a socket that can't be unlinked keeps its host folder and ident
   const dir = hostDirectory(f.stateDir, "orphan-sock");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "socket-identity"), socketIdentity(socket)!);
-  new EventLog(dir).append({ type: "host.started", pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC", socketPath: socket }, ago(clock, 40));
+  new EventLog(dir).append({ type: "host.started", protocolVersion: 3, pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC", socketPath: socket }, ago(clock, 40));
   chmodSync(sockDir, 0o500);
   const report = await run(f.ctx);
   assert.deepEqual(report.orphan_hosts, []);
@@ -857,4 +871,204 @@ test("prune keeps waiting jobs, and a dead host's logged usage-limit wait, until
   assert.deepEqual(kept["host-waiting"], ["turn 1 is waiting to retry", "waiting"]);
   assert.deepEqual(f.ids(), ["host-waiting", "waiting-row"]);
   assert(existsSync(hostDirectory(f.stateDir, open.id)));
+});
+
+test("an orphan host folder whose only record is a pre-upgrade host's live epoch claim is never listed or removed (R1)", async (t) => {
+  const f = fixture(t);
+  const dir = hostDirectory(f.stateDir, "pre-upgrade");
+  mkdirSync(join(dir, "epochs"), { recursive: true, mode: 0o700 });
+  // A protocol-2 host has claimed epoch 1 (no protocol recorded) and published nothing else yet.
+  writeFileSync(join(dir, "epochs", "1.lease"), JSON.stringify({
+    epoch: 1, pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: join(dir, "host.sock"),
+    claimedAt: new Date(f.rex.clock.t - 40 * DAY).toISOString(),
+  }) + "\n");
+  assert.equal(existsSync(join(dir, "lease.json")), false);
+  assert.equal(existsSync(join(dir, "events.jsonl")), false);
+  const dry = await prune(f.ctx, { olderThanMs: 7 * DAY, dryRun: true });
+  assert.deepEqual(dry.orphan_hosts, [], "a dry run listed a live pre-upgrade host's folder");
+  const real = await prune(f.ctx, { olderThanMs: 7 * DAY, dryRun: false });
+  assert.deepEqual(real.orphan_hosts, [], "prune listed a live pre-upgrade host's folder");
+  assert.equal(existsSync(join(dir, "epochs", "1.lease")), true, "prune removed a live pre-upgrade host's folder");
+});
+
+test("a pre-upgrade host's first epoch claim that appears during prune's final pane check keeps the whole job (R-01)", async (t) => {
+  const f = fixture(t);
+  const job = f.add("late-legacy", { status: "cancelled", pane: true, host: "dead" });
+  f.panes.delete(job.block_id!);
+  writeStopIntent(f.stateDir, job.id, { requestedAt: new Date().toISOString(), by: "cli_cancel" });
+  const hostDir = hostDirectory(f.stateDir, job.id);
+  // No host ever started here: no log, no lease, no claim. Prune's old default judged this as epoch 1.
+  rmSync(join(hostDir, "events.jsonl"));
+  let calls = 0;
+  const exists = f.rex.exists;
+  f.rex.exists = async (block?: string) => {
+    // The second check is removeJob's final one. A protocol-2 host writes its immutable epoch-1 claim now.
+    if (block === job.block_id && ++calls === 2) {
+      mkdirSync(join(hostDir, "epochs"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(hostDir, "epochs", "1.lease"), JSON.stringify({
+        epoch: 1, pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: join(hostDir, "host.sock"),
+        claimedAt: new Date().toISOString(),
+      }) + "\n");
+    }
+    return exists(block);
+  };
+  const report = await run(f.ctx);
+  assert.equal(calls, 2);
+  assert.deepEqual(report.jobs, []);
+  assert.ok(report.kept.some((entry) => entry.id === job.id), "the job was not kept");
+  assert.deepEqual(f.ids(), [job.id], "the row was deleted");
+  assert(existsSync(job.job_dir), "the job folder was deleted");
+  assert(existsSync(join(hostDir, "epochs", "1.lease")), "the live host's folder was deleted");
+  assert(existsSync(stopRecordPath(f.stateDir, job.id)), "the stop record was deleted");
+});
+
+test("a current host's epoch-1 claim in the first pane check, published in the second, keeps the whole job (R-07)", async (t) => {
+  const f = fixture(t);
+  const job = f.add("late-claim", { status: "cancelled", pane: true, host: "dead" });
+  f.panes.delete(job.block_id!);
+  writeStopIntent(f.stateDir, job.id, { requestedAt: new Date().toISOString(), by: "cli_cancel" });
+  const hostDir = hostDirectory(f.stateDir, job.id);
+  rmSync(join(hostDir, "events.jsonl")); // No host has started here yet.
+  const me = { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: join(hostDir, "host.sock") };
+  let claim: ReturnType<typeof claimHostEpoch> | undefined;
+  let calls = 0;
+  const exists = f.rex.exists;
+  f.rex.exists = async (block?: string) => {
+    if (block === job.block_id) {
+      calls++;
+      // A protocol-3 host claims epoch 1 during the first check and publishes it during the second.
+      if (calls === 1) claim = claimHostEpoch(hostDir, 1, me);
+      if (calls === 2) publishHostLease(hostDir, claim!);
+    }
+    return exists(block);
+  };
+  const report = await run(f.ctx);
+  // Prune now sees the live claim when it judges the job again, before the second check is reached;
+  // if it were reached, the publication there is caught under the lease lock right before the delete.
+  assert.ok(calls >= 1, "prune never checked the pane");
+  assert.deepEqual(report.jobs, []);
+  assert.match(report.kept.find((entry) => entry.id === job.id)?.reason ?? "", /host epoch 1 is still running/);
+  assert.deepEqual(f.ids(), [job.id], "the row was deleted");
+  assert(existsSync(job.job_dir), "the job folder was deleted");
+  assert(existsSync(join(hostDir, "epochs", "1.lease")), "the live host's folder was deleted");
+  assert(existsSync(stopRecordPath(f.stateDir, job.id)), "the stop record was deleted");
+});
+
+test("an orphan host folder whose only record is a live, unpublished protocol-3 claim is never listed or removed (R-07)", async (t) => {
+  const f = fixture(t);
+  const dir = hostDirectory(f.stateDir, "claiming");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  claimHostEpoch(dir, 1, { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: join(dir, "host.sock") });
+  assert.equal(existsSync(join(dir, "lease.json")), false);
+  const dry = await prune(f.ctx, { olderThanMs: 7 * DAY, dryRun: true });
+  assert.deepEqual(dry.orphan_hosts, [], "a dry run listed a live claimant's folder");
+  const real = await prune(f.ctx, { olderThanMs: 7 * DAY, dryRun: false });
+  assert.deepEqual(real.orphan_hosts, [], "prune listed a live claimant's folder");
+  assert.equal(existsSync(join(dir, "epochs", "1.lease")), true, "prune removed a live claimant's folder");
+});
+
+test("an orphan sweep holds the lease lock from its final checks through removal: a racing claimant never loses a published host (R-07)", async (t) => {
+  const f = fixture(t);
+  const { dir } = f.hostFolder("orphan-race", false);
+  let takeover: ReturnType<typeof racer> | undefined;
+  const list = f.store.list.bind(f.store);
+  f.store.list = ((...args: Parameters<typeof list>) => {
+    // The sweep's row check inside the lease lock: only now does a current host start, and try to
+    // claim and publish epoch 2. It can't get the lock until the sweep is done (R-14).
+    if (!takeover && new Error().stack!.includes("withLeaseLock")) {
+      takeover = racer(t, dir, 2);
+      takeover.blocked();
+      assert.equal(takeover.published(), false, "epoch 2 published inside the orphan sweep's critical section");
+    }
+    return list(...args);
+  }) as typeof f.store.list;
+  const report = await run(f.ctx);
+  assert.ok(takeover, "the sweep's final checks didn't run under the lease lock");
+  assert.deepEqual(report.orphan_hosts.map((entry) => entry.id), ["orphan-race"]);
+  // The claimant waited on the lock and then found no folder: nothing live was deleted.
+  const { code } = await takeover.result();
+  assert.notEqual(code, 0, "epoch 2 claimed a folder the sweep removed");
+  assert.equal(takeover.published(), false);
+  assert.equal(existsSync(dir), false);
+});
+
+test("an orphan folder whose pre-upgrade lease.lock has a live or missing owner is never listed or removed (R-07)", async (t) => {
+  const f = fixture(t);
+  const live = f.hostFolder("locked-live", false).dir;
+  mkdirSync(join(live, "lease.lock"));
+  writeFileSync(join(live, "lease.lock", "owner"), `${process.pid} token\n${processInfo(process.pid)!.startedAt}\n`);
+  const ownerless = f.hostFolder("locked-ownerless", false).dir;
+  mkdirSync(join(ownerless, "lease.lock"));
+  const gone = f.hostFolder("locked-dead", false).dir;
+  mkdirSync(join(gone, "lease.lock"));
+  const doomed = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+  await once(doomed, "spawn");
+  const deadPid = doomed.pid!;
+  doomed.kill("SIGKILL");
+  await once(doomed, "exit");
+  writeFileSync(join(gone, "lease.lock", "owner"), `${deadPid} token\n`);
+  const dry = await run(f.ctx, 30, true);
+  assert.deepEqual(dry.orphan_hosts.map((entry) => entry.id), ["locked-dead"]);
+  const real = await run(f.ctx);
+  assert.deepEqual(real.orphan_hosts.map((entry) => entry.id), ["locked-dead"]);
+  assert(existsSync(join(live, "lease.lock", "owner")), "a live pre-upgrade lock holder's folder was removed");
+  assert(existsSync(join(ownerless, "lease.lock")), "an ownerless pre-upgrade lock's folder was removed");
+  assert.equal(existsSync(gone), false);
+});
+
+test("a pre-upgrade host that publishes while the orphan sweep removes its socket keeps its folder (R-07)", async (t) => {
+  const f = fixture(t);
+  const clock = f.ctx.clock as FakeClock;
+  const sockDir = realpathSync(mkdtempSync("/tmp/rp-sock-"));
+  t.after(() => rmSync(sockDir, { recursive: true, force: true }));
+  const socket = join(sockDir, "s.sock");
+  const server = createServer();
+  server.listen(socket);
+  await once(server, "listening");
+  t.after(() => new Promise<void>((done) => server.close(() => done())));
+  const dir = hostDirectory(f.stateDir, "orphan-publish");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "socket-identity"), socketIdentity(socket)!);
+  new EventLog(dir).append({ type: "host.started", protocolVersion: 3, pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC", socketPath: socket }, ago(clock, 40));
+  // As the sweep unlinks the dead host's socket, a protocol-2 rex-pack (which doesn't take the
+  // registry's lease lock) claims and publishes epoch 2: no protocol recorded, this live process.
+  const realRm = fs.rmSync;
+  let published = false;
+  t.after(() => { fs.rmSync = realRm; syncBuiltinESMExports(); });
+  fs.rmSync = ((path: fs.PathLike, ...rest: unknown[]) => {
+    if (path === socket && !published) {
+      published = true;
+      const lease = JSON.stringify({
+        epoch: 2, pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: join(dir, "host-e2.sock"), claimedAt: new Date().toISOString(),
+      }) + "\n";
+      mkdirSync(join(dir, "epochs"), { recursive: true });
+      writeFileSync(join(dir, "epochs", "2.lease"), lease);
+      writeFileSync(join(dir, "lease.json"), lease);
+    }
+    return (realRm as (...args: unknown[]) => unknown)(path, ...rest);
+  }) as typeof fs.rmSync;
+  syncBuiltinESMExports();
+  const report = await run(f.ctx);
+  assert.equal(published, true, "the sweep never removed the dead host's socket");
+  assert.deepEqual(report.orphan_hosts, [], "the sweep removed a folder a pre-upgrade host published into");
+  assert(existsSync(join(dir, "lease.json")));
+});
+
+test("an orphan with a dead published epoch 1 and a dead unpublished epoch-2 claim is listed and removed (R-12)", async (t) => {
+  const f = fixture(t);
+  const { dir } = f.hostFolder("dead-claim", false);
+  const stale = "Mon Jan  1 00:00:00 2001 UTC";
+  const lease = (epoch: number) => JSON.stringify({
+    epoch, pid: process.pid, startedAt: stale, socketPath: join(dir, epoch === 1 ? "host.sock" : `host-e${epoch}.sock`),
+    claimedAt: new Date(f.rex.clock.t - 40 * DAY).toISOString(), protocolVersion: 3,
+  }) + "\n";
+  mkdirSync(join(dir, "epochs"), { recursive: true });
+  writeFileSync(join(dir, "epochs", "1.lease"), lease(1));
+  writeFileSync(join(dir, "lease.json"), lease(1));
+  writeFileSync(join(dir, "epochs", "2.lease"), lease(2));
+  const dry = await run(f.ctx, 30, true);
+  assert.deepEqual(dry.orphan_hosts.map((entry) => entry.id), ["dead-claim"]);
+  const real = await run(f.ctx);
+  assert.deepEqual(real.orphan_hosts.map((entry) => entry.id), ["dead-claim"], "real prune skipped what the dry run listed");
+  assert.equal(existsSync(dir), false);
 });

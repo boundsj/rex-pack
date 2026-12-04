@@ -451,7 +451,7 @@ test("an old host that rejects the steer flag gets the send again without it", a
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
   t.after(() => server.close());
-  new EventLog(hostDir).append({ type: "host.started", pid: process.pid, startedAt: "x", socketPath });
+  new EventLog(hostDir).append({ type: "host.started", protocolVersion: 3, pid: process.pid, startedAt: "x", socketPath });
   const transport = new HostTransport(new FakeRex(new FakeClock()), stateDir);
   assert.deepEqual(await transport.send(job, "more", "cmd-1", { steer: true }), { turn: 1, sentAt: 123 });
   assert.equal(frames.length, 2);
