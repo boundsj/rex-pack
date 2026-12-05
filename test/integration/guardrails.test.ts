@@ -1,0 +1,115 @@
+// scripts/check-guardrails.ts against scratch copies of the repo: the clean copy passes, and each
+// injected violation (or a fixed one left on the allowlist) fails with the right rule and file.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { appendFileSync, cpSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { promisify } from "node:util";
+import { REPO, tempDir } from "../helpers/mcp-harness.ts";
+
+const run = promisify(execFile);
+const SCRIPT = join(REPO, "scripts", "check-guardrails.ts");
+const COPIED = ["src", "test", "skills", "libexec", "README.md", "package.json"];
+
+type Edit = (root: string) => void;
+
+function edit(root: string, file: string, from: string | RegExp, to: string): void {
+  const path = join(root, file);
+  const text = readFileSync(path, "utf8");
+  const next = text.replace(from, to);
+  assert.notEqual(next, text, `edit did not apply to ${file}`);
+  writeFileSync(path, next);
+}
+
+const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
+  {
+    name: "Layer 0 doing I/O",
+    expect: /error arch\/layer-dag src\/secrets\.ts: Layer-0 module imports node:fs/,
+    change: (root) => appendFileSync(join(root, "src/secrets.ts"), '\nimport "node:fs";\n'),
+  },
+  {
+    name: "a new import cycle",
+    expect: /error arch\/no-cycles src\/zz-a\.ts: import cycle of 2 files/,
+    change: (root) => {
+      writeFileSync(join(root, "src/zz-a.ts"), 'import "./zz-b.ts";\n');
+      writeFileSync(join(root, "src/zz-b.ts"), 'import "./zz-a.ts";\n');
+    },
+  },
+  {
+    name: "an oversized new file",
+    expect: /error budget\/file-loc src\/zz-big\.ts: 700 LOC > 600/,
+    change: (root) => writeFileSync(join(root, "src/zz-big.ts"), "export const x = 1;\n".repeat(700)),
+  },
+  {
+    name: "a --token flag",
+    expect: /error sec\/no-mcp-token-flag src\/cli\.ts: parseArgs declares a --token flag/,
+    change: (root) => edit(root, "src/cli.ts", '"token-file": { type: "string" },', 'token: { type: "string" },'),
+  },
+  {
+    name: "a tool missing from README.md",
+    expect: /error sync\/mcp-skill-tools README\.md: does not document tools: prune/,
+    change: (root) => edit(root, "README.md", "`prune`", "prune"),
+  },
+  {
+    name: "drift between claude-worker and claude-auth.ts",
+    expect: /error sync\/claude-worker-scrub libexec\/claude-worker: .*prefix:REX_PACK_/,
+    change: (root) => edit(root, "libexec/claude-worker", "|REX_PACK_[A-Za-z0-9_]*", ""),
+  },
+  {
+    name: "a review tag in a test comment",
+    expect: /error comments\/no-historical-tags test\/helpers\/fake-rex-cli\.ts/,
+    change: (root) => appendFileSync(join(root, "test/helpers/fake-rex-cli.ts"), "\n// Round 3: fixed.\n"),
+  },
+  {
+    name: "a new provider importing the host runtime",
+    expect: /error arch\/layer-dag src\/providers\/zz\.ts: provider imports host runtime src\/host\/session\.ts/,
+    change: (root) => writeFileSync(join(root, "src/providers/zz.ts"), 'import "../host/session.ts";\n'),
+  },
+  {
+    name: "a registered tool missing from TOOL_NAMES",
+    expect: /error sync\/mcp-skill-tools src\/mcp\/tools\.ts: TOOL_NAMES and registered tools differ: .*\[help\]/,
+    change: (root) => edit(root, "src/mcp/tools.ts", '"prune", "help",', '"prune",'),
+  },
+  {
+    name: "a stale allowlist entry",
+    expect: /error stale-allowlist arch\/no-cycles src\/host\/locks\.ts: no longer violates/,
+    change: (root) => edit(root, "src/host/locks.ts", /^import [^\n]*"\.\/hoststate\.ts";\n/m, ""),
+  },
+];
+
+async function guardrails(root: string): Promise<{ code: number; output: string }> {
+  try {
+    const { stdout, stderr } = await run(process.execPath, ["--experimental-strip-types", "--no-warnings", SCRIPT], {
+      env: { ...process.env, REX_PACK_GUARDRAILS_ROOT: root },
+    });
+    return { code: 0, output: stdout + stderr };
+  } catch (error) {
+    const e = error as { code: number; stdout: string; stderr: string };
+    return { code: e.code, output: e.stdout + e.stderr };
+  }
+}
+
+function copyRepo(root: string): void {
+  for (const entry of COPIED) cpSync(join(REPO, entry), join(root, entry), { recursive: true });
+  symlinkSync(join(REPO, "node_modules"), join(root, "node_modules"), "dir");
+}
+
+test("guardrails pass on a clean copy and catch each injected violation", async (t) => {
+  const clean = tempDir(t, "rex-pack-guardrails-");
+  copyRepo(clean);
+  const cases = CASES.map((c) => {
+    const root = tempDir(t, "rex-pack-guardrails-");
+    copyRepo(root);
+    c.change(root);
+    return { ...c, root };
+  });
+  const [baseline, ...results] = await Promise.all([guardrails(clean), ...cases.map((c) => guardrails(c.root))]);
+  assert.equal(baseline?.code, 0, baseline?.output);
+  assert.match(baseline?.output ?? "", /, 0 errors/);
+  for (const [i, c] of cases.entries()) {
+    const result = results[i];
+    assert.equal(result?.code, 1, `${c.name}: expected a failure\n${result?.output}`);
+    assert.match(result?.output ?? "", c.expect, c.name);
+  }
+});
