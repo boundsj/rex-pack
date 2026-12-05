@@ -51,3 +51,17 @@ Keep PR descriptions extremely to the point. A reviewer should get the picture i
     Say what you didn't test.
   - ⚠️ **Caveats and tradeoffs:** risks, limits, follow-ups, and choices the reviewer should know.
 - Leave out file-by-file change lists and anything the diff already shows.
+
+## HTTP MCP server
+
+See [docs/http-mcp.md](docs/http-mcp.md) for the `rex-pack mcp --http` and `rex-pack mcp service`
+setup and security model. When changing MCP code:
+
+- Keep stdio mode (`rex-pack mcp`) and its strict `REX_BLOCK` gate untouched.
+- Never add a `--token` CLI flag or embed bearer tokens in service unit files, logs, or child env;
+  tokens come from `--token-file` (`0600`), `REX_PACK_MCP_TOKEN_FILE`, or `REX_PACK_MCP_TOKEN`
+  (scrubbed from `process.env` at startup).
+- Keep `inParentFolder` auto-trust disabled in HTTP mode (`cwd: null`), and never fall back to
+  `process.cwd()` or client `roots/list`.
+- Keep the read-only `help` tool in sync with `skills/rex-pack/SKILL.md` so tool-only MCP clients
+  can read the guide without MCP resource support.
