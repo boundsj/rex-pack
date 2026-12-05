@@ -2068,3 +2068,164 @@ test("a first send whose reply is lost, then a recorded cancel and the host exit
     assert.equal((action === "status" ? output.job : output[0]).status, "cancelled", action);
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// rex-pack mcp --http and rex-pack mcp service
+
+async function mcpCli(argv: string[], deps: Parameters<typeof main>[1] = {}) {
+  let out = "";
+  let err = "";
+  const code = await main(["mcp", ...argv], {
+    env: {},
+    ...deps,
+    stdout: { write: (chunk) => { out += String(chunk); return true; } },
+    stderr: { write: (chunk) => { err += String(chunk); return true; } },
+  });
+  return { code, out, err };
+}
+
+/** Service deps that touch only a temp home and never run launchctl, systemctl, or tailscale. */
+function fakeServiceDeps(t: TestContext) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-mcp-service-")));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const ran: string[] = [];
+  const service = {
+    platform: "darwin" as const, env: { PATH: "/usr/bin:/bin" }, homeDir: home, uid: 501, user: "tester",
+    nodePath: "/opt/node/bin/node", cliPath: "/opt/rex-pack/dist/cli.js",
+    run: async (cmd: string, args: readonly string[]) => { ran.push([cmd, ...args].join(" ")); return { code: 1, stdout: "", stderr: "fake" }; },
+    sleep: async () => undefined,
+    randomToken: () => "fake-token-value-never-printed",
+    verifyDelayMs: 0,
+  };
+  return { home, ran, service };
+}
+
+test("mcp --help documents stdio, --http flags, and service", async () => {
+  for (const flag of ["--help", "-h"]) {
+    const r = await mcpCli([flag]);
+    assert.equal(r.code, 0, r.err);
+    for (const text of ["rex-pack mcp --http", "--host", "--port", "--path", "--default-dir", "--token-file", "mcp service", "REX_PACK_MCP_PORT"]) {
+      assert.ok(r.out.includes(text), `missing ${text}`);
+    }
+    assert.doesNotMatch(r.out, /--token\b(?!-)|--allowed-hosts/);
+  }
+});
+
+test("mcp service --help documents install, uninstall, and status", async () => {
+  for (const argv of [["service", "--help"], ["service", "-h"], ["service", "install", "--help"], ["service", "status", "-h"]]) {
+    const r = await mcpCli(argv);
+    assert.equal(r.code, 0, r.err);
+    for (const text of ["install", "uninstall", "status", "--generate-token", "--no-auth", "--dry-run", "--json"]) {
+      assert.ok(r.out.includes(text), `missing ${text} for ${argv.join(" ")}`);
+    }
+  }
+});
+
+test("mcp rejects HTTP-only flags without --http, unknown flags, and positionals with exit 2", async () => {
+  let started = 0;
+  const runHttp = async () => { started += 1; return 0; };
+  for (const argv of [["--port", "7429"], ["--host", "127.0.0.1"], ["--token-file", "/tmp/x"], ["--default-dir", "/tmp"], ["--token", "x"], ["--http", "--token", "x"], ["--http", "--allowed-hosts", "a"], ["extra"]]) {
+    const r = await mcpCli(argv, { mcp: { runHttp } });
+    assert.equal(r.code, 2, `${argv.join(" ")}: ${r.err}`);
+    assert.match(r.err, /^rex-pack mcp: /);
+  }
+  assert.match((await mcpCli(["--port", "7429"])).err, /--port needs --http/);
+  assert.equal(started, 0);
+});
+
+test("mcp --http rejects a bad --port or --path, from flags or the environment, with exit 2", async () => {
+  let started = 0;
+  const runHttp = async () => { started += 1; return 0; };
+  for (const argv of [["--port", "0"], ["--port", "99999"], ["--port", "abc"], ["--port", "7429.5"], ["--path", "mcp"], ["--path", ""]]) {
+    const r = await mcpCli(["--http", ...argv], { mcp: { runHttp } });
+    assert.equal(r.code, 2, `${argv.join(" ")}: ${r.err}`);
+  }
+  assert.equal((await mcpCli(["--http"], { env: { REX_PACK_MCP_PORT: "70000" }, mcp: { runHttp } })).code, 2);
+  assert.equal((await mcpCli(["--http"], { env: { REX_PACK_MCP_PATH: "nope" }, mcp: { runHttp } })).code, 2);
+  assert.equal(started, 0);
+});
+
+test("mcp --http resolves host, port, and path as flag, then environment, then server default", async () => {
+  const seen: unknown[] = [];
+  const runHttp = async (opts: unknown) => { seen.push(opts); return 0; };
+  const env = { REX_PACK_MCP_HOST: "::1", REX_PACK_MCP_PORT: "8123", REX_PACK_MCP_PATH: "/env" };
+  assert.equal((await mcpCli(["--http"], { mcp: { runHttp } })).code, 0);
+  assert.equal((await mcpCli(["--http"], { env, mcp: { runHttp } })).code, 0);
+  assert.equal((await mcpCli(["--http", "--host", "localhost", "--port", "9000", "--path", "/flag", "--token-file", "/t"], { env, mcp: { runHttp } })).code, 0);
+  assert.deepEqual(seen, [
+    {},
+    { host: "::1", port: 8123, path: "/env" },
+    { host: "localhost", port: 9000, path: "/flag", tokenFile: "/t" },
+  ]);
+});
+
+test("mcp --http refuses a non-loopback host without a token, and a missing default folder, with exit 2", async () => {
+  const open = await mcpCli(["--http", "--host", "0.0.0.0", "--port", "1"]);
+  assert.equal(open.code, 2, open.err);
+  assert.match(open.err, /refusing to listen on 0\.0\.0\.0 without a bearer token/);
+  const missing = `/nonexistent-rex-pack-${randomUUID()}`;
+  const dir = await mcpCli(["--http", "--port", "1", "--default-dir", missing]);
+  assert.equal(dir.code, 2, dir.err);
+  assert.ok(dir.err.includes(missing), dir.err);
+});
+
+test("mcp service exits 2 for a missing or unknown subcommand or a bad flag", async (t) => {
+  const { service } = fakeServiceDeps(t);
+  const missing = await mcpCli(["service"], { mcp: { service } });
+  assert.equal(missing.code, 2);
+  assert.match(missing.err, /missing subcommand/);
+  assert.match(missing.err, /rex-pack mcp service install/);
+  const unknown = await mcpCli(["service", "restart"], { mcp: { service } });
+  assert.equal(unknown.code, 2);
+  assert.match(unknown.err, /unknown subcommand "restart"/);
+  for (const argv of [["install", "--port", "0"], ["install", "--token", "x"], ["uninstall", "--generate-token"], ["status", "--dry-run"], ["status", "extra"]]) {
+    assert.equal((await mcpCli(["service", ...argv], { mcp: { service } })).code, 2, argv.join(" "));
+  }
+  // A ServiceError (here --no-auth on a non-loopback host) is a clean exit 2.
+  const noAuth = await mcpCli(["service", "install", "--host", "0.0.0.0", "--no-auth", "--dry-run"], { mcp: { service } });
+  assert.equal(noAuth.code, 2);
+  assert.match(noAuth.err, /^rex-pack mcp service: refusing --no-auth/);
+});
+
+test("mcp service install --dry-run --json renders the service file with auth on and writes nothing", async (t) => {
+  const { home, ran, service } = fakeServiceDeps(t);
+  const r = await mcpCli(["service", "install", "--dry-run", "--json"], { mcp: { service } });
+  assert.equal(r.code, 0, r.err);
+  const result = JSON.parse(r.out);
+  assert.equal(result.dryRun, true);
+  assert.equal(result.authEnabled, true);
+  assert.equal(result.tokenAction, "would-generate");
+  assert.match(result.serviceFile, /<plist/);
+  assert.match(result.serviceFile, /--http/);
+  assert.equal(result.host, "127.0.0.1");
+  assert.equal(result.port, 7429);
+  assert.ok(!r.out.includes("fake-token-value-never-printed"));
+  assert.equal(existsSync(result.servicePath), false);
+  assert.equal(existsSync(result.tokenFile), false);
+  assert.ok(result.tokenFile.startsWith(home));
+  assert.ok(!ran.some((c) => c.startsWith("launchctl bootstrap") || c.startsWith("launchctl bootout")), ran.join("\n"));
+
+  const human = await mcpCli(["service", "install", "--dry-run"], { mcp: { service } });
+  assert.equal(human.code, 0, human.err);
+  assert.match(human.out, /Dry run/);
+  assert.match(human.out, /http:\/\/127\.0\.0\.1:7429\/mcp/);
+  assert.match(human.out, /Auth: +on \(token file /);
+  assert.match(human.out, /tailscale serve/);
+  assert.ok(!human.out.includes("fake-token-value-never-printed"));
+});
+
+test("mcp service status --json and uninstall --dry-run --json report a missing service", async (t) => {
+  const { service } = fakeServiceDeps(t);
+  const status = await mcpCli(["service", "status", "--json"], { mcp: { service } });
+  assert.equal(status.code, 0, status.err);
+  const parsed = JSON.parse(status.out);
+  assert.equal(parsed.installed, false);
+  assert.equal(parsed.running, false);
+  assert.equal(typeof parsed.servicePath, "string");
+  const human = await mcpCli(["service", "status"], { mcp: { service } });
+  assert.equal(human.code, 0, human.err);
+  assert.match(human.out, /^Installed: no/);
+  const removed = await mcpCli(["service", "uninstall", "--dry-run", "--json"], { mcp: { service } });
+  assert.equal(removed.code, 0, removed.err);
+  assert.equal(JSON.parse(removed.out).removed, false);
+});

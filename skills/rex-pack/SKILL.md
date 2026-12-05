@@ -16,6 +16,10 @@ the client asks for progress. That keeps a long call alive past a shorter reques
 the client resets its timer on progress and allows enough total time. Each tool matches the CLI command of the same name (`launch`, `wait`, `run`, `status`, `result`,
 `send`, `resume`, `recover`, `approve`, `deny`, `answer`, `cancel`, `cleanup`, `ls`, `workers`,
 `config`, `playbooks`, `usage`, `prune`), so the guidance below applies with flags as arguments.
+Over HTTP MCP (`rex-pack mcp --http`) the tools work without a `REX_BLOCK`: the first launch opens
+an on-demand Rex session, and replies carry its `session_id` and `session_label`. `launch`, `run`,
+`ls`, `cleanup`, and `recover` take an optional `session` (Rex session ID or label) to target an
+existing session, and `dir` resolves against the server's configured default folder, not yours.
 Pass `dir` when the job belongs in another folder; it defaults to the client's root or the
 server's working folder. `update` is CLI-only. With no `rex-pack` tools (outside Rex, or not
 configured), use the CLI as below.
