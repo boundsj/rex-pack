@@ -1,5 +1,6 @@
-// The 19 rex-pack MCP tools. Every input schema is a strict object, so a misspelled or unknown key
+// The 20 rex-pack MCP tools. Every input schema is a strict object, so a misspelled or unknown key
 // is refused before a handler runs. Handlers call the same src/ops.ts code as the CLI.
+import { readFileSync } from "node:fs";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -19,8 +20,11 @@ import { callSignal, withProgressHeartbeat, type ToolExtra } from "./progress.ts
 
 export const TOOL_NAMES = [
   "launch", "wait", "run", "status", "result", "send", "resume", "recover", "approve", "deny", "answer", "cancel",
-  "cleanup", "ls", "workers", "config", "playbooks", "usage", "prune",
+  "cleanup", "ls", "workers", "config", "playbooks", "usage", "prune", "help",
 ] as const;
+
+const DEFAULT_SKILL_URI = "skill://rex-pack/SKILL.md";
+const DEFAULT_SKILL_FILE = new URL("../../skills/rex-pack/SKILL.md", import.meta.url);
 
 const DEFAULT_WAIT = "540s";
 
@@ -114,9 +118,12 @@ export interface ToolEnv {
   shutdown: AbortSignal;
   /** Called with every tool call as it starts, so shutdown can let it finish. */
   track?: (call: Promise<unknown>) => void;
+  /** URI and reader for the bundled rex-pack skill guide (used by the read-only `help` tool). */
+  skillUri?: string;
+  readSkill?: () => string;
 }
 
-export function registerTools(server: McpServer, { caller, deps, shutdown, track }: ToolEnv): void {
+export function registerTools(server: McpServer, { caller, deps, shutdown, track, skillUri, readSkill }: ToolEnv): void {
   // HTTP only: the `session` argument, and `dir` described against the server's default folder.
   // Over stdio both shapes are exactly the originals.
   // Typed as always present so handlers can read v.session; over stdio the key is absent and refused.
@@ -438,5 +445,20 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
     } finally {
       opened.close();
     }
+  }));
+
+  const guideUri = skillUri ?? DEFAULT_SKILL_URI;
+  const readGuide = readSkill ?? (() => readFileSync(DEFAULT_SKILL_FILE, "utf8"));
+  server.registerTool("help", {
+    title: "rex-pack guide",
+    description: "Read the rex-pack skill guide (how to delegate tasks, pick workers and models, handle approvals, and use playbooks). Use this if your client cannot read MCP resources.",
+    inputSchema: z.strictObject({}),
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  }, () => guard(() => {
+    const guide = readGuide();
+    return {
+      content: [{ type: "text", text: guide }],
+      structuredContent: { uri: guideUri, mimeType: "text/markdown", text: guide },
+    };
   }));
 }

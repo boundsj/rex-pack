@@ -9,7 +9,7 @@ import { sanitizeText } from "./format.ts";
 import { registerTools, type ToolEnv } from "./tools.ts";
 
 export const INSTRUCTIONS =
-  "Delegate bounded tasks to coding-agent workers in Rex panes; read resource skill://rex-pack/SKILL.md before launching jobs or using playbooks.";
+  "Delegate bounded tasks to coding-agent workers in Rex panes; read resource skill://rex-pack/SKILL.md (or call the help tool) before launching jobs or using playbooks.";
 export const SKILL_URI = "skill://rex-pack/SKILL.md";
 
 // Both src/mcp/server.ts and dist/mcp/server.js sit two levels below the package root.
@@ -61,19 +61,20 @@ function lifecycle() {
   return { shutdown, abortAll, track, drain };
 }
 
-/** Register the redaction hook, the skill resource, and all 19 tools for `caller`. */
+/** Register the redaction hook, the skill resource, and all 20 tools for `caller`. */
 export function wireMcpServer(
   server: McpServer, caller: CallerContext, deps: McpDeps, shutdown: AbortSignal, track: NonNullable<ToolEnv["track"]>,
 ): void {
   sanitizeToolErrors(server);
+  const readSkill = () => readFileSync(SKILL_FILE, "utf8");
 
   server.registerResource("rex-pack-skill", SKILL_URI, {
     title: "rex-pack skill",
     description: "How to delegate tasks, pick workers, handle approvals, and use playbooks with rex-pack",
     mimeType: "text/markdown",
-  }, (uri) => ({ contents: [{ uri: uri.href, mimeType: "text/markdown", text: readFileSync(SKILL_FILE, "utf8") }] }));
+  }, (uri) => ({ contents: [{ uri: uri.href, mimeType: "text/markdown", text: readSkill() }] }));
 
-  registerTools(server, { caller, deps, shutdown, track });
+  registerTools(server, { caller, deps, shutdown, track, skillUri: SKILL_URI, readSkill });
 }
 
 export async function createRexPackMcpServer(deps: McpDeps = {}): Promise<RexPackMcpServer> {
