@@ -1,4 +1,4 @@
-import type { Failure } from "../host/session.ts";
+import type { Failure } from "../protocol/session.ts";
 
 export const CLAUDE_SDK_VERSION = "0.3.332";
 

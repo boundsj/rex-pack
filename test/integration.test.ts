@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig, saveConfig } from "../src/config.ts";
 import { readEvents } from "../src/host/eventlog.ts";
 import { hostDirectory, socketFor } from "../src/host/hoststate.ts";
-import { HostSpec } from "../src/host/protocol.ts";
+import { HostSpec } from "../src/protocol/host.ts";
 import { defaultStateDir, launch, transportFor, wait, type Ctx } from "../src/jobs.ts";
 import { Store } from "../src/store.ts";
 import { resolveWorker } from "../src/workers.ts";

@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { stateRoot } from "../jobs.ts";
 import { Store } from "../store.ts";
-import { spawnSupervised, type SupervisedChild } from "../usage/cli-sources.ts";
+import { isShimPath, runSupervised } from "../sys/process.ts";
 import {
   isBuiltinCliTarget, parseVersion, redactSecrets, rexReleaseManifestUrl, REX_SERVER_TARGET,
   type BuiltinCliTarget, type CliProbeInfo, type ExecAction, type ExecResult, type HostInventory,
@@ -1729,100 +1729,23 @@ const EMPTY_RESULT = (started: number, extra: Partial<ExecResult> = {}): ExecRes
   exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: false, durationMs: Date.now() - started, ...extra,
 });
 
-class TailBuffer {
-  private chunks: Buffer[] = [];
-  private size = 0;
-  private readonly cap: number;
-  constructor(cap: number) {
-    this.cap = cap;
-  }
-  push(chunk: Buffer): void {
-    this.chunks.push(chunk);
-    this.size += chunk.length;
-    while (this.size > this.cap && this.chunks.length > 1) this.size -= this.chunks.shift()!.length;
-  }
-  text(): string {
-    const all = Buffer.concat(this.chunks);
-    return all.subarray(Math.max(0, all.length - this.cap)).toString("utf8");
-  }
-}
-
 /**
  * Run one command as a supervised process group: stdin closed, output kept (last 256 KiB per stream),
  * and the whole group killed on timeout or abort.
  */
-export function runSupervisedCommand(
+export async function runSupervisedCommand(
   file: string, args: string[], opts: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number; signal?: AbortSignal },
 ): Promise<ExecResult> {
   const started = Date.now();
-  return new Promise((resolve) => {
-    if (opts.signal?.aborted) return resolve(EMPTY_RESULT(started, { aborted: true }));
-    let sup: SupervisedChild;
-    try {
-      sup = spawnSupervised(file, args, { cwd: opts.cwd, env: opts.env, pipeStdin: false });
-    } catch (error) {
-      return resolve(EMPTY_RESULT(started, { stderr: String(error) }));
-    }
-    const out = new TailBuffer(OUTPUT_TAIL_BYTES);
-    const err = new TailBuffer(OUTPUT_TAIL_BYTES);
-    let finished = false;
-    let timedOut = false;
-    let aborted = false;
-    let code: number | null = null;
-    let spawnError: string | undefined;
-    let drain: NodeJS.Timeout | undefined;
-    const finish = (): void => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-      if (drain) clearTimeout(drain);
-      opts.signal?.removeEventListener("abort", onAbort);
-      sup.stdout.removeAllListeners("data");
-      sup.stderr.removeAllListeners("data");
-      sup.stdout.resume();
-      sup.stderr.resume();
-      void sup.reap().catch(() => {}).finally(() => {
-        sup.stdout.destroy();
-        sup.stderr.destroy();
-        resolve({
-          exitCode: timedOut || aborted ? null : code,
-          stdout: out.text(),
-          stderr: spawnError ? `${err.text()}${spawnError}` : err.text(),
-          timedOut,
-          aborted,
-          durationMs: Date.now() - started,
-        });
-      });
-    };
-    const onAbort = (): void => {
-      aborted = true;
-      finish();
-    };
-    opts.signal?.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      finish();
-    }, Math.max(1, opts.timeoutMs));
-    sup.child.on("error", (e) => { spawnError = String(e); });
-    sup.stdout.on("data", (chunk: Buffer) => out.push(chunk));
-    sup.stderr.on("data", (chunk: Buffer) => err.push(chunk));
-    sup.stdout.on("error", () => {});
-    sup.stderr.on("error", () => {});
-    let ended = 0;
-    let commandDone = false;
-    const streamEnded = (): void => {
-      ended++;
-      if (ended === 2 && commandDone) finish();
-    };
-    sup.stdout.on("end", streamEnded);
-    sup.stderr.on("end", streamEnded);
-    void sup.ended.then((status) => {
-      code = status;
-      commandDone = true;
-      if (ended === 2) finish();
-      else drain = setTimeout(finish, 150);
-    });
-  });
+  const run = await runSupervised(file, args, { ...opts, output: { cap: OUTPUT_TAIL_BYTES, keep: "tail" } });
+  return {
+    exitCode: run.timedOut || run.aborted ? null : run.code,
+    stdout: run.stdout,
+    stderr: run.spawnError !== null ? `${run.stderr}${String(run.spawnError)}` : run.stderr,
+    timedOut: run.timedOut,
+    aborted: run.aborted,
+    durationMs: Date.now() - started,
+  };
 }
 
 function childEnv(base: NodeJS.ProcessEnv, changes: Record<string, string | null> = {}): NodeJS.ProcessEnv {
@@ -2199,7 +2122,8 @@ export async function restartRexServer(deps: RestartDeps, opts: RestartOptions):
 // ---------------------------------------------------------------------------------------------------
 // Shared runner behavior
 
-const SHIM_PATH = /\/(?:mise|rtx|asdf)\/shims\/|\/\.asdf\/shims\/|\/mise\/command-wrappers\/|\/mise$/;
+/** A version-manager shim path, or mise itself. */
+const isShimOrMise = (path: string): boolean => isShimPath(path) || path.endsWith("/mise");
 /** A Homebrew keg path, which `brew upgrade` replaces; read versions through the stable link instead. */
 const KEG_PATH = /\/Cellar\/[^/]+\/[^/]+\//;
 /** Exit code the on-host guard uses when it refuses to run the update. */
@@ -2498,9 +2422,9 @@ abstract class BaseRunner implements HostRunner {
       // mise itself only resolves here; it never installs anything for `which`.
       const which = await exec("mise", ["which", name]);
       const path = ok(which) ? which.stdout.split(/\r?\n/)[0]?.trim() ?? "" : "";
-      if (!path.startsWith("/") || SHIM_PATH.test(path)) return null;
+      if (!path.startsWith("/") || isShimOrMise(path)) return null;
       exe = path;
-    } else if (opts.binaryPath && !SHIM_PATH.test(opts.binaryPath)) {
+    } else if (opts.binaryPath && !isShimOrMise(opts.binaryPath)) {
       exe = opts.binaryPath;
     }
     if (exe === null) {

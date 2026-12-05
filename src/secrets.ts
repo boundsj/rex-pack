@@ -1,196 +1,130 @@
-// Which flag and variable names carry a credential, and masking their values in argv lists and
-// free text. Shared by launch advice (src/workers.ts) and every MCP result (src/mcp/format.ts).
+import { singleLine, stripTerminalEscapes } from "./ui/format.ts";
+
+export { stripTerminalEscapes };
 
 export const MASK = "***";
 
-/** A last name word that by itself names a credential: `--token`, `--client-secret`, `GITHUB_TOKEN`. */
-const CREDENTIAL_WORDS = new Set([
-  "token", "secret", "password", "passwd", "passphrase", "bearer", "credential", "credentials", "cookie", "apikey", "auth", "authorization", "pat",
-]);
-/** Words that make a trailing `key` a credential: `--api-key`, `AWS_SECRET_ACCESS_KEY`, `--private-key`. */
-const KEY_QUALIFIERS = new Set(["api", "access", "private", "secret", "client", "auth", "signing", "encryption", "license", "master", "session"]);
-/** Joined spellings: `--accesstoken`, `--apisecret`, `--secretkey`. Plurals such as `tokens` never match. */
+const words = (list: string) => new Set(list.split(" "));
+const CREDENTIAL_WORDS = words(
+  "token secret password passwd passphrase bearer credential credentials cookie apikey auth authorization pat",
+);
+const KEY_QUALIFIERS = words("api access private secret client auth signing encryption license master session");
 const JOINED = /(token|secret|password|passwd|apikey|accesskey|secretkey|privatekey)$/;
 
-/** The lowercase words of a flag or variable name: `--maxTokens` and `MAX_TOKENS` are both [max, tokens]. */
-function nameWords(name: string): string[] {
-  return name.replace(/^-+/, "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-}
-
-/**
- * Whether a flag (`--api-key`) or variable name (`OPENAI_API_KEY`) carries a credential. Judged by
- * its last word, so ordinary settings that merely contain such a word are not: `--max-tokens`,
- * `--author`, `--auth-mode`, `--keyboard`, `--token-limit`.
- */
+/** Judged by the last word of the name (`--maxTokens` is [max, tokens]), so `--max-tokens` and `--auth-mode` are not. */
 export function isCredentialName(name: string): boolean {
-  const words = nameWords(name);
-  const last = words.at(-1);
+  const parts = name
+    .replace(/^-+/, "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/);
+  const named = parts.filter(Boolean);
+  const last = named.at(-1);
   if (last === undefined) return false;
   if (CREDENTIAL_WORDS.has(last) || JOINED.test(last)) return true;
-  return last === "key" && (words.length === 1 || KEY_QUALIFIERS.has(words.at(-2)!));
+  return last === "key" && (named.length === 1 || KEY_QUALIFIERS.has(named.at(-2)!));
 }
 
 const FLAG = /^--?[A-Za-z]/;
-
 /** An auth scheme word that a credential value can start with: `--authorization Bearer v` masks `v` too. */
 const SCHEME = /^(?:bearer|basic|token|digest)$/i;
-/**
- * The one scheme word that is also commonly an auth method name (`--auth basic --password v`), so a
- * credential option after it may be a flag of its own. After `Bearer`, `Token`, or `Digest` the next
- * word is always the credential, even when it looks like an option (`Bearer -dash-bearer-token`).
- */
-const METHOD_SCHEME = /^basic$/i;
 
-/** Whether the word after the scheme word `scheme` is a flag of its own rather than its credential. */
+/** After `basic` only, a short flag or a credential flag with its own value is separate from the credential. */
 function afterScheme(scheme: string, word: string, hasValue: boolean): boolean {
-  return METHOD_SCHEME.test(scheme) && separateFlag(word, hasValue);
-}
-
-/**
- * Whether `word`, right after an auth scheme word, is a flag of its own rather than the scheme's
- * credential. It uses the same one-or-two-dash flag rule as `FLAG`: a credential option that carries
- * a value of its own (`--password=v`, `-password=v`, or `--password`/`-password` followed by
- * `hasValue`), which is masked in turn, or a single-letter short flag (`-p`) followed by a value.
- * Anything else, including `-dash-token`, a bare `--password`, or a terminal `-x`, is ambiguous and
- * is taken (and masked) as the credential.
- */
-function separateFlag(word: string, hasValue: boolean): boolean {
+  if (!/^basic$/i.test(scheme)) return false;
   if (/^-[A-Za-z]$/.test(word)) return hasValue;
   const eq = word.indexOf("=");
   const name = eq > 0 ? word.slice(0, eq) : word;
   return /^--?[A-Za-z][\w.-]*$/.test(name) && isCredentialName(name) && (eq > 0 || hasValue);
 }
 
-/**
- * Whether `word`, taken (and masked) as the credential after a scheme word, is also an identifiable
- * credential option that takes the next word as its value: `--password`, `--api-token`, or a
- * one-word `-password`. Its value is masked too, so neither the ambiguous word nor what may be the
- * option's value is ever shown (`--auth Digest --password v`). A multi-word single-dash word such as
- * `-dash-bearer-token` reads as a credential, not an option, so the word after it is kept.
- */
-function takesValue(word: string): boolean {
-  return (/^--[A-Za-z][\w.-]*$/.test(word) || /^-[A-Za-z]+$/.test(word)) && isCredentialName(word);
-}
+const takesValue = (word: string): boolean =>
+  (/^--[A-Za-z][\w.-]*$/.test(word) || /^-[A-Za-z]+$/.test(word)) && isCredentialName(word);
 
-/**
- * Mask credential values in an argv-style list: `--api-key=v`, `NAME=v`, and the element after a
- * credential flag even when it starts with a dash (`["--password", "-dash-secret"]`). Other flags
- * and their values are kept, so `["--verbose", "--api-key", "v"]` masks only `v`.
- */
+/** Mask credential values in an argv list: `--api-key=v`, `NAME=v`, and the element after a credential flag. */
 export function maskArgs(args: readonly string[]): string[] {
-  // Which original positions are masked as a credential's value. Every position is still visited,
-  // so a masked value that is itself a credential option (`--auth Bearer --password --token v`)
-  // masks its own value in turn instead of being skipped over.
+  // Every position is visited, so a masked value that is itself a credential option masks its own value.
   const masked = new Array<boolean>(args.length).fill(false);
-  for (let i = 0; i < args.length; i++) {
+  for (let i = 0; i + 1 < args.length; i++) {
     const arg = args[i]!;
-    if (arg.indexOf("=") > 0) continue;
-    const option = masked[i] ? takesValue(arg) : FLAG.test(arg) && isCredentialName(arg);
-    if (!option || i + 1 >= args.length) continue;
+    if (arg.indexOf("=") > 0 || !(masked[i] ? takesValue(arg) : FLAG.test(arg) && isCredentialName(arg))) continue;
     masked[i + 1] = true;
-    // `--authorization Bearer v`: the scheme word alone is not the credential. After `basic`, a
-    // separate credential flag (`--auth basic --password v`) is left for its own visit, which
-    // masks its value. Anything else, including a dash-prefixed value (`Bearer -tok`), is masked.
-    const scheme = args[i + 1]!;
-    if (SCHEME.test(scheme) && i + 2 < args.length && !afterScheme(scheme, args[i + 2]!, i + 3 < args.length)) {
+    if (
+      SCHEME.test(args[i + 1]!) &&
+      i + 2 < args.length &&
+      !afterScheme(args[i + 1]!, args[i + 2]!, i + 3 < args.length)
+    ) {
       masked[i + 2] = true;
       if (takesValue(args[i + 2]!) && i + 3 < args.length) masked[i + 3] = true;
     }
   }
   return args.map((arg, i) => {
-    if (masked[i]) return MASK;
     const eq = arg.indexOf("=");
+    if (masked[i]) return MASK;
     return eq > 0 && isCredentialName(arg.slice(0, eq)) ? `${arg.slice(0, eq)}=${MASK}` : arg;
   });
 }
 
-/** A JSON array of strings, as launch advice prints saved args. */
-const JSON_STRING_ARRAY = /\[\s*(?:"(?:[^"\\\n]|\\.)*"\s*(?:,\s*"(?:[^"\\\n]|\\.)*"\s*)*)?\]/g;
-/** A flag followed by `=` or blanks, where its value starts. A Markdown code span may open right before it. */
-const FLAG_AT = /(^|[\s"'`\[,(;&|])(--?[A-Za-z][\w.-]*)(=|[ \t]+)/g;
-/** A flag value: quoted (the quotes are kept), or a bare run up to a delimiter. */
-const VALUE_AT = /"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s"',\]\}]+/y;
-/** `NAME=value` environment-style assignments. */
-const ENV_PAIR = /(^|[\s"'`\[,(;&|])([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s"',\]\}]+)/g;
+const DQ = String.raw`"(?:[^"\\\n]|\\.)*"`;
+const VALUE = String.raw`${DQ}|'[^'\n]*'|[^\s"',\]}]+`;
+const BEFORE = String.raw`(^|[\s"'\x60[,(;&|])`;
+const JSON_STRING_ARRAY = new RegExp(String.raw`\[\s*(?:${DQ}\s*(?:,\s*${DQ}\s*)*)?\]`, "g");
+const FLAG_AT = new RegExp(String.raw`${BEFORE}(--?[A-Za-z][\w.-]*)(=|[ \t]+)`, "g");
+const VALUE_AT = new RegExp(VALUE, "y");
+const ENV_PAIR = new RegExp(`${BEFORE}([A-Za-z_][A-Za-z0-9_]*)=(${VALUE})`, "g");
 
-const masked = (value: string): string => (value[0] === '"' || value[0] === "'" ? `${value[0]}${MASK}${value[0]}` : MASK);
-
-/** Markdown that closes around a value (a code span's backtick, a link's or aside's bracket), then sentence punctuation. */
-const CLOSING_MARKUP = /[`)\]]+[.,;:!?]*$/;
-
-/**
- * The length of a bare value without the Markdown that closes around it: `` `--api-key v` ``,
- * `` (`--token=v`) ``, and `` `API_KEY=v`. `` keep their closing markup. A quoted value is whole.
- */
-function bareLength(value: string): number {
-  if (value[0] === '"' || value[0] === "'") return value.length;
-  const closing = CLOSING_MARKUP.exec(value);
+const quoted = (value: string) => value[0] === '"' || value[0] === "'";
+const masked = (value: string): string => (quoted(value) ? `${value[0]}${MASK}${value[0]}` : MASK);
+const isMasked = (value: string | undefined) => value !== undefined && masked(value) === value && value.includes(MASK);
+/** A bare value's length without the Markdown closing around it (`` `--api-key v` ``, `` (`--token=v`). ``). */
+const bareLength = (value: string): number => {
+  const closing = quoted(value) ? null : /[`)\]]+[.,;:!?]*$/.exec(value);
   return closing && closing.index > 0 ? closing.index : value.length;
-}
+};
+const valueAt = (text: string, at: number): string | undefined => {
+  VALUE_AT.lastIndex = at;
+  return VALUE_AT.exec(text)?.[0];
+};
 
 /** Mask credential flag values in free text, one flag at a time, never consuming the next flag's name. */
 function maskFlagValues(text: string): string {
   let out = "";
   let copied = 0;
+  const maskAt = (at: number, value: string) => {
+    out += text.slice(copied, at) + masked(value.slice(0, bareLength(value)));
+    copied = at + bareLength(value);
+  };
   FLAG_AT.lastIndex = 0;
   for (let m = FLAG_AT.exec(text); m; m = FLAG_AT.exec(text)) {
-    const [, pre, name] = m;
-    const nameEnd = m.index + pre!.length + name!.length;
-    if (!isCredentialName(name!)) {
-      // Resume right after the name, so a following flag (`--verbose --api-key v`) is still seen.
-      FLAG_AT.lastIndex = nameEnd;
-      continue;
-    }
+    const nameEnd = m.index + m[1]!.length + m[2]!.length;
     const valueStart = m.index + m[0].length;
-    VALUE_AT.lastIndex = valueStart;
-    const found = VALUE_AT.exec(text)?.[0];
+    const found = isCredentialName(m[2]!) ? valueAt(text, valueStart) : undefined;
     const value = found?.slice(0, bareLength(found));
-    if (value === undefined || value === MASK || value === `"${MASK}"` || value === `'${MASK}'`) {
-      FLAG_AT.lastIndex = Math.max(nameEnd, valueStart);
+    if (value === undefined || isMasked(value)) {
+      FLAG_AT.lastIndex = Math.max(nameEnd, isCredentialName(m[2]!) ? valueStart : nameEnd);
       continue;
     }
     const end = valueStart + value.length;
-    // `--authorization Bearer v`: mask the credential after the scheme word as well.
-    if (SCHEME.test(value)) {
-      const gap = /^[ \t]+/.exec(text.slice(end))?.[0];
-      if (gap) {
-        VALUE_AT.lastIndex = end + gap.length;
-        const next = VALUE_AT.exec(text)?.[0];
-        if (next === MASK || next === `"${MASK}"` || next === `'${MASK}'`) {
-          // Already masked after its scheme word (`Bearer ***`): nothing left to hide.
-          FLAG_AT.lastIndex = end + gap.length + next.length;
-          continue;
-        }
-        const nextEnd = end + gap.length + (next?.length ?? 0);
-        // As in maskArgs: only after `basic` can a short flag, or a credential flag with a value of its own, be separate.
-        const separate = next !== undefined && afterScheme(value, next, /^[ \t]+[^\s]/.test(text.slice(nextEnd)));
-        if (next !== undefined && !separate) {
-          out += text.slice(copied, end + gap.length) + masked(next.slice(0, bareLength(next)));
-          copied = end + gap.length + bareLength(next);
-          // `--auth Digest --password v`: the masked word is also a credential option, so its value goes too.
-          const optionGap = takesValue(next) ? /^[ \t]+/.exec(text.slice(copied))?.[0] : undefined;
-          if (optionGap) {
-            VALUE_AT.lastIndex = copied + optionGap.length;
-            const value = VALUE_AT.exec(text)?.[0];
-            if (value !== undefined) {
-              const valueAt = copied + optionGap.length;
-              out += optionGap + masked(value.slice(0, bareLength(value)));
-              copied = valueAt + bareLength(value);
-              // `--auth Bearer --password --token v`: a masked value that is itself a credential
-              // option is scanned again from the blank before it, so its own value is masked too.
-              FLAG_AT.lastIndex = takesValue(value) ? valueAt - 1 : copied;
-              continue;
-            }
-          }
-          FLAG_AT.lastIndex = copied;
-          continue;
-        }
-      }
+    const gap = SCHEME.test(value) ? /^[ \t]+/.exec(text.slice(end))?.[0] : undefined;
+    const next = gap ? valueAt(text, end + gap.length) : undefined;
+    if (gap && isMasked(next)) {
+      FLAG_AT.lastIndex = end + gap.length + next!.length;
+      continue;
+    }
+    const nextEnd = end + (gap?.length ?? 0) + (next?.length ?? 0);
+    if (gap && next !== undefined && !afterScheme(value, next, /^[ \t]+[^\s]/.test(text.slice(nextEnd)))) {
+      maskAt(end + gap.length, next);
+      const optionGap = takesValue(next) ? /^[ \t]+/.exec(text.slice(copied))?.[0] : undefined;
+      const option = optionGap ? valueAt(text, copied + optionGap.length) : undefined;
+      if (optionGap && option !== undefined) {
+        const at = copied + optionGap.length;
+        maskAt(at, option);
+        FLAG_AT.lastIndex = takesValue(option) ? at - 1 : copied;
+      } else FLAG_AT.lastIndex = copied;
+      continue;
     }
     out += text.slice(copied, valueStart) + masked(value);
     copied = end;
-    // `--password --token v`: a masked value that is itself a credential option is scanned again
-    // from the blank before it, so its own value is masked too rather than skipped.
     FLAG_AT.lastIndex = takesValue(value) && /[ \t]/.test(text[valueStart - 1]!) ? valueStart - 1 : copied;
   }
   return out + text.slice(copied);
@@ -209,10 +143,138 @@ export function maskArgText(text: string): string {
     const out = maskArgs(parsed);
     return out.some((item, i) => item !== parsed[i]) ? JSON.stringify(out) : all;
   });
-  return maskFlagValues(arrays)
-    .replace(ENV_PAIR, (all, pre: string, name: string, value: string) => {
-      if (!isCredentialName(name)) return all;
-      const keep = bareLength(value);
-      return `${pre}${name}=${masked(value.slice(0, keep))}${value.slice(keep)}`;
-    });
+  return maskFlagValues(arrays).replace(ENV_PAIR, (all, pre: string, name: string, value: string) => {
+    const keep = bareLength(value);
+    return isCredentialName(name) ? `${pre}${name}=${masked(value.slice(0, keep))}${value.slice(keep)}` : all;
+  });
+}
+
+const KEY = String.raw`\b((?:[A-Za-z0-9]+[_.-])*(?:token|secret|password|passwd|api[_-]?key|apikey|access[_-]?key|auth))\b(["']?)(\s*[=:]\s*)`;
+const bareSecret = (markdown: boolean) =>
+  [
+    new RegExp(String.raw`${KEY}(["']?)(?!\*\*\*)[^\s"'&,;}${markdown ? "\\x60" : ""}]+`, "gi"),
+    `$1$2$3$4${MASK}`,
+  ] as const;
+const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@?#]+@/gi, `$1${MASK}@`],
+  [/\b((?:Proxy-)?Authorization)(\s*:\s*)[^\r\n]*/gi, `$1$2${MASK}`],
+  [/\b((?:Set-)?Cookie)(\s*:\s*)[^\r\n]*/gi, `$1$2${MASK}`],
+  [/\b(X-API-Key|X-Auth-Token|Api-Key)(\s*:\s*)[^\s,;]+/gi, `$1$2${MASK}`],
+  [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{4,}/gi, `$1 ${MASK}`],
+  [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, MASK],
+  [/\bgithub_pat_[A-Za-z0-9_]{16,}/g, MASK],
+  [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, MASK],
+  [/\bglpat-[A-Za-z0-9_-]{16,}/g, MASK],
+  [/\bxox[abprs]-[A-Za-z0-9-]{8,}/g, MASK],
+  [/\bAKIA[0-9A-Z]{16}\b/g, MASK],
+  [/\b(?:sk|pk)[-_][A-Za-z0-9_-]{8,}/g, MASK],
+  [new RegExp(String.raw`${KEY}"(?!\*\*\*")(?:[^"\\\r\n]|\\.)*"`, "gi"), `$1$2$3"${MASK}"`],
+  [new RegExp(String.raw`${KEY}'(?!\*\*\*')[^'\r\n]*'`, "gi"), `$1$2$3'${MASK}'`],
+];
+const PATTERNS = { plain: [...SECRET_PATTERNS, bareSecret(false)], markdown: [...SECRET_PATTERNS, bareSecret(true)] };
+
+/** PROTOCOL: a `)` or `]` ends a URL only before closing punctuation then a blank, `[`, `(` (after `]`), or the end. */
+const URL_END = String.raw`(?:\)(?=[)\]}>.,;:!?*_\x60]*(?:[\s\[]|$))|\](?=[)\]}>.,;:!?*_\x60]*(?:[\s\[(]|$)))`;
+const SCHEME_USER = String.raw`\b((?:https?|ssh):\/\/)(?:[^\s'"<>/?#]*@)?`;
+const EMBEDDED_URL = new RegExp(
+  String.raw`${SCHEME_USER}((?:(?!${URL_END})[^\s'"<>?#])*)((?:[?#](?:(?!${URL_END})[^\s'"<>])*)?)`,
+  "gi",
+);
+const WHOLE_URL = new RegExp(String.raw`^${SCHEME_USER.slice(2)}([^?#]*)([\s\S]*)$`, "i");
+
+/** Where a Markdown link destination ends: its closing `)` (balanced, `\)` escaped), or a blank or quote. */
+function destinationEnd(text: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i]!;
+    if (/[\s'"<>]/.test(c)) return i;
+    if (c === "\\" && i + 1 < text.length && /[!-/:-@[-`{-~]/.test(text[i + 1]!)) i++;
+    else if (c === "(") depth++;
+    else if (c === ")" && depth-- === 0) return i;
+  }
+  return text.length;
+}
+
+/** Keep scheme, host and path of every embedded URL; in Markdown also a plain anchor and closing punctuation. */
+function redactUrls(text: string, markdown: boolean): string {
+  let out = "";
+  let copied = 0;
+  EMBEDDED_URL.lastIndex = 0;
+  for (let m = EMBEDDED_URL.exec(text); m; m = EMBEDDED_URL.exec(text)) {
+    let end = m.index + m[0].length;
+    let [scheme, hostPath, tail] = [m[1]!, m[2]!, m[3]!];
+    if (text.slice(Math.max(0, m.index - 2), m.index) === "](") {
+      end = destinationEnd(text, m.index);
+      const whole = WHOLE_URL.exec(text.slice(m.index, end));
+      if (whole) [scheme, hostPath, tail] = [whole[1]!, whole[2]!, whole[3]!];
+    }
+    const trailer = /[)\]}>.,;:!?*_`]*$/.exec(tail)![0];
+    const core = tail.slice(0, tail.length - trailer.length);
+    const kept = markdown ? (/^#[\w.~/-]*$/.test(core) ? core : "") + trailer : "";
+    out += text.slice(copied, m.index) + scheme + hostPath + kept;
+    copied = end;
+    EMBEDDED_URL.lastIndex = Math.max(end, m.index + 1);
+  }
+  return out + text.slice(copied);
+}
+
+/** Canonical base64 of a printable `user:password` pair, however short (`ZGVtbzph` is `demo:a`). */
+function decodesToPair(value: string): boolean {
+  if (value.length < 4 || value.length % 4 !== 0) return false;
+  const bytes = Buffer.from(value, "base64");
+  const decoded = bytes.toString("utf8");
+  return bytes.toString("base64") === value && decoded.includes(":") && !/[\x00-\x1f\x7f\uFFFD]/.test(decoded);
+}
+
+/** `Basic` before base64-shaped credentials rather than a word: "Basic checks passed." stays prose. */
+const looksEncoded = (value: string): boolean =>
+  (value.length >= 8 && (/[0-9+/=]/.test(value) || (value.match(/[a-z][A-Z]/g)?.length ?? 0) >= 2)) ||
+  decodesToPair(value);
+
+function redact(text: string, markdown: boolean): string {
+  let out = redactUrls(stripTerminalEscapes(text), markdown);
+  for (const [pattern, replacement] of PATTERNS[markdown ? "markdown" : "plain"])
+    out = out.replace(pattern, replacement);
+  return out.replace(/\bBasic(\s+)([A-Za-z0-9+/]+={0,2})(?![A-Za-z0-9+/=])/gi, (all, gap: string, value: string) =>
+    looksEncoded(value) ? `Basic${gap}${MASK}` : all,
+  );
+}
+
+/** Strip terminal escapes, drop URL credentials, queries and fragments, and mask credential-shaped text. */
+export const redactSecrets = (text: string): string => redact(text, false);
+
+/** redactSecrets for Markdown: a URL keeps its closing punctuation and a plain in-page anchor. */
+export const redactMarkdownSecrets = (text: string): string => redact(text, true);
+
+/**
+ * INVARIANT: escapes go first, or a color prefix hides a quoted secret from later passes; flag values
+ * are masked before the generic `Bearer` rule, which would hide the option name the flag matcher needs.
+ */
+export function sanitizeText(text: string): string {
+  return redactMarkdownSecrets(maskArgText(stripTerminalEscapes(text)));
+}
+
+const LABEL_ESCAPES = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x9b[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g;
+const SECRET_SHAPED = [
+  /[^\s@]+@[^\s@]+\.[^\s@]+/,
+  /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+  /(?:^|[^A-Za-z0-9])(?:sk-|sk_|pk-|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abprs]-|AKIA[0-9A-Z]{8}|eyJ)/,
+  /[A-Za-z0-9]{20,}/,
+];
+const PATH_SHAPED = [/:\/\//, /^www\./i, /^[~.]{0,2}[\\/]/, /^[a-z]:[\\/]/i, /\w[\\/]\w+[\\/]\w/];
+const clean = (text: string) =>
+  singleLine(text.replace(LABEL_ESCAPES, "").replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u061c]/g, ""));
+const limit = (text: string) => Array.from(text).slice(0, 40).join("").trimEnd();
+const shaped = (text: string, patterns: RegExp[]) => patterns.some((pattern) => pattern.test(text));
+
+/** Provider text for display (single line, no ANSI/control/bidi, at most 40 chars); null when secret- or path-shaped. */
+export function safeLabel(text: unknown): string | null {
+  const label = typeof text === "string" ? clean(text) : "";
+  return label === "" || shaped(label, SECRET_SHAPED) || shaped(label, PATH_SHAPED) ? null : limit(label) || null;
+}
+
+/** Project config-owned names and models for display: never throws, never leaks secret-shaped text. */
+export function sanitizeConfigText(text: string): string {
+  const label = clean(typeof text === "string" ? text : "");
+  return shaped(label, SECRET_SHAPED) ? "[redacted]" : limit(label);
 }

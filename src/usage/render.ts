@@ -7,10 +7,11 @@ import {
   displayWidth,
   dim,
   paint,
+  positiveInt,
   singleLine,
   truncateWidth,
   wrapWidth,
-} from "../host/format.ts";
+} from "../ui/format.ts";
 import { LOW_LEFT, MID_LEFT } from "./types.ts";
 import type { UsageGroup, UsageProvider, UsageReport, UsageWindow } from "./types.ts";
 
@@ -39,29 +40,9 @@ export function chartOptions(
   flags: ChartFlags = {},
 ): Omit<ChartOptions, "now"> {
   const isTTY = Boolean(stdout.isTTY);
-
-  let width = 80;
-  const cols = stdout.columns;
-  const envCols = env.COLUMNS;
-  if (isTTY && typeof cols === "number" && Number.isFinite(cols) && cols > 0) {
-    width = Math.floor(cols);
-  } else if (typeof envCols === "string" && /^\d+$/.test(envCols.trim()) && Number(envCols) > 0) {
-    width = Number(envCols.trim());
-  }
-
-  let color: boolean;
-  if (flags.noColor) color = false;
-  else if (env.NO_COLOR !== undefined && env.NO_COLOR !== "") color = false;
-  else if (env.FORCE_COLOR !== undefined && env.FORCE_COLOR !== "" && env.FORCE_COLOR !== "0") color = true;
-  else if (flags.ascii) color = false;
-  else color = isTTY && env.TERM !== "dumb";
-
-  let utf8: boolean;
-  if (flags.ascii) utf8 = false;
-  else if (!isTTY) utf8 = false;
-  else utf8 = detectRenderOptions(env, { isTTY, columns: cols }).utf8;
-
-  return { width, color, utf8 };
+  const opts = detectRenderOptions(env, stdout, undefined, { ...flags, forceColor: true });
+  const width = (isTTY ? opts.width : undefined) ?? positiveInt(env.COLUMNS) ?? 80;
+  return { width, color: opts.color, utf8: isTTY && opts.utf8 };
 }
 
 // ---------------------------------------------------------------------------------------------

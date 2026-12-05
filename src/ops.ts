@@ -11,7 +11,7 @@ import {
   type CleanupResult, type Ctx, type LaunchOptions, type ObservedJob, type ResumeResult,
 } from "./jobs.ts";
 import { configPath, loadConfig, saveConfig, setField, type Config } from "./config.ts";
-import type { Decision } from "./host/session.ts";
+import type { Decision } from "./protocol/session.ts";
 import { AcpSession } from "./providers/acp.ts";
 import { checkClaudeAuthStatus, claudeConfigDirEnv, claudeEnvironment } from "./providers/claude-auth.ts";
 import { grokAcp, listWorkers, onPath, pinCommand, resolveCommand, resolveWorker, type Worker } from "./workers.ts";

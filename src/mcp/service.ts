@@ -3,10 +3,11 @@
 // unit: the daemon gets `--token-file <path>`, and the token itself lives in a 0600 file.
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { expandHome, writeFileAtomic } from "../sys/fs.ts";
 
 export const DEFAULT_HTTP_HOST = "127.0.0.1";
 export const DEFAULT_HTTP_PORT = 7429;
@@ -302,15 +303,7 @@ export function serviceEnvironment(env: NodeJS.ProcessEnv, homeDir: string, node
 /** Write a new random token to `path` atomically with mode 0600 (parent created 0700). Returns nothing: the token never leaves this function. */
 export function writeTokenFile(path: string, randomToken: () => string = () => randomBytes(32).toString("hex")): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.tmp${process.pid}.${randomBytes(4).toString("hex")}`;
-  try {
-    writeFileSync(tmp, randomToken() + "\n", { mode: 0o600, flag: "wx" });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, path);
-  } catch (err) {
-    rmSync(tmp, { force: true });
-    throw err;
-  }
+  writeFileAtomic(path, randomToken() + "\n", 0o600);
 }
 
 function tokenFileUsable(path: string): boolean {
@@ -415,12 +408,6 @@ function normalizePath(p: string): string {
   return p.length > 1 ? p.replace(/\/+$/, "") || "/" : p;
 }
 
-function expandHome(p: string, home: string): string {
-  if (p === "~") return home;
-  if (p.startsWith("~/")) return join(home, p.slice(2));
-  return resolve(p);
-}
-
 function cmdline(cmd: string, args: readonly string[]): string {
   return [cmd, ...args].map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`)).join(" ");
 }
@@ -475,9 +462,7 @@ async function launchdBootout(deps: ServiceDeps, commands: string[], warnings: s
 
 function writeServiceFile(path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp${process.pid}`;
-  writeFileSync(tmp, content, { mode: 0o644 });
-  renameSync(tmp, path);
+  writeFileAtomic(path, content, 0o644);
 }
 
 export async function installService(opts: InstallOptions = {}, depsIn: Partial<ServiceDeps> = {}): Promise<InstallResult> {
@@ -494,7 +479,7 @@ export async function installService(opts: InstallOptions = {}, depsIn: Partial<
 
   let defaultDir: string | undefined;
   if (opts.defaultDir !== undefined) {
-    defaultDir = expandHome(opts.defaultDir, deps.homeDir);
+    defaultDir = resolve(expandHome(opts.defaultDir, deps.homeDir));
     let isDir = false;
     try { isDir = statSync(defaultDir).isDirectory(); } catch { /* missing */ }
     if (!isDir) throw new ServiceError(`--default-dir is not a folder: ${defaultDir}`);
@@ -510,7 +495,7 @@ export async function installService(opts: InstallOptions = {}, depsIn: Partial<
   let tokenFile: string | undefined;
   let tokenAction: TokenAction = "none";
   if (!opts.noAuth) {
-    tokenFile = opts.tokenFile !== undefined ? expandHome(opts.tokenFile, deps.homeDir) : paths.defaultTokenFile;
+    tokenFile = opts.tokenFile !== undefined ? resolve(expandHome(opts.tokenFile, deps.homeDir)) : paths.defaultTokenFile;
     const exists = existsSync(tokenFile);
     if (opts.generateToken || (!exists && opts.tokenFile === undefined)) {
       tokenAction = dryRun ? "would-generate" : "generated";

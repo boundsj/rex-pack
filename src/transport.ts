@@ -1,6 +1,6 @@
 // CLI contract shared by the pane and host transports.
-import type { PendingRequest } from "./host/protocol.ts";
-import type { Decision, Failure } from "./host/session.ts";
+import type { PendingRequest } from "./protocol/host.ts";
+import type { Decision, Failure } from "./protocol/session.ts";
 import type { Job, JobStatus } from "./store.ts";
 import type { Worker } from "./workers.ts";
 

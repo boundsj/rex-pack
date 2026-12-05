@@ -2,7 +2,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
-import type { HostSpec } from "./host/protocol.ts";
+import type { HostSpec } from "./protocol/host.ts";
 
 function optionalFile(path: string): string | undefined {
   try {

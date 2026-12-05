@@ -18,7 +18,7 @@ import { ListRootsRequestSchema, ProgressNotificationSchema } from "@modelcontex
 import { main } from "../src/cli.ts";
 import type { Config } from "../src/config.ts";
 import { hostDirectory, paneLockDirectory, readLockClaim, socketFor, stopRecordPath, takeLock } from "../src/host/hoststate.ts";
-import type { LogEvent } from "../src/host/protocol.ts";
+import type { LogEvent } from "../src/protocol/host.ts";
 import { briefPath, resultPath, resume, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
 import { SUPERSEDED } from "../src/ops.ts";
 import { firstRootDir, type McpDeps } from "../src/mcp/context.ts";

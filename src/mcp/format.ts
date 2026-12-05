@@ -2,25 +2,10 @@
 // a client shows and the structure an agent reads can never disagree about what was redacted.
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Config } from "../config.ts";
-import { maskArgs, maskArgText } from "../secrets.ts";
+import { maskArgs, sanitizeText } from "../secrets.ts";
 import { safeErrorMessage } from "../ops.ts";
-import { redactMarkdownSecrets, stripTerminalEscapes } from "../update/types.ts";
 
-export { maskArgs, maskArgText } from "../secrets.ts";
-
-/**
- * Redact one string: terminal escapes, URL credentials and queries, known token shapes, and secret
- * flags. Markdown around a URL (a link's closing parenthesis, a sentence's period) and a plain
- * in-page anchor such as `#tests` are kept.
- */
-export function sanitizeText(text: string): string {
-  // Terminal escapes go first: color right before a quoted value would otherwise let the bare-value
-  // matcher mask only the color prefix, and the existing mask would hide the quoted secret from any
-  // later pass. Flag values are then masked while option boundaries are intact: the generic
-  // `Bearer` rule would otherwise mask `Bearer --password v` into `Bearer *** v` and hide the
-  // option name the flag matcher needs.
-  return redactMarkdownSecrets(maskArgText(stripTerminalEscapes(text)));
-}
+export { maskArgs, maskArgText, sanitizeText } from "../secrets.ts";
 
 /** Deep copy with every string sanitized. Object keys and non-string values are kept. Never mutates its input. */
 export function sanitize<T>(value: T): T {

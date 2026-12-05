@@ -8,7 +8,7 @@ import type {
   SessionMessage, SpawnOptions, SpawnedProcess,
 } from "@anthropic-ai/claude-agent-sdk";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
-import type { HostSpec } from "../host/protocol.ts";
+import type { HostSpec } from "../protocol/host.ts";
 import { safeText } from "../host/render.ts";
 import { parseResetTime } from "../host/reset-time.ts";
 import {
@@ -16,7 +16,7 @@ import {
   type Capabilities, type Failure, type ProviderSession, type RequestDraft,
   SteerRefused, type SessionHooks, type ToolKind, type ToolLines, type ToolTests, type TurnConfirmationEvidence,
   type TurnInspection, type TurnProbeResult,
-} from "../host/session.ts";
+} from "../protocol/session.ts";
 import {
   countPatchLines, parseTestCounts, redactedUrlOrigin, safePath, summarizeSafeCommand,
 } from "../host/tool-summary.ts";

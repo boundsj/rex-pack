@@ -6,7 +6,7 @@ import {
   type ToolKind,
   type ToolProgress,
   type ToolTests,
-} from "../host/session.ts";
+} from "../protocol/session.ts";
 import {
   collectSafePaths,
   countDiffLines,

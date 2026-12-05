@@ -21,7 +21,8 @@ import {
   type ExecutedUpdateReport, type LiveDisplay, type RexRestartConfirmRequest, type UpdatePlan,
 } from "./update/index.ts";
 import { planOrReportFailed } from "./update/runner.ts";
-import { redactHostText, redactSecrets } from "./update/types.ts";
+import { redactSecrets } from "./secrets.ts";
+import { redactHostText } from "./update/types.ts";
 import type { McpHttpDeps, McpHttpOptions } from "./mcp/http.ts";
 import type { InstallResult, ServiceDeps, ServiceStatus, TailscaleServeHint, UninstallResult } from "./mcp/service.ts";
 

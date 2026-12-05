@@ -1,9 +1,7 @@
 // One-shot CLI usage sources: agy, Muse, Grok, OpenCode, and Pi (no I/O beyond read-only child processes).
 
-import { spawn, type ChildProcess } from "node:child_process";
-import type { Readable, Writable } from "node:stream";
 import { tmpdir } from "node:os";
-import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
+import { runSupervised } from "../sys/process.ts";
 import {
   makeWindow, makeWindowFromFraction, normalizeTimestamp, safeLabel, unknownReading, windowNames,
   type SourceContext, type UsageAccount, type UsageReading, type UsageSource, type UsageWindow,
@@ -19,204 +17,21 @@ interface RunResult {
   aborted: boolean;
 }
 
-/**
- * A command run under a tiny `/bin/sh` supervisor that stays alive as the process-group leader
- * until the parent reaps it. The group id therefore cannot be recycled while helpers the command
- * left behind (even ones with redirected pipes) are still running, so `reapGroup` can always
- * signal the whole group.
- *
- * fd 0 = control pipe (the supervisor blocks reading it), fd 3 = the command's stdin (a pipe, closed at
- * once unless `pipeStdin`), fd 4 = the supervisor writes the command's exit code there.
- */
-export interface SupervisedChild {
-  child: ChildProcess;
-  stdin: Writable | null;
-  stdout: Readable;
-  stderr: Readable;
-  /** Resolves with the command's exit code once the command has ended (null when unknown). */
-  ended: Promise<number | null>;
-  /** True once the supervisor process itself has exited. */
-  isExited(): boolean;
-  /** Kill the whole group (command and every descendant) and wait for it to go away. */
-  reap(): Promise<void>;
-}
-
-// The supervisor survives SIGTERM (a non-empty trap, so the command still gets the default action)
-// and idles on the control pipe: it exits on EOF (parent gone), but a signal-interrupted `read`
-// (status > 128) keeps it looping. That keeps the verified leader alive until `reapGroup` escalates
-// to SIGKILL, which takes down TERM-resistant helpers and the supervisor together.
-const SUPERVISOR_SCRIPT = [
-  "trap ':' TERM INT",
-  '"$@" <&3 3<&- 4>&-',
-  "code=$?",
-  'printf \'%s\\n\' "$code" >&4',
-  "exec 4>&-",
-  "while true; do",
-  "  read _ && continue",
-  "  rc=$?",
-  '  [ "$rc" -le 128 ] && break',
-  "done",
-  'exit "$code"',
-].join("\n");
-
-const DRAIN_GRACE_MS = 150;
-
-export function spawnSupervised(
-  command: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv; pipeStdin: boolean },
-): SupervisedChild {
-  const child = spawn("/bin/sh", ["-c", SUPERVISOR_SCRIPT, "_", command, ...args], {
-    cwd: opts.cwd, env: opts.env, detached: true,
-    stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
-  });
-  const pid = child.pid;
-  let exited = false;
-  let identity: GroupIdentity | null = null;
-  if (pid !== undefined) {
-    try {
-      const info = processInfo(pid);
-      if (info) identity = { pid, pgid: info.pgid, startedAt: info.startedAt };
-    } catch { /* fall back to a plain group kill */ }
-  }
-  const control = child.stdio[4] as Readable | null | undefined;
-  const ended = new Promise<number | null>((resolve) => {
-    let buffer = "";
-    control?.on("data", (chunk: Buffer) => {
-      buffer += chunk.toString("utf8");
-      const newline = buffer.indexOf("\n");
-      if (newline >= 0) {
-        const parsed = Number(buffer.slice(0, newline));
-        resolve(Number.isInteger(parsed) ? parsed : null);
-      }
-    });
-    control?.on("error", () => {});
-    child.on("error", () => { exited = true; resolve(null); });
-    child.on("exit", (status) => { exited = true; resolve(status); });
-  });
-  let reaping: Promise<void> | undefined;
-  const reap = (): Promise<void> => (reaping ??= reapOnce());
-  const reapOnce = async (): Promise<void> => {
-    try {
-      // The leader must stay alive (control pipe open) until the group is gone.
-      const killed = identity
-        ? await reapGroup(identity, 200, true, () => exited).catch(() => false)
-        : false;
-      if (!killed && pid !== undefined && !exited) {
-        try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
-      }
-    } finally {
-      try { child.stdin?.destroy(); } catch { /* already closed */ }
-      control?.destroy();
-    }
-  };
-  // Once the command is gone, give buffered output a moment to drain, then take down whatever it
-  // left behind. This also closes the pipes a lingering helper would otherwise hold open.
-  void ended.then(async () => {
-    await new Promise<void>((done) => {
-      const timer = setTimeout(done, DRAIN_GRACE_MS);
-      child.stdout?.once("end", () => { clearTimeout(timer); done(); });
-    });
-    await reap();
-  });
-  const stdinSocket = (child.stdio[3] as Writable | null | undefined) ?? null;
-  stdinSocket?.on("error", () => {});
-  // One-shot commands read EOF immediately.
-  if (!opts.pipeStdin) stdinSocket?.end();
-  const stdinStream = opts.pipeStdin ? stdinSocket : null;
-  return {
-    child, stdin: stdinStream, stdout: child.stdout as Readable, stderr: child.stderr as Readable,
-    ended, isExited: () => exited, reap,
-  };
-}
-
-function runReadOnly(
+async function runReadOnly(
   command: string, args: string[], ctx: SourceContext, envOverrides: Record<string, string | null> = {},
 ): Promise<RunResult> {
-  return new Promise((resolve) => {
-    const env: NodeJS.ProcessEnv = {};
-    for (const [key, value] of Object.entries(ctx.env)) {
-      if (!key.startsWith("REX_PACK_")) env[key] = value;
-    }
-    for (const [key, value] of Object.entries(envOverrides)) {
-      if (value === null) delete env[key];
-      else env[key] = value;
-    }
-    let out = "";
-    let err = "";
-    let outBytes = 0;
-    let errBytes = 0;
-    let finished = false;
-    let aborted = false;
-    let code: number | null = null;
-    let timer: NodeJS.Timeout | undefined;
-    let drain: NodeJS.Timeout | undefined;
-
-    if (ctx.signal.aborted) {
-      resolve({ code: null, stdout: "", stderr: "", aborted: true });
-      return;
-    }
-    let sup: SupervisedChild;
-    try {
-      sup = spawnSupervised(command, args, { cwd: tmpdir(), env, pipeStdin: false });
-    } catch {
-      resolve({ code: null, stdout: "", stderr: "", aborted: false });
-      return;
-    }
-
-    const finish = (): void => {
-      if (finished) return;
-      finished = true;
-      if (timer) clearTimeout(timer);
-      if (drain) clearTimeout(drain);
-      ctx.signal.removeEventListener("abort", onAbort);
-      sup.stdout.removeAllListeners("data");
-      sup.stderr.removeAllListeners("data");
-      // Keep pipes open and draining until reaping completes so the supervisor never gets SIGPIPE
-      // if /bin/sh logs "Terminated: 15" when SIGTERM hits the foreground command.
-      sup.stdout.resume();
-      sup.stderr.resume();
-      void sup.reap().catch(() => {}).finally(() => {
-        sup.stdout.destroy();
-        sup.stderr.destroy();
-      }).then(() => resolve({ code, stdout: out, stderr: err, aborted }));
-    };
-    const stop = (): void => {
-      aborted = true;
-      finish();
-    };
-    function onAbort(): void {
-      stop();
-    }
-    ctx.signal.addEventListener("abort", onAbort, { once: true });
-    timer = setTimeout(stop, Math.max(1, ctx.timeoutMs));
-
-    let ended = 0;
-    const streamEnded = (): void => {
-      ended++;
-      if (ended === 2 && commandDone) finish();
-    };
-    let commandDone = false;
-    sup.stdout.on("data", (chunk: Buffer) => {
-      outBytes += chunk.length;
-      if (outBytes > CAP_BYTES) return stop();
-      out += chunk.toString("utf8");
-    });
-    sup.stderr.on("data", (chunk: Buffer) => {
-      errBytes += chunk.length;
-      if (errBytes > CAP_BYTES) return stop();
-      err += chunk.toString("utf8");
-    });
-    sup.stdout.on("end", streamEnded);
-    sup.stderr.on("end", streamEnded);
-    sup.stdout.on("error", () => {});
-    sup.stderr.on("error", () => {});
-    void sup.ended.then((status) => {
-      code = status;
-      commandDone = true;
-      // Output is already in the pipes; a helper holding them open must not stall the read.
-      if (ended === 2) finish();
-      else drain = setTimeout(finish, DRAIN_GRACE_MS);
-    });
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(ctx.env)) {
+    if (!key.startsWith("REX_PACK_")) env[key] = value;
+  }
+  for (const [key, value] of Object.entries(envOverrides)) {
+    if (value === null) delete env[key];
+    else env[key] = value;
+  }
+  const run = await runSupervised(command, args, {
+    cwd: tmpdir(), env, timeoutMs: ctx.timeoutMs, signal: ctx.signal, output: { cap: CAP_BYTES, keep: "stop" },
   });
+  return { code: run.code, stdout: run.stdout, stderr: run.stderr, aborted: run.timedOut || run.aborted || run.overflowed };
 }
 
 const iso = (ctx: SourceContext): string => new Date(ctx.now()).toISOString();

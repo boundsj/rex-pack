@@ -1,5 +1,5 @@
-import type { HostSpec } from "../host/protocol.ts";
-import type { ProviderSession, SessionHooks } from "../host/session.ts";
+import type { HostSpec } from "../protocol/host.ts";
+import type { ProviderSession, SessionHooks } from "../protocol/session.ts";
 import { grokAcp, opencodeAcp } from "../workers.ts";
 import { AcpSession } from "./acp.ts";
 import { ClaudeSession } from "./claude.ts";

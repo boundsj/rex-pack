@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { LogEvent, type HostSpec } from "../src/host/protocol.ts";
+import { LogEvent, type HostSpec } from "../src/protocol/host.ts";
 import { renderEvents, renderTranscript } from "../src/host/render.ts";
-import { SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
+import { SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/protocol/session.ts";
 import { providers } from "../src/providers/index.ts";
 
 type TurnEnd = Extract<SessionEvent, { type: "turn.ended" }>;

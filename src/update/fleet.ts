@@ -5,10 +5,8 @@
 // entries into one host per machine, picks a friendly label, filters by `--hosts`, then proves each
 // selected host is reachable and is the machine Rex recorded (by `host_id`) before anything runs there.
 
-import { accessSync, constants as fsConstants, realpathSync, statSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
-import { spawnSupervised, type SupervisedChild } from "../usage/cli-sources.ts";
+import { resolveNonShimCommand, runSupervised } from "../sys/process.ts";
 import {
   redactEndpoint, redactHostText, redactSecrets, UpdateError, type ExecResult, type RexExec,
 } from "./types.ts";
@@ -706,52 +704,8 @@ export async function discoverFleet(
 // Default Rex runner
 
 const OUTPUT_CAP = 8 * 1024 * 1024;
-/** After the Rex client exits, how long a helper holding its pipes may keep them before the group is reaped. */
-const DRAIN_GRACE_MS = 150;
 
-/** PATH directories that hold version-manager shims, which can install or switch versions when run. */
-const SHIM_DIR = /(?:^|\/)(?:mise|rtx|asdf|\.asdf)\/shims\/?$/;
-const SHIM_TARGET = /\/(?:mise|rtx)$/;
-/** A path inside a version-manager shim or mise command-wrapper directory. */
-const SHIM_PATH = /\/(?:mise|rtx|asdf|\.asdf)\/(?:shims)\/|\/mise\/command-wrappers\//;
-
-function realPathOf(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
-  }
-}
-
-const isShimLike = (path: string, real: string): boolean =>
-  SHIM_PATH.test(path) || SHIM_PATH.test(real) || SHIM_TARGET.test(real);
-
-/**
- * Resolve a bare command on PATH without running anything, skipping version-manager shims so a
- * lazy shim never runs (even on a dry run). A command with a slash is used as given.
- */
-export function resolveGuardedCommand(bin: string, pathEnv: string | undefined): { path: string | null; shimOnly: boolean } {
-  if (bin.includes("/")) return isShimLike(bin, realPathOf(bin)) ? { path: null, shimOnly: true } : { path: bin, shimOnly: false };
-  let shimOnly = false;
-  for (const dir of (pathEnv ?? "").split(delimiter)) {
-    if (dir === "") continue;
-    const candidate = join(dir, bin);
-    try {
-      if (!statSync(candidate).isFile()) continue;
-      accessSync(candidate, fsConstants.X_OK);
-    } catch {
-      continue;
-    }
-    // Check both the PATH spelling and the file it resolves to.
-    const real = realPathOf(candidate);
-    if (SHIM_DIR.test(dir) || isShimLike(candidate, real)) {
-      shimOnly = true;
-      continue;
-    }
-    return { path: candidate, shimOnly: false };
-  }
-  return { path: null, shimOnly };
-}
+export { resolveNonShimCommand as resolveGuardedCommand };
 
 /**
  * Runs the `rex` CLI with no stdin, a bounded runtime, and AbortSignal support. The client runs as a
@@ -765,105 +719,45 @@ export function createDefaultRexExec(
   const bin = options.bin ?? "rex";
   const defaultTimeout = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   return {
-    runRex(args, opts = {}) {
+    async runRex(args, opts = {}) {
       const timeoutMs = opts.timeoutMs ?? defaultTimeout;
       const signal = opts.signal;
       const started = Date.now();
-      return new Promise<ExecResult>((resolve) => {
-        const empty = (extra: Partial<ExecResult>): void => resolve({
-          exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: false, ...extra, durationMs: Date.now() - started,
-        });
-        if (signal?.aborted) return empty({ aborted: true });
-        const resolved = resolveGuardedCommand(bin, options.pathEnv ?? process.env.PATH);
-        if (resolved.path === null) {
-          return empty({
-            transportError: resolved.shimOnly
-              ? `${bin} on PATH is only a version-manager shim; not running it`
-              : `${bin} CLI not found on PATH`,
-          });
-        }
-        const env: NodeJS.ProcessEnv = { ...process.env };
-        for (const [key, value] of Object.entries(opts.env ?? {})) {
-          if (value === null) delete env[key];
-          else env[key] = value;
-        }
-        let sup: SupervisedChild;
-        try {
-          sup = spawnSupervised(resolved.path, args, { cwd: tmpdir(), env, pipeStdin: false });
-        } catch (error) {
-          return empty({ transportError: `could not run ${bin}: ${error instanceof Error ? error.message : String(error)}` });
-        }
-        let stdout = "", stderr = "";
-        let timedOut = false, aborted = false, finished = false;
-        let code: number | null = null;
-        let spawnError: string | null = null;
-        let drain: NodeJS.Timeout | undefined;
-        const finish = (): void => {
-          if (finished) return;
-          finished = true;
-          clearTimeout(timer);
-          if (drain) clearTimeout(drain);
-          signal?.removeEventListener("abort", onAbort);
-          sup.stdout.removeAllListeners("data");
-          sup.stderr.removeAllListeners("data");
-          // Keep draining until the group is gone so the supervisor never blocks on a full pipe.
-          sup.stdout.resume();
-          sup.stderr.resume();
-          void sup.reap().catch(() => {}).finally(() => {
-            sup.stdout.destroy();
-            sup.stderr.destroy();
-            const result: ExecResult = {
-              exitCode: timedOut || aborted ? null : code,
-              stdout,
-              stderr,
-              timedOut,
-              aborted,
-              durationMs: Date.now() - started,
-            };
-            if (spawnError) result.transportError = spawnError;
-            else if (!timedOut && !aborted && (code === 126 || code === 127)) {
-              result.transportError = code === 127 ? `${bin} CLI not found` : `could not run ${bin}`;
-            }
-            resolve(result);
-          });
-        };
-        const onAbort = (): void => {
-          aborted = true;
-          finish();
-        };
-        signal?.addEventListener("abort", onAbort, { once: true });
-        const timer = setTimeout(() => {
-          timedOut = true;
-          finish();
-        }, Math.max(1, timeoutMs));
-        sup.child.on("error", (err: NodeJS.ErrnoException) => {
-          spawnError = `could not run ${bin}: ${err.message}`;
-          finish();
-        });
-        sup.stdout.on("data", (d: Buffer) => {
-          if (stdout.length < OUTPUT_CAP) stdout += d.toString("utf8");
-        });
-        sup.stderr.on("data", (d: Buffer) => {
-          if (stderr.length < OUTPUT_CAP) stderr += d.toString("utf8");
-        });
-        sup.stdout.on("error", () => {});
-        sup.stderr.on("error", () => {});
-        let streamsEnded = 0;
-        let commandDone = false;
-        const streamEnded = (): void => {
-          streamsEnded++;
-          if (streamsEnded === 2 && commandDone) finish();
-        };
-        sup.stdout.on("end", streamEnded);
-        sup.stderr.on("end", streamEnded);
-        void sup.ended.then((status) => {
-          code = status;
-          commandDone = true;
-          // Output is already in the pipes; a helper holding them open must not stall the call.
-          if (streamsEnded === 2) finish();
-          else drain = setTimeout(finish, DRAIN_GRACE_MS);
-        });
+      const empty = (extra: Partial<ExecResult>): ExecResult => ({
+        exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: false, ...extra, durationMs: Date.now() - started,
       });
+      if (signal?.aborted) return empty({ aborted: true });
+      const resolved = resolveNonShimCommand(bin, options.pathEnv ?? process.env.PATH);
+      if (resolved.path === null) {
+        return empty({
+          transportError: resolved.shimOnly
+            ? `${bin} on PATH is only a version-manager shim; not running it`
+            : `${bin} CLI not found on PATH`,
+        });
+      }
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      for (const [key, value] of Object.entries(opts.env ?? {})) {
+        if (value === null) delete env[key];
+        else env[key] = value;
+      }
+      const run = await runSupervised(resolved.path, args, {
+        cwd: tmpdir(), env, timeoutMs, signal, output: { cap: OUTPUT_CAP, keep: "head" },
+      });
+      const result: ExecResult = {
+        exitCode: run.timedOut || run.aborted ? null : run.code,
+        stdout: run.stdout,
+        stderr: run.stderr,
+        timedOut: run.timedOut,
+        aborted: run.aborted,
+        durationMs: Date.now() - started,
+      };
+      if (run.spawnError !== null) {
+        const error = run.spawnError;
+        result.transportError = `could not run ${bin}: ${error instanceof Error ? error.message : String(error)}`;
+      } else if (!run.timedOut && !run.aborted && (run.code === 126 || run.code === 127)) {
+        result.transportError = run.code === 127 ? `${bin} CLI not found` : `could not run ${bin}`;
+      }
+      return result;
     },
   };
 }

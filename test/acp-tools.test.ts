@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { LogEvent } from "../src/host/protocol.ts";
+import { LogEvent } from "../src/protocol/host.ts";
 import { mapAcpToolCall } from "../src/providers/acp-tools.ts";
 
 function asLogTool(payload: ReturnType<typeof mapAcpToolCall>) {

@@ -2,7 +2,7 @@ import { appendFileSync, closeSync, existsSync, fsyncSync, mkdtempSync, openSync
 import { dirname, join } from "node:path";
 import { closePane, realClock, send, start, waitTurn, type Clock, type Dispatch, type HandledApprovals } from "../driver.ts";
 import { resultPath, saveScreen, screenPath } from "../jobfiles.ts";
-import { Failure, type Decision } from "../host/session.ts";
+import { Failure, type Decision } from "../protocol/session.ts";
 import { claudePaneCommand } from "../providers/claude-pane.ts";
 import { paneState, type Rex, type StatusRecord } from "../rex.ts";
 import type { Job } from "../store.ts";

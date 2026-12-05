@@ -4,11 +4,11 @@ import { readFileSync, realpathSync } from "node:fs";
 import { delimiter, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { processInfo, reapGroup, within, type GroupIdentity } from "../host/hoststate.ts";
-import type { HostSpec } from "../host/protocol.ts";
+import type { HostSpec } from "../protocol/host.ts";
 import {
   Failure, STEER_DEADLINE_MS, SteerRefused, sanitizeToolOptionalFields, transportFailure,
   type ProviderSession, type RequestDraft, type SessionHooks, type ToolKind, type ToolOptionalData,
-} from "../host/session.ts";
+} from "../protocol/session.ts";
 import { z } from "zod";
 import { JsonRpc, RpcError, RpcTransportError } from "./jsonrpc.ts";
 import { isCanonicalReportPath, logReportWrite } from "./policy.ts";

@@ -5,16 +5,14 @@
 // its delete, before COMMIT) so the test can kill it there.
 import { writeFileSync } from "node:fs";
 import {
-  hostLockKey, lockHooks, pendingReleaseCount, takeLock, takeLockSync, tryTakeLockSync, type LockRelease, type LockTarget,
-} from "../src/host/locks.ts";
+  hostLockKey, pendingReleaseCount, takeLock, takeLockSync, tryTakeLockSync, type LockHooks, type LockRelease, type LockTarget,
+} from "../src/sys/locks.ts";
 
 export type ChildCommand =
   | {
     op: "take"; target: LockTarget; mode: "async" | "sync" | "try"; pauseBeforeHandoff?: boolean; freezeBeforeCommit?: string; timeoutMs?: number;
     /** Take the host lock `hostLock` of the host folder `target` (a path), keyed in this process. */
     hostLock?: string;
-    /** Simulate a slow first read of this process's start time: write this marker file, then block `coldDelayMs`. */
-    coldStart?: { marker: string; delayMs: number };
   }
   | { op: "resume" }
   | { op: "release" }
@@ -36,41 +34,33 @@ const now = () => String(process.hrtime.bigint());
 let held: LockRelease | null = null;
 let resume: (() => void) | null = null;
 
-lockHooks.afterHandoff = (claim, won) => send({ ev: "handoff", claimId: String(claim.claimId), won });
-
 process.on("message", async (command: ChildCommand) => {
   try {
     switch (command.op) {
       case "take": {
+        const hooks: LockHooks = { afterHandoff: (claim, won) => send({ ev: "handoff", claimId: String(claim.claimId), won }) };
         if (command.pauseBeforeHandoff) {
           // Only the first takeover pauses; a retry after a lost handoff runs straight through.
-          lockHooks.beforeHandoff = (claim) => {
-            lockHooks.beforeHandoff = undefined;
+          hooks.beforeHandoff = (claim) => {
+            hooks.beforeHandoff = undefined;
             send({ ev: "handoff-pending", claimId: String(claim.claimId) });
             return new Promise<void>((done) => { resume = done; });
           };
         }
         if (command.freezeBeforeCommit) {
           const marker = command.freezeBeforeCommit;
-          lockHooks.beforeCommit = (kind) => {
+          hooks.beforeCommit = (kind) => {
             if (kind !== "handoff") return;
             // IPC can't flush from a blocked process: a file says we are here. Then wait to be killed.
             writeFileSync(marker, String(process.pid));
             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
           };
         }
-        if (command.coldStart) {
-          const { marker, delayMs } = command.coldStart;
-          lockHooks.coldStart = () => {
-            writeFileSync(marker, String(process.pid));
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
-          };
-        }
-        const options = command.timeoutMs === undefined ? {} : { timeoutMs: command.timeoutMs };
+        const options = command.timeoutMs === undefined ? { hooks } : { hooks, timeoutMs: command.timeoutMs };
         const target = command.hostLock === undefined ? command.target : hostLockKey(command.target as string, command.hostLock);
         held = command.mode === "async" ? await takeLock(target, options)
           : command.mode === "sync" ? takeLockSync(target, options)
-          : tryTakeLockSync(target);
+          : tryTakeLockSync(target, { hooks });
         if (held) send({ ev: "entered", claimId: String(held.claimId), at: now() });
         else send({ ev: "busy" });
         break;

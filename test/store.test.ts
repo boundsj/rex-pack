@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { Store } from "../src/store.ts";
-import type { Failure } from "../src/host/session.ts";
+import type { Failure } from "../src/protocol/session.ts";
 
 function oldDatabase(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "rex-pack-store-"));

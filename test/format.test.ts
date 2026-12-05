@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as formatExports from "../src/host/format.ts";
+import * as formatExports from "../src/ui/format.ts";
 import {
   bold,
   countTrailingNewlines,
@@ -20,7 +20,7 @@ import {
   truncateWidth,
   wrapWidth,
   wrapWidthLossless,
-} from "../src/host/format.ts";
+} from "../src/ui/format.ts";
 
 const SGR_RE = /\x1b\[[0-9;]*m/;
 const NON_ASCII_RE = /[^\x20-\x7e\n]/;

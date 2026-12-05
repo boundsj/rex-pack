@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import type { LogEvent } from "./protocol.ts";
-import type { Failure } from "./session.ts";
+import type { LogEvent } from "../protocol/host.ts";
+import type { Failure } from "../protocol/session.ts";
 
 // Transient backoff: one delay per attempt, capped by a total budget per root turn.
 export const BACKOFF_SCHEDULE_MS = [2_000, 4_000, 8_000, 16_000, 30_000] as const;

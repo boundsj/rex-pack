@@ -5,11 +5,11 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { processInfo } from "./hoststate.ts";
-import type { HostSpec } from "./protocol.ts";
+import type { HostSpec } from "../protocol/host.ts";
 import {
   Failure, PolicyDecision, RequestDraft, SteerRefused, ToolOptionalFields,
   type Decision, type ProviderSession, type SessionHooks, type TurnInspection, type TurnProbeResult,
-} from "./session.ts";
+} from "../protocol/session.ts";
 
 const FakeTool = z.strictObject({
   id: z.string(),
