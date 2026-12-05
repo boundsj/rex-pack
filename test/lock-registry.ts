@@ -1,9 +1,9 @@
 // Direct access to a lock registry (locks.sqlite) for tests: seed claims a crashed or foreign holder
-// would leave, and age existing ones. Production code goes through src/host/locks.ts only.
+// would leave, and age existing ones. Production code goes through src/sys/locks.ts only.
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { LOCK_REGISTRY_FILE, lockKey, readLockClaim, takeLockSync, type LockTarget } from "../src/host/locks.ts";
+import { LOCK_REGISTRY_FILE, lockKey, readLockClaim, takeLockSync, type LockTarget } from "../src/sys/locks.ts";
 
 function registry(target: LockTarget): { db: DatabaseSync; name: string } {
   const key = lockKey(target);

@@ -1,7 +1,7 @@
 // Job metadata in one local SQLite file. node:sqlite is release candidate, so all access stays here.
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { z } from "zod";
-import { Failure } from "./host/session.ts";
+import { Failure } from "./protocol/session.ts";
 
 export const JobStatus = z.enum([
   "launching", // pane being opened

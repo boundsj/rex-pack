@@ -1,7 +1,7 @@
 // Shared types, strict zod schemas, and pure helpers for `rex-pack usage` (zero I/O).
 
 import { z } from "zod";
-import { singleLine } from "../host/format.ts";
+export { safeLabel, sanitizeConfigText } from "../secrets.ts";
 
 export const USAGE_PROVIDERS = ["claude", "codex", "agy", "grok", "opencode", "pi", "muse"] as const;
 export type UsageProvider = (typeof USAGE_PROVIDERS)[number];
@@ -221,56 +221,6 @@ export function normalizeTimestamp(input: unknown, unit?: "iso" | "epoch_s" | "e
 // ---------------------------------------------------------------------------------------------
 // Provider and config text
 // ---------------------------------------------------------------------------------------------
-
-const MAX_LABEL = 40;
-const ANSI_SEQ_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x9b[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g;
-const INVISIBLE_RE = /[​-‏‪-‮⁠-⁩﻿؜]/g;
-const EMAIL_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
-const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
-const TOKEN_PREFIX_RE = /(?:^|[^A-Za-z0-9])(?:sk-|sk_|pk-|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abprs]-|AKIA[0-9A-Z]{8}|eyJ)/;
-const HEX_TOKEN_RE = /[0-9a-f]{20,}/i;
-
-function cleanText(text: string): string {
-  return singleLine(text.replace(ANSI_SEQ_RE, "").replace(INVISIBLE_RE, ""));
-}
-
-function limit(text: string, max: number): string {
-  const chars = Array.from(text);
-  return chars.length <= max ? text : chars.slice(0, max).join("").trimEnd();
-}
-
-function secretShaped(text: string): boolean {
-  if (EMAIL_RE.test(text) || UUID_RE.test(text) || TOKEN_PREFIX_RE.test(text) || HEX_TOKEN_RE.test(text)) {
-    return true;
-  }
-  return /[A-Za-z0-9]{20,}/.test(text);
-}
-
-function pathOrUrlShaped(text: string): boolean {
-  return /:\/\//.test(text)
-    || /^(?:www\.)/i.test(text)
-    || /^[~.]{0,2}[\\/]/.test(text)
-    || /^[a-z]:[\\/]/i.test(text)
-    || /\w[\\/]\w+[\\/]\w/.test(text);
-}
-
-/** Provider text for display: single line, no ANSI/control/bidi, at most 40 chars.
- *  Null for anything shaped like an email, UUID, token, URL, or path. */
-export function safeLabel(text: unknown): string | null {
-  if (typeof text !== "string") return null;
-  const clean = cleanText(text);
-  if (clean.length === 0) return null;
-  if (secretShaped(clean) || pathOrUrlShaped(clean)) return null;
-  const out = limit(clean, MAX_LABEL);
-  return out.length > 0 ? out : null;
-}
-
-/** Project config-owned names and models for display: never throws, never leaks secret-shaped text. */
-export function sanitizeConfigText(text: string): string {
-  const clean = cleanText(typeof text === "string" ? text : "");
-  if (secretShaped(clean)) return "[redacted]";
-  return limit(clean, MAX_LABEL);
-}
 
 /** Reading for a group that could not be read. reason is a fixed rex-pack sentence. */
 export function unknownReading(reason: string, source: string | null = null, readAt: string | null = null): UsageReading {

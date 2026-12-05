@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { displayWidth, type RenderOptions } from "../src/host/format.ts";
-import { LogEvent, type PendingRequest } from "../src/host/protocol.ts";
+import { displayWidth, type RenderOptions } from "../src/ui/format.ts";
+import { LogEvent, type PendingRequest } from "../src/protocol/host.ts";
 import {
   createViewState,
   reduceEvent,
@@ -24,7 +24,7 @@ import {
   waitingLine,
   type HeaderInfo,
 } from "../src/host/render.ts";
-import { PaneWriter } from "../src/host/tty.ts";
+import { PaneWriter } from "../src/ui/tty.ts";
 
 const SGR_RE = /\x1b\[[0-9;]*m/;
 const NON_ASCII_RE = /[^\x20-\x7e\n]/;

@@ -5,6 +5,9 @@
 
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { redactMarkdownSecrets, redactSecrets, stripTerminalEscapes } from "../secrets.ts";
+
+export { redactMarkdownSecrets, redactSecrets, stripTerminalEscapes };
 
 // ---------------------------------------------------------------------------------------------------
 // Targets
@@ -542,7 +545,6 @@ export function toPublicUpdateReport(report: UpdateReport): PublicUpdateReport {
 // ---------------------------------------------------------------------------------------------------
 // Versions
 
-const ANSI = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
 const VERSION_CORE = String.raw`v?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z.-]+)?)`;
 
 /**
@@ -587,7 +589,7 @@ const VERSION_SUFFIXES: Record<TargetId, string> = {
  */
 export function parseVersion(target: TargetId, raw: string | null | undefined): string | null {
   if (raw === null || raw === undefined) return null;
-  const lines = raw.replace(ANSI, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = stripTerminalEscapes(raw).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (target === "muse") {
     for (const line of lines) {
       const build = /^(?:muse(?:\s+code)?\s+)?v?(\d+\.\d+\.\d+)\s*\(\s*(\1-[0-9A-Za-z.-]+)\s*\)$/i.exec(line);
@@ -611,183 +613,6 @@ export function compareUpdateVersions(
 ): "updated" | "already_latest" | "unverified" {
   if (before === null || after === null || before === "" || after === "") return "unverified";
   return before === after ? "already_latest" : "updated";
-}
-
-// ---------------------------------------------------------------------------------------------------
-// Secret redaction
-
-const MASK = "***";
-
-const SECRET_PATTERNS: Array<[RegExp, string]> = [
-  // Credentials in URLs: https://user:pass@host -> https://***@host
-  [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@?#]+@/gi, `$1${MASK}@`],
-  // Headers.
-  [/\b((?:Proxy-)?Authorization)(\s*:\s*)[^\r\n]*/gi, `$1$2${MASK}`],
-  [/\b((?:Set-)?Cookie)(\s*:\s*)[^\r\n]*/gi, `$1$2${MASK}`],
-  [/\b(X-API-Key|X-Auth-Token|Api-Key)(\s*:\s*)[^\s,;]+/gi, `$1$2${MASK}`],
-  [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{4,}/gi, `$1 ${MASK}`],
-  // Well-known token formats.
-  [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, MASK],
-  [/\bgithub_pat_[A-Za-z0-9_]{16,}/g, MASK],
-  [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, MASK],
-  [/\bglpat-[A-Za-z0-9_-]{16,}/g, MASK],
-  [/\bxox[abprs]-[A-Za-z0-9-]{8,}/g, MASK],
-  [/\bAKIA[0-9A-Z]{16}\b/g, MASK],
-  [/\b(?:sk|pk)[-_][A-Za-z0-9_-]{8,}/g, MASK],
-  // key=value and key: value for secret-looking keys, including quoted JSON keys. A quoted value is
-  // consumed whole, spaces included (`"password": "two words"`), before a bare value is.
-  [
-    /\b((?:[A-Za-z0-9]+[_.-])*(?:token|secret|password|passwd|api[_-]?key|apikey|access[_-]?key|auth))\b(["']?)(\s*[=:]\s*)"(?!\*\*\*")(?:[^"\\\r\n]|\\.)*"/gi,
-    `$1$2$3"${MASK}"`,
-  ],
-  [
-    /\b((?:[A-Za-z0-9]+[_.-])*(?:token|secret|password|passwd|api[_-]?key|apikey|access[_-]?key|auth))\b(["']?)(\s*[=:]\s*)'(?!\*\*\*')[^'\r\n]*'/gi,
-    `$1$2$3'${MASK}'`,
-  ],
-  [BARE_SECRET_VALUE(false), `$1$2$3$4${MASK}`],
-];
-
-/**
- * An unquoted value of a secret-looking key. In Markdown a backtick ends it too, so a code span
- * such as `` `API_KEY=v` `` keeps its closing backtick.
- */
-function BARE_SECRET_VALUE(markdown: boolean): RegExp {
-  const value = markdown ? String.raw`[^\s"'&,;}\x60]+` : String.raw`[^\s"'&,;}]+`;
-  return new RegExp(
-    String.raw`\b((?:[A-Za-z0-9]+[_.-])*(?:token|secret|password|passwd|api[_-]?key|apikey|access[_-]?key|auth))\b(["']?)(\s*[=:]\s*)(["']?)(?!\*\*\*)` + value,
-    "gi",
-  );
-}
-
-/** The same patterns, with the Markdown-aware bare value. */
-const MARKDOWN_SECRET_PATTERNS: Array<[RegExp, string]> = [
-  ...SECRET_PATTERNS.slice(0, -1), [BARE_SECRET_VALUE(true), `$1$2$3$4${MASK}`],
-];
-
-/**
- * An HTTP(S) or SSH URL embedded in free text: scheme, optional userinfo, host and path, then an
- * optional query and fragment. Redaction keeps only scheme, host and path, so a transport error or
- * log line can never carry URL credentials or a signed query
- * (`https://user:pass@host/path?sig=abc#frag` -> `https://host/path`).
- */
-const EMBEDDED_URL = urlPattern();
-
-/**
- * Outside a Markdown link destination (handled in `redactUrls`), a `)` or `]` ends a URL when only
- * closing punctuation comes before whitespace, a `[`, or the end, and a `]` also before a `(`
- * (`[https://h/x](...)`). Anywhere else it stays part of the URL, so a query after it
- * (`https://h/p)?sig=abc`, `https://h/a(1)(2)?sig=abc`) is still dropped.
- */
-function urlPattern(): RegExp {
-  const closing = String.raw`[)\]}>.,;:!?*_\x60]*`;
-  const end = String.raw`(?:\)(?=${closing}(?:[\s\[]|$))|\](?=${closing}(?:[\s\[(]|$)))`;
-  const hostPath = String.raw`(?:(?!${end})[^\s'"<>?#])*`;
-  const tail = String.raw`(?:[?#](?:(?!${end})[^\s'"<>])*)?`;
-  return new RegExp(String.raw`\b((?:https?|ssh):\/\/)(?:[^\s'"<>/?#]*@)?(${hostPath})(${tail})`, "gi");
-}
-
-/** A URL already cut at its end: scheme, optional userinfo, host and path, then query and fragment. */
-const WHOLE_URL = /^((?:https?|ssh):\/\/)(?:[^\s'"<>/?#]*@)?([^?#]*)([\s\S]*)$/i;
-
-/**
- * Where a Markdown link destination that starts at `start` ends: at the `)` that closes the link
- * (parentheses inside it must balance, as in `[w](https://h/Foo_(bar))`, and an escaped `\)` is part of
- * it), or at a blank or quote.
- */
-function destinationEnd(text: string, start: number): number {
-  let depth = 0;
-  for (let i = start; i < text.length; i++) {
-    const c = text[i]!;
-    if (/[\s'"<>]/.test(c)) return i;
-    // A backslash escapes the punctuation after it (`\)`, `\(`, `\\`), which never closes the link.
-    if (c === "\\" && i + 1 < text.length && /[!-\/:-@\[-`{-~]/.test(text[i + 1]!)) {
-      i++;
-      continue;
-    }
-    if (c === "(") depth++;
-    else if (c === ")" && depth-- === 0) return i;
-  }
-  return text.length;
-}
-
-/** Keep scheme, host and path of every embedded URL; in Markdown also a plain anchor and closing punctuation. */
-function redactUrls(text: string, markdown: boolean): string {
-  const keep = (scheme: string, hostPath: string, tail: string): string => {
-    if (!markdown) return scheme + hostPath;
-    const trailer = URL_TRAILER.exec(tail)![0];
-    const core = tail.slice(0, tail.length - trailer.length);
-    return scheme + hostPath + (PLAIN_ANCHOR.test(core) ? core : "") + trailer;
-  };
-  let out = "";
-  let copied = 0;
-  EMBEDDED_URL.lastIndex = 0;
-  for (let m = EMBEDDED_URL.exec(text); m; m = EMBEDDED_URL.exec(text)) {
-    let end = m.index + m[0].length;
-    let parts: [string, string, string] = [m[1]!, m[2]!, m[3]!];
-    if (text.slice(Math.max(0, m.index - 2), m.index) === "](") {
-      // A Markdown link destination ends at the `)` closing the link, whatever follows it.
-      end = destinationEnd(text, m.index);
-      const whole = WHOLE_URL.exec(text.slice(m.index, end));
-      if (whole) parts = [whole[1]!, whole[2]!, whole[3]!];
-    }
-    out += text.slice(copied, m.index) + keep(...parts);
-    copied = end;
-    EMBEDDED_URL.lastIndex = Math.max(end, m.index + 1);
-  }
-  return out + text.slice(copied);
-}
-
-/** Prose or Markdown punctuation that closes around a URL: `[t](https://h/p?q=1).` ends in `).`. */
-const URL_TRAILER = /[)\]}>.,;:!?*_`]*$/;
-/** A plain in-page anchor (`#tests`, `#L10-L20`): no `=` or `&`, so no parameters. */
-const PLAIN_ANCHOR = /^#[\w.~\/-]*$/;
-
-/**
- * `Basic` followed by something shaped like base64 credentials, not by an ordinary word: at least
- * eight characters with a digit, `+`, `/`, or `=`, or with mixed case inside (`dXNlcjpwYXNz`).
- * "Basic checks passed." and "Basic JavaScript" are prose. An `Authorization:` header is masked whole above.
- */
-const BASIC = /\bBasic(\s+)([A-Za-z0-9+/]+={0,2})(?![A-Za-z0-9+/=])/gi;
-const looksEncoded = (value: string): boolean =>
-  (value.length >= 8 && (/[0-9+/=]/.test(value) || (value.match(/[a-z][A-Z]/g)?.length ?? 0) >= 2)) || decodesToPair(value);
-
-/**
- * Whether `value` is canonical base64 for a printable `user:password` pair, as Basic credentials
- * are, however short (`ZGVtbzph` is `demo:a`). An English word is never canonical base64 of
- * printable text containing a colon, so "Basic checks" and "Basic auth" stay prose.
- */
-function decodesToPair(value: string): boolean {
-  if (value.length < 4 || value.length % 4 !== 0) return false;
-  const bytes = Buffer.from(value, "base64");
-  if (bytes.toString("base64") !== value) return false;
-  const decoded = bytes.toString("utf8");
-  // A colon at index 0 is an empty user name (`:password`), still a credential pair.
-  return decoded.includes(":") && !decoded.includes("\uFFFD") && !/[\x00-\x1f\x7f]/.test(decoded);
-}
-
-/** Strip terminal escapes, drop URL credentials, queries and fragments, and mask anything that looks like a credential. */
-export function redactSecrets(text: string): string {
-  return redact(text, false);
-}
-
-/**
- * redactSecrets for Markdown a person reads: a URL keeps the punctuation that closes around it and
- * a plain in-page anchor, so a link such as `[tests](https://h/guide#tests).` survives intact.
- * Credentials, queries, and parameter-bearing fragments are still dropped.
- */
-export function redactMarkdownSecrets(text: string): string {
-  return redact(text, true);
-}
-
-/** Remove terminal escape sequences (colors, cursor moves, OSC titles and links). */
-export function stripTerminalEscapes(text: string): string {
-  return text.replace(ANSI, "");
-}
-
-function redact(text: string, markdown: boolean): string {
-  let out = redactUrls(stripTerminalEscapes(text), markdown);
-  for (const [pattern, replacement] of markdown ? MARKDOWN_SECRET_PATTERNS : SECRET_PATTERNS) out = out.replace(pattern, replacement);
-  return out.replace(BASIC, (all, gap: string, value: string) => (looksEncoded(value) ? `Basic${gap}${MASK}` : all));
 }
 
 // ---------------------------------------------------------------------------------------------------

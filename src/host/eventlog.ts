@@ -2,7 +2,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, openSync, r
 import { join } from "node:path";
 import type { z } from "zod";
 import { epochLeasePath, isCurrentEpoch, readHostLease, StaleEpochError, syncDirectory } from "./hoststate.ts";
-import { LogEvent } from "./protocol.ts";
+import { LogEvent } from "../protocol/host.ts";
 
 export { StaleEpochError } from "./hoststate.ts";
 

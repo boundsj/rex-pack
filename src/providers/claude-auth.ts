@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import type { Failure } from "../host/session.ts";
+import type { Failure } from "../protocol/session.ts";
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)

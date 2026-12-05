@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Job } from "../src/store.ts";
-import type { LogEvent } from "../src/host/protocol.ts";
+import type { LogEvent } from "../src/protocol/host.ts";
 import {
   AUTO_RESUME_CAP, AUTO_RESUME_WINDOW_MS, autoResumesPath, evaluateResume, recentAutoResumeCount, reserveAutoResume,
   type ResumeDecision, type ResumeEvalInput,

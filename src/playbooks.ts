@@ -1,12 +1,12 @@
 // Saved playbooks: Markdown files in the rex-pack config folder that tell the parent agent how to run
 // the pack. rex-pack only lists and removes them; it never runs a playbook's steps.
-import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { configPath, type Config } from "./config.ts";
 import { parseFrontMatter, type FrontValue } from "./frontmatter.ts";
+import { expandHome } from "./sys/fs.ts";
+import { gitRevParse } from "./sys/process.ts";
 import { resolveWorker } from "./workers.ts";
 
 export const PLAYBOOK_NAME = /^[a-z0-9][a-z0-9_-]*$/;
@@ -78,24 +78,9 @@ export function playbooksDir(): string {
   return join(dirname(resolve(configPath())), "playbooks");
 }
 
-/** `~` and `~/x` only; `~user` is left as is. */
-export function expandHome(path: string): string {
-  if (path === "~") return homedir();
-  if (path.startsWith("~/")) return join(homedir(), path.slice(2));
-  return path;
-}
 
 // ---------------------------------------------------------------------------------------------
 // Repo identity
-
-// Variables that point git at a repository other than the one holding `dir`: git's own
-// `rev-parse --local-env-vars` list (git 2.54) plus the two discovery limits.
-const GIT_LOCATION_ENV = [
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
-  "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
-  "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
-  "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-];
 
 type RepoLookup = { id: string | null } | { error: string };
 
@@ -111,11 +96,8 @@ const NOT_A_REPO =
 function repoLookup(dir: string, cache: Map<string, RepoLookup>): RepoLookup {
   const hit = cache.get(dir);
   if (hit) return hit;
-  const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" }; // fixed locale: the "not a git repository" check reads stderr
-  for (const name of GIT_LOCATION_ENV) delete env[name];
-  const r = spawnSync("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
-    encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"], timeout: 5_000,
-  });
+  // gitRevParse runs in the C locale, which the "not a git repository" check below relies on.
+  const r = gitRevParse(dir, ["--path-format=absolute", "--git-common-dir"]);
   let found: RepoLookup;
   if (r.status === 0) {
     try {

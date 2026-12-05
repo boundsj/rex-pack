@@ -63,8 +63,8 @@ const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
   },
   {
     name: "a new provider importing the host runtime",
-    expect: /error arch\/layer-dag src\/providers\/zz\.ts: provider imports host runtime src\/host\/session\.ts/,
-    change: (root) => writeFileSync(join(root, "src/providers/zz.ts"), 'import "../host/session.ts";\n'),
+    expect: /error arch\/layer-dag src\/providers\/zz\.ts: provider imports host runtime src\/host\/eventlog\.ts/,
+    change: (root) => writeFileSync(join(root, "src/providers/zz.ts"), 'import "../host/eventlog.ts";\n'),
   },
   {
     name: "a registered tool missing from TOOL_NAMES",
@@ -73,8 +73,8 @@ const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
   },
   {
     name: "a stale allowlist entry",
-    expect: /error stale-allowlist arch\/no-cycles src\/host\/locks\.ts: no longer violates/,
-    change: (root) => edit(root, "src/host/locks.ts", /^import [^\n]*"\.\/hoststate\.ts";\n/m, ""),
+    expect: /error stale-allowlist comments\/no-historical-tags src\/providers\/codex-requests\.ts: no longer violates/,
+    change: (root) => edit(root, "src/providers/codex-requests.ts", " (plan §2.4)", ""),
   },
 ];
 

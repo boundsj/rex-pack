@@ -8,9 +8,9 @@ import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { AccountInfo, ModelInfo, Options, SDKUserMessage, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { EventLog, readEvents } from "../src/host/eventlog.ts";
-import { LogEvent, type HostSpec } from "../src/host/protocol.ts";
+import { LogEvent, type HostSpec } from "../src/protocol/host.ts";
 import { renderEvents, renderRequest } from "../src/host/render.ts";
-import { Failure, SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/host/session.ts";
+import { Failure, SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/protocol/session.ts";
 import { ClaudeSession, claudeAccountFingerprint, inspectClaudeTranscript, type ClaudeQuery } from "../src/providers/claude.ts";
 import { classifyClaudeFailure } from "../src/providers/claude-errors.ts";
 

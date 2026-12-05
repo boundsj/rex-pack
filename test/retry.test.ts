@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { LogEvent } from "../src/host/protocol.ts";
+import type { LogEvent } from "../src/protocol/host.ts";
 import {
   BACKOFF_BUDGET_MS, BACKOFF_SCHEDULE_MS, chainForRootTurn, deterministicContinuationId, isRetryableTransient, nextBackoffDelay,
   QUIET_PROBE_MS, supportsAutoRetry, TRANSIENT_NUDGE, USAGE_LIMIT_NUDGE,

@@ -4,17 +4,18 @@
 // the job. A real run checks each job again under its pane lock, deletes the row only if no column
 // changed, and removes the job's folders after that.
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
-import { join, relative, resolve, isAbsolute, sep } from "node:path";
+import { join, resolve } from "node:path";
 import { recordedSocketIdentity, socketIdentity } from "./host/control.ts";
 import { readEvents } from "./host/eventlog.ts";
 import {
   claimedEpochs, eventsForEpoch, hostLiveness, isJobId, isPathComponent, legacyLiveHost, LegacyHostError, readEpochClaim, readHostLease, stopRecordPath, takeJobLock, withLeaseLock,
   type HostLease,
 } from "./host/hoststate.ts";
-import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "./host/protocol.ts";
+import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "./protocol/host.ts";
 import { nonTerminal, worktreeOf, type Ctx } from "./jobs.ts";
 import { paneState } from "./rex.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";
+import { inside } from "./sys/fs.ts";
 import { providerExitUnconfirmed } from "./transports/host.ts";
 
 export const DEFAULT_PRUNE_AGE = "30d";
@@ -102,10 +103,6 @@ export function emptyReport(cutoff: number, dryRun: boolean): PruneReport {
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT";
-const inside = (parent: string, path: string) => {
-  const rel = relative(parent, path);
-  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep));
-};
 
 type Spawned = Extract<LogEvent, { type: "provider.spawned" }>;
 

@@ -1,8 +1,8 @@
 // Group saved workers into the accounts whose usage rex-pack reads (one probe per account).
 
-import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, resolve } from "node:path";
 import type { Config } from "../config.ts";
+import { resolveCommand } from "../sys/process.ts";
 import { listWorkers, resolveWorker } from "../workers.ts";
 import { isUsageProvider, type UsageAccount, type UsageProvider } from "./types.ts";
 
@@ -26,25 +26,10 @@ const CONFIG_VARIABLES: Partial<Record<UsageProvider, string>> = {
   opencode: "OPENCODE_CONFIG_DIR",
 };
 
-/** Like `resolveCommand`, but looks in the given env's PATH and the given cwd. */
-export function resolveCommandInEnv(command: string, env: NodeJS.ProcessEnv, cwd: string): string | null {
-  const candidates = command.includes("/")
-    ? [resolve(cwd, command)]
-    : (env.PATH ?? "").split(delimiter).filter((d) => d.length > 0).map((d) => resolve(cwd, d, command));
-  for (const candidate of candidates) {
-    try {
-      accessSync(candidate, constants.X_OK);
-      if (statSync(candidate).isFile()) return candidate;
-    } catch {
-      // try the next one
-    }
-  }
-  return null;
-}
-
 export function usageAccounts(config: Config, opts: UsageAccountsOptions = {}): UsageAccount[] {
   const env = opts.env ?? process.env;
   const cwd = opts.cwd ?? process.cwd();
+  const dirs = (env.PATH ?? "").split(delimiter).filter((d) => d.length > 0);
   const groups = new Map<string, UsageAccount>();
   for (const { name } of listWorkers(config)) {
     let worker;
@@ -55,7 +40,7 @@ export function usageAccounts(config: Config, opts: UsageAccountsOptions = {}): 
     }
     const provider = worker.adapter.name;
     if (!isUsageProvider(provider)) continue;
-    const command = resolveCommandInEnv(worker.command, env, cwd);
+    const command = resolveCommand(worker.command, cwd, dirs) ?? null;
     const variable = CONFIG_VARIABLES[provider];
     const raw = variable ? env[variable] : undefined;
     const configDir = raw === undefined ? null : raw === "" ? "" : resolve(cwd, raw);

@@ -4,11 +4,11 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
-import type { HostSpec } from "../host/protocol.ts";
+import type { HostSpec } from "../protocol/host.ts";
 import {
   Failure, sanitizeToolOptionalFields, transportFailure,
   type Capabilities, type ProviderSession, type SessionHooks, type ToolOptionalData,
-} from "../host/session.ts";
+} from "../protocol/session.ts";
 import { mapAcpToolCall, type AcpToolCallInput, type ToolEventPayload } from "./acp-tools.ts";
 import { JsonRpc, RpcError, RpcTransportError, type RpcId } from "./jsonrpc.ts";
 import { isCanonicalReportPath, logReportWrite } from "./policy.ts";

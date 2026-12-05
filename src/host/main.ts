@@ -6,10 +6,10 @@ import { providers } from "../providers/index.ts";
 import { fakeProvider } from "./fake.ts";
 import { runHost } from "./host.ts";
 import { validateState } from "./hoststate.ts";
-import { HostSpec } from "./protocol.ts";
+import { HostSpec } from "../protocol/host.ts";
 import { BACKOFF_SCHEDULE_MS } from "./retry.ts";
 import { safeText } from "./render.ts";
-import type { SessionHooks } from "./session.ts";
+import type { SessionHooks } from "../protocol/session.ts";
 
 async function main(args: string[]): Promise<void> {
   if (args.length === 1 && args[0] === "--version") {

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { Options, SDKMessage, SDKUserMessage, SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import { claudeEnvironment } from "../providers/claude-auth.ts";
-import { spawnSupervised, type SupervisedChild } from "./cli-sources.ts";
+import { spawnSupervised, type SupervisedChild } from "../sys/process.ts";
 import {
   makeWindow, normalizeTimestamp, safeLabel, unknownReading,
   type SourceContext, type UsageAccount, type UsageReading, type UsageSource, type UsageWindow,

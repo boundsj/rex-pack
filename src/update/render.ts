@@ -6,10 +6,10 @@
 // writes an escape sequence, so logs and pipes get stable, append-only text.
 
 import {
-  MAX_CONTENT_WIDTH, SPINNER_ASCII, SPINNER_UTF8, bold, displayWidth, dim, formatDuration, green, paint, red,
+  MAX_CONTENT_WIDTH, SPINNER_ASCII, SPINNER_UTF8, bold, detectRenderOptions, displayWidth, dim, formatDuration, green, paint, positiveInt, red,
   renderProgressBar, singleLine, truncateWidth, wrapWidthLossless, wrapWidthWithFirstLine,
-} from "../host/format.ts";
-import { PaneWriter } from "../host/tty.ts";
+} from "../ui/format.ts";
+import { PaneWriter } from "../ui/tty.ts";
 import { hostKey, type ExecutedUpdateReport, type UpdateEvent } from "./runner.ts";
 import {
   redactHostText, redactSecrets,
@@ -42,12 +42,6 @@ export interface ResolveRenderInput {
   env?: NodeJS.ProcessEnv | undefined;
 }
 
-function positiveInt(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.floor(value);
-  if (typeof value === "string" && /^\d+$/.test(value.trim()) && Number(value) > 0) return Number(value.trim());
-  return undefined;
-}
-
 export function clampWidth(width: number): number {
   return Math.min(MAX_CONTENT_WIDTH, Math.max(MIN_RENDER_WIDTH, Math.floor(width)));
 }
@@ -60,10 +54,10 @@ export function resolveRenderOptions(input: ResolveRenderInput = {}): RenderOpti
   const env = input.env ?? process.env;
   const stdout = input.stdout;
   const tty = Boolean(stdout?.isTTY);
-  const plain = !tty || Boolean(input.noColor) || Boolean(input.ascii) || Boolean(env.NO_COLOR) || env.TERM === "dumb";
-  const columns = (tty ? positiveInt(stdout?.columns) : undefined) ?? positiveInt(env.COLUMNS) ?? 80;
+  const { color, width } = detectRenderOptions(env, stdout, undefined, input);
+  const columns = (tty ? width : undefined) ?? positiveInt(env.COLUMNS) ?? 80;
   const rows = tty ? positiveInt(stdout?.rows) : undefined;
-  const opts: RenderOptions = { width: clampWidth(columns), color: !plain, utf8: !plain, tty };
+  const opts: RenderOptions = { width: clampWidth(columns), color, utf8: color, tty };
   if (rows !== undefined) opts.height = rows;
   return opts;
 }
