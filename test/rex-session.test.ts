@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { launch, recover, type Ctx } from "../src/jobs.ts";
+import { fakeRex, type Call } from "./fake-rex-cli.ts";
 import { prune } from "../src/prune.ts";
 import {
   checkRexReachable, inspectBlock, inspectSession, sanitizedRexEnv, sessionRex, type HttpRexSessionState, type OpenPane,
@@ -14,115 +15,6 @@ import { Store, type Job } from "../src/store.ts";
 import { PaneTransport } from "../src/transports/pane.ts";
 import { Config, setField } from "../src/config.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
-
-interface World {
-  sessions: Record<string, { label: string; active: string | null; windows: Array<{ id: string; focused: string | null }> }>;
-  blocks: Record<string, string>;
-  up: boolean;
-  n: number;
-  /** Replies forced by args prefix, checked before the model. */
-  force: Array<{ prefix: string[]; code: number; stdout: string }>;
-}
-
-interface Call {
-  args: string[];
-  stdin: string | null;
-  env: { REX_SESSION: string | null; REX_BLOCK: string | null };
-}
-
-// A fake `rex`: state in world.json, one JSON line per call in calls.log.
-const SHIM = (dir: string) => `#!/usr/bin/env node
-const fs = require("node:fs");
-const path = require("node:path");
-const dir = ${JSON.stringify(dir)};
-const statePath = path.join(dir, "world.json");
-const world = JSON.parse(fs.readFileSync(statePath, "utf8"));
-const args = process.argv.slice(2);
-const stdin = args.at(-1) === "-" ? fs.readFileSync(0, "utf8") : null;
-fs.appendFileSync(path.join(dir, "calls.log"), JSON.stringify({
-  args, stdin, env: { REX_SESSION: process.env.REX_SESSION ?? null, REX_BLOCK: process.env.REX_BLOCK ?? null },
-}) + "\\n");
-const save = () => fs.writeFileSync(statePath, JSON.stringify(world));
-const out = (v) => { process.stdout.write(typeof v === "string" ? v : JSON.stringify(v)); process.exit(0); };
-const fail = (code, msg) => { process.stderr.write(msg + "\\n"); process.exit(code); };
-const id = (kind) => kind + ":00000000-0000-4000-8000-" + String(++world.n).padStart(12, "0");
-const flag = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
-for (const f of world.force) {
-  if (f.prefix.every((p, i) => args[i] === p)) {
-    if (f.code !== 0) fail(f.code, "forced");
-    out(f.stdout);
-  }
-}
-const findSession = (t) => world.sessions[t] ? t
-  : Object.keys(world.sessions).find((s) => world.sessions[s].label === t) ?? world.blocks[t];
-const newBlock = (sid) => { const b = id("block"); world.blocks[b] = sid; return b; };
-const cmd = args.slice(0, 2).join(" ");
-if (cmd === "api call" && args[2] === "server.status") {
-  if (!world.up) fail(1, "no server");
-  out({ pid: 1 });
-}
-if (!world.up) fail(1, "no server");
-if (cmd === "block inspect") {
-  const b = args.at(-1);
-  if (!world.blocks[b]) fail(3, "not found");
-  out({ session_id: world.blocks[b], block: { block_id: b } });
-}
-if (cmd === "session inspect") {
-  const s = findSession(args.at(-1));
-  if (!s) fail(3, "not found");
-  const rec = world.sessions[s];
-  out({ session_id: s, label: rec.label, active_window_id: rec.active,
-    windows: rec.windows.map((w) => ({ window_id: w.id, focused_block_id: w.focused })) });
-}
-if (cmd === "api call" && args[2] === "session.create") {
-  const req = JSON.parse(stdin);
-  const s = id("session");
-  const w = id("window");
-  const b = newBlock(s);
-  world.sessions[s] = { label: req.label, active: w, windows: [{ id: w, focused: b }] };
-  save();
-  out({ session_id: s, initial_windows: [{ window_id: w, block_ids: [b] }] });
-}
-if (args[0] === "split") {
-  const b = flag("-b");
-  const s = flag("-s");
-  if (!world.blocks[b] || (s && world.blocks[b] !== s)) fail(3, "not found");
-  const nb = newBlock(world.blocks[b]);
-  save();
-  out({ block_ids: [nb] });
-}
-if (args[0] === "run") {
-  const s = flag("-s");
-  if (!world.sessions[s]) fail(3, "session_not_found");
-  const w = id("window");
-  const b = newBlock(s);
-  world.sessions[s].windows.push({ id: w, focused: b });
-  world.sessions[s].active = w;
-  save();
-  out({ block_ids: [b] });
-}
-fail(4, "unhandled: " + args.join(" "));
-`;
-
-function fakeRex(t: TestContext, world: Partial<World> = {}) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-rexsession-")));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const rexBin = join(dir, "rex");
-  writeFileSync(rexBin, SHIM(dir), { mode: 0o755 });
-  writeFileSync(join(dir, "calls.log"), "");
-  const write = (w: World) => writeFileSync(join(dir, "world.json"), JSON.stringify(w));
-  write({ sessions: {}, blocks: {}, up: true, n: 0, force: [], ...world });
-  const read = (): World => JSON.parse(readFileSync(join(dir, "world.json"), "utf8"));
-  const calls = (): Call[] => readFileSync(join(dir, "calls.log"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  const update = (fn: (w: World) => void) => {
-    const w = read();
-    fn(w);
-    write(w);
-  };
-  // Everything spawned sees a parent shell's Rex variables; sessionRex must strip them.
-  const env = { ...process.env, REX_SESSION: "session:inherited", REX_BLOCK: "block:inherited" };
-  return { rexBin, env, read, calls, update, clearCalls: () => writeFileSync(join(dir, "calls.log"), "") };
-}
 
 const pane = (over: Partial<OpenPane> = {}): OpenPane => ({
   dir: "/work/app", label: "job-1", command: "codex", args: ["--model", "m"], anchor: "mcp:abc", split: "right", ...over,
@@ -297,6 +189,94 @@ test("a closed on-demand session is recreated; a closed explicit session is an e
   await assert.rejects(explicit.open(pane()), /Rex session mine was not found/);
   assert.ok(!f.calls().some((c) => c.args[2] === "session.create"));
   assert.deepEqual(state.session, before);
+});
+
+// Resume hands sessionRex the job's recorded session; it reopens there while that session is open.
+async function seedSession(f: ReturnType<typeof fakeRex>, label = "seed") {
+  const proc = { rexBin: f.rexBin, env: f.env };
+  const block = await sessionRex({ attachedBlockId: null, session: null }, proc).open(pane({ label }));
+  return { block, sid: f.read().blocks[block]! };
+}
+
+test("resume hint: a reconnected MCP session splits beside the job's open pane in its recorded session", async (t) => {
+  const f = fakeRex(t);
+  const s1 = await seedSession(f);
+  f.clearCalls();
+  const state: HttpRexSessionState = { attachedBlockId: null, session: null };
+  const rex = sessionRex(state, { rexBin: f.rexBin, env: f.env });
+
+  const block = await rex.open(pane({ label: "resumed", anchor: s1.block, split: "below", session: s1.sid }));
+
+  assert.deepEqual(verbs(f.calls()), ["session inspect", "block inspect", "split -s"]);
+  assert.deepEqual(f.calls()[2]!.args.slice(0, 7), ["split", "-s", s1.sid, "-b", s1.block, "--split", "below"]);
+  assert.equal(f.read().blocks[block], s1.sid);
+  assert.equal(rex.sessionId!(), s1.sid, "the session the pane opened in");
+  assert.equal(state.session, null, "the MCP session's own Rex session is not taken over");
+  assert.ok(!f.calls().some((c) => c.args[2] === "session.create"));
+});
+
+test("resume hint: the recorded session wins over the caller's default session", async (t) => {
+  const f = fakeRex(t);
+  const s1 = await seedSession(f, "s1");
+  const state: HttpRexSessionState = { attachedBlockId: null, session: null };
+  const proc = { rexBin: f.rexBin, env: f.env };
+  await sessionRex(state, proc).open(pane({ label: "default" }));
+  const s2 = state.session!.sessionId;
+  assert.notEqual(s1.sid, s2);
+
+  // The old pane is still open in S1: split beside it there.
+  const rex = sessionRex(state, proc);
+  assert.equal(rex.sessionId!(), s2, "before any open: the default session");
+  const beside = await rex.open(pane({ label: "r1", anchor: s1.block, split: "below", session: s1.sid }));
+  assert.equal(f.read().blocks[beside], s1.sid);
+  assert.equal(rex.sessionId!(), s1.sid);
+
+  // The old pane is gone but S1 is open: add a pane to S1 (Case 3), not to S2.
+  f.clearCalls();
+  const rex2 = sessionRex(state, proc);
+  const added = await rex2.open(pane({ label: "r2", anchor: "mcp:abc", session: s1.sid }));
+  assert.equal(f.read().blocks[added], s1.sid);
+  assert.deepEqual(verbs(f.calls()), ["session inspect", "session inspect", "split -s"]);
+  assert.equal(rex2.sessionId!(), s1.sid);
+  assert.equal(state.session!.sessionId, s2, "the default session is unchanged");
+
+  // An explicit session argument is never overridden by the hint.
+  const explicit = sessionRex(state, { ...proc, targetSession: { sessionId: s2, sessionLabel: null }, explicitSession: true });
+  const there = await explicit.open(pane({ label: "r3", session: s1.sid }));
+  assert.equal(f.read().blocks[there], s2);
+});
+
+test("resume hint: a recorded session that is gone falls back to the default session, or a new one", async (t) => {
+  const f = fakeRex(t);
+  const proc = { rexBin: f.rexBin, env: f.env };
+  const s1 = await seedSession(f, "s1");
+  f.update((w) => {
+    delete w.sessions[s1.sid];
+    delete w.blocks[s1.block];
+  });
+
+  // Reconnected, no default session yet: a new session is created and reported.
+  const fresh: HttpRexSessionState = { attachedBlockId: null, session: null };
+  const rex = sessionRex(fresh, proc);
+  f.clearCalls();
+  const created = await rex.open(pane({ label: "r1", anchor: s1.block, session: s1.sid }));
+  assert.deepEqual(verbs(f.calls()), ["session inspect", "api call session.create"]);
+  assert.ok(fresh.session);
+  assert.notEqual(fresh.session.sessionId, s1.sid);
+  assert.equal(f.read().blocks[created], fresh.session.sessionId);
+  assert.equal(rex.sessionId!(), fresh.session.sessionId);
+
+  // With a default session: the pane goes there.
+  const rex2 = sessionRex(fresh, proc);
+  const added = await rex2.open(pane({ label: "r2", session: s1.sid }));
+  assert.equal(f.read().blocks[added], fresh.session.sessionId);
+  assert.equal(rex2.sessionId!(), fresh.session.sessionId);
+
+  // Rex could not say: same fallback, and the default session is not dropped.
+  f.update((w) => { w.force = [{ prefix: ["session", "inspect", "--autostart=false", "--json", "--", s1.sid], code: 1, stdout: "" }]; });
+  const rex3 = sessionRex(fresh, proc);
+  const third = await rex3.open(pane({ label: "r3", session: s1.sid }));
+  assert.equal(f.read().blocks[third], fresh.session.sessionId);
 });
 
 test("every rex call runs without REX_SESSION and REX_BLOCK", async (t) => {

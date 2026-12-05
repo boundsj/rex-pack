@@ -89,6 +89,8 @@ function hostArgs(specFile: string): string[] {
 export interface ResumeOpen {
   anchor: string;
   split: "right" | "below";
+  /** The Rex session the job last ran in, for a session-aware Rex to reopen it there. */
+  session?: string;
   opened: (block: string, epoch: number) => void;
   timeoutMs?: number;
   /** An absolute deadline (ms since the epoch) shared with the caller's wait; wins over timeoutMs. */
@@ -439,7 +441,7 @@ export class HostTransport implements Transport {
    * rewritten atomically with the new epoch and plan; the new host claims the epoch itself. Returns
    * once the new epoch has started and its provider is ready; reconciliation continues in the host.
    */
-  async resume(job: Job, plan: ResumePlan, { anchor, split, opened, timeoutMs, deadline: until, signal, ended }: ResumeOpen): Promise<ResumeOutcome> {
+  async resume(job: Job, plan: ResumePlan, { anchor, split, session, opened, timeoutMs, deadline: until, signal, ended }: ResumeOpen): Promise<ResumeOutcome> {
     const hostDir = this.directory(job);
     const refuse = (detail: string, held = false): ResumeOutcome => ({ ok: false, block: null, epoch: null, status: "error", held, detail });
     // A live host of an older (or not yet known) protocol, perhaps one that claimed or published while
@@ -497,7 +499,9 @@ export class HostTransport implements Transport {
     // Diagnostic captures share the resume's budget and cancellation: the job lock is held here.
     const bounds = { deadline, ...(signal ? { signal } : {}) };
     try {
-      block = await this.rex.open({ dir: spec.workdir, label: job.label, command: process.execPath, args: hostArgs(file), anchor, split });
+      block = await this.rex.open({
+        dir: spec.workdir, label: job.label, command: process.execPath, args: hostArgs(file), anchor, split, ...(session ? { session } : {}),
+      });
       opened(block, epoch);
       const start = Date.now();
       deadline = until ?? start + (timeoutMs ?? 90_000);
