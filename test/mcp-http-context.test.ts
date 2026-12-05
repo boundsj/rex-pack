@@ -128,7 +128,7 @@ interface FixtureOptions {
 
 async function fixture(t: TestContext, options: FixtureOptions = {}) {
   const shared = options.shared;
-  const root = shared?.root ?? tempDir(t, "rex-pack-http-");
+  const root = shared?.root ?? realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-http-")));
   const stateDir = join(root, "state");
   const defaultDir = join(root, "default");
   mkdirSync(join(stateDir, "jobs"), { recursive: true });
@@ -209,16 +209,20 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
   });
   if (!shared) {
     t.after(async () => {
-      for (const job of ctx.store.list()) {
-        if (script && running(job.block_id ? hosts.get(job.block_id) : undefined)) await transportFor(job, ctx).stop(job).catch(() => undefined);
-        rmSync(socketFor(hostDirectory(stateDir, job.id), job.id), { force: true });
+      try {
+        for (const job of ctx.store.list()) {
+          if (script && running(job.block_id ? hosts.get(job.block_id) : undefined)) await transportFor(job, ctx).stop(job).catch(() => undefined);
+          rmSync(socketFor(hostDirectory(stateDir, job.id), job.id), { force: true });
+        }
+        for (const child of hosts.values()) {
+          if (!running(child)) continue;
+          child.kill("SIGKILL");
+          await once(child, "exit");
+        }
+        ctx.store.close();
+      } finally {
+        rmSync(root, { recursive: true, force: true });
       }
-      for (const child of hosts.values()) {
-        if (!running(child)) continue;
-        child.kill("SIGKILL");
-        await once(child, "exit");
-      }
-      ctx.store.close();
     });
   }
 
@@ -566,6 +570,7 @@ test("real sessionRex: X-Rex-Block's first launch splits beside the attached pan
   assert.equal(cli.read().blocks[job.block_id!], sid);
   assert.equal(job.parent_identity, sid);
   assert.equal(launched.session_id, sid);
+  await until(() => f.events(job.id).some((e) => e.type === "turn.started"), "turn 1 started");
 });
 
 test("real sessionRex: a reconnected MCP session resumes a job beside its open pane in the Rex session it ran in", async (t) => {
