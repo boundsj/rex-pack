@@ -1,0 +1,139 @@
+# Remote MCP server over Streamable HTTP
+
+`rex-pack mcp --http` serves the same 20 MCP tools over Streamable HTTP so remote MCP clients (for
+example, an agent running on a cloud box joined to your Tailscale tailnet) can launch and watch
+workers on your Mac or Linux machine without sitting inside a pre-existing Rex pane.
+
+Run **one server per worker machine**. `rex-pack` needs local access to your checkout folders, git
+worktrees, SQLite job store, host Unix sockets, and local Rex Server.
+
+---
+
+## Quick start (background service)
+
+Build and link `rex-pack` on the machine you want to expose, then install the per-user background
+service from your normal login shell (so it captures your `PATH` with `node`, `rex`, and your
+worker CLIs):
+
+```sh
+rex-pack mcp service install
+rex-pack mcp service status
+```
+
+What `service install` does by default:
+
+- Listens on `http://127.0.0.1:7429/mcp`.
+- Generates a `0600` bearer token at `~/.config/rex-pack/mcp-token` (or `$XDG_CONFIG_HOME/rex-pack/mcp-token`) if missing, and reuses it on reinstall. Pass `--generate-token` to rotate it.
+- Sets the default workspace root to `~/Developer` if it exists, else `$HOME` (override with `--default-dir`).
+- **macOS:** installs a `launchd` LaunchAgent (`dev.bounds.rex-pack.mcp`) at `~/Library/LaunchAgents/dev.bounds.rex-pack.mcp.plist` with logs in `~/.local/state/rex-pack/logs/mcp-http.{log,err.log}`.
+- **Linux:** installs a `systemd --user` unit (`rex-pack-mcp.service`) at `~/.config/systemd/user/rex-pack-mcp.service` (logs via `journalctl --user -u rex-pack-mcp.service`). Run `loginctl enable-linger $USER` if you want it to stay up after logout.
+
+### Expose it on your tailnet
+
+`service install` prints the exact `tailscale serve` command for your bind address and path:
+
+```sh
+tailscale serve --bg --set-path=/mcp http://127.0.0.1:7429/mcp
+```
+
+This publishes the server privately to your tailnet at `https://<your-host>.<your-tailnet>.ts.net/mcp`.
+
+> **Never use `tailscale funnel`.** Funnel exposes the endpoint to the public internet. Always use
+> `tailscale serve` (tailnet-only) with bearer authentication enabled.
+
+---
+
+## Connecting a remote MCP client
+
+Configure your client as a **Streamable HTTP** MCP server:
+
+- **URL:** `https://<your-host>.<your-tailnet>.ts.net/mcp`
+- **Header:** `Authorization: Bearer <token>`
+
+Read the token on the host without the trailing newline:
+
+```sh
+tr -d '\n' < ~/.config/rex-pack/mcp-token
+```
+
+If your MCP client only supports **tools** and cannot read **MCP resources**
+(`skill://rex-pack/SKILL.md`), tell it to call the read-only `help` tool to read the full
+`rex-pack` usage guide.
+
+---
+
+## Foreground mode and options
+
+For local testing or custom supervisors, run the HTTP server directly:
+
+```sh
+rex-pack mcp --http \
+  --host 127.0.0.1 \
+  --port 7429 \
+  --path /mcp \
+  --default-dir ~/Developer \
+  --token-file ~/.config/rex-pack/mcp-token
+```
+
+| Setting | Flag | Environment variable | Default |
+| --- | --- | --- | --- |
+| Bind host | `--host` | `REX_PACK_MCP_HOST` | `127.0.0.1` |
+| Bind port | `--port` | `REX_PACK_MCP_PORT` | `7429` |
+| Endpoint path | `--path` | `REX_PACK_MCP_PATH` | `/mcp` |
+| Default folder | `--default-dir` | `REX_PACK_MCP_DEFAULT_DIR` | `config.mcp.defaultDir`, else `~/Developer`, else `$HOME` |
+| Bearer token | `--token-file` | `REX_PACK_MCP_TOKEN_FILE` or `REX_PACK_MCP_TOKEN` | none (loopback only) |
+
+There is intentionally **no `--token` CLI flag**, so secrets never appear in `ps` output, shell
+history, or service unit files. When `REX_PACK_MCP_TOKEN` is used, the server deletes it from
+`process.env` at startup before spawning any child process.
+
+---
+
+## On-demand Rex sessions
+
+HTTP callers do not need a pre-existing `REX_BLOCK`:
+
+- **Lazy session per MCP session:** the first `launch` or `run` in an MCP session creates a labeled
+  Rex session (`rex-pack-<6hex>`) directly with that worker pane (no idle dummy shell pane).
+  Subsequent parallel or follow-up workers split into the same Rex session.
+- **Live visibility:** `launch`, `run`, and `ls` return `session_id` and `session_label` so you can
+  open the session in any Rex client, watch workers live, and approve prompts directly.
+- **Disconnects keep sessions alive:** closing or disconnecting the MCP client never kills Rex
+  sessions or open worker panes. (`launch` + `wait` or `run` with `keep: true` leaves panes open;
+  default `run` closes settled panes.)
+- **Attaching to an existing session or pane:**
+  - Pass `session: "<session-id-or-label>"` on `launch`, `run`, `ls`, `cleanup`, or `recover`.
+    (`ls`, `cleanup`, and `recover` with `session` only touch HTTP-launched jobs, never local
+    terminal-launched panes.)
+  - Or send an `X-Rex-Block: block:<uuid>` header on MCP `initialize` to attach the whole MCP
+    session to an existing open Rex pane.
+
+---
+
+## Security model
+
+- **Loopback by default:** non-loopback binds (including `0.0.0.0`) are refused at startup unless a
+  bearer token is configured.
+- **Constant-time auth before body read:** invalid or missing bearer tokens receive `401` before
+  any request body is read.
+- **`Host` and `Origin` guard:** without a token, only loopback `Host` and `Origin` values are
+  accepted. With a token, any well-formed `Host` is allowed after auth succeeds, and any browser
+  `Origin` must be loopback or match `Host`.
+- **No daemon-cwd auto-trust:** HTTP mode disables `inParentFolder` auto-trust and never falls back
+  to `process.cwd()` or client `roots/list`. Callers pass an explicit `dir` (absolute, or relative
+  to `--default-dir`), and standard `rex-pack` trust, approval, and redaction rules apply.
+- **Stdio unchanged:** `rex-pack mcp` (without `--http`) keeps its strict `REX_BLOCK` verification
+  gate and returns an empty server outside Rex.
+
+---
+
+## Managing and uninstalling the service
+
+```sh
+rex-pack mcp service status                    # running state, PID, URL, auth, log paths, tailscale hint
+rex-pack mcp service install --generate-token  # rotate token and restart the service
+rex-pack mcp service uninstall                 # stop and remove the LaunchAgent / systemd unit
+```
+
+`uninstall` keeps `~/.config/rex-pack/mcp-token` on disk and prints its path so you can delete it
+explicitly if you want. To stop publishing over Tailscale, run `tailscale serve --https=443 off`.

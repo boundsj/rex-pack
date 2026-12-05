@@ -240,11 +240,16 @@ Never hardcode a `REX_BLOCK` value: it has to be the pane the agent is actually 
 
 - **What you get:** the same commands as tools, with the same names and safety rules: `launch`,
   `wait`, `run`, `status`, `result`, `send`, `resume`, `recover`, `approve`, `deny`, `answer`,
-  `cancel`, `cleanup`, `ls`, `workers`, `config`, `playbooks`, `usage`, and `prune`. The skill is
-  served as the resource `skill://rex-pack/SKILL.md`, with a one-line pointer to it. `update`
-  stays CLI-only.
-- **Nothing outside Rex.** If `REX_BLOCK` is unset or Rex doesn't know that pane, the server
-  starts empty: no tools, no instructions, no context cost.
+  `cancel`, `cleanup`, `ls`, `workers`, `config`, `playbooks`, `usage`, `prune`, plus a read-only
+  `help` tool. The skill is served both as the resource `skill://rex-pack/SKILL.md` and via `help`
+  (for clients that don't read MCP resources), with a one-line pointer to them. `update` stays
+  CLI-only.
+- **Nothing outside Rex (stdio).** In default stdio mode, if `REX_BLOCK` is unset or Rex doesn't
+  know that pane, the server starts empty: no tools, no instructions, no context cost.
+- **Remote clients over HTTP.** Run `rex-pack mcp --http` (or `rex-pack mcp service install` for a
+  macOS `launchd` / Linux `systemd --user` background service behind `tailscale serve`) to expose
+  the server over Streamable HTTP with bearer auth and lazy on-demand Rex sessions. See
+  [docs/http-mcp.md](docs/http-mcp.md) for the full setup guide.
 - **Long waits stay alive.** `wait`, `run`, and `resume` send a progress notification every 15
   seconds when the client asks for progress, keeping long calls alive past shorter request timeouts
   when the client resets its timeout on progress and allows enough total time.
