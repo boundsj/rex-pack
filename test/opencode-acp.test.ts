@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { Decision, PolicyDecision, RequestDraft, SessionEvent } from "../src/host/session.ts";
-import type { HostSpec } from "../src/host/protocol.ts";
+import type { Decision, PolicyDecision, RequestDraft, SessionEvent } from "../src/protocol/session.ts";
+import type { HostSpec } from "../src/protocol/host.ts";
 import { providers } from "../src/providers/index.ts";
 
 const fixture = fileURLToPath(new URL("fake-acp.ts", import.meta.url));

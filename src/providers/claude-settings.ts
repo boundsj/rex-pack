@@ -2,8 +2,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from "node:path";
-import type { HostSpec } from "../host/protocol.ts";
-import type { Failure } from "../host/session.ts";
+import type { HostSpec } from "../protocol/host.ts";
+import type { Failure } from "../protocol/session.ts";
 import type { ClaudeSettingsFile } from "./claude-auth.ts";
 import { ClaudeFailure } from "./claude-errors.ts";
 

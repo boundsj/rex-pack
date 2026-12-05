@@ -10,12 +10,12 @@
 // startup dialogs. pi does through an extension rex-pack ships, and runs as a generic agent (no
 // --kind). Any wrapper script or variant of these runs through the config file (`use`).
 
-import { accessSync, constants, statSync } from "node:fs";
-import { delimiter, isAbsolute, resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { workerConfig, type Approvals, type Config, type WorkerConfig } from "./config.ts";
-import type { HostSpec } from "./host/protocol.ts";
+import type { HostSpec } from "./protocol/host.ts";
 import { maskArgs } from "./secrets.ts";
+import { isExecutableFile, resolveCommand, searchPath } from "./sys/process.ts";
 
 export const CLAUDE_WORKER = fileURLToPath(new URL("../libexec/claude-worker", import.meta.url));
 /** Pi extension that reports Pi's state to Rex (Pi has no built-in Rex status). */
@@ -556,39 +556,7 @@ export function onPath(cmd: string, cwd?: string): boolean {
   return resolveCommand(cmd, cwd) !== undefined;
 }
 
-/** The search path when PATH is absent, as POSIX shells and execvp use. */
-const DEFAULT_PATH = ["/usr/bin", "/bin"];
-
-/**
- * The folders a bare command name is looked up in: PATH's entries, the platform default when PATH
- * is absent, and none when it is explicitly empty. An empty entry beside others (`:/usr/bin`,
- * `/usr/bin:`) means the current folder, per POSIX, and resolves from the lookup's `cwd`.
- */
-function searchPath(): string[] {
-  const path = process.env.PATH;
-  if (path === undefined) return process.platform === "win32" ? [] : DEFAULT_PATH;
-  if (path === "") return [];
-  return path.split(delimiter);
-}
-
-/**
- * The executable `command` names: a path (relative to `cwd`, default this process's folder) or a
- * PATH entry. A relative PATH entry (`bin`, or an empty one) is found from `cwd` too, as a shell
- * started there would find it.
- */
-export function resolveCommand(command: string, cwd?: string): string | undefined {
-  const base = cwd ?? process.cwd();
-  const candidates = command.includes("/") ? [resolve(base, command)] : searchPath()
-    .map((directory) => resolve(base, directory, command));
-  return candidates.find((candidate) => {
-    try {
-      accessSync(candidate, constants.X_OK);
-      return statSync(candidate).isFile();
-    } catch {
-      return false;
-    }
-  });
-}
+export { resolveCommand };
 
 /**
  * The command to run for `command` when it is looked up from `cwd`: a relative path, or a bare
@@ -601,15 +569,8 @@ export function pinCommand(command: string, cwd?: string): string {
   if (command.includes("/")) return resolve(base, command);
   for (const directory of searchPath()) {
     const candidate = resolve(base, directory, command);
-    let runs = false;
-    try {
-      accessSync(candidate, constants.X_OK);
-      runs = statSync(candidate).isFile();
-    } catch {
-      runs = false;
-    }
     // The first PATH entry that has it wins, as in a shell. Only a relative entry needs pinning.
-    if (runs) return isAbsolute(directory) ? command : candidate;
+    if (isExecutableFile(candidate)) return isAbsolute(directory) ? command : candidate;
   }
   return command;
 }

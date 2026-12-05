@@ -1,4 +1,4 @@
-import type { Failure } from "../host/session.ts";
+import type { Failure } from "../protocol/session.ts";
 import { RpcError, RpcTimeoutError, RpcTransportError } from "./jsonrpc.ts";
 
 const streamErrors = new Set([

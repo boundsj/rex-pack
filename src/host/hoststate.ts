@@ -1,14 +1,19 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  type Dirent, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync,
+  type Dirent, closeSync, constants, existsSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync,
   realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
-import { setTimeout as sleep } from "node:timers/promises";
-import { HOST_PROTOCOL_VERSION, LogEvent, type HostSpec } from "./protocol.ts";
-import { hostLockKey, takeLock, takeLockSync, type LockKey, type LockRelease } from "./locks.ts";
+import { HOST_PROTOCOL_VERSION, LogEvent, type HostSpec } from "../protocol/host.ts";
+import { inside, syncDirectory, writeFileAtomic, writeFileExclusive } from "../sys/fs.ts";
+import {
+  type GroupIdentity, type HostLiveness, type ProcessIdentity, processInfo, signalProcess as signal, verifyIdentity,
+} from "../sys/process.ts";
+import { hostLockKey, takeLock, takeLockSync, type LockKey, type LockRelease } from "../sys/locks.ts";
+
+export { syncDirectory, writeFileAtomic };
 
 /** A job ID rex-pack could have made: one plain path component. */
 export const isJobId = (id: string): boolean => /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id);
@@ -29,11 +34,6 @@ export const dispatchLockDirectory = (stateDir: string, jobId: string): string =
 /** A name that is one path component: not empty, not "." or "..", and without "/", "\\", or NUL. */
 export const isPathComponent = (name: string): boolean =>
   name !== "" && name !== "." && name !== ".." && !/[/\\\0]/.test(name);
-
-function inside(parent: string, path: string): boolean {
-  const rel = relative(parent, path);
-  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep));
-}
 
 export function validateState(spec: HostSpec, additionalRoots: string[] = []): void {
   const state = realpathSync(spec.stateDir);
@@ -218,13 +218,7 @@ function claimLocked(hostDir: string, epoch: number, info: Omit<HostLease, "epoc
   // empty or partial claim. link fails with EEXIST if someone else claimed the epoch first.
   const temporary = join(dir, `.${epoch}.lease.${randomUUID()}.tmp`);
   try {
-    const fd = openSync(temporary, "wx", 0o600);
-    try {
-      writeFileSync(fd, JSON.stringify(lease) + "\n");
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
+    writeFileExclusive(temporary, JSON.stringify(lease) + "\n");
     linkSync(temporary, epochLeasePath(hostDir, epoch));
   } finally {
     rmSync(temporary, { force: true });
@@ -397,13 +391,7 @@ export const turnInputPath = (hostDir: string, turn: number): string => join(hos
 export function writeTurnInput(hostDir: string, turn: number, text: string): string {
   const dir = join(hostDir, "turns", String(turn));
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const fd = openSync(turnInputPath(hostDir, turn), "wx", 0o600);
-  try {
-    writeFileSync(fd, text);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
+  writeFileExclusive(turnInputPath(hostDir, turn), text);
   syncDirectory(dir);
   syncDirectory(join(hostDir, "turns"));
   // The first turn also created `turns` itself: its entry in the host folder must be durable too.
@@ -419,25 +407,6 @@ export function readTurnInput(hostDir: string, turn: number): string | null {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
-}
-
-/** Replace `path` with `data` atomically and durably: temp file, fsync, rename, folder fsync. */
-export function writeFileAtomic(path: string, data: string, mode = 0o600): void {
-  const dir = dirname(path);
-  const temporary = join(dir, `.${basename(path)}.${randomUUID()}.tmp`);
-  try {
-    const fd = openSync(temporary, "wx", mode);
-    try {
-      writeFileSync(fd, data);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(temporary, path);
-  } finally {
-    rmSync(temporary, { force: true });
-  }
-  syncDirectory(dir);
 }
 
 export function snapshotPath(hostDir: string, turn: number): string {
@@ -485,78 +454,9 @@ export function snapshot(
   return { sha256: createHash("sha256").update(data).digest("hex"), mtime };
 }
 
-export interface ProcessIdentity {
-  pid: number;
-  startedAt: string;
-}
-
-export interface GroupIdentity extends ProcessIdentity {
-  pgid: number;
-}
-
-function signal(target: number, sig: NodeJS.Signals | 0): boolean {
-  try {
-    process.kill(target, sig);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-    throw error;
-  }
-}
-
-/** Suffix that marks a start time read in UTC. Records without it come from earlier versions. */
-export const UTC_TAG = " UTC";
-
-/**
- * The process group and start time of pid, or null if no such process. `lstart` is read in UTC and
- * tagged with UTC_TAG, so a change to the local time zone can't make a live process look like a
- * different one. With utc = false it is read in the system zone, untagged, as earlier versions
- * recorded it. Throws when the process exists but can't be checked (EPERM, ps failure or timeout,
- * unparseable output).
- */
-export function processInfo(pid: number, utc = true): { pgid: number; startedAt: string } | null {
-  if (!signal(pid, 0)) return null;
-  let line: string;
-  try {
-    line = execFileSync("/bin/ps", ["-p", String(pid), "-o", "pgid=", "-o", "lstart="], {
-      encoding: "utf8", env: utc ? { LC_ALL: "C", TZ: "UTC" } : { LC_ALL: "C" }, timeout: 1000, stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-  } catch (error) {
-    if (!signal(pid, 0)) return null;
-    throw error;
-  }
-  const match = /^(\d+)\s+(.+)$/.exec(line);
-  if (!match?.[1] || !match[2]) throw new Error(`cannot verify process ${pid}`);
-  return { pgid: Number(match[1]), startedAt: utc ? match[2].trim() + UTC_TAG : match[2].trim() };
-}
-
-const normal = (s: string) => s.trim().replace(/\s+/g, " ");
-const tagged = (s: string) => normal(s).endsWith(UTC_TAG);
-
-export type HostLiveness = "alive" | "dead" | "unknown";
-
-/**
- * Whether the recorded process is the one running now, and its group. "dead" needs proof: no such
- * PID, or a live PID whose start time differs from a UTC-tagged record. A legacy record (local
- * time, no tag) that matches neither the UTC nor the current local reading is "unknown": the
- * system zone may have changed since it was written. Anything that can't be checked is "unknown".
- */
-export function verifyIdentity(identity: ProcessIdentity): { liveness: HostLiveness; pgid?: number } {
-  try {
-    const live = processInfo(identity.pid);
-    if (!live) return { liveness: "dead" };
-    const recorded = normal(identity.startedAt);
-    if (tagged(recorded)) return { liveness: normal(live.startedAt) === recorded ? "alive" : "dead", pgid: live.pgid };
-    // An untagged record: try the same instant read in UTC, then in the current system zone.
-    if (normal(live.startedAt).slice(0, -UTC_TAG.length) === recorded) return { liveness: "alive", pgid: live.pgid };
-    const local = processInfo(identity.pid, false);
-    if (!local) return { liveness: "dead" };
-    return normal(local.startedAt) === recorded ? { liveness: "alive", pgid: local.pgid } : { liveness: "unknown" };
-  } catch {
-    // EPERM, ps failure or timeout, or output that can't be read: not evidence either way.
-    return { liveness: "unknown" };
-  }
-}
+export {
+  type GroupIdentity, type HostLiveness, type ProcessIdentity, processInfo, reapGroup, UTC_TAG, verifyIdentity, within,
+} from "../sys/process.ts";
 
 export function hostLiveness(identity: ProcessIdentity): HostLiveness {
   return verifyIdentity(identity).liveness;
@@ -595,13 +495,7 @@ export function writeStopIntent(stateDir: string, jobId: string, info: StopInten
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const temporary = join(dir, `.${stopKey(jobId)}.${randomUUID()}.tmp`);
   try {
-    const fd = openSync(temporary, "wx", 0o600);
-    try {
-      writeFileSync(fd, JSON.stringify(info) + "\n");
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
+    writeFileExclusive(temporary, JSON.stringify(info) + "\n");
     // link fails with EEXIST if a stop is already recorded, so the first one is kept.
     try {
       linkSync(temporary, target);
@@ -616,28 +510,6 @@ export function writeStopIntent(stateDir: string, jobId: string, info: StopInten
     rmSync(temporary, { force: true });
   }
   syncDirectory(dir);
-}
-
-/** Errors that mean this system can't open or fsync a folder at all, not that this sync failed. */
-const UNSUPPORTED_DIRECTORY_SYNC = ["EINVAL", "EBADF", "ENOTSUP", "EOPNOTSUPP", "EISDIR"];
-
-export function syncDirectory(dir: string): void {
-  let fd: number;
-  try {
-    fd = openSync(dir, constants.O_RDONLY);
-  } catch (error) {
-    // EACCES, EIO, and the like mean the record may not be durable: say so before anything relies on it.
-    if (UNSUPPORTED_DIRECTORY_SYNC.includes((error as NodeJS.ErrnoException).code ?? "")) return;
-    throw error;
-  }
-  try {
-    fsyncSync(fd);
-  } catch (error) {
-    // Some systems can't fsync a directory; the rename is still atomic.
-    if (!UNSUPPORTED_DIRECTORY_SYNC.includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-  } finally {
-    closeSync(fd);
-  }
 }
 
 /**
@@ -665,61 +537,6 @@ export function readStopIntent(stateDir: string, jobId: string): StopIntent | nu
   return { requestedAt: "", by: "cli_cancel", reason: "unreadable stop record" };
 }
 
-export async function reapGroup(
-  identity: GroupIdentity, waitMs = 2000, owned = false, leaderExited?: () => boolean,
-): Promise<boolean> {
-  const { pid, pgid, startedAt } = identity;
-  if (pid !== pgid || pgid <= 1 || pid === process.pid) return false;
-  try {
-    if (!signal(-pgid, 0)) return true;
-    const matches = () => {
-      if (leaderExited?.()) return false;
-      const verified = verifyIdentity({ pid, startedAt });
-      return verified.liveness === "alive" && verified.pgid === pgid;
-    };
-    // An original parent can wait for its orphaned group to shut down.
-    // Signaling requires a live leader that matches the saved identity.
-    if (!matches()) return owned ? await groupGone(pgid, waitMs) : !signal(-pgid, 0);
-    signal(-pgid, "SIGTERM");
-    if (await groupGone(pgid, waitMs)) return true;
-    if (!matches()) return !signal(-pgid, 0);
-    signal(-pgid, "SIGKILL");
-    return await groupGone(pgid, waitMs);
-  } catch {
-    return false;
-  }
-}
-
-async function groupGone(pgid: number, timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  // macOS reports EPERM for a group whose members are all zombies; keep polling until ESRCH.
-  const present = () => {
-    try {
-      return signal(-pgid, 0);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EPERM") return true;
-      throw error;
-    }
-  };
-  while (present()) {
-    if (Date.now() >= deadline) return false;
-    await sleep(25);
-  }
-  return true;
-}
-
-export async function within<T>(work: () => Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      Promise.resolve().then(work),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export function gitBranch(workdir: string): string | null {
   try {
     const branch = execFileSync("git", ["-C", workdir, "symbolic-ref", "--short", "HEAD"], {
@@ -743,7 +560,7 @@ export function gitBranch(workdir: string): string | null {
 export {
   hostLockKey, LOCK_REGISTRY_FILE, lockKey, LockWaitEnded, pendingReleaseCount, readLockClaim, takeLock, takeLockSync, tryTakeLockSync,
   type LockKey, type LockRelease, type LockTarget,
-} from "./locks.ts";
+} from "../sys/locks.ts";
 
 /** A live host this rex-pack must not drive: an older protocol's, or one whose protocol isn't known yet. */
 export interface LegacyHost {

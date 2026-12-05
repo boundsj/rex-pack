@@ -1,4 +1,4 @@
-import type { Approvals } from "../config.ts";
+import type { Approvals } from "../protocol/common.ts";
 import {
   MAX_CONTENT_WIDTH,
   MIN_LIVE_WIDTH,
@@ -22,15 +22,14 @@ import {
   wrapWidth,
   wrapWidthWithFirstLine,
   type RenderOptions,
-} from "./format.ts";
-import type { LogEvent, PendingRequest } from "./protocol.ts";
-import type { Failure, ToolKind, ToolLines, ToolProgress, ToolTests } from "./session.ts";
+  stripUnsafeControls,
+} from "../ui/format.ts";
+import type { LogEvent, PendingRequest } from "../protocol/host.ts";
+import type { Failure, ToolKind, ToolLines, ToolProgress, ToolTests } from "../protocol/session.ts";
 import { shortenPath } from "./tool-summary.ts";
 
 // Provider output is untrusted, including terminal control sequences.
-export function safeText(text: string): string {
-  return text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "");
-}
+export const safeText = stripUnsafeControls;
 
 export function renderRequest(request: PendingRequest): string {
   const lines = [`┌ ${request.id} ${request.title}`];

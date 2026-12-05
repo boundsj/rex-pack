@@ -1,5 +1,5 @@
 // Pure fixed-vocabulary extraction for tool metadata (no display formatting or I/O).
-import { ToolLines, ToolTests } from "./session.ts";
+import { ToolLines, ToolTests } from "../protocol/session.ts";
 
 export interface SafeCommandSummary {
   kind: "test" | "run";

@@ -14,6 +14,7 @@ import {
   cliRex, inspectSession, sessionRex, type BlockVerification, type HttpRexSessionState, type Rex, type RexSessionInfo, type SessionRexOptions,
 } from "../rex.ts";
 import { Store, type Job } from "../store.ts";
+import { expandHome } from "../sys/fs.ts";
 import type { usage } from "../usage/index.ts";
 
 /** Everything the server reads from its surroundings, injectable for tests. */
@@ -180,10 +181,9 @@ export function resolveHttpDefaultDir(
     ["REX_PACK_MCP_DEFAULT_DIR", env.REX_PACK_MCP_DEFAULT_DIR],
     ["config mcp.defaultDir", opts.config?.mcp?.defaultDir],
   ];
-  const expand = (path: string) => (path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path);
   for (const [source, raw] of sources) {
     if (raw === undefined || raw.trim() === "") continue;
-    const path = resolve(expand(raw));
+    const path = resolve(expandHome(raw, home));
     if (!isDir(path)) throw new Error(`default folder ${raw} (from ${source}) does not exist or is not a folder`);
     return realpathSync(path);
   }

@@ -8,15 +8,15 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { EventLog, readEvents } from "../src/host/eventlog.ts";
-import { LogEvent, type HostSpec } from "../src/host/protocol.ts";
+import { LogEvent, type HostSpec } from "../src/protocol/host.ts";
 import { renderEvents, renderTranscript } from "../src/host/render.ts";
 import {
   SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent, type SessionHooks,
-} from "../src/host/session.ts";
+} from "../src/protocol/session.ts";
 import { codexAccountFingerprint, createCodexSession } from "../src/providers/codex.ts";
 import { classifyCodexError } from "../src/providers/codex-errors.ts";
 import { JsonRpc, RpcError, RpcTimeoutError, RpcTransportError } from "../src/providers/jsonrpc.ts";
-import type { Failure } from "../src/host/session.ts";
+import type { Failure } from "../src/protocol/session.ts";
 
 const command = fileURLToPath(new URL("./fake-codex.ts", import.meta.url));
 const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;

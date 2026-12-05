@@ -6,7 +6,7 @@ import { createInterface, type Interface, type Key } from "node:readline";
 import { Writable } from "node:stream";
 import { removeLiveFiles, serveControl, UnknownOutcome, writeHostToken } from "./control.ts";
 import { EventLog, readEvents } from "./eventlog.ts";
-import { detectRenderOptions, type RenderOptions } from "./format.ts";
+import { detectRenderOptions, type RenderOptions } from "../ui/format.ts";
 import {
   claimHostEpoch, dispatchLockDirectory, eventsForEpoch, gitBranch, hostDirectory, isCurrentEpoch, paneLockDirectory, processInfo,
   publishHostLease, readStopIntent, readTurnInput, reapGroup, snapshot, socketFor, takeLock, tryTakeLockSync, turnInputPath, within,
@@ -32,14 +32,14 @@ import {
 } from "./retry.ts";
 import {
   HOST_PROTOCOL_VERSION, HostSpec, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type InterruptionReason, type LogEvent, type PendingRequest, type SocketRequest,
-} from "./protocol.ts";
+} from "../protocol/host.ts";
 import { RESUME_NUDGE } from "./resume.ts";
 import {
   Failure, STEER_DEADLINE_MS, SteerRefused, transportFailure,
   type Decision, type ProviderSession, type RequestDraft, type SessionEvent, type SessionHooks, type TurnConfirmationEvidence,
   type TurnProbeResult,
-} from "./session.ts";
-import { PaneWriter } from "./tty.ts";
+} from "../protocol/session.ts";
+import { PaneWriter } from "../ui/tty.ts";
 
 type Source = "cli" | "pane" | "policy" | "provider" | "turn_end" | "stop" | "death";
 type Terminal = Extract<SessionEvent, { type: "turn.ended" }>;

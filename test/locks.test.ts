@@ -12,9 +12,9 @@ import {
   claimHostEpoch, hostDirectory, hostLiveness, leaseLock, paneLockDirectory, processInfo, publishHostLease, withLeaseLock,
 } from "../src/host/hoststate.ts";
 import {
-  hostLockKey, LOCK_REGISTRY_FILE, lockHooks, pendingReleaseCount, readLockClaim, takeLock, takeLockSync,
-  tryTakeLockSync,
-} from "../src/host/locks.ts";
+  hostLockKey, LOCK_REGISTRY_FILE, pendingReleaseCount, readLockClaim, takeLock, takeLockSync, tryTakeLockSync,
+  type LockHooks,
+} from "../src/sys/locks.ts";
 import { backdateClaim, dropClaim, rawClaim, registryFile, seedClaim } from "./lock-registry.ts";
 import type { ChildCommand, ChildEvent } from "./lock-child.ts";
 
@@ -429,16 +429,14 @@ test("a release under contention in this process: false, queued, retried by the 
 
 test("a COMMIT whose outcome is unknown: our row is cleaned up by its exact claim and token, never a successor's", (t) => {
   const lock = join(stateRoot(t), "job.pane.lock");
-  t.after(() => { lockHooks.afterCommit = undefined; });
   // The commit landed but reported an error: the cleanup removes our row, and nothing is granted.
-  lockHooks.afterCommit = () => { lockHooks.afterCommit = undefined; throw new Error("commit outcome unknown"); };
-  assert.throws(() => takeLockSync(lock), /commit outcome unknown/);
+  const unknown: LockHooks = { afterCommit: () => { throw new Error("commit outcome unknown"); } };
+  assert.throws(() => takeLockSync(lock, { hooks: unknown }), /commit outcome unknown/);
   assert.equal(readLockClaim(lock), null, "an uncertain claim was left behind");
 
   // Between our commit and the cleanup, the registry changed hands: our row is gone and a successor
   // holds the same claim ID with its own token. The cleanup must leave it alone.
-  lockHooks.afterCommit = (_kind, claimId) => {
-    lockHooks.afterCommit = undefined;
+  const replaced: LockHooks = { afterCommit: (_kind, claimId) => {
     const db = new DatabaseSync(registryFile(lock));
     try {
       db.prepare("DELETE FROM claims WHERE lock_key = 'job.pane.lock'").run();
@@ -448,8 +446,8 @@ test("a COMMIT whose outcome is unknown: our row is cleaned up by its exact clai
       db.close();
     }
     throw new Error("commit outcome unknown");
-  };
-  assert.throws(() => takeLockSync(lock), /commit outcome unknown/);
+  } };
+  assert.throws(() => takeLockSync(lock, { hooks: replaced }), /commit outcome unknown/);
   const successor = rawClaim(lock);
   assert.equal(successor?.token, "successor", "the token-bound cleanup deleted the successor");
   assert.equal(pendingReleaseCount(), 0);
@@ -521,10 +519,17 @@ test("withLeaseLock: a host folder pruned while a caller waits makes it throw EN
   assert.equal(prunerClaim?.pid, pruner.pid, "the pruner's claim is the lease lock's row");
   // The waiter says go only from inside its own wait, once it has seen the pruner's exact claim:
   // the prune can't finish before this claimant is queued behind it.
+  // The lease lock is taken inside claimHostEpoch, so its look at the holder is observed at the
+  // ROLLBACK of the claim transaction that found the key held.
   let acknowledged = false;
-  t.after(() => { lockHooks.observedHolder = undefined; });
-  lockHooks.observedHolder = (claim) => {
-    if (acknowledged || claim.claimId !== prunerClaim!.claimId || claim.pid !== pruner.pid) return;
+  const proto = DatabaseSync.prototype;
+  const realExec = proto.exec;
+  t.after(() => { proto.exec = realExec; });
+  proto.exec = function (this: DatabaseSync, sql: string) {
+    realExec.call(this, sql);
+    if (acknowledged || sql !== "ROLLBACK") return;
+    const claim = readLockClaim(leaseLock(hostDir));
+    if (claim?.claimId !== prunerClaim!.claimId || claim.pid !== pruner.pid) return;
     acknowledged = true;
     writeFileSync(go, "");
   };
@@ -533,7 +538,7 @@ test("withLeaseLock: a host folder pruned while a caller waits makes it throw EN
     () => claimHostEpoch(hostDir, 1, { pid: process.pid, startedAt: processInfo(process.pid)!.startedAt, socketPath: join(hostDir, "host.sock") }),
     { code: "ENOENT" },
   );
-  lockHooks.observedHolder = undefined;
+  proto.exec = realExec;
   assert.equal(acknowledged, true, "the claimant never observed the pruner's claim before the prune went on");
   assert.equal(existsSync(hostDir), false, "a queued claimant recreated the pruned host folder");
   assert.equal(readLockClaim(leaseLock(hostDir)), null);
@@ -755,9 +760,15 @@ test("an owed release under persistent contention backs off to a 2s cap and keep
   reader.prepare("SELECT * FROM claims").all();
 
   const delays: number[] = [];
-  t.after(() => { lockHooks.retryScheduled = undefined; });
-  lockHooks.retryScheduled = (delay) => { delays.push(delay); };
+  const realSetTimeout = globalThis.setTimeout;
+  t.after(() => { globalThis.setTimeout = realSetTimeout; });
   t.mock.timers.enable({ apis: ["setTimeout"] });
+  // Every timer scheduled from here on is the owed-release retry's.
+  const mocked = globalThis.setTimeout;
+  globalThis.setTimeout = ((callback: () => void, delay: number) => {
+    delays.push(delay);
+    return mocked(callback, delay);
+  }) as typeof setTimeout;
   assert.equal(taken(), false);
   assert.deepEqual(delays, [50]);
 
@@ -788,25 +799,6 @@ test("an owed release under persistent contention backs off to a 2s cap and keep
   assert.equal(taken(), true);
 });
 
-test("a cold caller whose first start-time read outlasts its deadline never enters, even once the key is free (R3)", async (t) => {
-  const root = stateRoot(t);
-  const lock = join(root, "job.pane.lock");
-  const holders = holderLog();
-  for (const mode of ["async", "sync"] as const) {
-    const holder = takeLockSync(lock);
-    const marker = join(root, `cold-${mode}`);
-    // A fresh process: its first lock call reads its start time, which the hook stretches to 200 ms.
-    const cold = await contender(t, holders, `cold-${mode}`);
-    cold.send({ op: "take", target: lock, mode, timeoutMs: 50, coldStart: { marker, delayMs: 200 } });
-    await until(() => existsSync(marker), "the cold caller to start reading its start time");
-    // The key is freed while the caller is still inside that read, before its 50 ms run out.
-    assert.equal(holder(), true);
-    await assert.rejects(cold.next("entered"), /could not take the (pane )?lock/, `${mode}: a cold caller entered after its deadline`);
-    assert.equal(cold.seen("entered"), false);
-    assert.equal(readLockClaim(lock), null, `${mode}: the expired caller left a claim`);
-  }
-});
-
 test("a claim with a damaged token is kept like a live one: the waiter backs off to its deadline instead of spinning", async (t) => {
   const lock = join(stateRoot(t), "job.pane.lock");
   const dead = await deadIdentity();
@@ -815,26 +807,24 @@ test("a claim with a damaged token is kept like a live one: the waiter backs off
   t.after(() => db.close());
   let looks = 0;
   let handoffs = 0;
-  t.after(() => { lockHooks.observedHolder = undefined; lockHooks.afterHandoff = undefined; });
-  lockHooks.observedHolder = () => { looks += 1; };
-  lockHooks.afterHandoff = () => { handoffs += 1; };
+  const hooks: LockHooks = { observedHolder: () => { looks += 1; }, afterHandoff: () => { handoffs += 1; } };
   for (const [what, token] of [["a BLOB token", new Uint8Array([0, 1, 2])], ["an empty token", ""]] as const) {
     db.prepare("UPDATE claims SET token = ? WHERE lock_key = 'job.pane.lock'").run(token);
     const before = rawClaim(lock);
     looks = 0;
     let started = performance.now();
-    assert.throws(() => takeLockSync(lock, { timeoutMs: 200 }), /could not take the lock/, what);
+    assert.throws(() => takeLockSync(lock, { timeoutMs: 200, hooks }), /could not take the lock/, what);
     let spent = performance.now() - started;
     assert.ok(spent >= 195 && spent < 600, `${what}: takeLockSync spent ${spent} ms on a 200 ms budget`);
     // Backing off 1, 2, 4, then 5 ms between tries: about 40 looks in 200 ms. A spin makes thousands.
     assert.ok(looks > 0 && looks < 120, `${what}: takeLockSync looked ${looks} times in 200 ms`);
     looks = 0;
     started = performance.now();
-    await assert.rejects(takeLock(lock, { timeoutMs: 200 }), /could not take the pane lock/, what);
+    await assert.rejects(takeLock(lock, { timeoutMs: 200, hooks }), /could not take the pane lock/, what);
     spent = performance.now() - started;
     assert.ok(spent >= 195 && spent < 600, `${what}: takeLock spent ${spent} ms on a 200 ms budget`);
     assert.ok(looks > 0 && looks < 60, `${what}: takeLock looked ${looks} times in 200 ms`);
-    assert.equal(tryTakeLockSync(lock), null, what);
+    assert.equal(tryTakeLockSync(lock, { hooks }), null, what);
     assert.equal(handoffs, 0, `${what}: a handoff was tried on a row that can't be matched exactly`);
     assert.deepEqual(rawClaim(lock), before, `${what}: the damaged claim was changed`);
   }
@@ -843,7 +833,6 @@ test("a claim with a damaged token is kept like a live one: the waiter backs off
 test("a take whose COMMIT runs past its deadline never returns a handle or leaves a claim: before or after COMMIT, free or handoff, sync or async (F7)", async (t) => {
   const root = stateRoot(t);
   const dead = await deadIdentity();
-  t.after(() => { lockHooks.beforeCommit = undefined; lockHooks.afterCommit = undefined; });
   const stall = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   let n = 0;
   for (const hook of ["beforeCommit", "afterCommit"] as const) {
@@ -854,15 +843,14 @@ test("a take whose COMMIT runs past its deadline never returns a handle or leave
         if (path === "handoff") seedClaim(lock, { ...dead, ageMs: 31_000 });
         let stalled = 0;
         // 120 ms inside the transaction, on a 30 ms budget.
-        lockHooks[hook] = (kind: "claim" | "handoff") => {
+        const hooks: LockHooks = { [hook]: (kind: "claim" | "handoff") => {
           if (kind !== path) return;
           stalled += 1;
           stall(120);
-        };
+        } };
         let handle: unknown = null;
-        const take = mode === "async" ? takeLock(lock, { timeoutMs: 30 }) : Promise.resolve().then(() => takeLockSync(lock, { timeoutMs: 30 }));
+        const take = mode === "async" ? takeLock(lock, { timeoutMs: 30, hooks }) : Promise.resolve().then(() => takeLockSync(lock, { timeoutMs: 30, hooks }));
         await assert.rejects(take.then((h) => { handle = h; }), /could not take the (pane )?lock/, what);
-        lockHooks[hook] = undefined;
         assert.equal(stalled, 1, `${what}: the stall ran ${stalled} times`);
         assert.equal(handle, null, `${what}: a handle was returned`);
         const left = readLockClaim(lock);

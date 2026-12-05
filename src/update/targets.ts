@@ -3,6 +3,7 @@
 
 import { basename } from "node:path";
 import { workerConfig, type Config } from "../config.ts";
+import { isShimPath } from "../sys/process.ts";
 import { adapters, CLAUDE_WORKER, resolveWorker } from "../workers.ts";
 import {
   BUILTIN_CLI_TARGETS, formatDisplayCommand, isBuiltinCliTarget, parseVersion, redactSecrets,
@@ -228,10 +229,6 @@ function planned(plan: TargetPlan, method: InstallMethod, action: ExecAction, no
     note: note === null ? null : redactSecrets(note),
   };
 }
-
-/** A version-manager shim (mise, asdf, rtx), which may install or switch versions when run. */
-const isShimPath = (path: string): boolean =>
-  /\/(?:mise|rtx|asdf|\.asdf)\/shims\//.test(path) || /\/mise\/command-wrappers\//.test(path);
 
 const isUnderMiseNode = (path: string | null): boolean => path !== null && /\/mise\/installs\/node\//.test(path);
 

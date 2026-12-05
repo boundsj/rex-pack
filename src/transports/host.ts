@@ -13,10 +13,10 @@ import {
 } from "../host/hoststate.ts";
 import {
   HostSpec, PANE_SHUTDOWN_CODE, PendingRequest, SHUTDOWN_CODE, type InterruptionReason, type LogEvent,
-} from "../host/protocol.ts";
+} from "../protocol/host.ts";
 import { chainForRootTurn } from "../host/retry.ts";
 import { renderEvents } from "../host/render.ts";
-import { transportFailure, type Decision, type Failure } from "../host/session.ts";
+import { transportFailure, type Decision, type Failure } from "../protocol/session.ts";
 import { providers } from "../providers/index.ts";
 import { paneState, raceRead, safeReplyText, type Rex } from "../rex.ts";
 import { saveScreen } from "../jobfiles.ts";

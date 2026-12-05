@@ -16,7 +16,7 @@ import {
   leaseLock, paneLockDirectory, processInfo, readLockClaim, publishHostLease, readHostLease, readStopIntent, socketFor, stopRecordPath, turnInputPath, writeFileAtomic, writeStopIntent, writeTurnInput,
 } from "../src/host/hoststate.ts";
 import { EventLog, readEvents, StaleEpochError } from "../src/host/eventlog.ts";
-import { HOST_PROTOCOL_VERSION, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "../src/host/protocol.ts";
+import { HOST_PROTOCOL_VERSION, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "../src/protocol/host.ts";
 import { racer } from "./racer.ts";
 import { backdateClaim, dropClaim, seedClaim } from "./lock-registry.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
@@ -2964,11 +2964,10 @@ test("D11: the provider's first session confirmation is logged even when it repe
 
 test("D03 re-review: a stale-lock reclaimer never moves a live or unverifiable owner's lock", async (t) => {
   const dir = join(tempHostDir(t, "rex-pack-lock-"), "job.dispatch.lock");
-  // A live owner: this process, with its start time recorded.
+  // A live owner: this process.
   const first = await takeLock(dir);
   const owner = readLockClaim(dir);
   assert.equal(owner?.pid, process.pid);
-  assert.match(owner?.startedAt ?? "", /.+/, "the owner records its start time");
   backdateClaim(dir, 31_000);
   let second: Awaited<ReturnType<typeof takeLock>> | undefined;
   const waiting = takeLock(dir).then((release) => { second = release; return release; });

@@ -1,7 +1,7 @@
 // Codex app-server request table (plan §2.4): per method, what to ask a person and how to answer on the wire.
 // Pure functions. Thread and turn matching, policy notices and the call to hooks.request stay in codex.ts.
 import { z } from "zod";
-import type { Decision, RequestDraft } from "../host/session.ts";
+import type { Decision, RequestDraft } from "../protocol/session.ts";
 
 const text = z.string();
 const optionalText = text.nullish();

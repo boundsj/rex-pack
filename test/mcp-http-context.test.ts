@@ -14,7 +14,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Config } from "../src/config.ts";
 import { hostDirectory, socketFor } from "../src/host/hoststate.ts";
-import type { LogEvent } from "../src/host/protocol.ts";
+import type { LogEvent } from "../src/protocol/host.ts";
 import { transportFor, type Ctx } from "../src/jobs.ts";
 import { resolveHttpDefaultDir, type McpDeps } from "../src/mcp/context.ts";
 import { createRexPackHttpMcpServer, createRexPackMcpServer } from "../src/mcp/server.ts";

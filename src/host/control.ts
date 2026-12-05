@@ -5,7 +5,7 @@ import { createConnection, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { z } from "zod";
 import { isCurrentEpoch, readHostLease, writeFileAtomic } from "./hoststate.ts";
-import { SocketRequest } from "./protocol.ts";
+import { SocketRequest } from "../protocol/host.ts";
 
 export const MAX_SOCKET_FRAME = 4 * 1024 * 1024;
 const socketIdentityPath = (hostDir: string): string => join(hostDir, "socket-identity");

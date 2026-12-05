@@ -15,8 +15,8 @@ import {
 import { evaluateResume, recentAutoResumeCount, reserveAutoResume, type ResumeDecision } from "./host/resume.ts";
 
 export { takeLock } from "./host/hoststate.ts";
-import type { LogEvent, PendingRequest } from "./host/protocol.ts";
-import { Failure, type Decision } from "./host/session.ts";
+import type { LogEvent, PendingRequest } from "./protocol/host.ts";
+import { Failure, type Decision } from "./protocol/session.ts";
 import { briefPath, resultPath, screenPath } from "./jobfiles.ts";
 import { CLI_DEFAULT, pinCommand, resolveCommand, resolveWorker, type RetryOverrides } from "./workers.ts";
 import { Store, type Job, type JobStatus } from "./store.ts";

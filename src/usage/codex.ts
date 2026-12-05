@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname } from "node:path";
 import { z } from "zod";
 import { JsonRpc, RpcError } from "../providers/jsonrpc.ts";
-import { spawnSupervised, type SupervisedChild } from "./cli-sources.ts";
+import { spawnSupervised, type SupervisedChild } from "../sys/process.ts";
 import {
   makeWindow, normalizeTimestamp, safeLabel, unknownReading, windowNames,
   type SourceContext, type UsageAccount, type UsageReading, type UsageSource, type UsageWindow,
@@ -242,12 +242,8 @@ export function createCodexUsage(): UsageSource {
       proc.stderr.on("error", () => {});
       const failed = new Promise<never>((_, reject) => {
         // The server is gone (even if a helper still holds its pipes): stop waiting right away.
-        void proc.ended.then(async () => {
-          // Let already-written output drain; a helper holding the pipe open can't stall us.
-          await new Promise<void>((done) => {
-            const timer = setTimeout(done, 150);
-            proc.stdout.once("end", () => { clearTimeout(timer); done(); });
-          });
+        // Let already-written output drain; a helper holding the pipe open can't stall us.
+        void proc.drained.then(() => {
           rpc?.stop(new Error("Codex exited"));
           reject(new Error("codex exited"));
         });

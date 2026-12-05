@@ -4,7 +4,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Job } from "../store.ts";
-import type { LogEvent } from "./protocol.ts";
+import type { LogEvent } from "../protocol/host.ts";
 import { hostLockKey, takeLockSync, writeFileAtomic, type StopIntent } from "./hoststate.ts";
 import { validateResetWindow } from "./reset-time.ts";
 import { chainForRootTurn, deterministicContinuationId, supportsAutoRetry } from "./retry.ts";

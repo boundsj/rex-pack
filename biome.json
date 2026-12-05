@@ -4,6 +4,10 @@
   "files": {
     "includes": [
       "scripts/**",
+      "src/protocol/**",
+      "src/ui/**",
+      "src/sys/**",
+      "src/secrets.ts",
       "test/helpers/**",
       "test/integration/**",
       "test/pack.test.ts",
@@ -41,5 +45,11 @@
         "useDefaultSwitchClause": "error"
       }
     }
-  }
+  },
+  "overrides": [
+    {
+      "includes": ["src/secrets.ts", "src/ui/format.ts"],
+      "linter": { "rules": { "suspicious": { "noControlCharactersInRegex": "off" } } }
+    }
+  ]
 }

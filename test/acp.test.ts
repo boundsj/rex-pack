@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { LogEvent } from "../src/host/protocol.ts";
+import { LogEvent } from "../src/protocol/host.ts";
 import { renderEvents } from "../src/host/render.ts";
-import type { Decision, PolicyDecision, RequestDraft, SessionEvent } from "../src/host/session.ts";
+import type { Decision, PolicyDecision, RequestDraft, SessionEvent } from "../src/protocol/session.ts";
 import { AcpSession } from "../src/providers/acp.ts";
 import { grokAcp } from "../src/workers.ts";
 

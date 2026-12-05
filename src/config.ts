@@ -1,12 +1,13 @@
 // User settings: saved default models and extra worker names. One small JSON file that people and
 // agents can edit directly or through `rex-pack config set`.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { Approvals } from "./protocol/common.ts";
+import { writeFileAtomic } from "./sys/fs.ts";
 
-export const Approvals = z.enum(["auto", "ask"]);
-export type Approvals = z.infer<typeof Approvals>;
+export { Approvals };
 
 /** Whether to retry a job after a usage limit resets, and resume it after an interruption. Both default to true. */
 export const RetryConfig = z.strictObject({
@@ -73,9 +74,7 @@ export function loadConfig(path = configPath()): Config {
 
 export function saveConfig(config: Config, path = configPath()): void {
   mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(Config.parse(config), null, 2) + "\n");
-  renameSync(tmp, path);
+  writeFileAtomic(path, JSON.stringify(Config.parse(config), null, 2) + "\n", 0o666);
 }
 
 export function workerConfig(config: Config, name: string): WorkerConfig | undefined {

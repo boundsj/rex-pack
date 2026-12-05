@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { displayWidth } from "../src/host/format.ts";
+import { displayWidth } from "../src/ui/format.ts";
 import { chartOptions, renderUsageChart } from "../src/usage/render.ts";
 import type { ChartOptions } from "../src/usage/render.ts";
 import {

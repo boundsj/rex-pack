@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { safeText } from "../host/render.ts";
-import type { Failure } from "../host/session.ts";
+import type { Failure } from "../protocol/session.ts";
 import {
   checkClaudeAuthStatus, checkClaudePaneSettings, claudeConfigDirEnv, claudeEnvironment, signIn,
 } from "./claude-auth.ts";

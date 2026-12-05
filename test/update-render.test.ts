@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { displayWidth } from "../src/host/format.ts";
+import { displayWidth } from "../src/ui/format.ts";
 import {
   applyUpdateEvent, createLiveDisplay, liveStateFromPlan, renderLiveFrame, renderPlan, renderSettledLine, renderSummary,
   resolveRenderOptions, type LiveDisplayStream, type RenderOptions,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { displayWidth } from "../src/host/format.ts";
-import { PaneWriter, type PaneStream } from "../src/host/tty.ts";
+import { displayWidth } from "../src/ui/format.ts";
+import { PaneWriter, type PaneStream } from "../src/ui/tty.ts";
 
 function fakeStream(opts: { isTTY?: boolean; columns?: number } = {}) {
   const writes: string[] = [];

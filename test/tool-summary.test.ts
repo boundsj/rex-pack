@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { sanitizeToolOptionalFields } from "../src/host/session.ts";
+import { sanitizeToolOptionalFields } from "../src/protocol/session.ts";
 import {
   collectSafePaths,
   countDiffLines,

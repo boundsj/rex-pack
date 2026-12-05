@@ -16,7 +16,7 @@ import { HostTransport } from "../src/transports/host.ts";
 import { providers } from "../src/providers/index.ts";
 import { hostDirectory, readHostLease, socketFor, stopRecordPath, turnInputPath, writeStopIntent } from "../src/host/hoststate.ts";
 import { readEvents } from "../src/host/eventlog.ts";
-import { HostSpec, LogEvent } from "../src/host/protocol.ts";
+import { HostSpec, LogEvent } from "../src/protocol/host.ts";
 import { briefPath, resultPath, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
 import type { OpenPane } from "../src/rex.ts";
 import { Job, Store } from "../src/store.ts";

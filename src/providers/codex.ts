@@ -5,13 +5,13 @@ import { delimiter, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
-import type { HostSpec } from "../host/protocol.ts";
+import type { HostSpec } from "../protocol/host.ts";
 import { parseResetTime } from "../host/reset-time.ts";
 import {
   Failure, sanitizeToolOptionalFields, STEER_DEADLINE_MS, SteerRefused, ToolLines,
   type Capabilities, type ProviderSession, type SessionHooks,
   type ToolKind, type ToolTests, type TurnInspection, type TurnProbeResult,
-} from "../host/session.ts";
+} from "../protocol/session.ts";
 import {
   collectSafePaths, countDiffLines, isNoMatchSearchCommand, parseTestCounts, summarizeSafeCommand,
 } from "../host/tool-summary.ts";
