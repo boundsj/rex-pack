@@ -96,7 +96,7 @@ export function normalizeHttpPath(path: string): string {
   return trimmed === "" ? "/" : trimmed;
 }
 
-/** Read a token file: one trailing newline dropped, blank refused, loose permissions warned about. Never echoes the token. */
+/** Read a token file: one trailing newline dropped, blank or whitespace refused, loose permissions warned about. Never echoes the token. */
 export function readTokenFile(path: string, warn: (message: string) => void): string {
   let raw: string;
   let mode: number;
@@ -108,6 +108,10 @@ export function readTokenFile(path: string, warn: (message: string) => void): st
   }
   const token = raw.replace(/\r?\n$/, "");
   if (token.trim() === "") throw new HttpConfigError(`the token file ${path} is empty`);
+  // A presented token is trimmed, so one with whitespace could never match: refuse it now, not with 401s later.
+  if (/\s/.test(token)) {
+    throw new HttpConfigError(`the token file ${path} has whitespace in its token; it must be a single line with no spaces`);
+  }
   if ((mode & 0o077) !== 0) {
     warn(`rex-pack mcp: warning: token file ${path} is readable by other users; run chmod 600 ${path}\n`);
   }
@@ -129,6 +133,7 @@ export function loadBearerToken(
   if (opts.tokenFile !== undefined && opts.tokenFile.trim() !== "") return readTokenFile(opts.tokenFile, warn);
   if (fromEnv !== undefined && fromEnv !== "") {
     if (fromEnv.trim() === "") throw new HttpConfigError("REX_PACK_MCP_TOKEN is blank");
+    if (/\s/.test(fromEnv)) throw new HttpConfigError("REX_PACK_MCP_TOKEN has whitespace in it; it must have no spaces or newlines");
     return fromEnv;
   }
   const file = env.REX_PACK_MCP_TOKEN_FILE;
@@ -273,6 +278,8 @@ export async function startMcpHttpServer(opts: McpHttpOptions = {}, deps: McpHtt
   const sessions = new Map<string, HttpSession>();
   let initializing = 0;
   let closing = false;
+  /** Background drains of sessions already closed (DELETE, sweep, eviction); shutdown waits for them too. */
+  const draining = new Set<Promise<void>>();
 
   /** Idempotent. Never waits for in-flight calls, so a DELETE answers at once. Never touches Rex. */
   const closeSession = (id: string, session = sessions.get(id)) => {
@@ -280,7 +287,9 @@ export async function startMcpHttpServer(opts: McpHttpOptions = {}, deps: McpHtt
     session.closed = true;
     if (sessions.get(id) === session) sessions.delete(id);
     session.mcp.abortAll();
-    void session.mcp.drain().then(() => session.mcp.server.close()).catch(() => undefined);
+    const drained: Promise<void> = session.mcp.drain().then(() => session.mcp.server.close()).catch(() => undefined)
+      .finally(() => { draining.delete(drained); });
+    draining.add(drained);
   };
 
   const sweep = () => {
@@ -471,8 +480,9 @@ export async function startMcpHttpServer(opts: McpHttpOptions = {}, deps: McpHtt
       clearInterval(timer);
       const all = [...sessions.values()];
       for (const s of all) s.mcp.abortAll();
-      // Let every call finish changing durable state and send its reply.
-      await Promise.allSettled(all.map((s) => s.mcp.drain()));
+      // Let every call finish changing durable state and send its reply, including calls in
+      // sessions the client already closed.
+      await Promise.allSettled([...all.map((s) => s.mcp.drain()), ...draining]);
       for (const s of all) {
         s.closed = true;
         sessions.delete(s.id);

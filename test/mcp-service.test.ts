@@ -23,6 +23,7 @@ function fakeDeps(platform: NodeJS.Platform, o: { tailscale?: boolean; stayUp?: 
   let loaded = o.loaded ?? false;
   let lag = 0;
   let bootstrapFailures = o.bootstrapFailures ?? 0;
+  let restarts = 0;
   const stayUp = o.stayUp ?? true;
   const ok = (stdout = ""): RunResult => ({ code: 0, stdout, stderr: "" });
   const fail = (stderr: string, code = 1): RunResult => ({ code, stdout: "", stderr });
@@ -48,7 +49,8 @@ function fakeDeps(platform: NodeJS.Platform, o: { tailscale?: boolean; stayUp?: 
       }
     }
     if (cmd === "systemctl") {
-      if (args.includes("enable")) { loaded = true; return ok(); }
+      if (args.includes("enable")) { if (args.includes("--now")) loaded = true; return ok(); }
+      if (args.includes("restart")) { restarts++; loaded = true; return ok(); }
       if (args.includes("disable")) { const was = loaded; loaded = false; return was ? ok() : fail("not loaded", 5); }
       if (args.includes("show")) {
         return ok(loaded
@@ -65,7 +67,7 @@ function fakeDeps(platform: NodeJS.Platform, o: { tailscale?: boolean; stayUp?: 
     nodePath: "/opt/node/bin/node", cliPath: "/opt/rex-pack/dist/cli.js",
     run, sleep: async (ms) => { sleeps.push(ms); }, randomToken: () => TOKEN, verifyDelayMs: 0,
   };
-  return { home, calls, sleeps, deps, isLoaded: () => loaded };
+  return { home, calls, sleeps, deps, isLoaded: () => loaded, restarts: () => restarts };
 }
 
 const launchctlVerbs = (calls: Call[]) => calls.filter((c) => c.cmd === "launchctl").map((c) => c.args[0]);
@@ -119,7 +121,7 @@ test("launchd plist escapes XML and leaks no secrets or Rex pane variables", () 
 test("systemd unit escapes values and leaks no secrets or Rex pane variables", () => {
   const unit = renderSystemdUnit(nastySpec);
   assert.match(unit, /^\[Unit\]/);
-  assert.match(unit, /Type=simple\nRestart=on-failure\nRestartSec=3\nWorkingDirectory=\/Users\/j & k\n/);
+  assert.match(unit, /Type=simple\nRestart=on-failure\nRestartSec=3\nRestartPreventExitStatus=2\nWorkingDirectory=\/Users\/j & k\n/);
   assert.match(unit, /Environment="HOME=\/Users\/j & k"/);
   assert.match(unit, /Environment="PATH=\/a b:\/c<d>"/);
   assert.match(unit, /ExecStart="\/opt\/My Node\/node" "\/a&b\/<c>\/cli.js" "mcp" "--default-dir" "\/Users\/j \\"q\\" 'x' 100%%\$\$HOME\\\\z"/);
@@ -198,6 +200,11 @@ test("--dry-run writes nothing (not even the token file) and runs no launchctl/s
     assert.ok(!existsSync(join(f.home, ".config")), "config dir must not be created");
     assert.deepEqual(f.calls.filter((c) => c.cmd !== "tailscale"), []);
     assert.ok(r.commands.length > 0);
+    if (platform === "linux") {
+      assert.deepEqual(r.commands, [
+        "systemctl --user daemon-reload", `systemctl --user enable ${SYSTEMD_UNIT_NAME}`, `systemctl --user restart ${SYSTEMD_UNIT_NAME}`,
+      ]);
+    }
     assert.match(r.serviceFile, /17429/);
     assert.ok(!r.serviceFile.includes(TOKEN));
 
@@ -306,7 +313,8 @@ test("linux install, status, and uninstall drive systemctl --user and hint enabl
   assert.ok(!unit.includes(TOKEN) && !unit.includes("REX_BLOCK") && !unit.includes("REX_SESSION"));
   assert.deepEqual(f.calls.filter((c) => c.cmd === "systemctl").map((c) => c.args.join(" ")), [
     "--user daemon-reload",
-    `--user enable --now ${SYSTEMD_UNIT_NAME}`,
+    `--user enable ${SYSTEMD_UNIT_NAME}`,
+    `--user restart ${SYSTEMD_UNIT_NAME}`,
     `--user show ${SYSTEMD_UNIT_NAME} --property=LoadState,ActiveState,SubState,MainPID`,
   ]);
   assert.equal(r.running, true);
@@ -330,6 +338,26 @@ test("linux install, status, and uninstall drive systemctl --user and hint enabl
   const failed = await installService({}, bad.deps);
   assert.equal(failed.running, false);
   assert.match(failed.warnings[0]!, /journalctl --user -u rex-pack-mcp.service/);
+});
+
+test("linux: reinstalling over an active unit restarts it so the new port takes effect", async () => {
+  const f = fakeDeps("linux");
+  await installService({}, f.deps);
+  assert.equal(f.isLoaded(), true);
+  assert.equal(f.restarts(), 1);
+  f.calls.length = 0;
+
+  const again = await installService({ port: 8000 }, f.deps);
+  assert.match(readFileSync(again.servicePath, "utf8"), /"--port" "8000"/);
+  assert.deepEqual(f.calls.filter((c) => c.cmd === "systemctl").map((c) => c.args.join(" ")), [
+    "--user daemon-reload",
+    `--user enable ${SYSTEMD_UNIT_NAME}`,
+    `--user restart ${SYSTEMD_UNIT_NAME}`,
+    `--user show ${SYSTEMD_UNIT_NAME} --property=LoadState,ActiveState,SubState,MainPID`,
+  ]);
+  assert.equal(f.restarts(), 2, "the running service is restarted, not left on the old port");
+  assert.ok(!f.calls.some((c) => c.args.includes("--now")), "enable --now is a no-op on an active unit");
+  assert.equal(again.running, true);
 });
 
 test("tailscaleServeHint: with DNS name, without tailscale, and with auth off", async () => {

@@ -555,6 +555,87 @@ test("shutdown during an in-flight wait aborts it, drains, closes the HTTP serve
   await f.http.close(); // idempotent
 });
 
+/** Hold every pane open until released, to keep a launch in flight. */
+function gateOpen(f: Awaited<ReturnType<typeof serve>>) {
+  const inner = f.rex.open;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let entered = 0;
+  f.rex.open = async (p: OpenPane) => {
+    entered++;
+    await gate;
+    return inner(p);
+  };
+  return { release, entered: () => entered };
+}
+
+test("shutdown during an in-flight launch waits for the pane to open and be recorded", async (t) => {
+  const f = await serve(t, { script: { turns: [{ ending: "hold" }] } });
+  const c = await f.connect();
+  const gate = gateOpen(f);
+  const pending = c.call("launch", f.launchArgs());
+  await until(() => gate.entered() > 0, "the launch to be opening its pane");
+
+  let closed = false;
+  const closing = f.http.close().then(() => { closed = true; });
+  await sleep(300);
+  assert.equal(closed, false, "close waits for the launch");
+  gate.release();
+  await closing;
+  await pending.catch(() => undefined);
+  const [job] = f.store.list();
+  assert.ok(job?.block_id, "the launch recorded its pane before the server closed");
+  assert(f.openBlocks.has(job.block_id), "the worker pane stays open");
+  assert.equal(f.http.server.listening, false);
+});
+
+test("close() also waits for calls in a session the client already DELETEd", async (t) => {
+  const f = await serve(t, { script: { turns: [{ ending: "hold" }] } });
+  const c = await f.connect();
+  const gate = gateOpen(f);
+  const pending = c.call("launch", f.launchArgs());
+  await until(() => gate.entered() > 0, "the launch to be opening its pane");
+  const id = c.sessionId();
+  await c.transport.terminateSession();
+  await until(() => !f.http.sessions.has(id), "the MCP session to close");
+
+  let closed = false;
+  const closing = f.http.close().then(() => { closed = true; });
+  await sleep(300);
+  assert.equal(closed, false, "close waits for the DELETEd session's in-flight launch");
+  gate.release();
+  await closing;
+  await pending.catch(() => undefined);
+  const [job] = f.store.list();
+  assert.ok(job?.block_id, "the launch finished recording its pane");
+});
+
+test("startup refuses a token with whitespace, from the file or the environment, without echoing it", async (t) => {
+  const dir = tempDir(t, "rex-pack-dir-");
+  const start = (opts: McpHttpOptions, env: NodeJS.ProcessEnv = {}) =>
+    startMcpHttpServer({ host: "127.0.0.1", port: 0, defaultDir: dir, ...opts }, { env });
+  for (const [name, body] of [["space", `${TOKEN} \n`], ["two-newlines", `${TOKEN}\n\n`], ["inner", `tok en\n`], ["crlf-extra", `${TOKEN}\r\n\r\n`]]) {
+    const file = join(dir, name!);
+    writeFileSync(file, body!, { mode: 0o600 });
+    await assert.rejects(start({ tokenFile: file }), (e: unknown) => {
+      assert(e instanceof HttpConfigError, String(e));
+      assert.match(e.message, /has whitespace in its token/);
+      assert(!e.message.includes(TOKEN));
+      return true;
+    }, name);
+  }
+  for (const value of [` ${TOKEN}`, `${TOKEN}\n`]) {
+    await assert.rejects(start({}, { REX_PACK_MCP_TOKEN: value }), (e: unknown) =>
+      e instanceof HttpConfigError && /REX_PACK_MCP_TOKEN has whitespace/.test(e.message) && !e.message.includes(TOKEN));
+  }
+  // One trailing newline (LF or CRLF) is still fine.
+  const crlf = join(dir, "crlf");
+  writeFileSync(crlf, `${TOKEN}\r\n`, { mode: 0o600 });
+  const s = await start({ tokenFile: crlf });
+  t.after(() => s.close());
+  assert.equal(s.auth, true);
+});
+
 test("runMcpHttpServer prints one startup line without the token and exits 0 on SIGTERM", async (t) => {
   const dir = tempDir(t, "rex-pack-run-");
   const entry = new URL("../src/mcp/index.ts", import.meta.url).href;

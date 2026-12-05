@@ -1107,8 +1107,10 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
           }
         }
       }
+      // A session-aware Rex reopens the job in the Rex session it last ran in, if that is still open.
+      const session = job.parent_identity?.startsWith("session:") ? job.parent_identity : undefined;
       outcome = await transport.resume(job, plan, {
-        anchor, split, ended,
+        anchor, split, ended, ...(session ? { session } : {}),
         ...(opts.deadline !== undefined ? { deadline: opts.deadline } : opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
         ...(opts.signal ? { signal: opts.signal } : {}),
         opened: (block, newEpoch) => {

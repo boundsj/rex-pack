@@ -19,11 +19,15 @@ import { transportFor, type Ctx } from "../src/jobs.ts";
 import { resolveHttpDefaultDir, type McpDeps } from "../src/mcp/context.ts";
 import { createRexPackHttpMcpServer, createRexPackMcpServer } from "../src/mcp/server.ts";
 import { TOOL_NAMES } from "../src/mcp/tools.ts";
-import type { HttpRexSessionState, OpenPane, Rex, RexSessionInfo, SessionInspection, SessionRexOptions } from "../src/rex.ts";
+import {
+  inspectSession as realInspectSession, sessionRex, type HttpRexSessionState, type OpenPane, type Rex, type RexSessionInfo,
+  type SessionInspection, type SessionRexOptions,
+} from "../src/rex.ts";
 import { Store, type Job } from "../src/store.ts";
 import { HostTransport } from "../src/transports/host.ts";
 import { PaneTransport } from "../src/transports/pane.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
+import { fakeRex as fakeRexCli } from "./fake-rex-cli.ts";
 
 interface ToolResult {
   isError?: boolean;
@@ -65,13 +69,20 @@ const OTHER: RexSessionInfo = { sessionId: "session:other", sessionLabel: "other
  * A session-aware Rex over one shared FakeRex: the first default open "creates" AUTO, an explicit
  * target keeps its own session, and pane calls go to the shared fake (so test overrides apply).
  */
-function fakeSessionRex(fake: FakeRex, reach: { up: boolean; probes: number }) {
+function fakeSessionRex(fake: FakeRex, reach: { up: boolean; probes: number }, cli?: RealRex) {
   const targets: Array<RexSessionInfo | null> = [];
   const factory = (state: HttpRexSessionState, opts: SessionRexOptions): Rex => {
     const target = () => opts.targetSession ?? state.session;
+    // With a fake `rex` CLI, the real sessionRex decides where each pane opens; the pane itself is the fake's.
+    const real = cli ? sessionRex(state, { ...opts, rexBin: cli.shim.rexBin, env: cli.shim.env }) : null;
     return {
       open: async (o: OpenPane) => {
         targets.push(opts.targetSession ?? null);
+        if (real) {
+          const block = await real.open(o);
+          cli!.attach(block, o);
+          return block;
+        }
         const block = await fake.open(o);
         if (!opts.targetSession && !state.session) state.session = { ...AUTO };
         return block;
@@ -89,10 +100,16 @@ function fakeSessionRex(fake: FakeRex, reach: { up: boolean; probes: number }) {
         reach.probes++;
         return reach.up;
       },
-      sessionId: () => target()?.sessionId ?? null,
+      sessionId: () => (real ? real.sessionId!() : target()?.sessionId ?? null),
     };
   };
   return { factory, targets };
+}
+
+/** The fake `rex` CLI the real sessionRex runs, and how a pane it opened gets its worker. */
+interface RealRex {
+  shim: ReturnType<typeof fakeRexCli>;
+  attach: (block: string, o: OpenPane) => void;
 }
 
 interface FixtureOptions {
@@ -105,6 +122,8 @@ interface FixtureOptions {
   sessions?: Record<string, SessionInspection>;
   /** Share state and the job store with an earlier fixture (a reconnect). */
   shared?: Fixture;
+  /** Run the real sessionRex against this fake `rex` CLI (and inspect sessions through it). */
+  cli?: ReturnType<typeof fakeRexCli>;
 }
 
 async function fixture(t: TestContext, options: FixtureOptions = {}) {
@@ -129,15 +148,19 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
   const hosts = shared?.hosts ?? new Map<string, ChildProcessWithoutNullStreams>();
   const openBlocks = shared?.openBlocks ?? new Set<string>();
   const running = (child: ChildProcess | undefined) => !!child && child.exitCode === null && child.signalCode === null;
+  const scriptPath = join(root, "fake.json");
+  /** A pane opened: start its fake host. */
+  const attach = shared?.attach ?? ((block: string, o: OpenPane) => {
+    const host = spawn(o.command, [...o.args, "--fake", scriptPath], { cwd: o.dir, env: { PATH: process.env.PATH ?? "" } });
+    hosts.set(block, host);
+    openBlocks.add(block);
+  });
   if (script && !shared) {
-    const scriptPath = join(root, "fake.json");
     writeFileSync(scriptPath, JSON.stringify(script));
     const open = rex.open.bind(rex);
     rex.open = async (o: OpenPane) => {
       const block = await open(o);
-      const host = spawn(o.command, [...o.args, "--fake", scriptPath], { cwd: o.dir, env: { PATH: process.env.PATH ?? "" } });
-      hosts.set(block, host);
-      openBlocks.add(block);
+      attach(block, o);
       return block;
     };
     rex.close = async (block) => {
@@ -152,13 +175,15 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
   const reach = shared?.reach ?? { up: true, probes: 0 };
   const sessions = { [AUTO.sessionId]: AUTO, [OTHER.sessionId]: OTHER, [OTHER.sessionLabel!]: OTHER };
   const inspected: string[] = [];
+  const cli = options.cli ?? shared?.cli;
   const inspectSession = async (target: string): Promise<SessionInspection> => {
     inspected.push(target);
+    if (cli) return realInspectSession(target, { rexBin: cli.rexBin, env: cli.env });
     if (options.sessions?.[target]) return options.sessions[target];
     const info = sessions[target];
     return info ? { status: "open", ...info, focusedBlockId: null } : { status: "gone" };
   };
-  const { factory, targets } = fakeSessionRex(rex, reach);
+  const { factory, targets } = fakeSessionRex(rex, reach, cli ? { shim: cli, attach } : undefined);
   const deps: McpDeps = {
     env: {}, sessionRexFactory: factory, stateDir: () => stateDir, loadConfig: () => config,
     ctxExtras: { clock, skipInstallCheck: true },
@@ -214,7 +239,7 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
   };
   return {
     root, stateDir, defaultDir, clock, rex, ctx, hosts, openBlocks, reach, made, client, call, ok, launch, events, rexState,
-    targets, inspected, rootsAsked: () => rootsAsked, running,
+    targets, inspected, rootsAsked: () => rootsAsked, running, attach, cli,
   };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -496,6 +521,122 @@ test("recover without session: any HTTP-launched job is this caller's across rec
   const entry = r.entries.find((e: { id: string }) => e.id === job.id);
   assert(entry, JSON.stringify(r));
   assert.equal(entry.resumed, true, JSON.stringify(r));
+});
+
+// ---------------------------------------------------------------------------------------------
+// The real sessionRex behind httpCaller, with jobs.launch and resume, over a fake `rex` CLI
+
+/** Kill a job's worker host, leaving its pane open. */
+async function killHost(f: Fixture, id: string): Promise<string> {
+  await until(() => f.events(id).find((e) => e.type === "turn.confirmed" && e.turn === 1), "turn 1 confirmed");
+  const block = f.ctx.store.get(id).block_id!;
+  const host = f.hosts.get(block)!;
+  const exited = once(host, "exit");
+  host.kill("SIGKILL");
+  await exited;
+  return block;
+}
+
+/** Recover from `f` and return the job's entry, which must have resumed. */
+async function resumed(f: Fixture, id: string) {
+  const r = await f.ok("recover");
+  const entry = r.entries.find((e: { id: string }) => e.id === id);
+  assert.equal(entry?.resumed, true, JSON.stringify(r));
+  return f.ctx.store.get(id);
+}
+
+const splitBeside = (cli: ReturnType<typeof fakeRexCli>, block: string) =>
+  cli.calls().find((c) => c.args[0] === "split" && c.args[4] === block);
+
+test("real sessionRex: X-Rex-Block's first launch splits beside the attached pane in its Rex session", async (t) => {
+  const cli = fakeRexCli(t);
+  const seed = await sessionRex({ attachedBlockId: null, session: null }, { rexBin: cli.rexBin, env: cli.env })
+    .open({ dir: "/", label: "agent", command: "sh", args: [], anchor: "mcp:x" });
+  const sid = cli.read().blocks[seed]!;
+  cli.clearCalls();
+  const f = await fixture(t, {
+    script: { turns: [{ ending: "hold" }] }, cli,
+    rexState: { attachedBlockId: seed, session: { sessionId: sid, sessionLabel: cli.read().sessions[sid]!.label } },
+  });
+
+  const launched = await f.launch();
+  const job = f.ctx.store.get(launched.job.id);
+  assert.equal(job.parent_block, seed);
+  assert.deepEqual(splitBeside(cli, seed)?.args.slice(0, 7), ["split", "-s", sid, "-b", seed, "--split", "right"]);
+  assert.equal(cli.read().blocks[job.block_id!], sid);
+  assert.equal(job.parent_identity, sid);
+  assert.equal(launched.session_id, sid);
+});
+
+test("real sessionRex: a reconnected MCP session resumes a job beside its open pane in the Rex session it ran in", async (t) => {
+  const cli = fakeRexCli(t);
+  const f = await fixture(t, { script: resumableScript, mcpSessionId: "first", cli });
+  const job = (await f.launch()).job as Job;
+  const s1 = f.rexState.session!.sessionId;
+  assert.equal(f.ctx.store.get(job.id).parent_identity, s1);
+  const oldBlock = await killHost(f, job.id);
+
+  const later = await fixture(t, { shared: f, script: resumableScript, mcpSessionId: "second" });
+  cli.clearCalls();
+  const after = await resumed(later, job.id);
+  assert.notEqual(after.block_id, oldBlock);
+  assert.equal(cli.read().blocks[after.block_id!], s1, "the new pane is in the job's Rex session");
+  assert.deepEqual(splitBeside(cli, oldBlock)?.args.slice(0, 7), ["split", "-s", s1, "-b", oldBlock, "--split", "below"]);
+  assert.ok(!cli.calls().some((c) => c.args[2] === "session.create"), "no new Rex session");
+  assert.equal(after.parent_identity, s1);
+  assert.equal(later.rexState.session, null);
+  assert.deepEqual((await later.ok("ls", { session: s1 })).jobs.map((j: Job) => j.id), [job.id]);
+});
+
+test("real sessionRex: a job launched with session S1 resumes in S1, not the caller's default session", async (t) => {
+  const cli = fakeRexCli(t);
+  const seed = await sessionRex({ attachedBlockId: null, session: null }, { rexBin: cli.rexBin, env: cli.env })
+    .open({ dir: "/", label: "agent", command: "sh", args: [], anchor: "mcp:x" });
+  const s1 = cli.read().blocks[seed]!;
+  const s1Label = cli.read().sessions[s1]!.label;
+  const f = await fixture(t, { script: resumableScript, cli });
+  await f.launch();
+  const s2 = f.rexState.session!.sessionId;
+  assert.notEqual(s1, s2);
+
+  const job = (await f.launch({ session: s1Label })).job as Job;
+  assert.equal(f.ctx.store.get(job.id).parent_identity, s1);
+  const oldBlock = await killHost(f, job.id);
+  assert.equal(cli.read().blocks[oldBlock], s1);
+
+  cli.clearCalls();
+  const after = await resumed(f, job.id);
+  assert.equal(cli.read().blocks[after.block_id!], s1, "resumed in S1");
+  assert.deepEqual(splitBeside(cli, oldBlock)?.args.slice(0, 3), ["split", "-s", s1]);
+  assert.equal(after.parent_identity, s1);
+  assert.equal(f.rexState.session!.sessionId, s2, "the caller's default session is unchanged");
+  assert.ok((await f.ok("ls", { session: s1Label })).jobs.some((j: Job) => j.id === job.id));
+});
+
+test("real sessionRex: when the job's Rex session is gone, resume falls back and records the new session", async (t) => {
+  const cli = fakeRexCli(t);
+  const f = await fixture(t, { script: resumableScript, mcpSessionId: "first", cli });
+  const job = (await f.launch()).job as Job;
+  const s1 = f.rexState.session!.sessionId;
+  const oldBlock = await killHost(f, job.id);
+  // The person closed the whole Rex session.
+  cli.update((w) => {
+    delete w.sessions[s1];
+    for (const [b, s] of Object.entries(w.blocks)) if (s === s1) delete w.blocks[b];
+  });
+  f.openBlocks.delete(oldBlock);
+
+  const later = await fixture(t, { shared: f, script: resumableScript, mcpSessionId: "second" });
+  cli.clearCalls();
+  // recover holds a job whose pane vanished; an explicit resume takes it.
+  const r = await later.ok("resume", { job: job.id, timeout: "10s" });
+  assert.equal(r.resumed, true, JSON.stringify(r));
+  const after = later.ctx.store.get(job.id);
+  const s3 = later.rexState.session?.sessionId;
+  assert.ok(s3 && s3 !== s1, "a new Rex session was created");
+  assert.equal(cli.read().blocks[after.block_id!], s3);
+  assert.equal(after.parent_identity, s3, "parent_identity follows the job to its new session");
+  assert.ok(cli.calls().some((c) => c.args[2] === "session.create"));
 });
 
 // ---------------------------------------------------------------------------------------------

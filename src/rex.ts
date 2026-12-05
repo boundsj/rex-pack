@@ -23,6 +23,11 @@ export interface OpenPane {
   /** Block to split next to. */
   anchor: string;
   split?: "right" | "below";
+  /**
+   * The Rex session the job last ran in (`session:<id>`), when resuming it. A session-aware Rex
+   * opens the pane there if that session is still open and no explicit target was named.
+   */
+  session?: string;
 }
 
 /**
@@ -515,31 +520,56 @@ export function sessionRex(state: HttpRexSessionState, opts: SessionRexOptions =
     return firstBlockId(r.stdout, "run");
   }
 
+  /** The session the last successful `open` put its pane in. */
+  let lastOpenedSessionId: string | null = null;
+
+  /** This call's session: the resumed job's recorded session when it is still open, else the target. */
+  async function pick(o: OpenPane): Promise<string | undefined> {
+    if (!opts.targetSession && o.session) {
+      const recorded = await inspectSession(o.session, probe);
+      if (recorded.status === "open") return recorded.sessionId;
+    }
+    return target()?.sessionId;
+  }
+
+  async function place(o: OpenPane): Promise<{ block: string; sid: string }> {
+    const sid = await pick(o);
+    // Case 1: split next to a sibling pane, but only one in this call's session.
+    if (sid && o.anchor.startsWith("block:")) {
+      const anchor = await inspectBlock(o.anchor, probe);
+      if (anchor.status === "open" && anchor.sessionId === sid) {
+        const block = firstBlockId(await ok([
+          "split", "-s", sid, "-b", o.anchor, "--split", o.split ?? "right", ...paneArgs(o),
+        ], undefined, proc), "split");
+        return { block, sid };
+      }
+    }
+    // Case 3: a session exists; add a pane to it.
+    if (sid) {
+      const block = await openIn(sid, o);
+      if (block !== null) return { block, sid };
+      // The resumed job's session closed in between: open as if there were no hint.
+      if (o.session && sid !== target()?.sessionId) {
+        const { session: _gone, ...rest } = o;
+        return place(rest);
+      }
+      if (opts.explicitSession) throw new Error(`Rex session ${opts.targetSession?.sessionLabel ?? sid} was not found`);
+      // The on-demand session was closed in Rex: start a fresh one.
+      if (state.session?.sessionId === sid) state.session = null;
+    }
+    // Case 2: no session yet; create it with this worker as its first pane.
+    const block = await create(o);
+    return { block, sid: state.session!.sessionId };
+  }
+
   return {
     ...base,
     async open(o) {
-      const sid = target()?.sessionId;
-      // Case 1: split next to a sibling pane, but only one in this call's target session.
-      if (sid && o.anchor.startsWith("block:")) {
-        const anchor = await inspectBlock(o.anchor, probe);
-        if (anchor.status === "open" && anchor.sessionId === sid) {
-          return firstBlockId(await ok([
-            "split", "-s", sid, "-b", o.anchor, "--split", o.split ?? "right", ...paneArgs(o),
-          ], undefined, proc), "split");
-        }
-      }
-      // Case 3: a target session exists; add a pane to it.
-      if (sid) {
-        const block = await openIn(sid, o);
-        if (block !== null) return block;
-        if (opts.explicitSession) throw new Error(`Rex session ${opts.targetSession?.sessionLabel ?? sid} was not found`);
-        // The on-demand session was closed in Rex: start a fresh one.
-        if (state.session?.sessionId === sid) state.session = null;
-      }
-      // Case 2: no session yet; create it with this worker as its first pane.
-      return create(o);
+      const { block, sid } = await place(o);
+      lastOpenedSessionId = sid;
+      return block;
     },
     reachable: () => checkRexReachable(probe),
-    sessionId: () => target()?.sessionId ?? null,
+    sessionId: () => lastOpenedSessionId ?? target()?.sessionId ?? null,
   };
 }

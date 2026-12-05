@@ -133,6 +133,8 @@ export function renderSystemdUnit(spec: ServiceSpec): string {
     `Type=simple`,
     `Restart=on-failure`,
     `RestartSec=3`,
+    // Exit 2 is a configuration error (port in use, missing folder, bad token): restarting won't help.
+    `RestartPreventExitStatus=2`,
     `WorkingDirectory=${spec.workingDirectory.replace(/%/g, "%%")}`,
     ...env,
     `ExecStart=${spec.programArguments.map((a) => systemdQuote(a, "argument")).join(" ")}`,
@@ -197,7 +199,7 @@ export interface ServiceDeps {
   sleep: (ms: number) => Promise<void>;
   /** New bearer token value. Never logged. */
   randomToken: () => string;
-  /** Wait after `bootstrap` / `enable --now` before checking the service stayed up. */
+  /** Wait after `bootstrap` / `restart` before checking the service stayed up. */
   verifyDelayMs: number;
 }
 
@@ -546,7 +548,11 @@ export async function installService(opts: InstallOptions = {}, depsIn: Partial<
     if (platform === "darwin") {
       commands.push(cmdline("launchctl", ["bootout", launchdTarget(deps)]), cmdline("launchctl", ["bootstrap", `gui/${deps.uid}`, paths.servicePath]));
     } else {
-      commands.push(cmdline("systemctl", ["--user", "daemon-reload"]), cmdline("systemctl", ["--user", "enable", "--now", SYSTEMD_UNIT_NAME]));
+      commands.push(
+        cmdline("systemctl", ["--user", "daemon-reload"]),
+        cmdline("systemctl", ["--user", "enable", SYSTEMD_UNIT_NAME]),
+        cmdline("systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME]),
+      );
     }
   } else {
     if (tokenAction === "generated") writeTokenFile(tokenFile!, deps.randomToken);
@@ -569,7 +575,9 @@ export async function installService(opts: InstallOptions = {}, depsIn: Partial<
     } else {
       writeServiceFile(paths.servicePath, serviceFile);
       await must(deps, commands, "systemctl", ["--user", "daemon-reload"]);
-      await must(deps, commands, "systemctl", ["--user", "enable", "--now", SYSTEMD_UNIT_NAME]);
+      await must(deps, commands, "systemctl", ["--user", "enable", SYSTEMD_UNIT_NAME]);
+      // `enable --now` is a no-op on an active unit; restart picks up a new port, folder, or token (and starts a stopped unit).
+      await must(deps, commands, "systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME]);
       await deps.sleep(deps.verifyDelayMs);
       const st = parseSystemctlShow(await deps.run("systemctl", ["--user", "show", SYSTEMD_UNIT_NAME, "--property=LoadState,ActiveState,SubState,MainPID"]));
       running = st.running;
