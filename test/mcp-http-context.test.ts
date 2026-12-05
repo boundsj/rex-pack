@@ -312,7 +312,7 @@ test("resolveHttpDefaultDir: an explicitly configured folder that is missing or 
 // ---------------------------------------------------------------------------------------------
 // Server shape, folders, and trust
 
-test("the HTTP server needs no pane: 19 tools, and session only where it belongs", async (t) => {
+test("the HTTP server needs no pane: 20 tools, and session only where it belongs", async (t) => {
   const f = await fixture(t);
   const { tools } = await f.client.listTools();
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [...TOOL_NAMES].sort());

@@ -331,7 +331,10 @@ test("bearer auth: 401 before the body is read, 200 with the token, the token ne
   assert.equal(lower.status, 200, "the scheme is case-insensitive");
 
   const c = await f.connect({ Authorization: `Bearer ${TOKEN}` });
-  assert.equal((await c.client.listTools()).tools.length, 19);
+  assert.equal((await c.client.listTools()).tools.length, 20);
+  const help = await c.client.callTool({ name: "help", arguments: {} });
+  assert.notEqual(help.isError, true);
+  assert.match((help.content as { text: string }[])[0]!.text, /# Delegate to rex-pack workers/);
   await assert.rejects(f.connect({ Authorization: "Bearer nope" }), /401|Unauthorized/);
   assert(!f.stderr().includes(TOKEN), "the token never reaches stderr");
 });

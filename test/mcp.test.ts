@@ -376,17 +376,26 @@ test("a pane Rex calls gone or can't answer for gets the same empty server", asy
   }
 });
 
-test("a confirmed pane gets exactly the 19 tools, one-line instructions, and the skill resource", async (t) => {
+test("a confirmed pane gets exactly the 20 tools, one-line instructions, and the skill resource", async (t) => {
   const { made, client } = await connect(t, { env: { REX_BLOCK: "block:ok" }, verifyBlock: async () => "open" });
   assert.equal(made.verified, true);
   assert.equal(made.caller?.parentBlock, "block:ok");
-  const names = (await client.listTools()).tools.map((tool) => tool.name);
-  assert.equal(names.length, 19);
+  const listed = (await client.listTools()).tools;
+  const names = listed.map((tool) => tool.name);
+  assert.equal(names.length, 20);
   assert.deepEqual([...names].sort(), [...TOOL_NAMES].sort());
   assert.deepEqual([...names].sort(), [
-    "answer", "approve", "cancel", "cleanup", "config", "deny", "launch", "ls", "playbooks", "prune", "recover", "result", "resume",
+    "answer", "approve", "cancel", "cleanup", "config", "deny", "help", "launch", "ls", "playbooks", "prune", "recover", "result", "resume",
     "run", "send", "status", "usage", "wait", "workers",
   ]);
+  const helpTool = listed.find((tool) => tool.name === "help");
+  assert.equal(helpTool?.annotations?.readOnlyHint, true);
+  const helpRes = await client.callTool({ name: "help", arguments: {} });
+  assert.notEqual(helpRes.isError, true);
+  assert.equal((helpRes.content as { text: string }[])[0]!.text, SKILL_TEXT());
+  assert.deepEqual(helpRes.structuredContent, { uri: SKILL_URI, mimeType: "text/markdown", text: SKILL_TEXT() });
+  const badHelp = await client.callTool({ name: "help", arguments: { extra: true } });
+  assert.equal(badHelp.isError, true);
   const instructions = client.getInstructions();
   assert.equal(instructions, INSTRUCTIONS);
   assert.doesNotMatch(instructions!, /\n/);
@@ -1533,13 +1542,13 @@ test("stdio: a bogus REX_BLOCK runs rex once, literally after --, and serves an 
   assert.deepEqual(s.rex.calls(), ["[block][inspect][--autostart=false][--json][--][block:bogus-id]"]);
 });
 
-test("stdio: a confirmed REX_BLOCK serves 19 tools and the skill, with clean protocol frames through tool calls", async (t) => {
+test("stdio: a confirmed REX_BLOCK serves 20 tools and the skill, with clean protocol frames through tool calls", async (t) => {
   const s = stdioRoot(t);
   const { client, errors, shutdown, stderr } = await stdioClient(t, { ...s.env, REX_BLOCK: VALID_BLOCK }, s.root);
   assert.equal(client.getInstructions(), INSTRUCTIONS);
   const tools = (await client.listTools()).tools.map((tool) => tool.name);
   assert.deepEqual([...tools].sort(), [...TOOL_NAMES].sort());
-  assert.equal(tools.length, 19);
+  assert.equal(tools.length, 20);
   const read = await client.readResource({ uri: SKILL_URI });
   assert.equal((read.contents[0] as { text: string }).text, SKILL_TEXT());
   const ls = (await client.callTool({ name: "ls", arguments: { all: true } })) as ToolResult;
