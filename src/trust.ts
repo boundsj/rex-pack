@@ -170,6 +170,9 @@ function hasClaudeHooks(directory: string): boolean {
 
 export function hasProjectHooks(provider: HostSpec["provider"], workdir: string, configHome: string): boolean {
   try {
+    // OpenCode project config is suppressed explicitly at launch (OPENCODE_CONFIG_PROJECT_DISABLE)
+    // unless --trust-hooks was passed, so no static project scan is needed.
+    if (provider === "opencode") return false;
     if (provider === "claude") return hasClaudeHooks(join(workdir, ".claude"));
     const roots = provider === "codex" ? gitTrustRoots(workdir) : null;
     // Codex can discover a project root above the nearest .git through custom markers.

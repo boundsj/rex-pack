@@ -36,7 +36,7 @@ const Seq = z.int().min(1).optional().describe("The request's sequence number (d
 const JobIds = z.array(text).min(1);
 
 const launchShape = {
-  worker: nonBlank.describe("Worker name, a built-in (claude, codex, agy, grok, muse, pi) or a configured one; see the workers tool"),
+  worker: nonBlank.describe("Worker name, a built-in (claude, codex, agy, grok, opencode, muse, pi) or a configured one; see the workers tool"),
   task: nonBlank.describe("The complete brief for the worker"),
   dir: z.string().optional().describe(
     "Folder the worker runs in; relative to the client's first root, else the server's folder. A relative configured worker command is found from here too, as in the workers tool",

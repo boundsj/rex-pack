@@ -147,10 +147,15 @@ export async function checkWorker(
   worker: Worker, opts: { installed?: boolean; cwd?: string; timeoutMs?: number } = {},
 ): Promise<WorkerCheck | null> {
   const provider = worker.adapter.name;
-  if (provider !== "claude" && provider !== "codex" && provider !== "grok" && provider !== "muse") return null;
+  if (provider !== "claude" && provider !== "codex" && provider !== "grok" && provider !== "opencode" && provider !== "muse") return null;
   const sdk = provider === "claude" ? { sdkInstalled: sdkInstalled() } : {};
   const installed = opts.installed ?? onPath(worker.command, opts.cwd);
   if (!installed) return { status: "not_installed", ...sdk };
+  if (provider === "opencode") {
+    // Neither ACP authenticate nor a saved connection proves the provider will accept a turn,
+    // so an installed OpenCode is always an inconclusive reading. Probing would only claim more.
+    return { status: "unverified" };
+  }
   const claude = provider === "claude";
   // The probe runs from a scratch folder: run the very file the lookup from `cwd` found.
   const command = resolveCommand(worker.command, opts.cwd) ?? pinCommand(worker.command, opts.cwd);

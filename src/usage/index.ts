@@ -1,7 +1,7 @@
 // Entry point for `rex-pack usage`: the real sources and their defaults.
 import type { Config } from "../config.ts";
 import { UsageSelectionError } from "./accounts.ts";
-import { agyUsage, grokUsage, museUsage, piUsage } from "./cli-sources.ts";
+import { agyUsage, grokUsage, museUsage, opencodeUsage, piUsage } from "./cli-sources.ts";
 import { claudeUsage } from "./claude.ts";
 import { codexUsage } from "./codex.ts";
 import { collectUsage } from "./collect.ts";
@@ -15,7 +15,8 @@ export const MIN_USAGE_TIMEOUT_MS = 100;
 export const MAX_USAGE_TIMEOUT_MS = 600_000;
 
 export const defaultSources: SourceRegistry = {
-  claude: claudeUsage, codex: codexUsage, agy: agyUsage, grok: grokUsage, pi: piUsage, muse: museUsage,
+  claude: claudeUsage, codex: codexUsage, agy: agyUsage, grok: grokUsage,
+  opencode: opencodeUsage, pi: piUsage, muse: museUsage,
 };
 
 export type UsageOptions = {

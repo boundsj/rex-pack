@@ -25,7 +25,7 @@ export const HostSpec = z.strictObject({
   hostDir: absolutePath,
   jobDir: absolutePath,
   workdir: absolutePath,
-  provider: z.enum(["codex", "claude", "grok", "muse"]),
+  provider: z.enum(["codex", "claude", "grok", "opencode", "muse"]),
   command: absolutePath,
   model: z.string().nullable(),
   effort: z.string().nullable(),
@@ -33,7 +33,12 @@ export const HostSpec = z.strictObject({
   speed: z.string().min(1).exactOptional(),
   // Before this field, hosts always used ask-first approval.
   approvals: Approvals.default("ask"),
-  trust: z.strictObject({ folder: z.boolean(), hooks: z.boolean(), reason: z.string() }),
+  trust: z.strictObject({
+    folder: z.boolean(),
+    hooks: z.boolean(),
+    explicitHooks: z.boolean().exactOptional(),
+    reason: z.string(),
+  }),
   configHome: absolutePath,
   configDirEnv: z.union([absolutePath, z.literal("")]).nullable(),
   cliDecisions: z.boolean(),

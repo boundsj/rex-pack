@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import type { Config } from "../src/config.ts";
 import { UsageSelectionError, usageAccounts } from "../src/usage/accounts.ts";
 import { collectUsage } from "../src/usage/collect.ts";
+import { defaultSources, usage } from "../src/usage/index.ts";
 import type { SourceRegistry, UsageReading, UsageSource, UsageWindow } from "../src/usage/types.ts";
 
 function binDir(names: string[]): string {
@@ -18,7 +19,7 @@ function binDir(names: string[]): string {
   return dir;
 }
 
-const ALL = ["codex", "agy", "grok", "pi", "muse", "inkling"];
+const ALL = ["codex", "agy", "grok", "opencode", "pi", "muse", "inkling"];
 
 const macConfig: Config = { workers: {
   opus: { use: "claude", model: "opus" },
@@ -47,14 +48,14 @@ function registry(source: UsageSource): { sources: SourceRegistry; calls: string
     return source(account, ctx);
   };
   const sources = Object.fromEntries(
-    ["claude", "codex", "agy", "grok", "pi", "muse"].map((p) => [p, wrapped(p)]),
+    ["claude", "codex", "agy", "grok", "opencode", "pi", "muse"].map((p) => [p, wrapped(p)]),
   ) as SourceRegistry;
   return { sources, calls };
 }
 
 const NOW = Date.parse("2026-11-29T12:00:00Z");
 
-test("this Mac's config forms seven groups in order", () => {
+test("this Mac's config forms eight groups in order", () => {
   const env = { PATH: binDir(ALL) };
   const accounts = usageAccounts(macConfig, { env });
   assert.deepEqual(accounts.map((a) => [a.title, a.provider, a.workers.map((w) => w.name)]), [
@@ -62,11 +63,12 @@ test("this Mac's config forms seven groups in order", () => {
     ["codex", "codex", ["codex", "sol", "astra"]],
     ["agy", "agy", ["agy", "agy-high"]],
     ["grok", "grok", ["grok"]],
+    ["opencode", "opencode", ["opencode"]],
     ["pi", "pi", ["pi"]],
     ["muse", "muse", ["muse"]],
     ["inkling", "pi", ["inkling"]],
   ]);
-  const inkling = accounts[6]!;
+  const inkling = accounts[7]!;
   assert.equal(inkling.customCommand, true);
   assert.equal(accounts[0]!.customCommand, false);
   assert.equal(inkling.command, join(env.PATH, "inkling"));
@@ -138,6 +140,47 @@ test("config dir: relative resolves against cwd, empty differs from unset, injec
   assert.equal(keys.size, 2);
 });
 
+test("OPENCODE_CONFIG_DIR is reflected in configDir and separates accounts", () => {
+  const dir = binDir(ALL);
+  const cwd = mkdtempSync(join(tmpdir(), "rex-pack-usage-opencode-"));
+  const find = (env: NodeJS.ProcessEnv) => usageAccounts({}, { env, cwd }).find((a) => a.provider === "opencode")!;
+  assert.equal(find({ PATH: dir }).configDir, null);
+  assert.equal(find({ PATH: dir, OPENCODE_CONFIG_DIR: "" }).configDir, "");
+  assert.equal(find({ PATH: dir, OPENCODE_CONFIG_DIR: "rel/home" }).configDir, resolve(cwd, "rel/home"));
+  assert.equal(find({ PATH: dir, OPENCODE_CONFIG_DIR: "/abs/home" }).configDir, "/abs/home");
+  assert.equal(find({ PATH: dir }).command, join(dir, "opencode"));
+  const keys = new Set(
+    [undefined, "", "/abs/home"].map((v) =>
+      find(v === undefined ? { PATH: dir } : { PATH: dir, OPENCODE_CONFIG_DIR: v }).key),
+  );
+  assert.equal(keys.size, 3);
+});
+
+test("opencode is selectable by name with the real default sources", async () => {
+  const env = { PATH: binDir(ALL) };
+  const viaUsage = await usage({}, { names: ["opencode"], env, timeoutMs: 1000 });
+  assert.deepEqual(viaUsage.groups.map((g) => g.provider), ["opencode"]);
+  assert.equal(viaUsage.groups[0]!.status, "unknown");
+  assert.equal(viaUsage.groups[0]!.reason, "opencode doesn't report usage.");
+
+  const viaCollect = await collectUsage({}, {
+    sources: defaultSources, names: ["opencode"], env, timeoutMs: 1000,
+  });
+  assert.deepEqual(viaCollect.groups.map((g) => g.provider), ["opencode"]);
+  assert.equal(viaCollect.groups[0]!.status, "unknown");
+  assert.equal(viaCollect.groups[0]!.reason, "opencode doesn't report usage.");
+});
+
+test("a use: opencode worker with usage: local reports local", async () => {
+  const env = { PATH: binDir(ALL) };
+  const config: Config = { workers: { "oc-local": { use: "opencode", usage: "local" } } };
+  const report = await usage(config, { names: ["oc-local"], env, timeoutMs: 1000 });
+  const group = report.groups[0]!;
+  assert.equal(group.provider, "opencode");
+  assert.equal(group.status, "local");
+  assert.equal(group.source, "config");
+});
+
 test("names filter: saved alias beats built-in alias, built-in aliases fall back, unknown throws safely", async () => {
   const env = { PATH: binDir(ALL) };
   const config: Config = { workers: { neon: { use: "pi" } } };
@@ -171,6 +214,8 @@ test("local and uninstalled groups make no source calls; shared groups make one"
   assert.equal(byTitle.inkling!.source, "config");
   assert.equal(byTitle.grok!.status, "unknown");
   assert.equal(byTitle.grok!.reason, "not installed.");
+  assert.equal(byTitle.opencode!.status, "unknown");
+  assert.equal(byTitle.opencode!.reason, "not installed.");
   assert.equal(byTitle.claude!.workers.find((w) => w.name === "claude")!.model, "cli-default");
   assert.equal(byTitle.claude!.minLeftPercent, 60);
   assert.equal(byTitle.claude!.readAt, new Date(NOW).toISOString());

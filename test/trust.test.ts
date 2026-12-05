@@ -147,6 +147,20 @@ test("muse: rex-pack trusts the worktree the parent agent is working in, when Mu
   assert.equal(recordsFolderTrust("muse", home, root, null, parent), false);
 });
 
+test("opencode: project config is always left to the explicit launch switch, never statically scanned", (t) => {
+  const { main, home } = repo(t);
+  assert.equal(hasProjectHooks("opencode", main, home), false);
+  // Plugin and tool folders load code, but --trust-hooks is handled by OpenCode's own env switch.
+  for (const name of ["plugins", "plugin", "tool", "tools"]) {
+    mkdirSync(join(main, ".opencode", name), { recursive: true });
+    assert.equal(hasProjectHooks("opencode", main, home), false, `.opencode/${name}`);
+  }
+  writeFileSync(join(main, "opencode.json"), JSON.stringify({ plugin: ["./plugin.ts"], mcp: { local: { command: "x" } } }));
+  writeFileSync(join(main, "opencode.jsonc"), '{\n  // local plugin\n  "plugin": ["./plugins/local"]\n}\n');
+  mkdirSync(join(main, "src", "deep"), { recursive: true });
+  assert.equal(hasProjectHooks("opencode", join(main, "src", "deep"), home), false);
+});
+
 test("codex hooks: a worktree sees the main checkout's hooks, which Codex loads for it", (t) => {
   const { main, beside, home } = repo(t);
   assert.equal(hasProjectHooks("codex", join(beside, "src"), home), false);
