@@ -23,8 +23,23 @@ export const PI_REX_STATUS = fileURLToPath(new URL("../extensions/pi-rex-status.
 export const grokAcp = {
   args: ["agent", "stdio"],
   cachedAuthMethod: "cached_token",
+  signInHint: "Sign in with `grok`.",
   reportWriteTarget: (input: Record<string, unknown>) =>
     input.variant === "Write" || input.variant === "SearchReplace" ? input.file_path : undefined,
+} as const;
+
+export const opencodeAcp = {
+  args: ["acp"],
+  signInHint: "Run `opencode auth login` to sign in.",
+  addJobDirectory: true,
+  // OpenCode loads project config (plugins, local MCP servers, formatters) as code. Suppress it
+  // unless the launch explicitly passed --trust-hooks.
+  disableProjectConfig: true,
+  // OpenCode's built-in write/edit tools put the target in rawInput.path. A custom tool with the
+  // same shape is not a known built-in operation, so it must still ask.
+  reportWriteTools: ["write", "edit", "patch"],
+  reportWriteTarget: (input: Record<string, unknown>) =>
+    typeof input.path === "string" ? input.path : undefined,
 } as const;
 
 /** The driver's --kind values. */
@@ -50,6 +65,8 @@ export interface Adapter {
   approvalArgs?: (approvals: Approvals, args: string[]) => string[];
   /** Set when the agent cannot honor `approvals: ask`. */
   neverAsks?: boolean;
+  /** Set when rex-pack drives this worker only through its structured mode, with no pane fallback. */
+  structuredOnly?: boolean;
   /** Args that make the job folder writable, so the worker can write its report there. */
   jobDirArgs?: (jobDir: string) => string[];
   /** Fixed args for every launch. */
@@ -143,6 +160,22 @@ export const adapters: Record<string, Adapter> = {
     args: [],
     // Grok 1.0.92's ACP mode runs commands and writes files without asking, even with
     // --permission-mode default or plan.
+    neverAsks: true,
+    approveWritesInJobDir: false,
+    tested: true,
+  },
+  opencode: {
+    name: "opencode",
+    label: "OpenCode",
+    command: "opencode",
+    structured: "opencode",
+    // The pane path cannot select effort, and OpenCode's TUI does not report Rex status.
+    structuredOnly: true,
+    // ACP selects model and effort; the pane form is documented for completeness.
+    modelFlag: "-m",
+    args: [],
+    // OpenCode's permission rules decide when it asks. rex-pack cannot force ask-first for all
+    // tools, so it refuses `approvals: ask` rather than promise a gate OpenCode does not enforce.
     neverAsks: true,
     approveWritesInJobDir: false,
     tested: true,
@@ -419,6 +452,9 @@ export function resolveWorker(
     throw new Error(`worker "${name}" has no structured transport; set ${key}.transport to pane`);
   }
   const transport = saved.args.length ? "pane" : requested;
+  if (base.structuredOnly && transport === "pane") {
+    throw new Error(`worker "${name}" runs only through its structured transport; remove ${key}.transport and ${key}.args`);
+  }
   const detail: string[] = [];
   if (supportsStructured && requested === "structured" && saved.args.length) {
     detail.push(`${key}: additional args require the pane transport`);
@@ -433,7 +469,9 @@ export function resolveWorker(
   detail.push(...maskedAdvice);
   const effortArgs = base.effortArgs;
   if (pickedEffort === "") throw new Error("effort must not be empty");
-  if (pickedEffort && !effortArgs) {
+  // Structured providers can receive effort through their own protocol even when their CLI has no
+  // pane flag for it. A pane launch still needs a known native mapping.
+  if (pickedEffort && !effortArgs && transport === "pane") {
     throw new Error(`rex-pack doesn't know how ${base.label} selects effort; remove the effort setting or pass its native flag in args`);
   }
   if (pickedSpeed === "") throw new Error("speed must not be empty");

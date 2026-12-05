@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { delimiter, dirname } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { processInfo, reapGroup, type GroupIdentity } from "../host/hoststate.ts";
@@ -16,12 +16,19 @@ import { isCanonicalReportPath, logReportWrite } from "./policy.ts";
 export interface AcpAgent {
   args: readonly string[];
   cachedAuthMethod?: string;
+  /** Appended to the sign-in failure's message. */
+  signInHint?: string;
   modes?: Record<HostSpec["approvals"], string>;
   addJobDirectory?: boolean;
+  /** Suppress OpenCode project config (plugins, MCP servers, formatters) unless hooks were trusted. */
+  disableProjectConfig?: boolean;
   reportWriteTarget?: (input: Record<string, unknown>) => unknown;
+  /** Built-in operation names whose single-file edit may be the report write. */
+  reportWriteTools?: readonly string[];
 }
 
-type SessionSpec = Pick<HostSpec, "command" | "workdir" | "jobDir" | "model" | "effort" | "approvals">;
+type SessionSpec = Pick<HostSpec, "command" | "workdir" | "jobDir" | "model" | "effort" | "approvals">
+  & { trust?: Partial<HostSpec["trust"]> };
 
 const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string };
 const id = z.string().min(1);
@@ -30,8 +37,8 @@ const initialization = z.object({
   protocolVersion: z.number(),
   authMethods: z.array(z.object({ id })).default([]),
   agentCapabilities: z.object({
-    sessionCapabilities: z.object({ additionalDirectories: z.object({}).optional() }).optional(),
-  }).optional(),
+    sessionCapabilities: z.object({ additionalDirectories: z.object({}).nullish() }).nullish(),
+  }).nullish(),
 });
 const selectValue = z.object({ value: id });
 const selectOption = z.object({
@@ -52,6 +59,7 @@ const updateSchema = z.object({ sessionId: id, update: record });
 const chunkSchema = z.object({ type: z.literal("text"), text: z.string() });
 const toolSchema = z.object({
   toolCallId: id,
+  name: z.string().nullish(),
   title: z.string().nullish(),
   kind: z.string().nullish(),
   status: z.string().nullish(),
@@ -82,6 +90,47 @@ interface ActiveTurn {
 }
 
 type ToolCall = z.infer<typeof toolSchema>;
+
+/** Resolve symlinks up through the deepest existing ancestor so relative/workdir containment handles nonexistent config paths. */
+function canonicalPath(target: string): string {
+  let cur = resolve(target);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(cur), ...tail);
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return resolve(target);
+      tail.unshift(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isPathInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep));
+}
+
+/** Paths named by a tool call's structured change content, and whether every entry was understood. */
+function contentChangePaths(content: unknown): { paths: string[]; unambiguous: boolean } {
+  if (content === undefined || content === null) return { paths: [], unambiguous: true };
+  if (!Array.isArray(content)) return { paths: [], unambiguous: false };
+  const paths: string[] = [];
+  let unambiguous = true;
+  for (const entry of content) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      unambiguous = false;
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    if (rec.type === "diff" || typeof rec.path === "string") {
+      if (typeof rec.path !== "string" || rec.path.length === 0) unambiguous = false;
+      else paths.push(rec.path);
+    }
+  }
+  return { paths, unambiguous };
+}
 
 /** ACP updates send only changed fields, so fill a call's gaps from what earlier updates said. */
 function mergeTool(known: ToolCall | undefined, next: ToolCall): ToolCall {
@@ -146,7 +195,7 @@ function checked<T>(schema: z.ZodType<T>, value: unknown, method: string): T {
   return result.data;
 }
 
-function classify(error: unknown, fallback: Failure["class"] = "provider"): Failure {
+function classify(error: unknown, fallback: Failure["class"] = "provider", signInHint?: string): Failure {
   const parsed = Failure.safeParse(error);
   if (parsed.success) return parsed.data;
   if (error instanceof RpcTransportError) return transportFailure(error.message);
@@ -165,8 +214,12 @@ function classify(error: unknown, fallback: Failure["class"] = "provider"): Fail
       ...(time && Number.isFinite(time.getTime()) ? { resetAt: time.toISOString() } : {}) };
   }
   if (fallback === "sign_in" || code === "-32000" || data.kind === "authRequired"
-    || /auth.required|not (?:logged|signed) in|unauthenticated|unauthorized/i.test(message)) {
-    return { class: "sign_in", message: "ACP sign-in is required. Sign in with the worker CLI.", code, retryable: false };
+    || /auth(?:entication|orization)?[._ -]?(?:is[._ -]?)?(?:required|failed)|not (?:logged|signed) in|unauthenticated|unauthorized|invalid api key|no api key|missing api key|api key (?:is )?(?:invalid|missing|not (?:set|configured|provided))|missing credential/i.test(message)) {
+    return {
+      class: "sign_in",
+      message: `ACP sign-in is required. ${signInHint ?? "Sign in with the worker CLI."}`,
+      code, retryable: false,
+    };
   }
   return { class: fallback, message, code, retryable: false };
 }
@@ -215,12 +268,12 @@ export class AcpSession implements ProviderSession {
     const methodId = this.agent.cachedAuthMethod;
     if (!methodId) return { rpc, init, authenticated: false };
     if (!init.authMethods.some((method) => method.id === methodId)) {
-      throw classify(new Error("Cached authentication is unavailable"), "sign_in");
+      throw classify(new Error("Cached authentication is unavailable"), "sign_in", this.agent.signInHint);
     }
     try {
       await rpc.call("authenticate", { methodId }, timeout);
     } catch (error) {
-      throw classify(error, error instanceof RpcError ? "sign_in" : "provider");
+      throw classify(error, error instanceof RpcError ? "sign_in" : "provider", this.agent.signInHint);
     }
     return { rpc, init, authenticated: true };
   }
@@ -229,7 +282,7 @@ export class AcpSession implements ProviderSession {
     try {
       return (await this.connect(true)).authenticated ? "signed_in" : "unverified";
     } catch (error) {
-      return classify(error).class === "sign_in" ? "signed_out" : "unverified";
+      return classify(error, "provider", this.agent.signInHint).class === "sign_in" ? "signed_out" : "unverified";
     } finally {
       await this.close().catch(() => {});
     }
@@ -239,7 +292,7 @@ export class AcpSession implements ProviderSession {
     try {
       const { rpc, init } = await this.connect();
       const addJobDirectory = this.agent.addJobDirectory
-        && init.agentCapabilities?.sessionCapabilities?.additionalDirectories !== undefined;
+        && init.agentCapabilities?.sessionCapabilities?.additionalDirectories != null;
       const ready = checked(newSession, await rpc.call("session/new", {
         cwd: this.spec.workdir, mcpServers: [],
         ...(addJobDirectory ? { additionalDirectories: [this.spec.jobDir] } : {}),
@@ -263,7 +316,7 @@ export class AcpSession implements ProviderSession {
         const response = await rpc.call("session/set_config_option", {
           sessionId: ready.sessionId, configId: option.id, value,
         }).catch((error: unknown) => {
-          throw classify(error, "model_unavailable");
+          throw classify(error, "model_unavailable", this.agent.signInHint);
         });
         config = options(checked(z.object({ configOptions }), response, "session/set_config_option").configOptions);
         if (config.find((entry) => entry.id === option.id)?.currentValue !== value) {
@@ -291,7 +344,7 @@ export class AcpSession implements ProviderSession {
       };
     } catch (error) {
       this.closeAfterFault();
-      throw classify(error);
+      throw classify(error, "provider", this.agent.signInHint);
     }
   }
 
@@ -350,7 +403,7 @@ export class AcpSession implements ProviderSession {
       }
     } catch (error) {
       status = "failed";
-      failure = classify(error);
+      failure = classify(error, "provider", this.agent.signInHint);
     }
     if (this.active !== turn) return;
     this.flushMessage(turn);
@@ -366,6 +419,27 @@ export class AcpSession implements ProviderSession {
       if (key.startsWith("REX_PACK_")) delete env[key];
     }
     env.PATH = [env.PATH, dirname(process.execPath)].filter(Boolean).join(delimiter);
+    if (this.agent.disableProjectConfig) {
+      if (this.spec.trust?.explicitHooks) {
+        // An explicitly --trust-hooks child must load project config, even when this process was
+        // started with suppression for an untrusted parent OpenCode worker.
+        delete env.OPENCODE_CONFIG_PROJECT_DISABLE;
+        delete env.OPENCODE_DISABLE_PROJECT_CONFIG;
+      } else {
+        env.OPENCODE_CONFIG_PROJECT_DISABLE = "1";
+        env.OPENCODE_DISABLE_PROJECT_CONFIG = "1";
+        // Explicit env overrides set to relative paths (resolved against cwd=workdir) or files
+        // inside workdir would otherwise still load project-controlled config.
+        const workRoot = canonicalPath(this.spec.workdir);
+        for (const key of ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"] as const) {
+          const raw = env[key];
+          if (raw === undefined || raw === "") continue;
+          if (!isAbsolute(raw) || isPathInside(workRoot, canonicalPath(raw))) {
+            delete env[key];
+          }
+        }
+      }
+    }
     const child = spawn(this.spec.command, this.agent.args, {
       cwd: this.spec.workdir, env, detached: true, stdio: ["pipe", "pipe", "pipe"],
     });
@@ -489,7 +563,13 @@ export class AcpSession implements ProviderSession {
     const paths = toolCall.locations?.map(({ path }) => path) ?? [];
     const [target] = paths;
     const input = record.safeParse(toolCall.rawInput).data ?? {};
-    if (allow && toolCall.kind === "edit" && paths.length === 1 && this.agent.reportWriteTarget?.(input) === target
+    const contentChanges = contentChangePaths(toolCall.content);
+    const builtInWrite = this.agent.reportWriteTools === undefined
+      || (typeof toolCall.name === "string" && this.agent.reportWriteTools.includes(toolCall.name));
+    const allChangePathsMatch = contentChanges.unambiguous
+      && contentChanges.paths.every((path) => path === target);
+    if (allow && toolCall.kind === "edit" && builtInWrite && allChangePathsMatch
+      && paths.length === 1 && this.agent.reportWriteTarget?.(input) === target
       && isCanonicalReportPath(this.spec.jobDir, target)
       && logReportWrite(this.spec.jobDir, target)) {
       this.hooks.policyDecision({ outcome: "approve", method, nativeId, nativeTurnId });
@@ -497,12 +577,13 @@ export class AcpSession implements ProviderSession {
     }
     const command = input.command;
     const withdrawn = AbortSignal.any([signal, turn.cancel.signal]);
+    const promptPaths = [...new Set([...paths, ...contentChanges.paths])];
     const decision = await this.hooks.request({
       method, nativeId, nativeTurnId, blocking: true, scope: "call",
       kind: toolCall.kind === "execute" ? "command" : toolCall.kind === "edit" ? "file_change" : "permission",
       title: toolCall.title ?? toolCall.toolCallId,
       ...(typeof command === "string" ? { command, cwd: this.spec.workdir } : {}),
-      ...(paths.length ? { paths } : {}),
+      ...(promptPaths.length ? { paths: promptPaths } : {}),
     }, withdrawn);
     if (withdrawn.aborted || this.active !== turn) return cancelled;
     return selected(decision.kind === "approve" ? allow : decision.kind === "deny" ? deny : undefined);

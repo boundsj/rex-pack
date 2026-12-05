@@ -17,7 +17,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ListRootsRequestSchema, ProgressNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { main } from "../src/cli.ts";
 import type { Config } from "../src/config.ts";
-import { hostDirectory, paneLockDirectory, socketFor, stopRecordPath, takeLock } from "../src/host/hoststate.ts";
+import { hostDirectory, paneLockDirectory, readLockClaim, socketFor, stopRecordPath, takeLock } from "../src/host/hoststate.ts";
 import type { LogEvent } from "../src/host/protocol.ts";
 import { briefPath, resultPath, resume, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
 import { SUPERSEDED } from "../src/ops.ts";
@@ -1778,7 +1778,7 @@ process.exitCode = await runMcpServer({
   send({ id: 2, method: "tools/call", params: { name: "usage", arguments: {} } });
   send({ id: 3, method: "tools/call", params: { name: "launch", arguments: { worker: "codex", task: "x", dir: join(root, "work"), trust: true } } });
   await until(() => existsSync(join(root, "split-started")), "the split to start", 15_000);
-  assert(existsSync(join(root, "state", "layout.lock")), "the launch holds the layout lock during the split");
+  assert.notEqual(readLockClaim(join(root, "state", "layout.lock")), null, "the launch holds the layout lock during the split");
   child.stdin.end();
   const [code, signal] = await Promise.race([exited, sleep(15_000).then(() => { throw new Error(`no exit: ${stderr}`); })]);
   assert.deepEqual({ code, signal }, { code: 0, signal: null }, stderr);
@@ -1786,7 +1786,7 @@ process.exitCode = await runMcpServer({
   assert.equal(usageReply?.result?.isError, true, "the usage call was aborted, not left hanging");
   const launched = frames.find((f) => f.id === 3)?.result?.structuredContent?.job;
   assert(launched, `the launch replied with its job: ${JSON.stringify(frames)}`);
-  assert.equal(existsSync(join(root, "state", "layout.lock")), false, "layout.lock was released");
+  assert.equal(readLockClaim(join(root, "state", "layout.lock")), null, "layout.lock was released");
   const store = Store.readOnly(join(root, "state", "jobs.sqlite"));
   try {
     const row = store.get(launched.id);
@@ -1862,7 +1862,7 @@ test("R1-7: a manual resume ends at its deadline or cancellation while the job's
   } finally {
     release();
   }
-  assert.equal(existsSync(lock), false, "no resume took the lock after it gave up");
+  assert.equal(readLockClaim(lock), null, "no resume took the lock after it gave up");
 
   // A host whose provider exited but which still answers alive: the grace period ends at the deadline.
   const host = insertJob(f.ctx.store, f.root, "exiting-host", {
@@ -2059,7 +2059,7 @@ test("R2-1: SDK client.close() during a split longer than its 2s SIGTERM grace s
   const launched = client.callTool({ name: "launch", arguments: { worker: "codex", task: "x", dir: join(root, "work"), trust: true } })
     .then(() => undefined, () => undefined);
   await until(() => existsSync(join(root, "split-started")), "the split to start", 15_000);
-  assert(existsSync(join(root, "state", "layout.lock")), "the launch holds the layout lock during the split");
+  assert.notEqual(readLockClaim(join(root, "state", "layout.lock")), null, "the launch holds the layout lock during the split");
   const started = Date.now();
   // Ends stdin, sends SIGTERM after 2s, and SIGKILL after 4s: the split ends at about 2.5s.
   await client.close();
@@ -2067,7 +2067,7 @@ test("R2-1: SDK client.close() during a split longer than its 2s SIGTERM grace s
   const took = Date.now() - started;
   assert(took >= 2000 && took < 4000, `closed after ${took}ms`);
   assert.equal(readFileSync(join(root, "exit-code"), "utf8"), "0", "the server exited by itself, not by SIGTERM");
-  assert.equal(existsSync(join(root, "state", "layout.lock")), false, "layout.lock was released");
+  assert.equal(readLockClaim(join(root, "state", "layout.lock")), null, "layout.lock was released");
   const store = Store.readOnly(join(root, "state", "jobs.sqlite"));
   try {
     const [row] = store.list();
@@ -2478,8 +2478,8 @@ test("R3-2: a manual resume stalled in Rex pane lookups ends at its deadline or 
   assert(Date.now() - started < 1000, `old-pane lookup: took ${Date.now() - started}ms`);
   assert.equal(old.structuredContent.resumed, false, textOf(old));
   assert.match(old.structuredContent.reason, /ran out of time/);
-  assert.equal(existsSync(jobLock), false, "the job lock is released while the lookup is still stalled");
-  assert.equal(existsSync(layoutLock), false);
+  assert.equal(readLockClaim(jobLock), null, "the job lock is released while the lookup is still stalled");
+  assert.equal(readLockClaim(layoutLock), null);
   assert.deepEqual(snapshot(), before);
 
   // The old pane is gone and a sibling's lookup stalls (the job and layout locks are held).
@@ -2489,8 +2489,8 @@ test("R3-2: a manual resume stalled in Rex pane lookups ends at its deadline or 
   assert(Date.now() - started < 1000, `sibling lookup: took ${Date.now() - started}ms`);
   assert.equal(sib.structuredContent.resumed, false, textOf(sib));
   assert.match(sib.structuredContent.reason, /ran out of time/);
-  assert.equal(existsSync(jobLock), false, "the job lock is released while the sibling lookup is still stalled");
-  assert.equal(existsSync(layoutLock), false, "the layout lock is released too");
+  assert.equal(readLockClaim(jobLock), null, "the job lock is released while the sibling lookup is still stalled");
+  assert.equal(readLockClaim(layoutLock), null, "the layout lock is released too");
   assert.deepEqual(snapshot(), before);
 
   // Cancelling during the stalled sibling lookup releases both locks as well.
@@ -2502,8 +2502,8 @@ test("R3-2: a manual resume stalled in Rex pane lookups ends at its deadline or 
   started = Date.now();
   await f.made.drain();
   assert(Date.now() - started < 1000, "the server stopped once the client cancelled");
-  assert.equal(existsSync(jobLock), false);
-  assert.equal(existsSync(layoutLock), false);
+  assert.equal(readLockClaim(jobLock), null);
+  assert.equal(readLockClaim(layoutLock), null);
   assert.deepEqual(snapshot(), before);
 });
 
@@ -3031,8 +3031,8 @@ test("R4-5: a status read that stalls after the replacement opens releases the j
     }
     assert(Date.now() - started < 1500, `${id}: took ${Date.now() - started}ms`);
     assert.equal(releases.length, cancel ? 2 : 1, "the read is still stalled");
-    assert.equal(existsSync(paneLockDirectory(stateDir, id)), false, `${id}: the job lock is released`);
-    assert.equal(existsSync(join(stateDir, "layout.lock")), false, `${id}: the layout lock is released`);
+    assert.equal(readLockClaim(paneLockDirectory(stateDir, id)), null, `${id}: the job lock is released`);
+    assert.equal(readLockClaim(join(stateDir, "layout.lock")), null, `${id}: the layout lock is released`);
     const row = store.get(id);
     assert.equal(row.host_epoch, 2, `${id}: epoch 2 is kept`);
     assert.notEqual(row.block_id, "block:old", `${id}: the new pane is recorded`);
@@ -3085,7 +3085,7 @@ test("R4-7: pane lookups that lose to the resume deadline kill and reap their re
     }
   });
   assert.deepEqual(alive, [], "no rex child (not even an unreaped one) outlives its resume");
-  assert.equal(existsSync(paneLockDirectory(stateDir, id)), false);
+  assert.equal(readLockClaim(paneLockDirectory(stateDir, id)), null);
 });
 
 test("R4-6: discovery, the sign-in probe, and both transports use one executable lookup", async (t) => {
@@ -3347,7 +3347,7 @@ test("R5-1: a diagnostic capture after a failed replacement process query ends a
   assert.equal(r.isError, undefined, textOf(r));
   assert(took < 1500, `the resume answered at ${took}ms, not after the 5 s capture`);
   assert.doesNotMatch(everything(r), /FixtureReply/);
-  assert.equal(existsSync(paneLockDirectory(stateDir, id)), false, "the job lock is released");
+  assert.equal(readLockClaim(paneLockDirectory(stateDir, id)), null, "the job lock is released");
   // The replacement failed on the malformed process reply, and the diagnostic capture really ran.
   assert.match(r.structuredContent.reason ?? "", /malformed process JSON/, "the expected replacement failure");
   assert.match(store.get(id).detail ?? "", /malformed process JSON/);

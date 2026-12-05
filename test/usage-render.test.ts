@@ -390,7 +390,27 @@ test("unknownReading, formatTimeout, isUsageProvider", () => {
   assert.equal(formatTimeout(90000), "1m30s");
   assert.equal(formatTimeout(120000), "2m");
   assert.equal(isUsageProvider("agy"), true);
+  assert.equal(isUsageProvider("opencode"), true);
   assert.equal(isUsageProvider("gemini"), false);
+});
+
+test("opencode group renders with its accent and unknown reason", () => {
+  const report: UsageReport = {
+    version: 1,
+    generatedAt: "2026-11-29T21:55:00.000Z",
+    groups: [group({
+      title: "opencode",
+      provider: "opencode",
+      status: "unknown",
+      source: "opencode usage",
+      reason: "opencode doesn't report usage.",
+    })],
+  };
+  const plain = renderUsageChart(report, opts());
+  assert.match(plain, /opencode/);
+  assert.match(plain, /unknown: opencode doesn't report usage\./);
+  for (const line of plain.split("\n")) assert.ok(displayWidth(line) <= 80);
+  assert.ok(renderUsageChart(report, opts({ color: true })).includes("\x1b[1;38;5;75m"));
 });
 
 test("20-char alphabetic tokens are rejected and redacted; real names pass", () => {

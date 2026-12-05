@@ -1,4 +1,4 @@
-// One-shot CLI usage sources: agy, Muse, Grok, and Pi (no I/O beyond read-only child processes).
+// One-shot CLI usage sources: agy, Muse, Grok, OpenCode, and Pi (no I/O beyond read-only child processes).
 
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
@@ -448,3 +448,10 @@ export const grokUsage: UsageSource = async (account: UsageAccount, ctx: SourceC
 
 export const piUsage: UsageSource = async (_account: UsageAccount, ctx: SourceContext): Promise<UsageReading> =>
   unknownReading("pi doesn't report usage.", null, iso(ctx));
+
+// ---------------------------------------------------------------------------------------------
+// OpenCode
+// ---------------------------------------------------------------------------------------------
+
+export const opencodeUsage: UsageSource = async (_account: UsageAccount, ctx: SourceContext): Promise<UsageReading> =>
+  unknownReading("opencode doesn't report usage.", null, iso(ctx));

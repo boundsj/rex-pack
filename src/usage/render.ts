@@ -79,6 +79,7 @@ const ACCENT: Record<UsageProvider | "local", string> = {
   codex: "38;5;252",
   agy: "38;5;33",
   grok: "38;5;141",
+  opencode: "38;5;75",
   muse: "38;5;213",
   pi: "38;5;178",
   local: "38;5;108",

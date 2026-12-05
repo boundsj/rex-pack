@@ -86,7 +86,7 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
 
 Workers run on their CLI's own default model unless -m or a saved default picks one.
 Workers use automatic approval review where supported. Use --approvals ask to ask a person first.
-Grok uses ACP. Muse uses its native MSP, with approval requests shown in the worker pane.
+Grok and OpenCode use ACP. Muse uses its native MSP, with approval requests shown in the worker pane.
 Fields: model, effort, speed, approvals (auto or ask), transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array),
 usage (local), retry.usageLimits and retry.afterInterruption (true or false; default true).
 Run inside a Rex pane (REX_BLOCK set).

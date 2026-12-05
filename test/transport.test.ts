@@ -14,7 +14,7 @@ import { saveScreen, screenPath } from "../src/jobfiles.ts";
 import { cleanup, followUp, launch, transportFor, wait, type Ctx } from "../src/jobs.ts";
 import { Store, type Job } from "../src/store.ts";
 import { HostTransport } from "../src/transports/host.ts";
-import { adapters, resolveWorker } from "../src/workers.ts";
+import { adapters, opencodeAcp, resolveWorker } from "../src/workers.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 
 function setup(t: TestContext, config: Config = {}) {
@@ -61,11 +61,25 @@ test("effort saved by field or legacy pair follows alias and variant precedence"
   assert.throws(() => resolveWorker("claude", { workers: { claude: { effort: "high", args: ["--effort", "low"] } } },
     undefined, "medium"), /sets effort high but its args set effort low/);
   for (const worker of Object.keys(adapters)) {
-    assert.equal(resolveWorker(worker, {}).transport, ["claude", "codex", "grok", "muse"].includes(worker) ? "structured" : "pane");
+    assert.equal(resolveWorker(worker, {}).transport,
+      ["claude", "codex", "grok", "opencode", "muse"].includes(worker) ? "structured" : "pane");
   }
   assert.equal(resolveWorker("muse", {}, "muse-wonder-1.0").model, "muse-wonder-1.0");
   assert.equal(resolveWorker("muse", {}, undefined, "low").effort, "low");
   assert.equal(resolveWorker("muse", { workers: { muse: { effort: "medium" } } }).effort, "medium");
+});
+
+test("opencode is structured only and selects model and effort through ACP", () => {
+  const worker = resolveWorker("opencode", {});
+  assert.equal(worker.adapter.structured, "opencode");
+  assert.equal(worker.transport, "structured");
+  assert.deepEqual(opencodeAcp.args, ["acp"]);
+  const picked = resolveWorker("opencode", {}, "opencode/big-pickle", "high");
+  assert.equal(picked.model, "opencode/big-pickle");
+  assert.equal(picked.effort, "high");
+  assert.deepEqual(picked.args("/job"), ["-m", "opencode/big-pickle"]);
+  assert.throws(() => resolveWorker("opencode", { workers: { opencode: { transport: "pane" } } }),
+    /structured/);
 });
 
 test("approval precedence is the launch flag, worker config, and then automatic review", () => {
@@ -213,6 +227,22 @@ test("host schemas bind socket decisions and exclude secret answers from resolut
   };
   assert.ok(HostSpec.safeParse(spec).success);
   assert.ok(!HostSpec.safeParse({ ...spec, command: "codex" }).success);
+});
+
+test("host specs round-trip the optional explicitHooks trust flag", () => {
+  const base = {
+    version: 1, jobId: "job", stateDir: "/state", hostDir: "/state/hosts/job", jobDir: "/state/jobs/job", workdir: "/work",
+    provider: "opencode" as const, command: "/bin/opencode", model: null, effort: null,
+    trust: { folder: true, hooks: false, reason: "test" },
+    configHome: "/config", configDirEnv: null, cliDecisions: false,
+  };
+  // Existing specs without the field parse unchanged, and it stays absent.
+  const old = HostSpec.parse(JSON.parse(JSON.stringify(base)));
+  assert.equal("explicitHooks" in old.trust, false);
+  assert.deepEqual(old.trust, base.trust);
+  // An explicit --trust-hooks launch round-trips it.
+  const explicit = { ...base, trust: { ...base.trust, explicitHooks: true } };
+  assert.deepEqual(HostSpec.parse(JSON.parse(JSON.stringify(explicit))).trust, explicit.trust);
 });
 
 // What HostSpec fills in for a spec written before automatic retry and host epochs existed.

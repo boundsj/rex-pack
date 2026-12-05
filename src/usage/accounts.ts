@@ -23,6 +23,7 @@ const CONFIG_VARIABLES: Partial<Record<UsageProvider, string>> = {
   claude: "CLAUDE_CONFIG_DIR",
   codex: "CODEX_HOME",
   grok: "GROK_HOME",
+  opencode: "OPENCODE_CONFIG_DIR",
 };
 
 /** Like `resolveCommand`, but looks in the given env's PATH and the given cwd. */

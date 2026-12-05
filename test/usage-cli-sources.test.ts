@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { agyUsage, grokUsage, museUsage, piUsage } from "../src/usage/cli-sources.ts";
+import { agyUsage, grokUsage, museUsage, opencodeUsage, piUsage } from "../src/usage/cli-sources.ts";
 import type { SourceContext, UsageAccount, UsageReading } from "../src/usage/types.ts";
 
 const FIXTURES = join(import.meta.dirname, "fixtures", "usage");
@@ -194,6 +194,13 @@ test("pi: spawns nothing", async () => {
   const reading = await piUsage(account("pi", "/nonexistent/pi"), ctx());
   assert.equal(reading.status, "unknown");
   assert.equal(reading.reason, "pi doesn't report usage.");
+  assert.equal(reading.source, null);
+});
+
+test("opencode: spawns nothing", async () => {
+  const reading = await opencodeUsage(account("opencode", "/nonexistent/opencode"), ctx());
+  assert.equal(reading.status, "unknown");
+  assert.equal(reading.reason, "opencode doesn't report usage.");
   assert.equal(reading.source, null);
 });
 

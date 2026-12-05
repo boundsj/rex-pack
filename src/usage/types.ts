@@ -3,7 +3,7 @@
 import { z } from "zod";
 import { singleLine } from "../host/format.ts";
 
-export const USAGE_PROVIDERS = ["claude", "codex", "agy", "grok", "pi", "muse"] as const;
+export const USAGE_PROVIDERS = ["claude", "codex", "agy", "grok", "opencode", "pi", "muse"] as const;
 export type UsageProvider = (typeof USAGE_PROVIDERS)[number];
 
 export function isUsageProvider(name: string): name is UsageProvider {
@@ -31,7 +31,7 @@ export interface UsageAccount {
   title: string;
   /** Resolved executable, or null when it is not installed. */
   command: string | null;
-  /** Value of the provider's config variable (CLAUDE_CONFIG_DIR, CODEX_HOME, GROK_HOME) when set. */
+  /** Value of the provider's config variable (CLAUDE_CONFIG_DIR, CODEX_HOME, GROK_HOME, OPENCODE_CONFIG_DIR) when set. */
   configDir: string | null;
   /** True when the worker's configured command overrides the built-in adapter's default command. */
   customCommand: boolean;
