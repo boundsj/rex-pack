@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { canonicalPath, expandHome, writeFileAtomic } from "./sys/fs.ts";
-import { gitRepoRoot, isExecutableFile, isShimPath, searchPath } from "./sys/process.ts";
+import { gitRepoRoot, isExecutableFile, searchPath } from "./sys/process.ts";
 
 export const MIN_NODE_MAJOR = 26;
 export const LAUNCHER_MARKER = "# rex-pack-cli-launcher: v1";
@@ -89,7 +89,7 @@ MIN_NODE_MAJOR=${MIN_NODE_MAJOR}
 if [ ! -f "$CLI_PATH" ]; then
   printf '%s\n' \
     "rex-pack: CLI entrypoint not found at $CLI_PATH" \
-    "Run: node \"$CLI_PATH\" install-cli (or 'npm run install-cli' from your rex-pack checkout)." >&2
+    "Re-run 'npm run install-cli' (or 'npm run build') from your rex-pack checkout." >&2
   exit 127
 fi
 
@@ -155,7 +155,7 @@ function managerOf(dir: string, cwd: string): string | null {
 }
 
 function shadowWarning(shadows: string[], binDir: string, cwd: string): InstallCliWarning {
-  const mise = shadows.some((path) => isShimPath(path) || managerOf(dirname(path), cwd) === "mise");
+  const mise = shadows.some((path) => managerOf(dirname(path), cwd) === "mise");
   const fix = mise
     ? "Run npm unlink -g rex-pack, or remove the stale file and run mise reshim."
     : `Run npm unlink -g rex-pack, remove the stale file, or put ${binDir} earlier in PATH.`;
@@ -175,6 +175,13 @@ export function inspectPath(binDir: string, targetPath: string, pathEnv: string,
   const found = entries.findIndex((entry) => entry !== "" && canonicalPath(resolve(cwd, entry)) === canonicalBin);
   const binIndex = found === -1 ? null : found;
   const before = binIndex === null ? entries : entries.slice(0, binIndex);
+  const shadows = new Set<string>();
+  for (const entry of before) {
+    const dir = resolve(cwd, entry);
+    const candidate = join(dir, LAUNCHER_NAME);
+    if (!isExecutableFile(candidate) || canonicalPath(dir) === canonicalBin) continue;
+    if (canonicalPath(candidate) !== canonicalTarget) shadows.add(candidate);
+  }
   const warnings: InstallCliWarning[] = [];
   if (binIndex === null) {
     warnings.push({
@@ -187,21 +194,15 @@ export function inspectPath(binDir: string, targetPath: string, pathEnv: string,
     const hits = managed.filter((m): m is { dir: string; manager: string } => m.manager !== null);
     if (hits.length) {
       const names = [...new Set(hits.map((m) => m.manager))].join(", ");
+      const detail = shadows.size
+        ? `Put ${binDir} earlier in PATH if you can so shims there cannot shadow this launcher.`
+        : `The launcher works now, but a later npm link or npm install -g rex-pack under that Node would shadow it. Put ${binDir} earlier in PATH if you can.`;
       warnings.push({
         code: "ordered_after_version_manager",
-        message:
-          `Heads-up: ${binDir} comes after ${names} directories on PATH. The launcher works now, but a later ` +
-          `npm link or npm install -g rex-pack under that Node would shadow it. Put ${binDir} earlier in PATH if you can.`,
+        message: `Heads-up: ${binDir} comes after ${names} directories on PATH. ${detail}`,
         paths: hits.map((m) => m.dir),
       });
     }
-  }
-  const shadows = new Set<string>();
-  for (const entry of before) {
-    const dir = resolve(cwd, entry);
-    const candidate = join(dir, LAUNCHER_NAME);
-    if (!isExecutableFile(candidate) || canonicalPath(dir) === canonicalBin) continue;
-    if (canonicalPath(candidate) !== canonicalTarget) shadows.add(candidate);
   }
   if (shadows.size) warnings.push(shadowWarning([...shadows], binDir, cwd));
   return warnings;
