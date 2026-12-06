@@ -607,7 +607,15 @@ test("warnings: shadowed_by_existing for a mise shim (reshim hint) and a plain n
   assert.deepEqual(miseWarning?.paths, [shim]);
   assert.match(miseWarning?.message ?? "", /mise reshim/);
   assert.match(miseWarning?.message ?? "", /npm unlink -g rex-pack/);
-  assert.ok(codes(viaMise).includes("ordered_after_version_manager"));
+  const miseOrder = viaMise.warnings.find((w) => w.code === "ordered_after_version_manager");
+  assert.ok(miseOrder);
+  assert.doesNotMatch(miseOrder.message, /The launcher works now/);
+
+  const asdfShim = writeExe(join(root, ".asdf", "shims", "rex-pack"), "#!/bin/sh\nexit 1\n");
+  const viaAsdf = installCli({ dir: binDir }, deps(`${dirname(asdfShim)}:${binDir}`));
+  const asdfShadow = viaAsdf.warnings.find((w) => w.code === "shadowed_by_existing");
+  assert.deepEqual(asdfShadow?.paths, [asdfShim]);
+  assert.doesNotMatch(asdfShadow?.message ?? "", /mise reshim/);
 
   const viaNpm = installCli({ dir: binDir }, deps(`${notExe}:${npmBin}:${binDir}:/usr/bin`));
   assert.deepEqual(codes(viaNpm), ["shadowed_by_existing"]);
