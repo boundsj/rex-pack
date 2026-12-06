@@ -1,0 +1,631 @@
+// The built CLI end to end: `node dist/cli.js` as a child process, with the fake `rex` CLI on PATH
+// opening real panes that run the built host (dist/host/main.js), which drives the fake `claude` CLI
+// through the real Claude Agent SDK. State is a real SQLite folder, the work folder a real git repo.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { type TestContext, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { type FakeClaudeScript, type FakeClaudeTurn, fakeClaudeCli } from "../helpers/fake-claude-cli.ts";
+import { fakeRexCli } from "../helpers/fake-rex-cli.ts";
+import { DIST_CLI } from "../helpers/mcp-harness.ts";
+
+// biome-ignore lint/suspicious/noExplicitAny: CLI JSON output is asserted field by field.
+type Json = any;
+type Run = { code: number | null; stdout: string; stderr: string; json: Json };
+
+const report = (text: string): FakeClaudeTurn => ({
+  text,
+  tool: { name: "Write", input: { file_path: "{report}", content: `${text}\n` } },
+});
+const bash = (command: string): FakeClaudeTurn => ({ tool: { name: "Bash", input: { command } } });
+const ACCOUNT = { email: "worker@example.com", subscriptionType: "max", apiProvider: "firstParty" };
+const GIT_ID = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
+
+// A pane worker that reports Rex status itself: idle at start, then for each prompt it reads the
+// brief, writes the report the brief names, and goes idle again.
+const PANE_WORKER = `
+const { spawnSync } = require("node:child_process");
+const { readFileSync, writeFileSync } = require("node:fs");
+const status = (state) => spawnSync("rex", ["fake", "set-status", "-b", process.env.REX_BLOCK], {
+  input: JSON.stringify([{ app: "pane-worker", state, updated_at: new Date().toISOString() }]),
+});
+status("idle");
+let buffer = "";
+process.stdin.on("data", (chunk) => {
+  process.stdout.write(chunk);
+  buffer += chunk;
+  const brief = /Read (\\S+) and do/.exec(buffer)?.[1];
+  if (!brief || !buffer.includes("\\n")) return;
+  buffer = "";
+  status("working");
+  const target = /\\/\\S*\\/result\\.md/.exec(readFileSync(brief, "utf8"))[0];
+  writeFileSync(target, "PANE REPORT\\n");
+  setTimeout(() => status("idle"), 50);
+});
+`;
+
+async function until<T>(read: () => T | undefined | Promise<T | undefined>, what: string, ms = 10_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await read();
+    if (value !== undefined) return value;
+    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
+    await sleep(25);
+  }
+}
+
+function parseJson(text: string): Json {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function processGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+/** One isolated rex-pack install: state, config, home, a git repo, a fake Rex, and a parent pane. */
+function world(t: TestContext, script: FakeClaudeScript = {}) {
+  // A short /tmp root keeps host socket paths inside sun_path on macOS.
+  const root = realpathSync(mkdtempSync(join("/tmp", "rpe-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const rex = fakeRexCli(t);
+  const claude = fakeClaudeCli(t, { account: ACCOUNT, ...script });
+  const parent = rex.addSession("parent");
+  const [state, home, repo] = ["state", "home", "repo"].map((name) => join(root, name)) as [string, string, string];
+  const config = join(root, "config", "config.json");
+  for (const dir of [home, repo]) mkdirSync(dir);
+  const env = rex.env({
+    PATH: `${rex.bin}:${claude.bin}:${process.env.PATH ?? ""}`,
+    HOME: home,
+    XDG_CONFIG_HOME: join(root, "config"),
+    REX_PACK_STATE_DIR: state,
+    REX_PACK_CONFIG: config,
+    REX_BLOCK: parent.blockId,
+  });
+  for (const key of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE|REX_SESSION|REX_PACK_PARENT)/.test(key)) delete env[key];
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...GIT_ID, ...args], { encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  writeFileSync(join(repo, "README.md"), "hello\n");
+  git("add", ".");
+  git("commit", "-q", "-m", "init");
+
+  const cli = (args: string[], block = parent.blockId): Promise<Run> =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [DIST_CLI, ...args], { cwd: repo, env: { ...env, REX_BLOCK: block } });
+      let [stdout, stderr] = ["", ""];
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("close", (code) => resolve({ code, stdout, stderr, json: parseJson(stdout) }));
+    });
+  const writeConfig = (value: Json) => {
+    mkdirSync(join(root, "config"), { recursive: true });
+    writeFileSync(config, JSON.stringify(value));
+  };
+  /** A claude variant with its own scripted fake CLI, so jobs in one test can behave differently. */
+  const workers: Record<string, { use: string; command: string; transport?: string }> = {};
+  const variant = (name: string, turns: FakeClaudeTurn[]) => {
+    const fake = fakeClaudeCli(t, { account: ACCOUNT, turns });
+    workers[name] = { use: "claude", command: fake.path };
+    writeConfig({ workers });
+    return fake;
+  };
+  const paneWorker = (name: string) => {
+    const path = join(root, `${name}.cjs`);
+    writeFileSync(path, `#!${process.execPath}\n${PANE_WORKER}`, { mode: 0o755 });
+    workers[name] = { use: "pi", command: path, transport: "pane" };
+    writeConfig({ workers });
+  };
+  const launch = async (worker: string, ...extra: string[]): Promise<Json> => {
+    const run = await cli(["launch", "-w", worker, "-t", "Summarize the repo.", "--trust", ...extra]);
+    assert.equal(run.code, 0, run.stderr + run.stdout);
+    return run.json;
+  };
+  const wait = (id: string, ...extra: string[]) => cli(["wait", id, "--timeout", "20s", ...extra]);
+  const block = (id: string | null) => (id ? rex.read().blocks[id] : undefined);
+  /** The host pid a pane runs, from the fake Rex's supervisor record. */
+  const panePid = (id: string): number =>
+    JSON.parse(readFileSync(join(rex.dir, "panes", id.replaceAll(":", "_"), "pane.json"), "utf8")).child;
+  const statusOf = async (id: string): Promise<string> => (await cli(["status", id])).json.job.status;
+  return {
+    root,
+    rex,
+    claude,
+    parent,
+    state,
+    repo,
+    config,
+    git,
+    cli,
+    variant,
+    paneWorker,
+    launch,
+    wait,
+    block,
+    panePid,
+    statusOf,
+  };
+}
+
+test("workers and config set/unset read and write the config file", async (t) => {
+  const w = world(t);
+  const listed = await w.cli(["workers"]);
+  assert.equal(listed.code, 0, listed.stderr);
+  const claude = listed.json.find((entry: Json) => entry.name === "claude");
+  assert.equal(claude.installed, true);
+  assert.equal(claude.model, "cli-default");
+
+  assert.equal((await w.cli(["config", "set", "claude.model", "claude-opus-5-5"])).code, 0);
+  assert.equal((await w.cli(["config", "set", "fast.use", "claude"])).code, 0);
+  assert.equal((await w.cli(["config", "set", "fast.args", '["--verbose"]'])).code, 0);
+  assert.equal((await w.cli(["config", "set", "retry.usageLimits", "false"])).code, 0);
+  assert.deepEqual(JSON.parse(readFileSync(w.config, "utf8")), {
+    workers: { claude: { model: "claude-opus-5-5" }, fast: { use: "claude", args: ["--verbose"] } },
+    retry: { usageLimits: false },
+  });
+  const shown = await w.cli(["config"]);
+  assert.equal(shown.code, 0);
+  assert.match(shown.stdout, /claude-opus-5-5/);
+  assert.match(shown.stdout, new RegExp(w.config.replaceAll("/", "\\/")));
+
+  const after = (await w.cli(["workers"])).json;
+  assert.equal(after.find((entry: Json) => entry.name === "claude").model, "claude-opus-5-5");
+  assert.equal(after.find((entry: Json) => entry.name === "fast").label, "Claude Code");
+
+  const bad = await w.cli(["config", "set", "claude.colour", "blue"]);
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /unknown field "colour"/);
+  assert.equal((await w.cli(["config", "unset", "claude.model"])).code, 0);
+  assert.equal((await w.cli(["config", "unset", "fast"])).code, 0);
+  assert.equal((await w.cli(["config", "unset", "retry.usageLimits"])).code, 0);
+  assert.deepEqual(JSON.parse(readFileSync(w.config, "utf8")), { workers: {} });
+});
+
+test("launch, wait, status, result --keep, a follow-up send, and result closing the pane", async (t) => {
+  const w = world(t, { turns: [report("first report"), report("second report")] });
+  const job = await w.launch("claude");
+  assert.match(job.id, /^claude-/);
+  assert.equal(job.transport, "host");
+  assert.equal(job.workdir, w.repo);
+  assert.equal(job.branch, null);
+  assert.ok(job.job_dir.startsWith(join(w.state, "jobs")));
+
+  const waited = await w.wait(job.id);
+  assert.equal(waited.code, 0, waited.stdout);
+  assert.equal(waited.json[0].status, "done");
+  const status = await w.cli(["status", job.id]);
+  assert.equal(status.json.job.status, "done");
+  assert.equal(status.json.job.native_session_id, waited.json[0].native_session_id);
+  const events = await w.cli(["status", job.id, "--events"]);
+  assert.equal(events.code, 0);
+  assert.match(events.stdout, /Host started/);
+  assert.match(events.stdout, /first report/);
+
+  const kept = await w.cli(["result", job.id, "--keep"]);
+  assert.equal(kept.code, 0, kept.stderr);
+  assert.match(kept.stdout, /first report/);
+  assert.equal(w.block(job.block_id)?.closed, false);
+
+  const sent = await w.cli(["send", job.id, "now", "the", "follow-up"]);
+  assert.equal(sent.code, 0, sent.stderr);
+  assert.equal((await w.wait(job.id)).code, 0);
+  const prompts = w.claude.received().filter((frame) => frame.type === "user");
+  assert.equal(prompts.length, 2);
+  assert.match(JSON.stringify(prompts[1]), /now the follow-up/);
+  assert.equal(w.claude.launches().filter((l) => l.args.includes("--input-format")).length, 1, "one session");
+
+  const final = await w.cli(["result", job.id]);
+  assert.match(final.stdout, /second report/);
+  assert.equal(w.block(job.block_id)?.closed, true);
+  await until(() => (processGone(w.panePid(job.block_id)) ? true : undefined), "host exit");
+});
+
+test("wait exit codes: 11 failed, 12 waiting on a usage limit, 124 still running, and --close", async (t) => {
+  const w = world(t);
+  w.variant("boom", [{ error: "the tool crashed" }]);
+  w.variant("limited", [{ error: "You've hit your limit · resets in 2 hours", errorStatus: 429, echo: true }]);
+  w.variant("slow", [{ delayMs: 30_000 }]);
+  const [boom, limited, slow] = [await w.launch("boom"), await w.launch("limited"), await w.launch("slow")];
+
+  const failed = await w.wait(boom.id);
+  assert.equal(failed.code, 11, failed.stdout);
+  assert.equal(failed.json[0].status, "error");
+  assert.equal(w.block(boom.block_id)?.closed, false);
+
+  const waiting = await w.wait(limited.id);
+  assert.equal(waiting.code, 12, waiting.stdout);
+  assert.equal(waiting.json[0].status, "waiting");
+  assert.equal(waiting.json[0].failure.class, "usage_limit");
+  const resetIn = Date.parse(waiting.json[0].reset_at) - Date.now();
+  assert.ok(resetIn > 60 * 60_000 && resetIn <= 2 * 60 * 60_000 + 60_000, waiting.json[0].reset_at);
+
+  const started = Date.now();
+  const running = await w.cli(["wait", slow.id, "--timeout", "1s"]);
+  assert.equal(running.code, 124, running.stdout);
+  assert.equal(running.json[0].status, "running");
+  assert.ok(Date.now() - started < 8_000);
+
+  // Several jobs at once: the waiting one ends the wait, reporting the others as they stand.
+  const both = await w.cli(["wait", slow.id, limited.id, "--timeout", "20s"]);
+  assert.equal(both.code, 12);
+  assert.deepEqual(both.json.map((job: Json) => job.status).sort(), ["running", "waiting"]);
+
+  const closed = await w.cli(["wait", boom.id, "--close"]);
+  assert.equal(closed.code, 11);
+  assert.equal(w.block(boom.block_id)?.closed, true);
+  await until(() => (processGone(w.panePid(boom.block_id)) ? true : undefined), "closed host exit");
+});
+
+test("approve, deny, and answer refuse with the pane fallback, which resolves requests (wait exits 10)", async (t) => {
+  const question = { questions: [{ question: "Which branch?", header: "Branch", options: [{ label: "main" }] }] };
+  const w = world(t, {
+    turns: [bash("ls"), bash("rm -rf build"), { tool: { name: "AskUserQuestion", input: question } }],
+  });
+  const job = await w.launch("claude");
+  const pending = async (kind: string): Promise<Json> => {
+    const blocked = await w.wait(job.id);
+    assert.equal(blocked.code, 10, blocked.stdout);
+    assert.equal(blocked.json[0].status, "blocked");
+    const [request] = blocked.json[0].requests;
+    assert.equal(request.kind, kind, JSON.stringify(request));
+    assert.equal((await w.cli(["status", job.id])).json.requests[0].id, request.id);
+    return request;
+  };
+  // No provider takes decisions over the host socket: each command names the pane instead.
+  const refused = async (args: string[]) => {
+    const run = await w.cli(args);
+    assert.equal(run.code, 2, run.stdout);
+    assert.match(run.stderr, /answer it in the worker pane/);
+  };
+  const inPane = (line: string) => execFileSync(w.rex.rexBin, ["send", "-b", job.block_id], { input: `${line}\n` });
+
+  const command = await pending("command");
+  assert.equal(command.command, "ls");
+  await refused(["approve", job.id, command.id]);
+  inPane("y");
+  assert.equal((await w.wait(job.id)).json[0].status, "no_result");
+
+  await w.cli(["send", job.id, "clean up"]);
+  const second = await pending("command");
+  await refused(["deny", job.id, second.id, "--message", "not that"]);
+  inPane("n not that");
+  await w.wait(job.id);
+
+  await w.cli(["send", job.id, "ask me"]);
+  const asked = await pending("question");
+  assert.equal(asked.questions[0].text, "Which branch?");
+  await refused(["answer", job.id, asked.id, "main"]);
+  const misuse = await w.cli(["answer", job.id, asked.id, "--message", "x"]);
+  assert.match(misuse.stderr, /invalid options for answer/);
+  inPane("main please");
+  await w.wait(job.id);
+
+  const decisions = w.claude.decisions().map((d: Json) => d.decision.response);
+  assert.deepEqual(
+    decisions.map((d: Json) => d.behavior),
+    ["allow", "deny", "allow"],
+  );
+  assert.equal(decisions[1].message, "not that");
+  assert.equal(decisions[2].updatedInput.answers["Which branch?"], "main please");
+});
+
+test("send steers a running structured turn", async (t) => {
+  const w = world(t, { turns: [{ delayMs: 1_500, text: "working" }, report("steered report")] });
+  const job = await w.launch("claude");
+  await until(async () => ((await w.statusOf(job.id)) === "running" ? true : undefined), "running turn");
+  const steered = await w.cli(["send", job.id, "also check the tests"]);
+  assert.equal(steered.code, 0, steered.stderr);
+  const done = await w.wait(job.id);
+  assert.equal(done.code, 0, done.stdout);
+  assert.equal(done.json[0].turn, 1, "the steer joined turn 1");
+  const prompts = w.claude.received().filter((frame) => frame.type === "user");
+  assert.equal(prompts.length, 2);
+  assert.match(JSON.stringify(prompts[1]), /also check the tests/);
+  assert.match((await w.cli(["result", job.id])).stdout, /steered report/);
+});
+
+test("cancel writes the stop record before the pane closes, and the job ends cancelled", async (t) => {
+  const w = world(t, { turns: [{ delayMs: 30_000 }] });
+  const job = await w.launch("claude");
+  await until(async () => ((await w.statusOf(job.id)) === "running" ? true : undefined), "running turn");
+  const host = w.panePid(job.block_id);
+  const cancelled = await w.cli(["cancel", job.id]);
+  assert.equal(cancelled.code, 0, cancelled.stderr);
+  assert.equal(cancelled.json.status, "cancelled");
+
+  const stop = JSON.parse(readFileSync(join(w.state, "stops", `${job.id}.json`), "utf8"));
+  assert.equal(stop.by, "cli_cancel");
+  const closedAt = w.rex.events().find((e) => e.type === "block_closed" && e.block_id === job.block_id)?.at;
+  assert.ok(typeof closedAt === "string", "the pane was closed");
+  assert.ok(Date.parse(stop.requestedAt) <= Date.parse(closedAt), `${stop.requestedAt} before ${closedAt}`);
+  await until(() => (processGone(host) ? true : undefined), "host exit");
+  assert.equal(await w.statusOf(job.id), "cancelled");
+  assert.equal((await w.wait(job.id)).code, 11);
+  assert.ok(existsSync(job.job_dir), "cancel keeps the job folder");
+});
+
+test("worktrees: launch --worktree, cleanup --done, unintegrated commits block cleanup, --force", async (t) => {
+  const w = world(t, { turns: [report("done")] });
+  const clean = await w.launch("claude", "--worktree");
+  const dirty = await w.launch("claude", "--worktree");
+  for (const job of [clean, dirty]) {
+    assert.equal(job.branch, `rex-pack/${job.id}`);
+    assert.equal(job.workdir, join(w.state, "worktrees", job.id));
+    assert.equal(job.origin_dir, w.repo);
+    assert.equal(
+      execFileSync("git", ["-C", job.workdir, "branch", "--show-current"], { encoding: "utf8" }).trim(),
+      job.branch,
+    );
+  }
+  assert.equal((await w.cli(["wait", clean.id, dirty.id, "--timeout", "20s"])).code, 0);
+  writeFileSync(join(dirty.workdir, "feature.txt"), "new\n");
+  execFileSync("git", ["-C", dirty.workdir, ...GIT_ID, "add", "."]);
+  execFileSync("git", ["-C", dirty.workdir, ...GIT_ID, "commit", "-q", "-m", "feature"]);
+
+  const done = await w.cli(["cleanup", "--done"]);
+  assert.equal(done.code, 0, done.stderr);
+  for (const job of [clean, dirty]) {
+    assert.equal(w.block(job.block_id)?.closed, true);
+    assert.ok(existsSync(job.workdir), "--done keeps worktrees");
+  }
+
+  const refused = await w.cli(["cleanup"]);
+  assert.equal(refused.code, 1, refused.stdout);
+  const byId = (id: string) => refused.json.find((r: Json) => r.id === id);
+  assert.equal(existsSync(clean.workdir), false, JSON.stringify(byId(clean.id)));
+  assert.equal(w.git("branch", "--list", clean.branch), "");
+  assert.ok(existsSync(dirty.workdir));
+  assert.match(JSON.stringify(byId(dirty.id)), /feature\.txt/);
+
+  const forced = await w.cli(["cleanup", dirty.id, "--force"]);
+  assert.equal(forced.code, 0, forced.stdout);
+  assert.equal(existsSync(dirty.workdir), false);
+  assert.equal(w.git("branch", "--list", dirty.branch), "");
+  assert.equal(w.git("status", "--porcelain"), "", "the origin checkout is untouched");
+});
+
+test("ls lists this pane's jobs and --all every pane's, with a pane-transport worker", async (t) => {
+  const w = world(t, { turns: [report("structured")] });
+  w.paneWorker("panes");
+  const other = w.rex.addSession("other parent");
+  const mine = await w.launch("panes");
+  assert.equal(mine.transport, "pane");
+  const theirs = await w.cli(["launch", "-w", "claude", "-t", "Other task.", "--trust"], other.blockId);
+  assert.equal(theirs.code, 0, theirs.stderr);
+
+  const waited = await w.wait(mine.id);
+  assert.equal(waited.code, 0, w.rex.screen(mine.block_id));
+  assert.equal((await w.cli(["wait", theirs.json.id], other.blockId)).code, 0);
+  assert.match((await w.cli(["result", mine.id])).stdout, /PANE REPORT/);
+  assert.equal(w.block(mine.block_id)?.closed, true);
+
+  const ids = (run: Run) => run.json.map((job: Json) => job.id).sort();
+  assert.deepEqual(ids(await w.cli(["ls"])), [mine.id]);
+  assert.deepEqual(ids(await w.cli(["ls"], other.blockId)), [theirs.json.id]);
+  assert.deepEqual(ids(await w.cli(["ls", "--all"])), [mine.id, theirs.json.id].sort());
+});
+
+test("playbooks lists global and project playbooks and playbook remove deletes the winner", async (t) => {
+  const w = world(t);
+  const dir = join(w.root, "config", "playbooks");
+  mkdirSync(dir, { recursive: true });
+  const roles = "roles:\n  review: { worker: claude, effort: high }\n";
+  writeFileSync(join(dir, "review.md"), `---\ndescription: global review\n${roles}---\nReview it.\n`);
+  writeFileSync(
+    join(dir, "repo--review.md"),
+    `---\nname: review\nrepo: ${w.repo}\ndescription: project review\n---\nHi.\n`,
+  );
+  writeFileSync(join(dir, "broken.md"), "---\nroles: [nope\n---\n");
+
+  const listed = await w.cli(["playbooks"]);
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.equal(listed.json.dir, dir);
+  assert.equal(listed.json.repo, w.repo);
+  const entry = (scope: string) => listed.json.playbooks.find((p: Json) => p.name === "review" && p.scope === scope);
+  assert.equal(entry("project").wins, true);
+  assert.equal(entry("global").wins, false);
+  assert.equal(entry("global").roles.review.worker, "claude");
+  assert.ok(listed.json.playbooks.find((p: Json) => p.name === "broken").errors.length > 0);
+
+  const removed = await w.cli(["playbook", "remove", "review"]);
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.equal(removed.json.removed.scope, "project");
+  assert.equal(existsSync(join(dir, "repo--review.md")), false);
+  const global = await w.cli(["playbook", "remove", "review", "--global"]);
+  assert.equal(global.json.removed.path, join(dir, "review.md"));
+  assert.equal(existsSync(join(dir, "review.md")), false);
+  assert.notEqual((await w.cli(["playbook", "remove", "review"])).code, 0);
+});
+
+test("prune: dry run, removal with VACUUM, orphan host folders, and a running job kept", async (t) => {
+  const w = world(t);
+  w.variant("quick", [report("old work")]);
+  w.variant("slow", [{ delayMs: 30_000 }]);
+  const old = await w.launch("quick");
+  const live = await w.launch("slow");
+  assert.equal((await w.wait(old.id)).code, 0);
+  assert.equal((await w.cli(["result", old.id])).code, 0);
+  await until(async () => ((await w.statusOf(live.id)) === "running" ? true : undefined), "running turn");
+  const orphan = join(w.state, "hosts", "orphan-job");
+  mkdirSync(orphan, { recursive: true });
+  writeFileSync(join(orphan, "events.jsonl"), "");
+  await sleep(50);
+
+  const dry = await w.cli(["prune", "--older-than", "10ms", "--dry-run"]);
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.equal(dry.json.dry_run, true);
+  assert.deepEqual(
+    dry.json.jobs.map((j: Json) => j.id),
+    [old.id],
+  );
+  assert.deepEqual(
+    dry.json.orphan_hosts.map((h: Json) => h.id),
+    ["orphan-job"],
+  );
+  assert.equal(dry.json.database, null);
+  assert.ok(existsSync(old.job_dir) && existsSync(orphan), "a dry run removes nothing");
+
+  const db = join(w.state, "jobs.sqlite");
+  const before = statSync(db).size;
+  const pruned = await w.cli(["prune", "--older-than", "10ms"]);
+  assert.equal(pruned.code, 0, pruned.stdout);
+  assert.deepEqual(
+    pruned.json.jobs.map((j: Json) => j.id),
+    [old.id],
+  );
+  assert.equal(pruned.json.database.wal_checkpoint, "done");
+  assert.ok(pruned.json.database.after <= pruned.json.database.before, JSON.stringify(pruned.json.database));
+  assert.ok(statSync(db).size <= before);
+  assert.equal(existsSync(old.job_dir), false);
+  assert.equal(existsSync(join(w.state, "hosts", old.id)), false);
+  assert.equal(existsSync(orphan), false);
+  const kept = pruned.json.kept.find((k: Json) => k.id === live.id);
+  assert.ok(kept, JSON.stringify(pruned.json.kept));
+
+  assert.deepEqual(
+    (await w.cli(["ls", "--all"])).json.map((job: Json) => job.id),
+    [live.id],
+  );
+  assert.equal(await w.statusOf(live.id), "running");
+  assert.ok(existsSync(join(w.state, "hosts", live.id)));
+});
+
+test("run launches, waits, prints the report, and closes the pane; --keep leaves it open", async (t) => {
+  const w = world(t, { turns: [report("run report")] });
+  const workerPanes = () =>
+    Object.entries(w.rex.read().blocks)
+      .filter(([id, block]) => !block.closed && id !== w.parent.blockId)
+      .map(([id]) => id);
+  const run = async (...extra: string[]) => {
+    const ran = await w.cli(["run", "-w", "claude", "-t", "Summarize the repo.", "--trust", ...extra]);
+    assert.equal(ran.code, 0, ran.stderr + ran.stdout);
+    const end = ran.stdout.indexOf("\n}\n") + 2;
+    assert.match(ran.stdout.slice(end), /run report/);
+    return JSON.parse(ran.stdout.slice(0, end));
+  };
+  const closed = await run();
+  assert.equal(closed.status, "done");
+  assert.equal(closed.block_id, null);
+  assert.deepEqual(workerPanes(), [], "run closed the settled pane");
+
+  const kept = await run("--keep");
+  assert.equal(kept.status, "done");
+  assert.deepEqual(workerPanes(), [kept.block_id]);
+  assert.match((await w.cli(["result", kept.id])).stdout, /run report/);
+  assert.deepEqual(workerPanes(), []);
+});
+
+test("resume and recover take over a host killed mid-turn; resume refuses a cancelled job", async (t) => {
+  const w = world(t);
+  const fakes = {
+    first: w.variant("first", [{ delayMs: 30_000 }]),
+    second: w.variant("second", [{ delayMs: 30_000 }]),
+  };
+  w.variant("third", [{ delayMs: 30_000 }]);
+  const [first, second, third] = [await w.launch("first"), await w.launch("second"), await w.launch("third")];
+  for (const job of [first, second, third]) {
+    await until(async () => ((await w.statusOf(job.id)) === "running" ? true : undefined), `${job.id} running`);
+  }
+  // What Claude's own transcript shows of each running turn: the prompt arrived, no reply yet.
+  const transcribe = (job: Json) => {
+    const log = readFileSync(join(w.state, "hosts", job.id, "events.jsonl"), "utf8");
+    const events = log
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    const session = events.findLast((e: Json) => e.nativeSessionId).nativeSessionId;
+    const { commandId } = events.find((e: Json) => e.type === "turn.accepted");
+    const dir = join(w.root, "home", ".claude", "projects", w.repo.replace(/[^a-zA-Z0-9]/g, "-"));
+    mkdirSync(dir, { recursive: true });
+    const message = { role: "user", content: "Summarize the repo." };
+    const line = { type: "user", uuid: commandId, parentUuid: null, sessionId: session, cwd: w.repo, message };
+    writeFileSync(
+      join(dir, `${session}.jsonl`),
+      `${JSON.stringify({ ...line, timestamp: new Date().toISOString() })}\n`,
+    );
+  };
+  // The replacement provider writes its report straight to the job's result.md.
+  const resumed = (job: Json, text: string): FakeClaudeScript => ({
+    account: ACCOUNT,
+    turns: [
+      { text, tool: { name: "Write", input: { file_path: join(job.job_dir, "result.md"), content: `${text}\n` } } },
+    ],
+  });
+  for (const [name, job] of [
+    ["first", first],
+    ["second", second],
+  ] as const) {
+    fakes[name].setScript(resumed(job, `${name} resumed`));
+    transcribe(job);
+    const host = w.panePid(job.block_id);
+    process.kill(host, "SIGKILL");
+    await until(() => (processGone(host) ? true : undefined), `${name} host killed`);
+  }
+
+  const manual = await w.cli(["resume", first.id, "--timeout", "20s"]);
+  assert.equal(manual.code, 0, manual.stderr + manual.stdout);
+  assert.equal(manual.json.resumed, true);
+  assert.equal(manual.json.status, "done");
+  assert.notEqual(manual.json.block_id, first.block_id, "the replacement host runs in a new pane");
+  assert.ok(
+    fakes.first.launches().some((l) => l.args.some((arg) => arg.startsWith("--resume"))),
+    "the provider session was resumed",
+  );
+  assert.match((await w.cli(["result", first.id])).stdout, /first resumed/);
+
+  const recovered = await w.cli(["recover"]);
+  assert.equal(recovered.code, 0, recovered.stderr);
+  const entry = recovered.json.find((e: Json) => e.id === second.id);
+  assert.equal(entry?.resumed, true, JSON.stringify(recovered.json));
+  assert.equal((await w.wait(second.id)).code, 0);
+  assert.match((await w.cli(["result", second.id])).stdout, /second resumed/);
+
+  assert.equal((await w.cli(["cancel", third.id])).code, 0);
+  const refused = await w.cli(["resume", third.id]);
+  assert.equal(refused.code, 1, refused.stdout);
+  assert.equal(refused.json.resumed, false);
+  assert.equal(refused.json.status, "cancelled");
+  assert.match(refused.stderr, /was not resumed/);
+});
+
+test("prune keeps an old done job while its pane is open or its worktree is still recorded", async (t) => {
+  const w = world(t, { turns: [report("kept work")] });
+  const open = await w.launch("claude");
+  const tree = await w.launch("claude", "--worktree");
+  assert.equal((await w.cli(["wait", open.id, tree.id, "--timeout", "20s"])).code, 0);
+  assert.equal((await w.cli(["cleanup", tree.id, "--done"])).code, 0);
+  // The host stops by itself and leaves its pane open, so only the pane holds the job.
+  const host = w.panePid(open.block_id);
+  process.kill(host, "SIGTERM");
+  await until(() => (processGone(host) ? true : undefined), "host exit");
+  assert.equal(w.block(open.block_id)?.closed, false);
+  assert.equal(w.block(tree.block_id)?.closed, true);
+  await sleep(50);
+
+  const pruned = await w.cli(["prune", "--older-than", "10ms"]);
+  assert.equal(pruned.code, 0, pruned.stdout);
+  assert.deepEqual(pruned.json.jobs, []);
+  const reason = (id: string) => pruned.json.kept.find((k: Json) => k.id === id)?.reason;
+  assert.match(reason(open.id), /pane \S+ is still open/);
+  assert.match(reason(tree.id), /worktree \S+ is still recorded/);
+  for (const dir of [open.job_dir, tree.job_dir, tree.workdir]) assert.ok(existsSync(dir), dir);
+  assert.equal(await w.statusOf(open.id), "done");
+});

@@ -957,7 +957,7 @@ test("resume: a host killed mid-turn is replaced by epoch 2, which sends the res
   assert.equal((await f.launch()).ok, true, f.screen());
   const row = await f.send("the brief", "brief-1");
   await until(() => ofType(f.events(), "turn.confirmed")[0]);
-  const refused = await f.transport.resume(f.job, planOf(decide(f, row)), {
+  const refused = await f.transport.takeover(f.job, planOf(decide(f, row)), {
     anchor: "parent",
     split: "right",
     timeoutMs: 3000,
@@ -969,7 +969,7 @@ test("resume: a host killed mid-turn is replaced by epoch 2, which sends the res
   const plan = planOf(decide(f, row));
   assert.deepEqual([plan.delivery, plan.sourceTurn, plan.nativeTurnId], ["confirmed", 1, "fake-1"]);
   let epoch = 0;
-  const outcome = await f.transport.resume(f.job, plan, {
+  const outcome = await f.transport.takeover(f.job, plan, {
     anchor: "parent",
     split: "right",
     timeoutMs: 8000,
@@ -1328,7 +1328,7 @@ test("restore_wait: a host killed during a usage-limit wait is restored by epoch
     continuationId: decision.continuationId,
     restoreWaitResetAt: decision.resetAt,
   };
-  const outcome = await f.transport.resume(f.job, plan, {
+  const outcome = await f.transport.takeover(f.job, plan, {
     anchor: "parent",
     split: "right",
     timeoutMs: 8000,

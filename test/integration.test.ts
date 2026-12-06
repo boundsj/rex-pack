@@ -12,7 +12,6 @@ import { hostDirectory, socketFor } from "../src/host/state.ts";
 import { HostSpec } from "../src/protocol/host.ts";
 import { defaultStateDir, launch, transportFor, wait, type Ctx } from "../src/jobs.ts";
 import { Store } from "../src/store.ts";
-import { resolveWorker } from "../src/workers.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 
 function fixture(t: TestContext) {
@@ -114,13 +113,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
 }
 `);
-  saveConfig({ workers: { opus: { use: "claude", command, args: ["--effort", "high"] } } }, f.configFile);
+  saveConfig({ workers: { opus: { use: "claude", command, effort: "high" } } }, f.configFile);
   f.ctx.config = loadConfig(f.configFile);
   f.startHost(() => {
     saveConfig({ workers: { opus: { use: "claude", command: "/edited", effort: "low", approvals: "ask" } } }, f.configFile);
   });
-  const worker = resolveWorker("opus", f.ctx.config);
-  assert.match(worker.launchDetail ?? "", /rex-pack config set opus\.effort high && rex-pack config unset opus\.args/);
   const job = await launch(f.ctx, { worker: "opus", task: "fixture", workdir: f.workdir, trust: true });
   assert.equal(job.status, "running", `${job.detail}\n${f.stderr()}`);
   assert.equal(job.transport, "host");
@@ -202,12 +199,11 @@ else
   printf '%s\\n' "$@"
 fi
 `, { mode: 0o700 });
-  f.ctx.config = { workers: { opus: { use: "claude", command, args: ["--effort", "high", "--verbose"] } } };
+  f.ctx.config = { workers: { opus: { use: "claude", command, effort: "high", args: ["--verbose"] } } };
   const job = await launch(f.ctx, { worker: "opus", task: "fixture", workdir: f.workdir });
   assert.equal(job.status, "running", job.detail ?? "");
   assert.equal(job.transport, "pane");
   assert.match(job.detail ?? "", /additional args require the pane transport/);
-  assert.match(job.detail ?? "", /opus\.args '\["--verbose"\]'/);
   const pane = f.rex.opened[0]!;
   assert.equal(execFileSync(pane.command, pane.args, { cwd: pane.dir, encoding: "utf8",
     env: { PATH: "/usr/bin:/bin", CLAUDE_CONFIG_DIR: "/other", ANTHROPIC_API_KEY: "fixture" },

@@ -5,11 +5,11 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { Approvals, validArgsValue } from "../config.ts";
-import { cancel, durationMs, followUp, recover, type LaunchOptions } from "../jobs.ts";
 import {
-  cleanupJobs, configOp, inspectWorkers, jobStatus, launchAborted, launchJob, playbooksOp, pruneOp, readResult, respondRequest, resumeJob,
-  runJob, usageOp, waitJobs, type DecisionInput,
+  cancelJob, cleanupJobs, configOp, durationMs, inspectWorkers, jobStatus, launchAborted, launchJob, playbooksOp, pruneOp, readResult, respondRequest, resumeJob,
+  recoverJobs, runJob, sendJob, waitJobs, type DecisionInput, type LaunchOptions,
 } from "../ops.ts";
+import { usageOp } from "../usage/index.ts";
 import { DEFAULT_PRUNE_AGE, emptyReport } from "../prune.ts";
 import type { RexSessionInfo } from "../rex.ts";
 import type { Job } from "../store.ts";
@@ -162,7 +162,7 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
       const r = await launchJob(ctx, opts, { pruneHint: true, signal, receipt: true });
       // A launch that stopped after its row was recorded still returns that durable job, never a bare error.
       return okResult({
-        job: r.job, ...optional("launch_error", r.error), ...optional("notices", r.notices, r.notices.length > 0),
+        job: r.job, ...optional("launch_error", r.error),
         ...optional("prune_hint", r.pruneHint),
         // Read after the launch, so a Rex session it just created is included.
         ...sessionFields(target ?? caller.activeSession?.()),
@@ -208,7 +208,7 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
         return okResult({
           outcome: r.outcome, job: r.job, result: r.result, ...optional("launch_error", r.error, !collecting),
           ...optional("error", r.error, collecting), ...optional("stage", r.stage, collecting),
-          ...optional("notices", r.notices, r.notices.length > 0), ...optional("prune_hint", r.pruneHint),
+          ...optional("prune_hint", r.pruneHint),
           ...sessionFields(target ?? caller.activeSession?.()),
         });
       });
@@ -249,7 +249,7 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
     description: "A follow-up prompt to an idle worker, or text added to a running claude/codex/muse turn (steered).",
     inputSchema: z.strictObject({ job: text, text }),
   }, (v) => guard(() => withCtx(caller, async (ctx) => {
-    const { steered, ...job } = await followUp(ctx, v.job, v.text);
+    const { steered, ...job } = await sendJob(ctx, v.job, v.text);
     return okResult({ job, ...(steered ? { steered: true } : {}) });
   })));
 
@@ -267,13 +267,13 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
     description: "Resume this parent's interrupted claude/codex workers that may resume by themselves.",
     inputSchema: z.strictObject({ ...sessionShape }),
   }, (v) => guard(async () => {
-    if (v.session === undefined) return withCtx(caller, async (ctx) => okResult({ entries: await recover(ctx) }));
+    if (v.session === undefined) return withCtx(caller, async (ctx) => okResult({ entries: await recoverJobs(ctx) }));
     // Resume in the named session, and only its HTTP-launched jobs: no parent pane or identity of
     // this caller's own widens the set.
     const { ctx, target, close } = await caller.openCtxForSession!(v.session);
     try {
       const scoped: typeof ctx = { ...ctx, owns: inSession(target), parentBlock: `session-scope:${target.sessionId}`, parentIdentity: null };
-      return okResult({ entries: await recover(scoped) });
+      return okResult({ entries: await recoverJobs(scoped) });
     } finally {
       close();
     }
@@ -312,7 +312,7 @@ export function registerTools(server: McpServer, { caller, deps, shutdown, track
     title: "Cancel a job",
     description: "Close the worker pane. Files and any worktree are kept.",
     inputSchema: z.strictObject({ job: text }),
-  }, (v) => guard(() => withCtx(caller, async (ctx) => okResult({ job: await cancel(ctx, v.job) }))));
+  }, (v) => guard(() => withCtx(caller, async (ctx) => okResult({ job: await cancelJob(ctx, v.job) }))));
 
   server.registerTool("cleanup", {
     title: "Clean up jobs",

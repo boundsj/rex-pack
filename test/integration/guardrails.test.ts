@@ -43,8 +43,8 @@ const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
   },
   {
     name: "a --token flag",
-    expect: /error sec\/no-mcp-token-flag src\/cli\.ts: parseArgs declares a --token flag/,
-    change: (root) => edit(root, "src/cli.ts", '"token-file": { type: "string" },', 'token: { type: "string" },'),
+    expect: /error sec\/no-mcp-token-flag src\/mcp\/cli\.ts: parseArgs declares a --token flag/,
+    change: (root) => edit(root, "src/mcp/cli.ts", '"token-file": { type: "string" },', 'token: { type: "string" },'),
   },
   {
     name: "a tool missing from README.md",

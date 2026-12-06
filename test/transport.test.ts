@@ -41,9 +41,9 @@ printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstPar
   return { ctx, rex, workdir };
 }
 
-test("effort saved by field or legacy pair follows alias and variant precedence", () => {
+test("effort saved by field follows alias and variant precedence", () => {
   const config: Config = { workers: {
-    claude: { args: ["--effort", "medium", "--verbose"] },
+    claude: { effort: "medium", args: ["--verbose"] },
     opus: { use: "claude", effort: "max" },
     secondary: { use: "claude" },
   } };
@@ -55,12 +55,7 @@ test("effort saved by field or legacy pair follows alias and variant precedence"
   assert.equal(resolveWorker("claude-code", config, undefined, "low").effort, "low");
   assert.equal(resolveWorker("claude-code", { workers: { "claude-code": { effort: "high" }, ...config.workers } }).effort, "high");
   assert.deepEqual(resolveWorker("pi", {}, undefined, "high").args("/j").slice(-2), ["--thinking", "high"]);
-  const grok = resolveWorker("grok", { workers: { grok: { args: ["--reasoning-effort", "high"] } } });
-  assert.equal(grok.effort, "high");
-  assert.equal(grok.transport, "structured");
   assert.throws(() => resolveWorker("agy", {}, undefined, "high"), /doesn't know how .* selects effort/);
-  assert.throws(() => resolveWorker("claude", { workers: { claude: { effort: "high", args: ["--effort", "low"] } } },
-    undefined, "medium"), /sets effort high but its args set effort low/);
   for (const worker of Object.keys(adapters)) {
     assert.equal(resolveWorker(worker, {}).transport,
       ["claude", "codex", "grok", "opencode", "muse"].includes(worker) ? "structured" : "pane");
@@ -123,8 +118,8 @@ test("pane approval flags match the posture and respect arguments supplied by th
 
 test("pane launch emits one resolved Claude or Codex effort argument and preserves other args", async (t) => {
   const { ctx, rex, workdir } = setup(t, { workers: {
-    claude: { effort: "high", args: ["--effort", "high", "--verbose"] },
-    codex: { args: ["-c", "model_reasoning_effort=medium", "-c", "other=true"] },
+    claude: { effort: "high", args: ["--verbose"] },
+    codex: { args: ["-c", "other=true"] },
   } });
   const configHome = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = join(workdir, "claude-config");
@@ -539,55 +534,12 @@ test("speed is refused where it has no setting, is empty, or is not fast for Cla
   assert.ok(!sp(claude).some((a) => a.startsWith("--settings")));
 });
 
-test("legacy speed args migrate for codex and claude", () => {
-  for (const args of [
-    ["-c", "service_tier=priority"], ["--config", "service_tier=priority"], ["--config=service_tier=priority"],
-    ["-c=service_tier=priority"], ["-cservice_tier =priority"], ["-c", 'service_tier="priority"'], ["-c", "service_tier='priority'"],
-  ]) {
-    const w = resolveWorker("codex", { workers: { codex: { args } } });
-    assert.equal(w.speed, "priority", JSON.stringify(args));
-    assert.equal(w.transport, "structured");
-    assert.match(w.migration ?? "", /rex-pack config set codex\.speed priority && rex-pack config unset codex\.args/);
-  }
-  assert.equal(resolveWorker("codex", { workers: { codex: { args: ["-c", 'service_tier="a b"'] } } }).speed, "a b");
-  assert.throws(() => resolveWorker("codex", { workers: { codex: { args: ["-c", "service_tier=[1,2]"] } } }), /cannot read/);
-  assert.throws(() => resolveWorker("codex", { workers: { codex: { args: ["-c", 'service_tier="oops'] } } }), /cannot read/);
-  for (const args of [["--settings", '{"fastMode":true}'], ['--settings={"fastMode":true}']]) {
-    const w = resolveWorker("claude", { workers: { claude: { args } } });
-    assert.equal(w.speed, "fast");
-    assert.equal(w.transport, "structured");
-    assert.deepEqual(sp(w), ["--permission-mode", "auto", "--add-dir", "/j"]);
-  }
-  for (const value of ["/tmp/s.json", '{"fastMode":true,"env":{}}', '{"fastMode":false}', "[true]"]) {
-    const w = resolveWorker("claude", { workers: { claude: { args: ["--settings", value] } } });
-    assert.equal(w.speed, null);
-    assert.equal(w.transport, "pane");
-    assert.ok(sp(w).includes(value));
-  }
-  // After --, args are not options.
-  const after = resolveWorker("codex", { workers: { codex: { args: ["--", "-c", "service_tier=fast"] } } });
-  assert.equal(after.speed, null);
-});
-
-test("compact -cservice_tier and TOML \\U escapes migrate", () => {
-  for (const args of [["-cservice_tier=priority"], ["-c", 'service_tier="\\U00000070riority"'], ["-c", 'service_tier="\\u0070riority"']]) {
-    const w = resolveWorker("codex", { workers: { codex: { args } } });
-    assert.equal(w.speed, "priority", JSON.stringify(args));
-    assert.match(w.migration ?? "", /rex-pack config set codex\.speed priority && rex-pack config unset codex\.args/);
-  }
-  for (const bad of ['"\\UD800DC00"', '"\\U00110000"', '"\\U0000007"', '"\\x41"']) {
-    assert.throws(() => resolveWorker("codex", { workers: { codex: { args: ["-c", `service_tier=${bad}`] } } }), /cannot read/, bad);
-  }
-});
-
 test("a use variant never reads base settings it does not inherit", () => {
   const conflictingSpeed = { speed: "flex", args: ["-c", "service_tier=priority"] };
   const own = resolveWorker("v", { workers: { codex: conflictingSpeed, v: { use: "codex", speed: "fast" } } });
   assert.equal(own.speed, "fast");
   const flag = resolveWorker("v", { workers: { codex: conflictingSpeed, v: { use: "codex" } } }, undefined, undefined, undefined, "flex");
   assert.equal(flag.speed, "flex");
-  const ownArgs = resolveWorker("v", { workers: { codex: conflictingSpeed, v: { use: "codex", args: ["-c", "service_tier=flex"] } } });
-  assert.equal(ownArgs.speed, "flex");
   for (const base of [
     { effort: "high", args: ["-c", "model_reasoning_effort=low"] },
     { effort: "high", speed: "priority", args: ["-c", "model_reasoning_effort=low"] },
@@ -596,32 +548,6 @@ test("a use variant never reads base settings it does not inherit", () => {
     assert.equal(w.effort, null);
     assert.equal(w.speed, base.speed ?? null);
   }
-  // The base's own speed conflict still matters when the variant needs it.
-  assert.throws(() => resolveWorker("v", { workers: { codex: conflictingSpeed, v: { use: "codex" } } }), /sets speed flex but its args set speed priority/);
-});
-
-test("speed args conflicts are refused", () => {
-  assert.throws(() => resolveWorker("codex", { workers: { codex: { speed: "flex", args: ["-c", "service_tier=priority"] } } }),
-    /sets speed flex but its args set speed priority/);
-  assert.throws(() => resolveWorker("codex", { workers: { codex: { args: ["-c", "service_tier=a", "--config=service_tier=b"] } } }),
-    /set speed a and b/);
-});
-
-test("effort and speed migrate together, per owner, without hiding either", () => {
-  const both = resolveWorker("codex", { workers: { codex: {
-    args: ["-c", "model_reasoning_effort=high", "--search", "-c", "service_tier=priority"],
-  } } });
-  assert.equal(both.effort, "high");
-  assert.equal(both.speed, "priority");
-  assert.equal(both.transport, "pane");
-  assert.match(both.migration ?? "", /read as effort high and speed priority; run: rex-pack config set codex\.effort high && rex-pack config set codex\.speed priority && rex-pack config set codex\.args '\["--search"\]'/);
-  const mixed = resolveWorker("mine", { workers: {
-    codex: { args: ["-c", "service_tier=priority"] },
-    mine: { use: "codex", args: ["-c", "model_reasoning_effort=low"] },
-  } });
-  assert.equal(mixed.speed, "priority");
-  assert.equal(mixed.effort, "low");
-  assert.match(mixed.migration ?? "", /mine: .*config set mine\.effort low .*; codex: .*config set codex\.speed priority && rex-pack config unset codex\.args/);
 });
 
 test("pane launch passes the requested speed to the Claude pane wrapper and records it as unconfirmed", async (t) => {

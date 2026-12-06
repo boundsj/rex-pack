@@ -1,5 +1,5 @@
 // A scripted stand-in for Rex: tests set the screen and status record, and react to keys and typing.
-import type { Clock } from "../src/driver.ts";
+import type { Clock } from "../src/lifecycle.ts";
 import type { OpenPane, Rex, StatusRecord } from "../src/rex.ts";
 
 export class FakeClock implements Clock {

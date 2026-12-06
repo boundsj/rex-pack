@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { configPath, loadConfig as defaultLoadConfig, type Config } from "../config.ts";
-import { defaultStateDir, type Ctx } from "../jobs.ts";
+import { defaultStateDir, type Ctx } from "../ops.ts";
 import { pruneCtx } from "../ops.ts";
 import {
   cliRex, inspectSession, sessionRex, type BlockVerification, type HttpRexSessionState, type Rex, type RexSessionInfo, type SessionRexOptions,
