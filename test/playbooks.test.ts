@@ -7,7 +7,9 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Config } from "../src/config.ts";
-import { listPlaybooks, playbooksDir, removePlaybook, type PlaybookEntry } from "../src/playbooks.ts";
+import {
+  type FrontMap, type FrontValue, listPlaybooks, parseFrontMatter, type PlaybookEntry, playbooksDir, removePlaybook,
+} from "../src/playbooks.ts";
 
 const git = (dir: string, ...a: string[]) => execFileSync("git", ["-C", dir, ...a], { encoding: "utf8" }).trim();
 
@@ -664,4 +666,161 @@ test("removePlaybook", (t) => {
   t.after(() => chmodSync(dir, 0o755));
   assert.throws(() => removePlaybook({ ...base, name: "y", global: false }), /EACCES|EPERM/);
   assert.equal(existsSync(join(dir, "y.md")), true);
+});
+
+/** Expected values as null-prototype maps, since deepStrictEqual compares prototypes. */
+function m(value: { [key: string]: unknown }): FrontMap {
+  const out = Object.create(null) as FrontMap;
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = v !== null && typeof v === "object" ? m(v as { [key: string]: unknown }) : (v as FrontValue);
+  }
+  return out;
+}
+
+/** Parse the front matter of `---\n${lines}\n---\n`. */
+const fm = (lines: string) => parseFrontMatter(`---\n${lines}\n---\n`);
+
+function everyMapHasNullPrototype(value: FrontValue): boolean {
+  if (value === null || typeof value === "string") return true;
+  return Object.getPrototypeOf(value) === null && Object.values(value).every(everyMapHasNullPrototype);
+}
+
+const PLAYBOOK = `---
+description: Claude plans and builds, Codex reviews
+roles:
+  plan:      { worker: claude, effort: xhigh }
+  implement: { worker: claude, effort: high }
+  review:    { worker: codex, effort: xhigh }
+---
+- Plan the change.
+- Implement bounded tasks from the plan.
+`;
+
+test("front matter: parses the skill example with aligned inline maps", () => {
+  assert.deepEqual(
+    parseFrontMatter(PLAYBOOK),
+    m({
+      description: "Claude plans and builds, Codex reviews",
+      roles: {
+        plan: { worker: "claude", effort: "xhigh" },
+        implement: { worker: "claude", effort: "high" },
+        review: { worker: "codex", effort: "xhigh" },
+      },
+    }),
+  );
+});
+
+test("front matter: block form equals inline form", () => {
+  const block = fm("roles:\n  plan:\n    worker: claude\n    effort: xhigh\n  review:\n    worker: codex");
+  const inline = fm("roles:\n  plan: { worker: claude, effort: xhigh }\n  review: { worker: codex }");
+  assert.deepEqual(block, inline);
+  assert.deepEqual(block, m({ roles: { plan: { worker: "claude", effort: "xhigh" }, review: { worker: "codex" } } }));
+});
+
+test("front matter values: quotes, comments, empty maps, null, and quoted inline content", () => {
+  const data = fm(
+    [
+      `a: "say \\"hi\\" \\\\ and: more"`,
+      `b: 'it''s: fine'`,
+      `c: "has # inside"`,
+      `d: 'also # inside'`,
+      `e: a#b`,
+      `f: a #b`,
+      `g: "q" # comment`,
+      `h: 'q' # comment`,
+      `i: { x: y } # comment`,
+      `j: {}`,
+      `k:`,
+      `l: # just a comment`,
+      `m: { a: "x, y", b: "{z}", c: 'p: q' }`,
+      `n: -1`,
+      `o: "tab\\there"`,
+    ].join("\n"),
+  );
+  assert.deepEqual(
+    data,
+    m({
+      a: 'say "hi" \\ and: more',
+      b: "it's: fine",
+      c: "has # inside",
+      d: "also # inside",
+      e: "a#b",
+      f: "a",
+      g: "q",
+      h: "q",
+      i: { x: "y" },
+      j: {},
+      k: null,
+      l: null,
+      m: { a: "x, y", b: "{z}", c: "p: q" },
+      n: "-1",
+      o: "tab\there",
+    }),
+  );
+});
+
+test("front matter: plain scalars stay strings, keys and values", () => {
+  const data = fm("true: 3\n3: true\nnull: ~\nx: null\ny: ~\nz: false\nw: { true: 1, 2: null }");
+  assert.deepEqual(
+    data,
+    m({ true: "3", 3: "true", null: "~", x: "null", y: "~", z: "false", w: { true: "1", 2: "null" } }),
+  );
+});
+
+test("front matter: CRLF and a leading BOM parse like LF, and every map has a null prototype", () => {
+  const lf = parseFrontMatter(PLAYBOOK);
+  const crlf = parseFrontMatter(PLAYBOOK.replace(/\n/g, "\r\n"));
+  const bom = parseFrontMatter(`\uFEFF${PLAYBOOK}`);
+  const both = parseFrontMatter(`\uFEFF${PLAYBOOK.replace(/\n/g, "\r\n")}`);
+  for (const other of [crlf, bom, both]) assert.deepEqual(other, lf);
+  assert.ok(everyMapHasNullPrototype(lf));
+  assert.equal(Object.getPrototypeOf(parseFrontMatter("---\n---\n")), null);
+  assert.ok(everyMapHasNullPrototype(fm("a:\n  b: {}\n  c:\n    d: x\ne: {}")));
+});
+
+const quote = (v: string) => `line 2: quote this value, or fix its quotes: ${v}`;
+const INLINE = 'line 2: expected "{ key: value, ... }" on one line';
+const frontErrors: Array<[name: string, text: string, message: string]> = [
+  ["missing ---", "description: x\n", "missing front matter: start the file with a line of three dashes (---)"],
+  ["empty file", "", "missing front matter: start the file with a line of three dashes (---)"],
+  ["no closing ---", "---\na: b\n", "front matter has no closing --- line"],
+  ["no colon", "---\nkey\n---\n", 'line 2: expected "key: value"'],
+  ["key:value", "---\nkey:value\n---\n", 'line 2: expected "key: value"'],
+  ["list item", "---\n- item\n---\n", 'line 2: expected "key: value"'],
+  ["duplicate key", "---\na: b\nc: d\na: e\n---\n", 'line 4: "a" is set twice'],
+  ["duplicate nested key", "---\nr:\n  a: b\n  a: c\n---\n", 'line 4: "a" is set twice'],
+  ["misaligned indent", "---\nr:\n    a: b\n  c: d\n---\n", "line 4: indentation doesn't line up with the lines above"],
+  ["unexpected indent", "---\na: b\n  c: d\n---\n", "line 3: indentation doesn't line up with the lines above"],
+  ["symbol first", "---\na: &x\n---\n", quote("&x")],
+  ["unquoted a: b", "---\nk: a: b\n---\n", quote("a: b")],
+  ["value ends with colon", "---\nk: abc:\n---\n", quote("abc:")],
+  ["unclosed quote", '---\nk: "abc\n---\n', quote('"abc')],
+  ["bad escape", '---\nk: "\\q"\n---\n', "line 2: bad escape in double-quoted text"],
+  ["text after quote", '---\nk: "a" b\n---\n', quote('"a" b')],
+  ["text after }", "---\nk: { a: b } c\n---\n", "line 2: unexpected text after the closing }"],
+  ["inline map without }", "---\nk: { a: b\n---\n", INLINE],
+  ["nested inline map", "---\nk: { a: { b: c } }\n---\n", INLINE],
+  ["inline { a: }", "---\nk: { a: }\n---\n", "line 2: a in the inline map needs a value"],
+  ["inline { a: b, }", "---\nk: { a: b, }\n---\n", INLINE],
+  ["inline duplicate key", "---\nk: { a: b, a: c }\n---\n", 'line 2: "a" is set twice'],
+  ["inline unquoted colon", "---\nk: { a: b: c }\n---\n", quote("b: c")],
+  ["__proto__ at the top", "---\n__proto__: x\n---\n", 'line 2: "__proto__" can\'t be used as a key'],
+  ["constructor as a role", "---\nroles:\n  constructor:\n---\n", 'line 3: "constructor" can\'t be used as a key'],
+  ["prototype in an inline map", "---\nk: { prototype: x }\n---\n", 'line 2: "prototype" can\'t be used as a key'],
+];
+
+test("front matter: every error message, with its line number", () => {
+  for (const [name, text, message] of frontErrors) {
+    assert.throws(() => parseFrontMatter(text), { message }, name);
+  }
+});
+
+test("front matter: line numbers count from the first line of the file, BOM, blanks, and comments included", () => {
+  assert.throws(() => parseFrontMatter("\uFEFF---\r\n# note\r\n\r\na: b\r\nbad\r\n---\r\n"), {
+    message: 'line 5: expected "key: value"',
+  });
+});
+
+test("front matter: lines after the closing --- are never parsed", () => {
+  assert.deepEqual(parseFrontMatter("---\na: b\n---\nnot: [valid\n---\n\tmore"), m({ a: "b" }));
 });

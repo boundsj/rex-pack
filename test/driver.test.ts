@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { closePane, PromptNotSent, PromptStopped, send, start, STOPPED_WAITING, waitTurn, writePath } from "../src/driver.ts";
-import { handledApprovals, PaneTransport } from "../src/transports/pane.ts";
+import { closePane, handledApprovals, PromptNotSent, PromptStopped, send, start, STOPPED_WAITING, waitTurn, writePath } from "../src/transports/pane-driver.ts";
+import { PaneTransport } from "../src/transports/pane.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 
 const base = { label: "w", command: "claude", args: [], anchor: "block:p", kind: "claude" as const };
@@ -112,7 +112,7 @@ test("approve: only a plain file directly in the job folder, once, at its Yes", 
 });
 
 test("namesDir: rebuilds a path the agent wrapped, and never matches a parent or a longer sibling", async () => {
-  const { namesDir } = await import("../src/driver.ts");
+  const { namesDir } = await import("../src/transports/pane-driver.ts");
   const wrapped = "Accessing workspace:\n\n/private/tmp/claude-\nx/scratchpad/native-\nlive\n\nDo you trust";
   assert.equal(namesDir(wrapped, "/private/tmp/claude-x/scratchpad/native-live"), true);
   assert.equal(namesDir(wrapped, "/private/tmp/claude-x/scratchpad/native"), false);
@@ -487,7 +487,7 @@ test("waitTurn: a dialog that changes inside the lock is left to the user, never
     if (when === "status") assert.match(r.detail, /Keep result\.md/);
   }
   // The question's own Yes is not a write's Yes, even with the file named and Yes selected.
-  const { showsYes } = await import("../src/driver.ts");
+  const { showsYes } = await import("../src/transports/pane-driver.ts");
   assert.equal(showsYes("Keep result.md as is?\n❯ 1. Yes\n  2. No", "/jobs/x/result.md"), false);
   assert.equal(showsYes("Do you want to create result.md?\n❯ 1. Yes\n  2. No", "/jobs/x/result.md"), true);
   assert.equal(showsYes("Do you want to create result.md?\nKeep it?\n❯ 1. Yes\n  2. No", "/jobs/x/result.md"), false);
@@ -634,17 +634,6 @@ test("waitTurn: concurrent wait rechecks an in-flight reservation under the disp
     assert.equal(r2.status, "done");
     assert.equal(rex.calls.filter((c) => c[0] === "key").length, 1);
     assert.deepEqual(approvals, ["/jobs/x/result.md"]);
-  } finally {
-    rmSync(jobDir, { recursive: true, force: true });
-  }
-});
-
-test("handledApprovals: bare legacy journal entry is treated as reserved (R13)", () => {
-  const jobDir = mkdtempSync(join(tmpdir(), "rex-pack-approvals-"));
-  try {
-    writeFileSync(join(jobDir, "approved-prompts.log"), "2026-12-01T00:00:00Z Approve WriteFile: Write: /jobs/x/result.md\n");
-    const h = handledApprovals(jobDir);
-    assert.equal(h.state("2026-12-01T00:00:00Z Approve WriteFile: Write: /jobs/x/result.md"), "reserved");
   } finally {
     rmSync(jobDir, { recursive: true, force: true });
   }

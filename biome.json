@@ -9,9 +9,26 @@
       "src/sys/**",
       "src/providers/**",
       "src/host/**",
+      "src/admin.ts",
+      "src/cli.ts",
+      "src/config.ts",
+      "src/jobfiles.ts",
+      "src/jobs.ts",
+      "src/lifecycle.ts",
+      "src/mcp/cli.ts",
+      "src/ops.ts",
+      "src/playbooks.ts",
+      "src/prune.ts",
       "src/resume.ts",
+      "src/rex.ts",
       "src/secrets.ts",
+      "src/store.ts",
+      "src/transport.ts",
+      "src/transports/**",
       "src/trust.ts",
+      "src/update/cli.ts",
+      "src/workers.ts",
+      "src/worktrees.ts",
       "test/helpers/**",
       "test/integration/**",
       "test/pack.test.ts",
@@ -52,7 +69,7 @@
   },
   "overrides": [
     {
-      "includes": ["src/secrets.ts", "src/ui/format.ts"],
+      "includes": ["src/secrets.ts", "src/ui/format.ts", "src/update/cli.ts"],
       "linter": { "rules": { "suspicious": { "noControlCharactersInRegex": "off" } } }
     }
   ]

@@ -668,7 +668,7 @@ test("status --events transcript is identical before and after tool enrichment f
   assert(enriched.rawLog.includes('"tests":{"passed":3,"failed":1,"total":4}'), enriched.rawLog);
 });
 
-test("--speed is a long flag only, is refused for workers without it, and migration advice reaches stderr on launch and run", async (t) => {
+test("--speed is a long flag only and is refused for workers without it", async (t) => {
   const f = fixture(t);
   const refused = await f.run(["launch", "-w", "agy", "-t", "x", "--speed", "fast", "--trust-hooks"]);
   assert.equal(refused.code, 2);
@@ -677,14 +677,6 @@ test("--speed is a long flag only, is refused for workers without it, and migrat
   assert.match(empty.err, /speed must not be empty/);
   const claude = await f.run(["launch", "-w", "claude", "-t", "x", "--speed", "priority"]);
   assert.match(claude.err, /Claude speed must be fast/);
-  const config: Config = { workers: { codex: { transport: "pane", args: ["-c", "service_tier=priority"] } } };
-  f.ctx.config = config;
-  for (const action of ["launch", "run"] as const) {
-    const reply = await f.start(action, "0ms");
-    const notes = reply.err.split("\n").filter((line) => line.includes("were read as speed priority"));
-    assert.equal(notes.length, 1, `${action}: ${reply.err}`);
-    assert.match(notes[0]!, /rex-pack config set codex\.speed priority && rex-pack config unset codex\.args/);
-  }
   assert.match((await f.run(["help"])).out, /--speed SPEED/);
 });
 

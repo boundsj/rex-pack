@@ -523,21 +523,6 @@ test("config output masks credential args in content and structuredContent; the 
   assert.match(cli.out, /hunter2/);
 });
 
-test("launch migration notices are masked", async (t) => {
-  const f = await fixture(t);
-  f.ctx.config = { workers: { codex: { transport: "pane", args: ["-c", "service_tier=priority", "--api-key", "hunter2", "--token", "sk-secret-token-1234567890"] } } };
-  const r = await f.call("launch", f.launchArgs());
-  assert.equal(r.isError, undefined, textOf(r));
-  const notices: string[] = r.structuredContent.notices;
-  assert.equal(notices.length, 1);
-  assert.match(notices[0]!, /were read as speed priority/);
-  assert.match(notices[0]!, /rex-pack config set codex\.speed priority/);
-  noSecrets(r, "launch notices");
-  // The CLI's stderr advice carries the same notice unmasked, so the fixture really had secrets in it.
-  const cli = await f.cli(["launch", "-w", "codex", "-d", f.workdir, "-t", "x", "--trust"]);
-  assert.match(cli.err, /hunter2/);
-});
-
 test("status projects pane records to public fields and redacts what it keeps", async (t) => {
   const f = await fixture(t);
   const job = await f.launch();
@@ -1641,28 +1626,6 @@ test("R1-1: argv masking keeps ordinary flags and masks credential values, quote
   assert.equal(text, `ran --api-key "***" --token='***' --verbose --access-token *** --password ***`);
 });
 
-test("R1-1: launch advice after an ordinary flag is masked in notices, the job detail, status, and ls", async (t) => {
-  const f = await fixture(t);
-  f.ctx.config = {
-    workers: { codex: { transport: "pane", args: ["-c", "service_tier=priority", "--verbose", "--api-key", "hunter2", "--password", "-dash-secret"] } },
-  };
-  const leaks = (r: ToolResult, what: string) => {
-    noSecrets(r, what);
-    assert.doesNotMatch(everything(r), /dash-secret/, `${what} leaked the dash-prefixed value`);
-  };
-  const r = await f.call("launch", f.launchArgs());
-  assert.equal(r.isError, undefined, textOf(r));
-  leaks(r, "launch");
-  assert.match(r.structuredContent.notices[0], /\["--verbose","--api-key","\*\*\*","--password","\*\*\*"\]/);
-  const id = r.structuredContent.job.id;
-  assert.match(r.structuredContent.job.detail, /were read as speed priority/);
-  assert.doesNotMatch(f.ctx.store.get(id).detail ?? "", /hunter2|dash-secret/, "the stored detail is masked at the source");
-  leaks(await f.call("status", { job: id }), "status");
-  leaks(await f.call("ls", { all: true }), "ls");
-  // The terminal still gets advice it can run.
-  assert.match((await f.cli(["launch", "-w", "codex", "-d", f.workdir, "-t", "x", "--trust"])).err, /hunter2/);
-});
-
 test("R1-2: a pane status file's outcome is never projected; a host failure keeps only its typed fields", async (t) => {
   const f = await fixture(t);
   const job = await f.launch();
@@ -2165,9 +2128,7 @@ test("R2-3: --authorization in saved args is masked in config, launch, status, a
   assert.deepEqual(config.structuredContent.config.workers.codex.args, ["-c", "service_tier=priority", "--authorization", "***", "--verbose"]);
   const launched = await f.call("launch", f.launchArgs());
   clean(launched, "launch");
-  assert.match(launched.structuredContent.notices[0], /--authorization","\*\*\*"/);
   const id = launched.structuredContent.job.id;
-  assert.doesNotMatch(f.ctx.store.get(id).detail ?? "", new RegExp(MARK), "the stored migration detail is masked");
   clean(await f.call("status", { job: id }), "status");
   assert.equal(sanitizeText("--authorization Bearer OpaqueAuthR23"), "--authorization Bearer ***");
 });
@@ -2462,7 +2423,6 @@ test("R3-1: an auth scheme word before a separate --password never takes the pas
     const launched = await f.call("launch", f.launchArgs());
     clean(launched, "launch");
     const id = launched.structuredContent.job.id;
-    assert.doesNotMatch(f.ctx.store.get(id).detail ?? "", new RegExp(MARK), `${flag}: the stored migration detail is masked`);
     clean(await f.call("status", { job: id }), "status");
   }
 });

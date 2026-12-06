@@ -23,44 +23,32 @@ const COMMENT_RATIO_LIMIT = 0.08;
 // removed: a listed pair that no longer violates is reported as stale, and any unlisted pair fails.
 const paths = (list: string) => list.split(/\s+/).filter(Boolean);
 const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {
-  "arch/layer-dag": paths(`
-    src/jobs.ts src/ops.ts
-  `),
   "budget/file-loc": paths(`
-    src/cli.ts src/jobs.ts src/mcp/service.ts src/ops.ts
-    src/prune.ts src/transports/host.ts src/update/fleet.ts src/update/probe.ts src/update/render.ts
-    src/update/runner.ts src/update/types.ts
+    src/mcp/service.ts src/update/fleet.ts src/update/probe.ts src/update/render.ts src/update/runner.ts
+    src/update/types.ts
   `),
   "budget/function-loc": paths(`
-    src/cli.ts src/jobs.ts src/mcp/http.ts
-    src/mcp/service.ts src/mcp/tools.ts src/prune.ts src/rex.ts src/transports/host.ts src/update/fleet.ts
-    src/update/probe.ts src/update/render.ts src/update/runner.ts src/usage/claude.ts src/workers.ts
-  `),
-  "budget/no-transport-branching": paths(`
-    src/jobs.ts src/ops.ts
+    src/mcp/http.ts src/mcp/service.ts src/mcp/tools.ts src/update/fleet.ts src/update/probe.ts
+    src/update/render.ts src/update/runner.ts src/usage/claude.ts
   `),
   "comments/density-and-tags": paths(`
-    src/cli.ts src/config.ts src/driver.ts src/frontmatter.ts
-    src/jobfiles.ts
-    src/jobs.ts src/mcp/context.ts src/mcp/format.ts src/mcp/http.ts src/mcp/index.ts src/mcp/progress.ts
-    src/mcp/server.ts src/mcp/service.ts src/mcp/tools.ts src/ops.ts src/playbooks.ts src/prune.ts src/rex.ts
-    src/store.ts src/transport.ts src/transports/host.ts src/transports/pane.ts src/update/fleet.ts
-    src/update/probe.ts src/update/render.ts src/update/runner.ts src/update/targets.ts src/update/types.ts
-    src/usage/accounts.ts src/usage/claude.ts src/usage/cli-sources.ts src/usage/codex.ts src/usage/render.ts
-    src/usage/types.ts src/workers.ts src/worktrees.ts
+    src/mcp/context.ts src/mcp/format.ts src/mcp/http.ts src/mcp/index.ts src/mcp/progress.ts
+    src/mcp/server.ts src/mcp/service.ts src/mcp/tools.ts src/update/fleet.ts src/update/probe.ts
+    src/update/render.ts src/update/runner.ts src/update/targets.ts src/update/types.ts src/usage/accounts.ts
+    src/usage/claude.ts src/usage/cli-sources.ts src/usage/codex.ts src/usage/render.ts src/usage/types.ts
   `),
   "comments/no-banners": paths(`
-    src/mcp/context.ts src/mcp/service.ts src/ops.ts
-    src/playbooks.ts src/rex.ts src/update/fleet.ts src/update/probe.ts src/update/render.ts src/update/runner.ts
-    src/update/targets.ts src/update/types.ts src/usage/cli-sources.ts src/usage/render.ts src/usage/types.ts
-    test/claude.test.ts test/cli.test.ts test/codex.test.ts test/host.test.ts test/mcp-http-context.test.ts
-    test/mcp-http.test.ts test/mcp.test.ts test/rex-session.test.ts test/update-cli.test.ts
-    test/update-fleet.test.ts test/update-probe.test.ts test/update-render.test.ts test/update-runner.test.ts
-    test/update-targets.test.ts test/usage-claude.test.ts
+    src/mcp/context.ts src/mcp/service.ts src/update/fleet.ts src/update/probe.ts src/update/render.ts
+    src/update/runner.ts src/update/targets.ts src/update/types.ts src/usage/cli-sources.ts
+    src/usage/render.ts src/usage/types.ts test/claude.test.ts test/cli.test.ts test/codex.test.ts
+    test/host.test.ts test/mcp-http-context.test.ts test/mcp-http.test.ts test/mcp.test.ts
+    test/rex-session.test.ts test/update-cli.test.ts test/update-fleet.test.ts test/update-probe.test.ts
+    test/update-render.test.ts test/update-runner.test.ts test/update-targets.test.ts
+    test/usage-claude.test.ts
   `),
   "comments/no-historical-tags": paths(`
-    src/jobs.ts src/usage/render.ts test/claude.test.ts test/cli.test.ts test/host.test.ts
-    test/jobs.test.ts test/mcp.test.ts test/update-cli.test.ts test/update-fleet.test.ts test/update-probe.test.ts
+    src/usage/render.ts test/claude.test.ts test/cli.test.ts test/host.test.ts test/jobs.test.ts
+    test/mcp.test.ts test/update-cli.test.ts test/update-fleet.test.ts test/update-probe.test.ts
     test/update-render.test.ts test/update-runner.test.ts test/update-targets.test.ts
   `),
   "sec/mcp-http-no-cwd": paths(`
@@ -190,7 +178,9 @@ function checkLayers(srcFiles: Source[], graph: Map<string, Set<string>>): void 
                   ? `provider imports host runtime ${target}`
                   : src.rel === "src/jobs.ts" && (b === "host" || b === "transports")
                     ? `jobs.ts imports ${target}`
-                    : null;
+                    : src.rel === "src/lifecycle.ts" && b === "transports"
+                      ? `lifecycle.ts imports ${target}`
+                      : null;
       if (why) report("arch/layer-dag", src.rel, why);
     }
     graph.set(src.rel, edges);
@@ -250,7 +240,7 @@ function checkBudgets(src: Source): void {
       report("budget/function-loc", src.rel, `${name} (line ${start + 1}) is ${loc} LOC > ${FUNCTION_LOC_LIMIT}`);
     }
   });
-  if (src.rel === "src/jobs.ts" || src.rel === "src/ops.ts") {
+  if (["src/jobs.ts", "src/ops.ts", "src/lifecycle.ts"].includes(src.rel)) {
     const transportish = (e: ts.Expression) =>
       ts.isPropertyAccessExpression(e) &&
       (e.name.text === "transport" || (e.name.text === "name" && /transport$/i.test(e.expression.getText())));

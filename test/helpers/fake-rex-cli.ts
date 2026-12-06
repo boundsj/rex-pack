@@ -68,7 +68,8 @@ export interface RexEvent {
 
 const HELPER = fileURLToPath(import.meta.url);
 const NODE_ARGS = ["--experimental-strip-types", "--no-warnings", HELPER];
-const KEYS: Record<string, string> = { Enter: "\n", Tab: "\t", Escape: "\x1b", BSpace: "\x7f", Space: " " };
+// Key names match case-insensitively, as Rex reads them (the driver sends "enter").
+const KEYS: Record<string, string> = { enter: "\n", tab: "\t", escape: "\x1b", bspace: "\x7f", space: " " };
 
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -370,7 +371,7 @@ function cli(dir: string) {
     else
       appendFileSync(
         join(paneDir(dir, block), "input"),
-        words[0] === "send" ? (stdin ?? "") : (KEYS[words[1] ?? ""] ?? words[1] ?? ""),
+        words[0] === "send" ? (stdin ?? "") : (KEYS[(words[1] ?? "").toLowerCase()] ?? words[1] ?? ""),
       );
     return out("");
   }

@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 export interface FakeClaudeTool {
   name: string;
+  /** String values may hold `{report}`: the first `/.../result.md` path any prompt so far named. */
   input: Record<string, unknown>;
 }
 
@@ -20,6 +21,10 @@ export interface FakeClaudeTurn {
   tool?: FakeClaudeTool;
   /** End the turn as an error result with this message. */
   error?: string;
+  /** With `error`: the API status the result reports, such as 429 for a usage limit. */
+  errorStatus?: number;
+  /** First echo the prompt's ID in a stream event, as a streaming reply does, which confirms receipt. */
+  echo?: boolean;
   /** Wait this long before answering, so a test can steer or interrupt mid-turn. */
   delayMs?: number;
   /** Exit the process with this code instead of answering. */
@@ -122,8 +127,12 @@ function cli(dir: string): void {
     process.exitCode = 2;
     return;
   }
-  const resumeAt = args.indexOf("--resume");
-  const sessionId = (resumeAt >= 0 ? args[resumeAt + 1] : undefined) ?? script.sessionId ?? crypto.randomUUID();
+  // The SDK passes some flags as `--flag=value`, others as two arguments.
+  const flag = (name: string) => {
+    const at = args.indexOf(name);
+    return at >= 0 ? args[at + 1] : args.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1);
+  };
+  const sessionId = flag("--resume") ?? script.sessionId ?? flag("--session-id") ?? crypto.randomUUID();
   const modelAt = args.indexOf("--model");
   const model = (modelAt >= 0 ? args[modelAt + 1] : undefined) ?? script.model ?? "claude-fake-1";
   const send = (frame: Frame) => process.stdout.write(`${JSON.stringify(frame)}\n`);
@@ -134,6 +143,7 @@ function cli(dir: string): void {
   let cutDelay: (() => void) | null = null;
   let turnIndex = 0;
   let requestSeq = 0;
+  let reportPath = "";
 
   const reply = (requestId: unknown, response: Frame = {}) =>
     send({ type: "control_response", response: { subtype: "success", request_id: requestId, response } });
@@ -179,7 +189,10 @@ function cli(dir: string): void {
       : "";
   };
 
-  const runTool = async (tool: FakeClaudeTool): Promise<boolean> => {
+  const runTool = async (scripted: FakeClaudeTool): Promise<boolean> => {
+    const fill = (value: unknown) => (typeof value === "string" ? value.replaceAll("{report}", reportPath) : value);
+    const input = Object.fromEntries(Object.entries(scripted.input).map(([key, value]) => [key, fill(value)]));
+    const tool = { ...scripted, input };
     const toolUseId = `toolu_fake_${turnIndex}`;
     const decision = await ask({
       subtype: "can_use_tool",
@@ -201,6 +214,7 @@ function cli(dir: string): void {
   const turn = async (frame: Frame) => {
     const scripted = script.turns?.[turnIndex] ?? {};
     turnIndex++;
+    reportPath ||= /\/\S*\/result\.md/.exec(promptText(frame))?.[0] ?? "";
     interrupted = false;
     const started = Date.now();
     send({
@@ -213,6 +227,20 @@ function cli(dir: string): void {
       uuid: crypto.randomUUID(),
     });
     if (scripted.exitCode !== undefined) process.exit(scripted.exitCode);
+    if (scripted.echo) {
+      const event = {
+        type: "message_start",
+        message: { id: `msg_${turnIndex}`, role: "assistant", model, content: [] },
+      };
+      send({
+        type: "stream_event",
+        event,
+        parent_tool_use_id: null,
+        user_message_uuid: frame.uuid,
+        uuid: crypto.randomUUID(),
+        session_id: sessionId,
+      });
+    }
     if (scripted.delayMs) {
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, scripted.delayMs);
@@ -241,6 +269,7 @@ function cli(dir: string): void {
       is_error: failed,
       result: scripted.error ?? (interrupted ? "" : text),
       ...(interrupted ? { errors: [] } : {}),
+      ...(scripted.errorStatus ? { api_error_status: scripted.errorStatus } : {}),
       ...(typeof frame.uuid === "string" ? { user_message_uuid: frame.uuid } : {}),
       session_id: sessionId,
       duration_ms: Date.now() - started,

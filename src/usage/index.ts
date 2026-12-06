@@ -1,5 +1,6 @@
 // Entry point for `rex-pack usage`: the real sources and their defaults.
 import type { Config } from "../config.ts";
+import { durationMs } from "../lifecycle.ts";
 import { UsageSelectionError } from "./accounts.ts";
 import { agyUsage, grokUsage, museUsage, opencodeUsage, piUsage } from "./cli-sources.ts";
 import { claudeUsage } from "./claude.ts";
@@ -39,4 +40,58 @@ export function usage(config: Config, opts: UsageOptions = {}): Promise<UsageRep
     ...(opts.now ? { now: opts.now } : {}),
     ...(opts.signal ? { signal: opts.signal } : {}),
   });
+}
+
+/** A usage failure with a sanitized message and the CLI exit code it maps to. */
+export class UsageOpError extends Error {
+  readonly kind: "bad_timeout" | "unknown_worker" | "failed";
+  readonly exitCode: number;
+  constructor(kind: UsageOpError["kind"], message: string, exitCode: number) {
+    super(message);
+    this.name = "UsageOpError";
+    this.kind = kind;
+    this.exitCode = exitCode;
+  }
+}
+
+/** Parse and range-check a usage timeout. Undefined when none was given. */
+export function usageTimeoutMs(timeout: string | number | undefined): number | undefined {
+  if (timeout === undefined) return undefined;
+  let ms: number;
+  try {
+    ms = typeof timeout === "number" ? timeout : durationMs(timeout);
+  } catch {
+    ms = Number.NaN;
+  }
+  if (!Number.isFinite(ms) || ms < MIN_USAGE_TIMEOUT_MS || ms > MAX_USAGE_TIMEOUT_MS) {
+    throw new UsageOpError("bad_timeout", "timeout must be between 100ms and 10m", 2);
+  }
+  return ms;
+}
+
+export interface UsageOpOptions {
+  workers?: string[];
+  timeoutMs?: number;
+  timeout?: string;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  usage?: typeof usage;
+}
+
+/** How much each worker has left. Errors are UsageOpErrors with no detail from the sources. */
+export async function usageOp(config: Config, opts: UsageOpOptions = {}): Promise<UsageReport> {
+  const timeoutMs = usageTimeoutMs(opts.timeoutMs ?? opts.timeout);
+  try {
+    return await (opts.usage ?? usage)(config, {
+      ...(opts.workers?.length ? { names: opts.workers } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+      signal: opts.signal,
+    });
+  } catch (error) {
+    if (error instanceof UsageSelectionError) throw new UsageOpError("unknown_worker", "unknown worker", 2);
+    throw new UsageOpError("failed", "couldn't read usage", 1);
+  }
 }
