@@ -19,7 +19,7 @@ const REPO = fileURLToPath(new URL("..", import.meta.url));
 const CLI = join(REPO, "dist", "cli.js");
 const SKILL = join(REPO, "skills", "rex-pack", "SKILL.md");
 const RECEIPT = join(REPO, ".agent-artifacts", "reduce-reuse-recycle", "live-verify.json");
-const TASK = "Write the single line LIVE_OK to result.md and do nothing else.";
+const TASK = "Include LIVE_OK in your report and do nothing else.";
 
 if (process.env.REX_PACK_LIVE !== "1") {
   console.log(`verify-live: skipped. This suite drives real Rex panes and signed-in CLIs, so it never runs by default.
