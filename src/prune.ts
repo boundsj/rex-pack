@@ -10,7 +10,7 @@ import { readEvents } from "./host/eventlog.ts";
 import {
   claimedEpochs, eventsForEpoch, hostLiveness, isJobId, isPathComponent, legacyLiveHost, LegacyHostError, readEpochClaim, readHostLease, stopRecordPath, takeJobLock, withLeaseLock,
   type HostLease,
-} from "./host/hoststate.ts";
+} from "./host/state.ts";
 import { PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "./protocol/host.ts";
 import { nonTerminal, worktreeOf, type Ctx } from "./jobs.ts";
 import { paneState } from "./rex.ts";

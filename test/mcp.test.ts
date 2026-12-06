@@ -17,7 +17,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ListRootsRequestSchema, ProgressNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { main } from "../src/cli.ts";
 import type { Config } from "../src/config.ts";
-import { hostDirectory, paneLockDirectory, readLockClaim, socketFor, stopRecordPath, takeLock } from "../src/host/hoststate.ts";
+import { hostDirectory, paneLockDirectory, socketFor, stopRecordPath } from "../src/host/state.ts";
+import { readLockClaim, takeLock } from "../src/sys/locks.ts";
 import type { LogEvent } from "../src/protocol/host.ts";
 import { briefPath, resultPath, resume, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
 import { SUPERSEDED } from "../src/ops.ts";
@@ -35,6 +36,7 @@ import { redactSecrets } from "../src/update/types.ts";
 import { UsageSelectionError } from "../src/usage/accounts.ts";
 import type { UsageReport } from "../src/usage/types.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
+import { fakeHostArgs } from "./helpers/fake-host.ts";
 
 const REPO = fileURLToPath(new URL("../", import.meta.url));
 const SKILL_TEXT = () => readFileSync(join(REPO, "skills", "rex-pack", "SKILL.md"), "utf8");
@@ -160,7 +162,7 @@ async function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean,
     rex.open = async (opts: OpenPane) => {
       const block = await open(opts);
       rex.screenText = "";
-      host = spawn(opts.command, [...opts.args, "--fake", scriptPath], { cwd: opts.dir, env: { PATH: process.env.PATH ?? "" } });
+      host = spawn(opts.command, fakeHostArgs(opts.args, scriptPath), { cwd: opts.dir, env: { PATH: process.env.PATH ?? "" } });
       hosts.set(block, host);
       openBlocks.add(block);
       host.stdout.on("data", (data: Buffer) => { rex.screenText += data.toString(); });

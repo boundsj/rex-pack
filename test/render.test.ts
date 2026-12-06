@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { displayWidth, type RenderOptions } from "../src/ui/format.ts";
+import { displayWidth, stripUnsafeControls, type RenderOptions } from "../src/ui/format.ts";
 import { LogEvent, type PendingRequest } from "../src/protocol/host.ts";
 import {
   createViewState,
@@ -17,8 +16,6 @@ import {
   renderQuestionPrompt,
   renderRequest,
   renderRequestCard,
-  renderTranscript,
-  safeText,
   statusOsc,
   formatResetClock,
   waitingLine,
@@ -26,7 +23,6 @@ import {
 } from "../src/host/render.ts";
 import { PaneWriter } from "../src/ui/tty.ts";
 
-const SGR_RE = /\x1b\[[0-9;]*m/;
 const NON_ASCII_RE = /[^\x20-\x7e\n]/;
 
 const SAMPLE_HEADER: HeaderInfo = {
@@ -74,7 +70,7 @@ test("replayed events escape terminal controls and show turn, model and position
   }]);
   assert.match(rendered, /^9 .*Turn 2 completed · somemodel/);
   assert(!/[\x07\x1b]/.test(rendered));
-  assert.equal(safeText("Hello\ra\n\x00World"), "Helloa\nWorld");
+  assert.equal(stripUnsafeControls("Hello\ra\n\x00World"), "Helloa\nWorld");
   assert.equal(statusOsc("blocked"), "\x1b]7501;state=blocked:app=rex-pack\x1b\\");
 });
 
@@ -660,7 +656,7 @@ test("width invariant holds across widths 80, 42, 20, 12, 8 for actions, narrati
   assert(!n10[0]?.includes("💬"), n10[0]);
 });
 
-test("legacy tool events without kind never leak raw title in live commits or renderTranscript while renderEvents preserves it", () => {
+test("legacy tool events without kind never leak raw title in live commits while renderEvents preserves it", () => {
   const sentinel = "PRIVATE_MARKER";
   const events: LogEvent[] = [
     {
@@ -720,11 +716,6 @@ test("legacy tool events without kind never leak raw title in live commits or re
   assert(liveOutput.includes("Ran tool"), liveOutput);
   assert(!liveOutput.includes(sentinel), liveOutput);
 
-  // Offline replay via renderTranscript
-  const transcript = renderTranscript(SAMPLE_HEADER, events, opts);
-  assert(transcript.includes("Ran tool"), transcript);
-  assert(!transcript.includes(sentinel), transcript);
-
   // CLI renderEvents preserves legacy title unchanged
   const cliTranscript = renderEvents(events);
   assert(cliTranscript.includes(`[completed] npm test -- --token ${sentinel}`), cliTranscript);
@@ -758,84 +749,6 @@ test("finish cards render completed, failed with resetAt, and interrupted states
 
   const interrupted = renderFinishCard({ status: "interrupted", reportSaved: false, durationMs: 1500 }, utf8Opts);
   assert(interrupted.includes("⏹ Interrupted · 1.5s"), interrupted);
-});
-
-test("sample-events.jsonl fixture parses strictly and replays cleanly across widths and ASCII/color modes", () => {
-  const raw = readFileSync(new URL("./fixtures/tui/sample-events.jsonl", import.meta.url), "utf8").trim();
-  const events = raw.split("\n").map((line, index) => {
-    const parsed = LogEvent.parse(JSON.parse(line));
-    assert.equal(parsed.seq, index + 1);
-    return parsed;
-  });
-  assert(events.length >= 20);
-
-  // Replay across 80 (color/UTF-8), 42 (narrow), 12 (boxed min), 11 (unboxed), 8 (ultra-narrow)
-  for (const width of [80, 42, 12, 11, 8]) {
-    const rendered = renderTranscript(SAMPLE_HEADER, events, {
-      width,
-      color: width === 80,
-      utf8: true,
-      workdir: SAMPLE_HEADER.workdir,
-      home: "/Users/jesse",
-      timeZone: "UTC",
-    });
-    assertMaxWidth(rendered, width, `sample fixture width=${width}`);
-    if (width >= 12) {
-      assert(rendered.includes("╭"), `expected boxed cards at width ${width}`);
-      assert(rendered.includes("╰"), `expected boxed cards at width ${width}`);
-    } else {
-      assert(!/[╭╮╰╯│─]/.test(rendered), `expected unboxed fallback at width ${width}`);
-    }
-  }
-
-  // 80-col UTF-8 content checks
-  const rich80 = renderTranscript(SAMPLE_HEADER, events, {
-    width: 80,
-    color: false,
-    utf8: true,
-    workdir: SAMPLE_HEADER.workdir,
-    home: "/Users/jesse",
-    timeZone: "UTC",
-  });
-  assert(rich80.includes("Turn 1 · 14:05"), rich80);
-  assert(rich80.includes("Read src/host/render.ts"), rich80);
-  assert(rich80.includes("Searched in src/host"), rich80);
-  assert(rich80.includes("Edited src/host/format.ts"), rich80);
-  assert(rich80.includes("+42 −7"), rich80);
-  assert(rich80.includes("Ran tests · node --test · 2 failed, 10 passed"), rich80);
-  assert(rich80.includes("exit 1"), rich80);
-  assert(rich80.includes("Fetched https://nodejs.org"), rich80);
-  assert(rich80.includes("Ran tests · node --test · 12 passed"), rich80);
-  assert(rich80.includes("🎉 Done · report saved · 11.0s"), rich80);
-
-  // Full approval grant path preserved without truncation across wrapped lines at 42 cols
-  const narrow42 = renderTranscript(SAMPLE_HEADER, events, {
-    width: 42,
-    color: false,
-    utf8: true,
-    workdir: SAMPLE_HEADER.workdir,
-    home: "/Users/jesse",
-    timeZone: "UTC",
-  });
-  const stripped42 = narrow42.replace(/[╭╮╰╯│─\n ]/g, "");
-  assert(
-    stripped42.includes("/Users/jesse/Developer/rex-pack/test/fixtures/tui/very-long-snapshot-name-for-narrow-wrapping.json"),
-    "full approval grant path must be preserved at 42 cols",
-  );
-
-  // 80-col ASCII / NO_COLOR: zero SGR escapes, strictly 7-bit ASCII on ASCII fixture
-  const ascii80 = renderTranscript(SAMPLE_HEADER, events, {
-    width: 80,
-    color: false,
-    utf8: false,
-    workdir: SAMPLE_HEADER.workdir,
-    home: "/Users/jesse",
-    timeZone: "UTC",
-  });
-  assertMaxWidth(ascii80, 80, "sample fixture ascii80");
-  assert(!SGR_RE.test(ascii80), "ASCII/no-color mode must emit zero SGR escapes");
-  assert(!NON_ASCII_RE.test(ascii80), "ASCII mode chrome must be strictly 7-bit ASCII");
-  assert(ascii80.includes("DONE | report saved | 11.0s"), ascii80);
 });
 
 test("header keeps the branch visible by shortening a long folder", () => {
@@ -1188,108 +1101,6 @@ test("search action renders neutral no matches only when noMatches is true and o
   }
 });
 
-test("pane spacing puts one blank line after narration before non-narration lines and one blank line before and after approval cards", () => {
-  const approval: PendingRequest = {
-    id: "r1",
-    turn: 1,
-    seq: 8,
-    nativeTurnId: "nt-1",
-    nativeId: "req-1",
-    method: "item/commandExecution/requestApproval",
-    kind: "command",
-    blocking: true,
-    title: "Run tests",
-    command: "npm test",
-  };
-  const events: LogEvent[] = [
-    { seq: 1, at: "2026-11-28T14:00:00.000Z", type: "session.ready", model: "gpt-5.4", account: null, effective: {} },
-    { seq: 2, at: "2026-11-28T14:00:01.000Z", type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" },
-    { seq: 3, at: "2026-11-28T14:00:02.000Z", type: "message", nativeTurnId: "nt-1", text: "Checking the files first." },
-    { seq: 4, at: "2026-11-28T14:00:02.100Z", type: "tool", nativeTurnId: "nt-1", id: "t1", status: "started", title: "Read", kind: "read", summary: "src/a.ts" },
-    { seq: 5, at: "2026-11-28T14:00:02.300Z", type: "tool", nativeTurnId: "nt-1", id: "t1", status: "completed", title: "Read", kind: "read", summary: "src/a.ts" },
-    { seq: 6, at: "2026-11-28T14:00:02.400Z", type: "tool", nativeTurnId: "nt-1", id: "t2", status: "completed", title: "Read", kind: "read", summary: "src/b.ts", durationMs: 200 },
-    { seq: 7, at: "2026-11-28T14:00:02.500Z", type: "message", nativeTurnId: "nt-1", text: "Need approval to run tests." },
-    { seq: 8, at: "2026-11-28T14:00:02.600Z", type: "request.opened", request: approval },
-    { seq: 9, at: "2026-11-28T14:00:03.000Z", type: "request.resolved", id: "r1", outcome: "approve", by: "pane" },
-    { seq: 10, at: "2026-11-28T14:00:04.000Z", type: "message", nativeTurnId: "nt-1", text: "All done." },
-    { seq: 11, at: "2026-11-28T14:00:05.000Z", type: "turn.ended", turn: 1, status: "completed", report: null },
-  ];
-
-  // Check UTF-8 80 cols, ASCII 80 cols, narrow boxed 20 cols, and unboxed 11 cols
-  const variants: Array<{ label: string; opts: RenderOptions }> = [
-    { label: "utf8-80", opts: { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" } },
-    { label: "ascii-80", opts: { width: 80, color: false, utf8: false, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" } },
-    { label: "narrow-20", opts: { width: 20, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" } },
-    { label: "unboxed-11", opts: { width: 11, color: false, utf8: false, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" } },
-  ];
-
-  for (const { label, opts } of variants) {
-    const transcript = renderTranscript(SAMPLE_HEADER, events, opts);
-    assertMaxWidth(transcript, opts.width!, label);
-    assert(!transcript.includes("\n\n\n"), `${label} must not contain double blank lines:\n${JSON.stringify(transcript)}`);
-    if (!opts.utf8) assert(!NON_ASCII_RE.test(transcript), `${label} must stay 7-bit ASCII`);
-
-    // Live reduceEvent + renderCommit + renderRequestCard matches renderTranscript byte-for-byte
-    let state = createViewState(SAMPLE_HEADER);
-    const liveParts: string[] = [];
-    for (const ev of events) {
-      const res = reduceEvent(state, ev);
-      state = res.state;
-      for (const item of res.commit) liveParts.push(renderCommit(item, opts));
-      if (ev.type === "request.opened" && ev.request.kind !== "elicitation") {
-        liveParts.push(renderRequestCard(ev.request, opts));
-      }
-    }
-    assert.equal(liveParts.join(""), transcript, `${label} live output must match renderTranscript`);
-  }
-
-  // Exact line-by-line spacing checks at 80 cols UTF-8
-  const utf8 = renderTranscript(SAMPLE_HEADER, events, { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" });
-  const lines = utf8.split("\n");
-  const idxNarration1 = lines.findIndex((l) => l.includes("Checking the files first."));
-  const idxAction1 = lines.findIndex((l) => l.includes("Read src/a.ts"));
-  const idxAction2 = lines.findIndex((l) => l.includes("Read src/b.ts"));
-  const idxNarration2 = lines.findIndex((l) => l.includes("Need approval to run tests."));
-  const idxCardTop = lines.findIndex((l) => l.includes("Approval needed"));
-  const idxCardBottom = lines.findIndex((l, i) => i > idxCardTop && l.startsWith("╰"));
-  const idxResolved = lines.findIndex((l) => l.includes("r1 approve (pane)"));
-  const idxNarration3 = lines.findIndex((l) => l.includes("All done."));
-  const idxFinishTop = lines.findIndex((l, i) => i > idxNarration3 && l.startsWith("╭"));
-
-  // One blank line between narration and next action
-  assert.equal(idxAction1 - idxNarration1, 2, utf8);
-  assert.equal(lines[idxNarration1 + 1], "", utf8);
-  // No blank line between consecutive actions
-  assert.equal(idxAction2 - idxAction1, 1, utf8);
-  // One blank line between narration and approval card (not two)
-  assert.equal(idxCardTop - idxNarration2, 2, utf8);
-  assert.equal(lines[idxNarration2 + 1], "", utf8);
-  // One blank line after approval card before resolved line
-  assert.equal(idxResolved - idxCardBottom, 2, utf8);
-  assert.equal(lines[idxCardBottom + 1], "", utf8);
-  // One blank line between final narration and finish card (not two)
-  assert.equal(idxFinishTop - idxNarration3, 2, utf8);
-  assert.equal(lines[idxNarration3 + 1], "", utf8);
-
-  // Action directly before approval card also has one blank line before and after the card
-  const actionBeforeCard = renderTranscript(SAMPLE_HEADER, [
-    events[0]!,
-    events[1]!,
-    events[5]!,
-    events[7]!,
-    events[8]!,
-  ], { width: 80, color: false, utf8: false, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" });
-  const aLines = actionBeforeCard.split("\n");
-  const aIdxAction = aLines.findIndex((l) => l.includes("Read src/b.ts"));
-  const aIdxCardTop = aLines.findIndex((l) => l.includes("Approval needed"));
-  const aIdxCardBot = aLines.findIndex((l, i) => i > aIdxCardTop && l.startsWith("+--"));
-  const aIdxResolved = aLines.findIndex((l) => l.includes("r1 approve (pane)"));
-  assert.equal(aIdxCardTop - aIdxAction, 2, actionBeforeCard);
-  assert.equal(aLines[aIdxAction + 1], "", actionBeforeCard);
-  assert.equal(aIdxResolved - aIdxCardBot, 2, actionBeforeCard);
-  assert.equal(aLines[aIdxCardBot + 1], "", actionBeforeCard);
-});
-
 test("live PaneWriter commits match replay for trailing-newline narration and narration followed by notice and action", () => {
   const opts: RenderOptions = { width: 80, color: false, utf8: true, workdir: SAMPLE_HEADER.workdir, timeZone: "UTC" };
   const events: LogEvent[] = [
@@ -1308,8 +1119,6 @@ test("live PaneWriter commits match replay for trailing-newline narration and na
     state = res.state;
     for (const item of res.commit) writer.commit(renderCommit(item, opts));
   }
-  const replay = renderTranscript(SAMPLE_HEADER, events, opts);
-  assert.equal(liveOut, replay);
   assert(!liveOut.includes("\n\n\n"), JSON.stringify(liveOut));
 
   // Narration (both plain and trailing-newline) -> notice -> action puts one blank line before notice and none before action.

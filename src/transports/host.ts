@@ -8,9 +8,11 @@ import { z } from "zod";
 import { callControl, isUnknownDelivery, RejectedOperation, recordedSocketIdentity, socketIdentity, UnknownDelivery, type ControlOperation } from "../host/control.ts";
 import { readEvents } from "../host/eventlog.ts";
 import {
-  assertNoLegacyHost, claimedEpochs, LegacyHostError, legacyLiveHost, eventsForEpoch, hostAlive, hostDirectory, hostLiveness, readEpochClaim, readHostLease, reapGroup, snapshot, snapshotPath, validateState,
-  within, writeFileAtomic, type LegacyHost, type ProcessIdentity,
-} from "../host/hoststate.ts";
+  assertSupportedProtocol, claimedEpochs, LegacyHostError, legacyLiveHost, eventsForEpoch, hostAlive, hostDirectory, hostLiveness, readEpochClaim, readHostLease, snapshot, snapshotPath, validateState,
+  type LegacyHost,
+} from "../host/state.ts";
+import { writeFileAtomic } from "../sys/fs.ts";
+import { reapGroup, within, type ProcessIdentity } from "../sys/process.ts";
 import {
   HostSpec, PANE_SHUTDOWN_CODE, PendingRequest, SHUTDOWN_CODE, type InterruptionReason, type LogEvent,
 } from "../protocol/host.ts";
@@ -42,7 +44,13 @@ export const SEND_BUDGET_MS = 20_000;
 interface HostOptions {
   cliDecisions?: (provider: HostSpec["provider"]) => boolean;
   sendBudgetMs?: number;
+  /** The script a host pane runs; defaults to this build's host/main.js (main.ts when run from source). */
+  hostEntrypoint?: string;
 }
+
+const DEFAULT_HOST_ENTRYPOINT = fileURLToPath(
+  new URL(import.meta.url.endsWith(".ts") ? "../host/main.ts" : "../host/main.js", import.meta.url),
+);
 
 function requestsFrom(events: LogEvent[]): PendingRequest[] {
   const pending = new Map<string, PendingRequest>();
@@ -78,11 +86,8 @@ export type ResumeOutcome =
   };
 
 /** The command line that runs a host from `specFile`. */
-function hostArgs(specFile: string): string[] {
-  const hostMain = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../host/main.ts" : "../host/main.js", import.meta.url));
-  const args = [...(hostMain.endsWith(".ts") ? ["--experimental-strip-types"] : []), hostMain, "--spec", specFile];
-  if (process.env.REX_PACK_FAKE_PROVIDER) args.push("--fake", realpathSync(process.env.REX_PACK_FAKE_PROVIDER));
-  return args;
+function hostArgs(specFile: string, entrypoint: string): string[] {
+  return [...(entrypoint.endsWith(".ts") ? ["--experimental-strip-types"] : []), entrypoint, "--spec", specFile];
 }
 
 /** Where and how to open a replacement host's pane. */
@@ -395,7 +400,7 @@ export class HostTransport implements Transport {
       writeFileSync(file, JSON.stringify(spec) + "\n", { mode: 0o600, flag: "wx" });
       writeFileSync(join(hostDir, "token"), randomBytes(32).toString("hex") + "\n", { mode: 0o600, flag: "wx" });
 
-      block = await this.rex.open({ dir: workdir, label: job.label, command: process.execPath, args: hostArgs(file), anchor, split });
+      block = await this.rex.open({ dir: workdir, label: job.label, command: process.execPath, args: hostArgs(file, this.options.hostEntrypoint ?? DEFAULT_HOST_ENTRYPOINT), anchor, split });
       opened(block);
       const start = Date.now();
       const deadline = start + (timeoutMs ?? 90_000);
@@ -501,7 +506,7 @@ export class HostTransport implements Transport {
     const bounds = { deadline, ...(signal ? { signal } : {}) };
     try {
       block = await this.rex.open({
-        dir: spec.workdir, label: job.label, command: process.execPath, args: hostArgs(file), anchor, split, ...(session ? { session } : {}),
+        dir: spec.workdir, label: job.label, command: process.execPath, args: hostArgs(file, this.options.hostEntrypoint ?? DEFAULT_HOST_ENTRYPOINT), anchor, split, ...(session ? { session } : {}),
       });
       opened(block, epoch);
       const start = Date.now();
@@ -597,7 +602,7 @@ export class HostTransport implements Transport {
           : { op: "send", text, commandId };
         // The pinned epoch is the current one: right before delivery, it must not be a live host
         // of an older (or not yet known) protocol, which may publish while the caller waited.
-        assertNoLegacyHost(this.stateDir, job.id);
+        assertSupportedProtocol(this.stateDir, job.id);
         const reply = await this.call(job, op, view, Math.max(1, end - Date.now()));
         // The host answered: the frame reached it. Marked before the reply is parsed, so a reply
         // that fails to parse can never count as undelivered.
@@ -928,7 +933,7 @@ export class HostTransport implements Transport {
     if (decision.kind === "cancel") throw new Error("cancel is reserved for the host");
     // approve, deny, and answer don't take the pane lock, so they check here, right before the call,
     // that no live host from an older (or not yet known) protocol is the one they would drive.
-    assertNoLegacyHost(this.stateDir, job.id);
+    assertSupportedProtocol(this.stateDir, job.id);
     const view = this.view(job);
     // Only the current epoch's host can answer; an earlier epoch's request died with it.
     const opened = view.scoped.find((event) => event.type === "request.opened" && event.request.id === id);
@@ -949,12 +954,12 @@ export class HostTransport implements Transport {
         // A live host of an older (or not yet known) protocol, which may have published since the
         // stop was recorded (even before it logged host.started, by its claim or lease), never gets
         // a shutdown or a pane close from this version.
-        assertNoLegacyHost(this.stateDir, job.id);
+        assertSupportedProtocol(this.stateDir, job.id);
         const started = view.scoped.find((event) => event.type === "host.started");
         const shutdownAt = Date.now();
         if (started && hostLiveness(started) !== "dead") {
           // Again right before delivery.
-          assertNoLegacyHost(this.stateDir, job.id);
+          assertSupportedProtocol(this.stateDir, job.id);
           try {
             await this.call(job, { op: "shutdown" }, view);
             // Give the host time to settle requests before Rex sends SIGHUP on close.
@@ -977,11 +982,11 @@ export class HostTransport implements Transport {
           if (pane === "unknown") throw new Error("pane state is unknown");
           // Checked again after the Rex lookup, whatever it found: a legacy host that claimed the
           // folder meanwhile must get no pane close, no reap, and no confirmed closure.
-          assertNoLegacyHost(this.stateDir, job.id);
+          assertSupportedProtocol(this.stateDir, job.id);
           if (pane === "open") {
             await this.rex.close(job.block_id);
             // The close awaited Rex: a legacy host may have published and logged its start meanwhile.
-            assertNoLegacyHost(this.stateDir, job.id);
+            assertSupportedProtocol(this.stateDir, job.id);
           }
         }
         const finalView = this.view(job);
@@ -997,18 +1002,18 @@ export class HostTransport implements Transport {
         }
         // hostLiveness reads a reworded start time as death; a legacy host is fenced until ESRCH.
         // Checked after any wait for the host's exit, before its socket or group is touched.
-        assertNoLegacyHost(this.stateDir, job.id);
+        assertSupportedProtocol(this.stateDir, job.id);
         this.removeDeadSocket(job, finalView);
         if (providerExitUnconfirmed(finalEvents)) throw new Error("provider exit is unconfirmed");
         if (group && this.superseded(job, finalView.epoch)) throw new Error("a newer host epoch took over");
         // Immediately before the reap: a legacy host's provider group is never this version's to stop.
-        if (group) assertNoLegacyHost(this.stateDir, job.id);
+        if (group) assertSupportedProtocol(this.stateDir, job.id);
         if (group && !(await reapGroup(group, Math.max(0, Math.min(2000, (deadline - Date.now() - 100) / 2))))) {
           throw new Error("provider group is still alive");
         }
         if (job.block_id !== null && await paneState(this.rex, job.block_id) !== "gone") throw new Error("pane closure is unconfirmed");
         // And after that last lookup, before the closure is confirmed.
-        assertNoLegacyHost(this.stateDir, job.id);
+        assertSupportedProtocol(this.stateDir, job.id);
       }, 15_000, "host stop timed out");
       return "closed";
     } catch (error) {

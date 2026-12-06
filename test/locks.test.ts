@@ -8,9 +8,8 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import {
-  claimHostEpoch, hostDirectory, hostLiveness, leaseLock, paneLockDirectory, processInfo, publishHostLease, withLeaseLock,
-} from "../src/host/hoststate.ts";
+import { claimHostEpoch, hostDirectory, hostLiveness, leaseLock, paneLockDirectory, publishHostLease, withLeaseLock } from "../src/host/state.ts";
+import { processInfo } from "../src/sys/process.ts";
 import {
   hostLockKey, LOCK_REGISTRY_FILE, pendingReleaseCount, readLockClaim, takeLock, takeLockSync, tryTakeLockSync,
   type LockHooks,
@@ -499,7 +498,7 @@ test("withLeaseLock: a host folder pruned while a caller waits makes it throw EN
   // A prune in another process holds the lease lock until told to go on, then removes the host
   // folder and releases. Every wait on either side is bounded.
   const script = `
-    const { withLeaseLock } = await import(${JSON.stringify(new URL("../src/host/hoststate.ts", import.meta.url).href)});
+    const { withLeaseLock } = await import(${JSON.stringify(new URL("../src/host/state.ts", import.meta.url).href)});
     const { existsSync, rmSync, writeFileSync } = await import("node:fs");
     const pause = new Int32Array(new SharedArrayBuffer(4));
     withLeaseLock(${JSON.stringify(hostDir)}, () => {

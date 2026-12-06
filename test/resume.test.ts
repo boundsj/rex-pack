@@ -9,7 +9,7 @@ import type { LogEvent } from "../src/protocol/host.ts";
 import {
   AUTO_RESUME_CAP, AUTO_RESUME_WINDOW_MS, autoResumesPath, evaluateResume, recentAutoResumeCount, reserveAutoResume,
   type ResumeDecision, type ResumeEvalInput,
-} from "../src/host/resume.ts";
+} from "../src/resume.ts";
 import { deterministicContinuationId } from "../src/host/retry.ts";
 
 const NOW = Date.parse("2026-12-01T12:00:00.000Z");
@@ -368,7 +368,7 @@ test("reservers in separate processes never exceed the cap together", async (t) 
   const root = mkdtempSync(join(tmpdir(), "rex-pack-resume-race-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, "host");
-  const module = new URL("../src/host/resume.ts", import.meta.url).href;
+  const module = new URL("../src/resume.ts", import.meta.url).href;
   const script = `const { reserveAutoResume } = await import(${JSON.stringify(module)});
     process.stdout.write(JSON.stringify(reserveAutoResume(${JSON.stringify(dir)})));`;
   const runs = Array.from({ length: 6 }, () => new Promise<{ allowed: boolean }>((resolve, reject) => {

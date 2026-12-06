@@ -9,7 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { EventLog, readEvents } from "../src/host/eventlog.ts";
 import { LogEvent, type HostSpec } from "../src/protocol/host.ts";
-import { renderEvents, renderTranscript } from "../src/host/render.ts";
+import { renderEvents } from "../src/host/render.ts";
 import {
   SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent, type SessionHooks,
 } from "../src/protocol/session.ts";
@@ -663,26 +663,6 @@ test("enriches Codex tool events with allowlisted metadata while preserving titl
     summary, paths, progress,
   })));
   assert.doesNotMatch(optionalFieldsJson, /PRIVATE_MARKER|FIELD_MARKER|secret-model/);
-
-  const header = {
-    worker: "codex",
-    provider: "codex",
-    model: "resolved-model",
-    effort: null,
-    approvals: "auto" as const,
-    workdir: fake.spec.workdir,
-    branch: null,
-  };
-  const mixedPane = renderTranscript(
-    header,
-    enrichedLog.filter((event) => event.type === "tool" && event.id === "cmd-mixed-search"),
-    { width: 80, color: false, utf8: true },
-  );
-  assert.match(mixedPane, /Searched/);
-  assert.doesNotMatch(mixedPane, /Searched in|FIELD_MARKER/);
-
-  const pane = renderTranscript(header, enrichedLog, { width: 80, color: false, utf8: true });
-  assert.doesNotMatch(pane, /PRIVATE_MARKER|FIELD_MARKER|secret-model/);
 });
 
 test("out-of-range optional metrics are omitted without closing the Codex session", async (t) => {

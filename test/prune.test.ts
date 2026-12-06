@@ -13,9 +13,9 @@ import { test, type TestContext } from "node:test";
 import { main } from "../src/cli.ts";
 import { socketIdentity } from "../src/host/control.ts";
 import { EventLog } from "../src/host/eventlog.ts";
-import {
-  claimHostEpoch, hostDirectory, leaseLock, LOCK_REGISTRY_FILE, paneLockDirectory, processInfo, publishHostLease, readLockClaim, stopRecordPath, writeStopIntent,
-} from "../src/host/hoststate.ts";
+import { claimHostEpoch, hostDirectory, leaseLock, paneLockDirectory, publishHostLease, stopRecordPath, writeStopIntent } from "../src/host/state.ts";
+import { LOCK_REGISTRY_FILE, readLockClaim } from "../src/sys/locks.ts";
+import { processInfo } from "../src/sys/process.ts";
 import { durationMs, type Ctx } from "../src/jobs.ts";
 import { diskUsage, prune, pruneHint } from "../src/prune.ts";
 import { Store, type Job, type JobStatus } from "../src/store.ts";
@@ -789,6 +789,10 @@ test("a host epoch that takes over during prune's final pane check keeps the who
   f.panes.delete(job.block_id!);
   writeStopIntent(f.stateDir, job.id, { requestedAt: new Date().toISOString(), by: "cli_cancel" });
   const hostDir = hostDirectory(f.stateDir, job.id);
+  // Epoch 1's claim, as every protocol 3 host writes before logging.
+  const first = { epoch: 1, pid: process.pid, startedAt: "Mon Jan  1 00:00:00 2001 UTC", socketPath: join(hostDir, "host.sock") };
+  mkdirSync(join(hostDir, "epochs"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(hostDir, "epochs", "1.lease"), JSON.stringify({ ...first, claimedAt: new Date().toISOString(), protocolVersion: 3 }) + "\n");
   let calls = 0;
   const exists = f.rex.exists;
   f.rex.exists = async (block?: string) => {

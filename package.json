@@ -17,7 +17,7 @@
     "node": ">=26"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "build": "rm -rf dist && tsc -p tsconfig.json && chmod +x dist/cli.js",
     "lint": "biome check .",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "guardrails": "node --experimental-strip-types scripts/check-guardrails.ts",

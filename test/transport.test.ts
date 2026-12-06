@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { loadConfig, saveConfig, setField, type Config } from "../src/config.ts";
 import { callControl, MAX_SOCKET_FRAME, RejectedOperation, serveControl } from "../src/host/control.ts";
 import { EventLog, readEvents } from "../src/host/eventlog.ts";
-import { hostDirectory } from "../src/host/hoststate.ts";
+import { hostDirectory } from "../src/host/state.ts";
 import { HostSpec, LogEvent, SocketRequest } from "../src/protocol/host.ts";
 import { saveScreen, screenPath } from "../src/jobfiles.ts";
 import { cleanup, followUp, launch, transportFor, wait, type Ctx } from "../src/jobs.ts";

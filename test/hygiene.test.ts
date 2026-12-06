@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { main } from "../src/cli.ts";
 import { cliRex } from "../src/rex.ts";
-import { stopRecordPath } from "../src/host/hoststate.ts";
+import { stopRecordPath } from "../src/host/state.ts";
 import { createWorktree } from "../src/worktrees.ts";
 import type { Ctx } from "../src/jobs.ts";
 import { Store, type Job, type JobStatus } from "../src/store.ts";
