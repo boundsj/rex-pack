@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, loadConfig } from "../config.ts";
-import { stateRoot } from "../jobs.ts";
+import { stateRoot } from "../lifecycle.ts";
 import {
   classifyCliInstall,
   classifyRexServerInstall,
@@ -34,13 +34,7 @@ import type {
 } from "./types.ts";
 import { logSlug, redactEndpoint, redactHostText, redactSecrets, UpdateError } from "./types.ts";
 
-export {
-  defaultProcessAncestry,
-  hostKey,
-  type ProcessInfo,
-  type RexRestartConfirmRequest,
-  shortError,
-} from "./pipeline.ts";
+export { hostKey, type RexRestartConfirmRequest } from "./pipeline.ts";
 
 const { hostKey, shortError, errorText, planToResult, outcome, writeLog } = pipe;
 
@@ -54,7 +48,7 @@ export type UpdateEvent =
   | { type: "target_done"; hostId: string; hostLabel: string; result: TargetResult }
   | { type: "host_done"; host: HostReport };
 
-export interface RunnerDeps extends Partial<pipe.PipelineContext["deps"]> {
+interface RunnerDeps extends Partial<pipe.PipelineContext["deps"]> {
   rexExec?: RexExec;
   createRunner?: (host: FleetHost, rexExec: RexExec, opts?: { timeoutMs: number }) => HostRunner;
   config?: Config;
@@ -63,9 +57,9 @@ export interface RunnerDeps extends Partial<pipe.PipelineContext["deps"]> {
   confirmPlan?: (plan: UpdatePlan) => Promise<boolean>;
 }
 type Common = { force?: boolean; timeoutMs?: number; signal?: AbortSignal; onEvent?: (event: UpdateEvent) => void };
-export type PlanOptions = Common & { localOnly?: boolean; hosts?: string[]; only?: string[]; dryRun?: boolean };
-export type ExecuteOptions = Common & { dryRun?: boolean; yes?: boolean; forceRexRestart?: boolean };
-export interface UpdateSummary {
+type PlanOptions = Common & { localOnly?: boolean; hosts?: string[]; only?: string[]; dryRun?: boolean };
+type ExecuteOptions = Common & { dryRun?: boolean; yes?: boolean; forceRexRestart?: boolean };
+interface UpdateSummary {
   hostsTotal: number;
   hostsReachable: number;
   updated: number;
@@ -88,7 +82,7 @@ const uniqueWarnings = (...lists: Array<string[] | undefined | null>): string[] 
   ...new Set(lists.flatMap((l) => l ?? []).map(redactSecrets)),
 ];
 
-export function defaultCreateRunner(host: FleetHost, rexExec: RexExec, opts?: { timeoutMs: number }): HostRunner {
+function defaultCreateRunner(host: FleetHost, rexExec: RexExec, opts?: { timeoutMs: number }): HostRunner {
   const probe = opts ? { probeTimeoutMs: opts.timeoutMs } : {};
   if (host.isLocal) return new LocalRunner({ hostLabel: host.label, rex: rexExec, ...probe });
   const remote = { selector: host.selector ?? host.label, hostLabel: host.label, expectedHostId: host.hostId };

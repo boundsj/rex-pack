@@ -34,7 +34,7 @@ function claudePaneProbe(command: string, args: string[], env: NodeJS.ProcessEnv
 }
 
 /** Add rex-pack's own fast mode setting. Only call this after the user's args passed the --settings check. */
-export function withClaudeSpeed(args: string[], speed: string | undefined): string[] {
+function withClaudeSpeed(args: string[], speed: string | undefined): string[] {
   if (!speed) return args;
   if (speed !== "fast") throw new Error("Claude speed must be fast (Claude offers fast mode only)");
   const separator = args.indexOf("--");

@@ -21,21 +21,7 @@ const COMMENT_RATIO_LIMIT = 0.08;
 
 // Exact (rule, file) pairs that violated a rule when the guardrails landed. Entries may only be
 // removed: a listed pair that no longer violates is reported as stale, and any unlisted pair fails.
-const paths = (list: string) => list.split(/\s+/).filter(Boolean);
-const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {
-  "comments/no-banners": paths(`
-    test/claude.test.ts test/cli.test.ts test/codex.test.ts
-    test/host.test.ts test/mcp-http-context.test.ts test/mcp-http.test.ts test/mcp.test.ts
-    test/rex-session.test.ts test/update-cli.test.ts test/update-fleet.test.ts test/update-probe.test.ts
-    test/update-render.test.ts test/update-runner.test.ts test/update-targets.test.ts
-    test/usage-claude.test.ts
-  `),
-  "comments/no-historical-tags": paths(`
-    test/claude.test.ts test/cli.test.ts test/host.test.ts test/jobs.test.ts
-    test/mcp.test.ts test/update-cli.test.ts test/update-fleet.test.ts test/update-probe.test.ts
-    test/update-render.test.ts test/update-runner.test.ts test/update-targets.test.ts
-  `),
-};
+const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {};
 
 type Violation = { rule: string; file: string; message: string };
 type Source = { rel: string; sf: ts.SourceFile; text: string; lines: number };

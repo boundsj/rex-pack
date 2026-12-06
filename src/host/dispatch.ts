@@ -5,7 +5,7 @@ import type { EventLog } from "./eventlog.ts";
 import { type ActiveTurn, type Check, type Continuation, type Ended, STOPPED } from "./retry.ts";
 import { dispatchLockDirectory } from "./state.ts";
 
-export interface DispatchHost {
+interface DispatchHost {
   readonly spec: HostSpec;
   readonly log: EventLog;
   readonly active: ActiveTurn | null;

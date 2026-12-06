@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Failure } from "./common.ts";
 
-export { Failure, FailureClass, transportFailure } from "./common.ts";
+export { Failure, transportFailure } from "./common.ts";
 
 export interface ProviderSession {
   readonly capabilities: Capabilities;
@@ -81,11 +81,8 @@ export type ToolKind = z.infer<typeof ToolKind>;
 
 const count = z.int().nonnegative();
 const optCount = count.exactOptional();
-export const ToolLines = z.strictObject({ added: count, removed: count });
-export type ToolLines = z.infer<typeof ToolLines>;
-
-export const ToolTests = z.strictObject({ passed: optCount, failed: optCount, skipped: optCount, total: optCount });
-export type ToolTests = z.infer<typeof ToolTests>;
+const ToolLines = z.strictObject({ added: count, removed: count });
+const ToolTests = z.strictObject({ passed: optCount, failed: optCount, skipped: optCount, total: optCount });
 
 export const ToolProgress = z.strictObject({
   current: count,

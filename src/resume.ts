@@ -11,10 +11,10 @@ import { writeFileAtomic } from "./sys/fs.ts";
 import { hostLockKey, takeLockSync } from "./sys/locks.ts";
 
 /** At most this many automatic resumes per job in any AUTO_RESUME_WINDOW_MS. Manual resumes don't count. */
-export const AUTO_RESUME_CAP = 3;
-export const AUTO_RESUME_WINDOW_MS = 5 * 60 * 1_000;
+const AUTO_RESUME_CAP = 3;
+const AUTO_RESUME_WINDOW_MS = 5 * 60 * 1_000;
 
-export const autoResumesPath = (hostDir: string): string => join(hostDir, "auto-resumes.json");
+const autoResumesPath = (hostDir: string): string => join(hostDir, "auto-resumes.json");
 
 /** The recorded reservations, or null when the file exists but isn't a list of timestamps. */
 function readReservations(hostDir: string): number[] | null {
@@ -55,7 +55,7 @@ export function reserveAutoResume(hostDir: string, nowMs?: number): { allowed: b
   }
 }
 
-export interface ResumeEvalInput {
+interface ResumeEvalInput {
   job: Job;
   events: readonly LogEvent[];
   stopIntent: StopIntent | null;
@@ -73,7 +73,7 @@ export interface ResumeEvalInput {
   screenSaved?: boolean;
 }
 
-export type DeliveryState = "not_dispatched" | "uncertain_dispatch" | "confirmed";
+type DeliveryState = "not_dispatched" | "uncertain_dispatch" | "confirmed";
 
 interface Continuation {
   sourceTurn: number;

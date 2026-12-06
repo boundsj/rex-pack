@@ -23,7 +23,7 @@ export interface LiveDisplayStream {
   on?: ((event: "resize", listener: () => void) => unknown) | undefined;
   off?: ((event: "resize", listener: () => void) => unknown) | undefined;
 }
-export interface LiveDisplayHooks {
+interface LiveDisplayHooks {
   now?: () => number;
   setInterval?: (fn: () => void, ms: number) => unknown;
   clearInterval?: (handle: unknown) => void;

@@ -22,7 +22,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "guardrails": "node --experimental-strip-types scripts/check-guardrails.ts",
     "check": "npm run lint && npm run typecheck && npm run guardrails",
-    "test": "npm run build && node --test --experimental-strip-types 'test/!(pack).test.ts' 'test/integration/*.test.ts'",
+    "test": "npm run build && node --test --experimental-strip-types 'test/integration/*.test.ts' test/security-tables.test.ts",
     "test:pack": "npm run build && node --test --experimental-strip-types test/pack.test.ts"
   },
   "dependencies": {

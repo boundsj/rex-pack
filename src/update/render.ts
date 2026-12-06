@@ -41,13 +41,13 @@ export interface RenderOptions {
   utf8: boolean;
   tty: boolean;
 }
-export interface ResolveRenderInput {
+interface ResolveRenderInput {
   noColor?: boolean | undefined;
   ascii?: boolean | undefined;
   stdout?: { isTTY?: boolean | undefined; columns?: number | undefined; rows?: number | undefined } | undefined;
   env?: NodeJS.ProcessEnv | undefined;
 }
-export const MIN_RENDER_WIDTH = 40;
+const MIN_RENDER_WIDTH = 40;
 export const LIVE_TICK_MS = 80;
 
 export function clampWidth(width: number): number {
@@ -99,7 +99,7 @@ const METHOD_TEXT: Record<InstallMethod, string> = {
   ...{ custom_wrapper: "custom wrapper", unknown: "unknown method" },
 };
 
-export function reasonText(reason: SkipReason | null): string {
+function reasonText(reason: SkipReason | null): string {
   return reason === null ? "" : REASON_TEXT[reason];
 }
 
@@ -110,7 +110,7 @@ function skipText(reason: SkipReason | null, note: string | null): string {
 const failText = (reason: SkipReason | null, note: string | null): string =>
   `failed: ${note || reasonText(reason) || "unknown error"}`;
 
-export function resultText(r: TargetResult, opts: RenderOptions): string {
+function resultText(r: TargetResult, opts: RenderOptions): string {
   const v = (s: string | null) => s ?? "?";
   const texts: Record<TargetStatus, () => string> = {
     updated: () => `${v(r.beforeVersion)} ${glyphs(opts).arrow} ${v(r.afterVersion)}`,
@@ -294,8 +294,8 @@ export function renderPlan(plan: UpdatePlan, opts: RenderOptions & { showCommand
   return out.map((l) => fit(l, width, opts)).join("\n");
 }
 
-export type LiveTargetStatus = "pending" | "running" | TargetStatus;
-export interface LiveTarget {
+type LiveTargetStatus = "pending" | "running" | TargetStatus;
+interface LiveTarget {
   targetId: string;
   label: string;
   status: LiveTargetStatus;
@@ -307,7 +307,7 @@ export interface LiveTarget {
   finishedAt: number | null;
   result: TargetResult | null;
 }
-export interface LiveHost {
+interface LiveHost {
   key: string;
   label: string;
   isLocal: boolean;
@@ -317,7 +317,7 @@ export interface LiveHost {
   targets: LiveTarget[];
   done: boolean;
 }
-export interface LiveUpdateState {
+interface LiveUpdateState {
   phase: "discovering" | "probing" | "ready" | "running" | "done";
   startedAt: number;
   now: number;

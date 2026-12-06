@@ -9,14 +9,14 @@ import { abortion, asRecord, safeLabel, type UsageSource, unknownReading, Window
 
 const SOURCE = "Claude SDK";
 /** The slice of the SDK's Query that usage needs. */
-export interface ClaudeUsageQuery extends AsyncIterable<SDKMessage> {
+interface ClaudeUsageQuery extends AsyncIterable<SDKMessage> {
   accountInfo?(): Promise<unknown>;
   usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?(opts?: { skipBehaviors?: boolean }): Promise<unknown>;
   close(): void;
 }
 type QueryParams = { prompt: AsyncIterable<SDKUserMessage>; options: Options };
-export type ClaudeQueryLoader = (params: QueryParams) => ClaudeUsageQuery;
-export type ClaudeUsageDeps = { loadQuery?: () => Promise<ClaudeQueryLoader | null> };
+type ClaudeQueryLoader = (params: QueryParams) => ClaudeUsageQuery;
+type ClaudeUsageDeps = { loadQuery?: () => Promise<ClaudeQueryLoader | null> };
 
 const defaultLoadQuery = () =>
   import("@anthropic-ai/claude-agent-sdk").then((sdk) => sdk.query as unknown as ClaudeQueryLoader);
@@ -105,7 +105,7 @@ function supervisedSpawn(tempDir: string, onChild: (child: SupervisedChild) => v
 }
 
 /** Claude plan usage through the Agent SDK with zero turns; never a ~/.claude.json fallback. */
-export function createClaudeUsage(deps: ClaudeUsageDeps = {}): UsageSource {
+function createClaudeUsage(deps: ClaudeUsageDeps = {}): UsageSource {
   const loadQuery = deps.loadQuery ?? defaultLoadQuery;
   return async (account, ctx) => {
     const unknown = (reason: string) => unknownReading(reason, SOURCE, new Date(ctx.now()).toISOString());

@@ -38,16 +38,8 @@ export interface RestartOptions {
   signal?: AbortSignal;
 }
 
-export type BoundMode = "idle-stop" | "restart";
-export type BoundStart =
-  | "scheduled"
-  | "handed_off"
-  | "busy"
-  | "mismatch"
-  | "unsupported"
-  | "too_late"
-  | "failed"
-  | "aborted";
+type BoundMode = "idle-stop" | "restart";
+type BoundStart = "scheduled" | "handed_off" | "busy" | "mismatch" | "unsupported" | "too_late" | "failed" | "aborted";
 export const BOUND_STOP_OUTCOMES = ["stopped", "refused", "mismatch", "too_old", "failed", "error", "expired"] as const;
 export type BoundStopOutcome = (typeof BOUND_STOP_OUTCOMES)[number];
 

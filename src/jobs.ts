@@ -38,26 +38,6 @@ import { type Transport, transportFor, transportForWorker } from "./transport.ts
 import { pinCommand, resolveCommand, resolveWorker } from "./workers.ts";
 import { createWorktree, integration, removeWorktree, type Worktree } from "./worktrees.ts";
 
-export { briefPath, resultPath, screenPath } from "./jobfiles.ts";
-export {
-  activeTurn,
-  type Ctx,
-  defaultStateDir,
-  durationMs,
-  type LaunchOptions,
-  type LiveObservation,
-  nonTerminal,
-  type ObservedJob,
-  parentIdentityOf,
-  type ResumeOptions,
-  type ResumeResult,
-  renderBrief,
-  stateRoot,
-  withDispatchLock,
-} from "./lifecycle.ts";
-export { takeLock } from "./sys/locks.ts";
-export { transportFor } from "./transport.ts";
-
 const launchGuard = { turn: null, maxSeq: 0, statuses: ["launching"] as const };
 
 /** Open a worker pane, wait until it is ready, and send it the brief. Returns the job record. */

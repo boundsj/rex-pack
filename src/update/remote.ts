@@ -34,7 +34,7 @@ import {
   type TargetSpec,
 } from "./types.ts";
 
-export interface RexRemoteRunnerOptions {
+interface RexRemoteRunnerOptions {
   rex: RexExec;
   selector: string;
   hostLabel?: string;

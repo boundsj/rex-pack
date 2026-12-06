@@ -11,11 +11,8 @@ import { DEFAULT_PRUNE_AGE } from "./prune.ts";
 import { cliRex } from "./rex.ts";
 import { Store } from "./store.ts";
 import { runUpdate, type UpdateCliDeps } from "./update/cli.ts";
-import type { LiveDisplayStream } from "./update/index.ts";
+import type { LiveDisplayStream } from "./update/live.ts";
 import { chartOptions, renderUsageChart, UsageOpError, usage, usageOp, usageTimeoutMs } from "./usage/index.ts";
-
-export type { McpCliDeps } from "./mcp/cli.ts";
-export type { PromptOptions, UpdateCliDeps } from "./update/cli.ts";
 
 const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
 
@@ -443,7 +440,7 @@ async function dispatch(argv: string[], deps: CliDeps): Promise<number> {
   return await entry.run(io, parsed as Parsed<Opts>, rest);
 }
 
-export async function main(argv: string[], deps: CliDeps = {}): Promise<number> {
+async function main(argv: string[], deps: CliDeps = {}): Promise<number> {
   try {
     return await dispatch(argv, deps);
   } catch (error) {

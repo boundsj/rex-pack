@@ -2,7 +2,7 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, configPath, loadConfig, saveConfig, setField } from "./config.ts";
-import { type Ctx, stateRoot } from "./jobs.ts";
+import { type Ctx, stateRoot } from "./lifecycle.ts";
 import {
   listPlaybooks,
   type PlaybookListing,

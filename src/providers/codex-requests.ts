@@ -29,9 +29,9 @@ const APPROVAL = /^item\/((commandExecution|fileChange|permissions)\/requestAppr
 export const isApprovalMethod = (method: string): method is ApprovalMethod =>
   method === mcpElicitation || APPROVAL.test(method);
 
-export type RequestDetails = Omit<RequestDraft, "nativeId" | "method" | "nativeTurnId">;
+type RequestDetails = Omit<RequestDraft, "nativeId" | "method" | "nativeTurnId">;
 /** "ask": ask a person, then answer with reply(decision). "policy": answer now; the caller logs it. */
-export type RequestPlan =
+type RequestPlan =
   | { type: "ask"; details: RequestDetails; reply(decision: Decision): unknown }
   | { type: "policy"; reply: unknown; notice: string };
 

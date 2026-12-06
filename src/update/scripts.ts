@@ -344,7 +344,7 @@ if [ "$want_rex" = true ]; then probe_rex >"$work/rex.json"; else printf 'null' 
 emit "$ps_ok" "$ps_counts" "$jobs_state" "$jobs_pairs"
 `;
 
-export const PROBE_SCRIPT = PRELUDE + PROBE_CLI + PROBE_REX + PROBE_MAIN;
+const PROBE_SCRIPT = PRELUDE + PROBE_CLI + PROBE_REX + PROBE_MAIN;
 
 export function probeArgs(nonce: string, flags: string, targets: TargetSpec[]): string[] {
   const groups = targets.flatMap((t) => [t.id, t.kind, t.cli ?? "-", t.command, t.customWrapper ? "1" : "0"]);
@@ -450,7 +450,7 @@ rm -rf "$work"
 exit "$rc"
 `;
 
-export const SHIM_REFUSED_EXIT = 97;
+const SHIM_REFUSED_EXIT = 97;
 export const VERSION_READ_SCRIPT =
   PRELUDE +
   sh`

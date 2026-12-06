@@ -1,33 +1,29 @@
 import {
   type CleanupResult,
-  type Ctx,
   cancel,
   cleanup,
   cleanupDone,
   closeSettledPane,
   collectPaneTurn,
-  durationMs,
   eventTranscript,
   followUp,
-  type LaunchOptions,
   launch,
   liveStatus,
-  type ObservedJob,
-  type ResumeResult,
   recover,
   requestFor,
   result,
   resume,
-  transportFor,
   wait,
 } from "./jobs.ts";
+import { type Ctx, durationMs, type LaunchOptions, type ObservedJob, type ResumeResult } from "./lifecycle.ts";
 import type { Decision } from "./protocol/session.ts";
 import { pruneHint } from "./prune.ts";
 import { MalformedReplyError, safeMessageOf } from "./rex.ts";
 import type { Job } from "./store.ts";
+import { transportFor } from "./transport.ts";
 
 export * from "./admin.ts";
-export { type Ctx, defaultStateDir, durationMs, type LaunchOptions, type RecoverEntry } from "./jobs.ts";
+export { type Ctx, defaultStateDir, durationMs, type LaunchOptions } from "./lifecycle.ts";
 
 export const cancelJob = (ctx: Ctx, id: string): Promise<Job> => cancel(ctx, id);
 export const sendJob = (ctx: Ctx, id: string, text: string): Promise<Job & { steered?: true }> =>
@@ -36,7 +32,7 @@ export const recoverJobs = (ctx: Ctx) => recover(ctx);
 export const listJobs = (ctx: Ctx, opts: { all?: boolean } = {}): Job[] =>
   ctx.store.list(opts.all ? undefined : ctx.parentBlock);
 
-export type Outcome = "done" | "blocked" | "waiting" | "running" | "failed";
+type Outcome = "done" | "blocked" | "waiting" | "running" | "failed";
 
 const FAILED = ["error", "no_result", "exited", "cancelled"];
 
@@ -49,7 +45,7 @@ export function exitFor(jobs: Pick<Job, "status">[]): number {
   return 0;
 }
 
-export function outcomeFor(jobs: Pick<Job, "status">[]): Outcome {
+function outcomeFor(jobs: Pick<Job, "status">[]): Outcome {
   switch (exitFor(jobs)) {
     case 10:
       return "blocked";
@@ -64,11 +60,11 @@ export function outcomeFor(jobs: Pick<Job, "status">[]): Outcome {
   }
 }
 
-export type JobWithRequests = ObservedJob & { requests: NonNullable<ObservedJob["requests"]> };
+type JobWithRequests = ObservedJob & { requests: NonNullable<ObservedJob["requests"]> };
 
-export const withRequests = (job: ObservedJob): JobWithRequests => ({ ...job, requests: job.requests ?? [] });
+const withRequests = (job: ObservedJob): JobWithRequests => ({ ...job, requests: job.requests ?? [] });
 
-export interface TimeoutOption {
+interface TimeoutOption {
   timeout?: string;
   timeoutMs?: number;
 }
@@ -76,14 +72,14 @@ export interface TimeoutOption {
 const timeoutArg = (o: TimeoutOption): string | undefined =>
   o.timeoutMs !== undefined ? `${o.timeoutMs}ms` : o.timeout;
 
-export interface LaunchJobResult {
+interface LaunchJobResult {
   job: Job;
   pruneHint: string | null;
   /** Why the launch stopped after its row was recorded; the job may still be launching. */
   error?: string;
 }
 
-export interface LaunchJobOptions {
+interface LaunchJobOptions {
   pruneHint?: boolean;
   signal?: AbortSignal;
   /** Once the row exists, return it with a safe `error` instead of throwing (MCP never relaunches). */
@@ -145,7 +141,7 @@ export async function launchJob(ctx: Ctx, opts: LaunchOptions, o: LaunchJobOptio
   return { job, pruneHint: o.pruneHint ? safePruneHint(ctx) : null, ...(error !== undefined ? { error } : {}) };
 }
 
-export interface WaitJobsOptions extends TimeoutOption {
+interface WaitJobsOptions extends TimeoutOption {
   close?: boolean;
   signal?: AbortSignal;
 }
@@ -178,7 +174,7 @@ export async function waitJobs(
   return { outcome: outcomeFor(jobs), jobs: jobs.map(withRequests) };
 }
 
-export interface RunJobOptions extends TimeoutOption {
+interface RunJobOptions extends TimeoutOption {
   keep?: boolean;
   signal?: AbortSignal;
   pruneHint?: boolean;
@@ -186,9 +182,9 @@ export interface RunJobOptions extends TimeoutOption {
   receipt?: boolean;
 }
 
-export type RunStage = "launch" | "wait" | "result" | "close";
+type RunStage = "launch" | "wait" | "result" | "close";
 
-export interface RunJobResult extends LaunchJobResult {
+interface RunJobResult extends LaunchJobResult {
   job: JobWithRequests;
   outcome: Outcome;
   result: string | null;
@@ -196,7 +192,7 @@ export interface RunJobResult extends LaunchJobResult {
 }
 
 /** Why a shared-report run returns no report: a follow-up took over the pane before this run's report was read. */
-export const SUPERSEDED =
+const SUPERSEDED =
   "a follow-up turn superseded this run before its report was collected; its report and pane belong to the follow-up now";
 
 /** Whether the row moved on from the launched command or holds a pending send (read without the lock). */
@@ -292,7 +288,7 @@ export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOp
   }
 }
 
-export type JobStatusResult =
+type JobStatusResult =
   | { kind: "live"; status: Awaited<ReturnType<typeof liveStatus>> }
   | { kind: "events"; job_id: string; events: string };
 
@@ -301,7 +297,7 @@ export async function jobStatus(ctx: Ctx, id: string, opts: { events?: boolean }
   return { kind: "live", status: await liveStatus(ctx, id) };
 }
 
-export interface ReadResult {
+interface ReadResult {
   job: Job;
   text: string | null;
   /** Close the settled pane unless `keep` or no report; best effort, called after the report is delivered. */
@@ -364,12 +360,12 @@ export async function respondRequest(
   return { request: await respond(decision, seq), ...(note ? { note } : {}) };
 }
 
-export interface ResumeJobOptions extends TimeoutOption {
+interface ResumeJobOptions extends TimeoutOption {
   deadline?: number;
   signal?: AbortSignal;
 }
 
-export interface ResumeJobResult {
+interface ResumeJobResult {
   resumed: boolean;
   /** From the refusing liveness check when a live worker refused, so a blocked worker shows as blocked. */
   job: JobWithRequests;

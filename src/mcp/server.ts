@@ -55,12 +55,7 @@ function sanitizeToolErrors(server: McpServer): void {
   target.createToolError = (message: string) => original.call(server, sanitizeText(message));
 }
 
-export function wireMcpServer(
-  server: McpServer,
-  caller: CallerContext,
-  deps: McpDeps,
-  env: Omit<ToolEnv, "caller" | "deps">,
-) {
+function wireMcpServer(server: McpServer, caller: CallerContext, deps: McpDeps, env: Omit<ToolEnv, "caller" | "deps">) {
   sanitizeToolErrors(server);
   const readSkill = () => readFileSync(SKILL_FILE, "utf8");
   const meta = { title: "rex-pack skill", mimeType: "text/markdown" };

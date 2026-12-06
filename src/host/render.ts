@@ -1,6 +1,6 @@
 import { type Approvals, PROVIDER_LABELS } from "../protocol/common.ts";
 import type { LogEvent, PendingRequest } from "../protocol/host.ts";
-import type { Failure, ToolKind, ToolLines, ToolProgress, ToolTests } from "../protocol/session.ts";
+import type { Failure, ToolKind, ToolProgress } from "../protocol/session.ts";
 import * as fmt from "../ui/format.ts";
 
 type RenderOptions = fmt.RenderOptions;
@@ -22,7 +22,7 @@ function requestLines(r: PendingRequest, enc: (s: string) => string, pre: string
   return lines;
 }
 
-export function renderRequest(request: PendingRequest): string {
+function renderRequest(request: PendingRequest): string {
   const body = requestLines(request, (s) => s, ["", "Directory: ", ""], true);
   return `${stripUnsafeControls([`┌ ${request.id} ${request.title}`, ...body, `└ ${request.id}`].join("\n"))}\n`;
 }
@@ -77,7 +77,7 @@ export function statusOsc(state: "idle" | "working" | "blocked" | "done" | "erro
 }
 
 /** A reset time as a short wall clock ("3:37 PM"), with the date too when it is a day or more away. */
-export function formatResetClock(iso: string, nowMs: number, timeZone?: string): string {
+function formatResetClock(iso: string, nowMs: number, timeZone?: string): string {
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) return iso;
   const far = ms - nowMs >= 20 * 3_600_000 ? ({ weekday: "short", month: "short", day: "numeric" } as const) : {};
@@ -96,7 +96,7 @@ export function waitingLine(w: WaitingView, nowMs: number, opts: Pick<RenderOpti
   return `${icon}Usage limit. Resumes at ${clock} (in ${left})`;
 }
 
-export interface HeaderInfo {
+interface HeaderInfo {
   worker: string;
   label?: string | undefined;
   provider: string;
@@ -114,23 +114,21 @@ type ActionBase = {
   summary?: string | undefined;
   paths?: string[] | undefined;
 };
-export type InProgressAction = ActionBase & { startedAtMs: number; progress?: ToolProgress | undefined };
-export type FinishedAction = ActionBase & {
+type InProgressAction = ActionBase & { startedAtMs: number; progress?: ToolProgress | undefined };
+type FinishedAction = ActionBase & {
   failed: boolean;
   noMatches?: boolean | undefined;
   exitCode?: number | undefined;
   durationMs?: number | undefined;
-  lines?: ToolLines | undefined;
-  tests?: ToolTests | undefined;
 };
-export type FinishOutcome = {
+type FinishOutcome = {
   status: "completed" | "interrupted" | "failed";
   reportSaved: boolean;
   failure?: Failure | undefined;
   durationMs: number | null;
 };
 
-export type CommitItem =
+type CommitItem =
   | { kind: "header"; header: HeaderInfo }
   | { kind: "turn"; turn: number; at: string }
   | { kind: "narration"; text: string }
@@ -208,23 +206,14 @@ function shortenSummary({ kind, paths }: ActionBase, summary: string, workdir?: 
   const prefix = kind === "search" ? /^(?:files in |in )/.exec(result)?.[0] : undefined;
   return prefix ? `${prefix}${sp(result.slice(prefix.length))}` : result;
 }
-function formatTestCounts({ failed = 0, passed, skipped = 0, total }: ToolTests): string | undefined {
-  const ok = passed !== undefined && (passed > 0 || (failed === 0 && skipped === 0));
-  const parts = [failed > 0 && `${failed} failed`, ok && `${passed} passed`, skipped > 0 && `${skipped} skipped`];
-  const text = parts.filter(Boolean).join(", ");
-  return text || (total !== undefined ? `${total} tests` : undefined);
-}
 type PhraseOpts = { done: boolean; sep: string; workdir?: string | undefined; home?: string | undefined };
-function actionPhrase(action: ActionBase & { tests?: ToolTests | undefined }, o: PhraseOpts): string {
-  const { kind, tests, done } = { ...action, ...o };
+function actionPhrase(action: ActionBase, o: PhraseOpts): string {
+  const { kind, done } = { ...action, ...o };
   const summary = action.summary !== undefined ? shortenSummary(action, action.summary, o.workdir, o.home) : undefined;
   if (kind === undefined) return done ? "Ran tool" : "Running tool";
   const [, past, present, pastBare, presentBare] = KINDS[kind];
   const verb = done ? past : present;
-  if (kind === "test") {
-    const counts = done && tests ? formatTestCounts(tests) : undefined;
-    return [verb, summary, counts].filter((p) => p !== undefined && p.length > 0).join(o.sep);
-  }
+  if (kind === "test") return [verb, summary].filter((p) => p !== undefined && p.length > 0).join(o.sep);
   if (summary === undefined || summary.length === 0) return done ? pastBare : presentBare;
   if (kind === "other" && (summary === "Thinking" || summary === "Switching mode")) return summary;
   if (kind === "edit" && done && /^(?:Deleted|Moved) /.test(summary)) return summary;
@@ -257,12 +246,11 @@ function reduceTool(state: ViewState, event: Extract<LogEvent, { type: "tool" }>
   const durationMs = event.durationMs ?? (prev && atMs !== null ? Math.max(0, atMs - prev.startedAtMs) : undefined);
   const noMatches = event.noMatches === true;
   const failed = !noMatches && (event.status === "failed" || (event.exitCode !== undefined && event.exitCode !== 0));
-  const { exitCode, lines, tests } = event;
-  const action = defined<FinishedAction>({ id: event.id, failed, kind, summary, paths, exitCode, durationMs, lines });
-  if (tests !== undefined) action.tests = tests;
+  const { exitCode } = event;
+  const action = defined<FinishedAction>({ id: event.id, failed, kind, summary, paths, exitCode, durationMs });
   if (noMatches) action.noMatches = true;
   const { workdir } = state.header;
-  const lastActionLabel = actionPhrase({ ...action, tests: undefined }, { done: true, sep: " ", workdir });
+  const lastActionLabel = actionPhrase(action, { done: true, sep: " ", workdir });
   const counts = { completedIds: new Set(state.completedIds).add(event.id), actionCount: state.actionCount + 1 };
   const next: ViewState = { ...state, ...quiet(), inProgress, ...counts, lastActionLabel };
   return { state: next, commit: [afterBlank(state, { kind: "action", action })] };
@@ -370,7 +358,7 @@ function fitPathTail(path: string, room: number, utf8: boolean): string {
   return path;
 }
 
-export function renderHeader(header: HeaderInfo, opts: RenderOptions): string {
+function renderHeader(header: HeaderInfo, opts: RenderOptions): string {
   const { utf8, color } = opts;
   const icon = (glyph: string) => (utf8 ? `${glyph} ` : "");
   const sep = utf8 ? "  ·  " : " | ";
@@ -398,7 +386,7 @@ function renderTurnHeader(turn: number, at: string, opts: RenderOptions): string
   return `\n${truncateWidth(line, contentWidthOf(opts), opts.utf8)}`;
 }
 
-export function renderNarration(text: string, opts: RenderOptions): string {
+function renderNarration(text: string, opts: RenderOptions): string {
   if (text.trim().length === 0) return "";
   const width = contentWidthOf(opts);
   if (width < 12) return wrapWidth(text, width).join("\n");
@@ -410,7 +398,7 @@ export function renderNarration(text: string, opts: RenderOptions): string {
   return wrapped.map((line, i) => (i === 0 ? prefix + line : line && pad + line)).join("\n");
 }
 
-export function renderAction(action: FinishedAction, opts: RenderOptions): string {
+function renderAction(action: FinishedAction, opts: RenderOptions): string {
   const width = contentWidthOf(opts);
   const { color, utf8 } = opts;
   const noMatches = action.noMatches === true;
@@ -419,13 +407,10 @@ export function renderAction(action: FinishedAction, opts: RenderOptions): strin
   const sep = sepOf(opts);
   const phrase = actionPhrase(action, { done: true, sep, workdir: opts.workdir, home: opts.home });
   const left = `${width >= 24 ? "   " : ""}${badge} ${kindIcon(action.kind, opts)}${phrase}${noMatches ? dim(`${sep}no matches`, color) : ""}`;
-  const { lines: l, exitCode, durationMs } = action;
-  const add = l && (l.added > 0 || l.removed === 0) ? green(`+${l.added}`, color) : "";
-  const del = l && (l.removed > 0 || l.added === 0) ? red(`${utf8 ? "−" : "-"}${l.removed}`, color) : "";
-  const diff = l ? [add, del].filter(Boolean).join(" ") : undefined;
+  const { exitCode, durationMs } = action;
   const exit = !noMatches && exitCode !== undefined && exitCode !== 0 ? red(`exit ${exitCode}`, color) : undefined;
   const dur = durationMs !== undefined && durationMs >= 100 ? dim(formatDuration(durationMs), color) : undefined;
-  const candidates = [[diff, exit, dur], [exit, dur], [exit]]
+  const candidates = [[exit, dur], [exit]]
     .map((c) => c.filter((x): x is string => x !== undefined))
     .filter((c, i, all) => c.length > 0 && (i === 0 || c.length !== all[i - 1]!.length));
   const leftWidth = displayWidth(left);
@@ -456,7 +441,7 @@ export function renderRequestCard(request: PendingRequest, opts: CardOptions): s
   const box = renderBox(body, { ...boxBase(opts), title, borderColor: "yellow", wrap: true, preserveSpaces: true });
   return `\n${box}\n\n`;
 }
-export function renderFinishCard(outcome: FinishOutcome, opts: RenderOptions): string {
+function renderFinishCard(outcome: FinishOutcome, opts: RenderOptions): string {
   const { status, failure } = outcome;
   const { utf8, color } = opts;
   const dur = outcome.durationMs !== null ? formatDuration(outcome.durationMs) : null;

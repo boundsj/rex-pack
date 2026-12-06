@@ -8,10 +8,10 @@ import { expandHome } from "./sys/fs.ts";
 import { gitRevParse } from "./sys/process.ts";
 import { resolveWorker } from "./workers.ts";
 
-export const PLAYBOOK_NAME = /^[a-z0-9][a-z0-9_-]*$/;
+const PLAYBOOK_NAME = /^[a-z0-9][a-z0-9_-]*$/;
 const field = z.string().min(1).optional();
-export const PlaybookRole = z.strictObject({ worker: z.string().min(1), model: field, effort: field, speed: field });
-export const PlaybookFront = z.strictObject({
+const PlaybookRole = z.strictObject({ worker: z.string().min(1), model: field, effort: field, speed: field });
+const PlaybookFront = z.strictObject({
   description: z
     .string({ error: (i) => (i.input === undefined ? "is required" : "must be text") })
     .min(1, "must not be empty"),
@@ -20,12 +20,12 @@ export const PlaybookFront = z.strictObject({
   roles: z.record(z.string(), z.unknown()).optional(),
 });
 
-export type FrontMap = { [key: string]: FrontValue };
-export type FrontValue = string | null | FrontMap;
+type FrontMap = { [key: string]: FrontValue };
+type FrontValue = string | null | FrontMap;
 /** A role as written: a field-level error keeps the role listed with its raw value. */
-export type PlaybookRole = { worker: string; model?: FrontValue; effort?: FrontValue; speed?: FrontValue };
-export type PlaybookScope = "global" | "project";
-export type PlaybookEntry = {
+type PlaybookRole = { worker: string; model?: FrontValue; effort?: FrontValue; speed?: FrontValue };
+type PlaybookScope = "global" | "project";
+type PlaybookEntry = {
   name: string;
   scope: PlaybookScope | null;
   repo: string | null;
@@ -39,7 +39,7 @@ export type PlaybookEntry = {
 };
 export type PlaybookListing = { dir: string; repo: string | null; warnings: string[]; playbooks: PlaybookEntry[] };
 export type PlaybookRemoval = { removed: { name: string; scope: PlaybookScope; path: string } };
-export type PlaybookOptions = { dir: string; cwd: string; config: Config };
+type PlaybookOptions = { dir: string; cwd: string; config: Config };
 
 export const playbooksDir = (): string => join(dirname(resolve(configPath())), "playbooks");
 
@@ -64,7 +64,7 @@ function setKey(map: FrontMap, key: string, value: FrontValue, n: number): void 
  * SAFETY: front matter is a strict YAML subset: `key: value` lines, space indents, and one-line
  * `{ k: v }` maps. Every value is text or null, and maps have a null prototype.
  */
-export function parseFrontMatter(text: string): FrontMap {
+function parseFrontMatter(text: string): FrontMap {
   const lines = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).split(/\r?\n/);
   if (!FENCE.test(lines[0] ?? ""))
     throw new Error("missing front matter: start the file with a line of three dashes (---)");

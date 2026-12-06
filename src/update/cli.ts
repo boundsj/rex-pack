@@ -16,7 +16,7 @@ import {
 } from "./runner.ts";
 import { redactHostText, replaceUnsafeText, toPublicUpdatePlan, toPublicUpdateReport, UpdateError } from "./types.ts";
 
-export interface PromptOptions {
+interface PromptOptions {
   plain: boolean;
   onInterrupt: () => void;
 }
@@ -27,7 +27,7 @@ export interface UpdateCliDeps {
   stdinIsTTY?: boolean;
   now?: () => number;
 }
-export interface UpdateIo {
+interface UpdateIo {
   stdout: LiveDisplayStream;
   stderr: { write(chunk: string): unknown };
   readConfig: typeof loadConfig;

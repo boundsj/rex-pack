@@ -67,7 +67,7 @@ export function replacementHold(spec: HostSpec, prior: LogEvent[], current: Iden
 }
 
 /** What resume reconciliation needs from the host loop. */
-export interface ReconcileHost {
+interface ReconcileHost {
   readonly spec: HostSpec;
   readonly log: EventLog;
   readonly retry: Retry;

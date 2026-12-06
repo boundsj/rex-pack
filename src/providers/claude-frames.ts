@@ -136,7 +136,7 @@ const DISABLED = new Map<string, [string, boolean]>([
   ["model_not_allowed", ["Claude fast mode is not offered for this model.", false]],
   ["network_error", ["Claude fast mode could not be checked (network_error).", true]],
 ]);
-export const speedRetryable = (state?: string, reason?: string) =>
+const speedRetryable = (state?: string, reason?: string) =>
   state === "cooldown" || reason === "pending" || reason === "network_error";
 
 /** Why fast mode cannot start, from the SDK init frame and the advisory model entry, or null when it is on. */

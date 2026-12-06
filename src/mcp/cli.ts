@@ -10,7 +10,7 @@ export interface McpCliDeps {
   service?: Partial<ServiceDeps>;
 }
 
-export interface McpIo {
+interface McpIo {
   stdout: { write(chunk: string): unknown };
   stderr: { write(chunk: string): unknown };
   readConfig: typeof loadConfig;

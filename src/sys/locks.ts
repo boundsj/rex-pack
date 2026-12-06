@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { canonicalPath } from "./fs.ts";
 
 export const LOCK_REGISTRY_FILE = "locks.sqlite";
-export type LockKey = { readonly registry: string; readonly name: string };
+type LockKey = { readonly registry: string; readonly name: string };
 /** A key, or a path: `<dir>/<name>` is the lock `<name>` in `<dir>/locks.sqlite`. */
 export type LockTarget = LockKey | string;
 /** Release never throws; false means the delete is owed and retried in the background. */
@@ -18,7 +18,7 @@ export type LockRelease = ((options?: { busyTimeoutMs?: number }) => boolean) & 
   held(): boolean;
   readonly claimId: bigint;
 };
-export type LockClaim = { claimId: bigint; pid: number; acquiredAt: number };
+type LockClaim = { claimId: bigint; pid: number; acquiredAt: number };
 type Kind = "claim" | "handoff";
 /** Per-call observation points, used by tests to pause or fault a contender mid-protocol. */
 export type LockHooks = {
