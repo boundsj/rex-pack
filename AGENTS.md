@@ -25,5 +25,8 @@ If a task came from a ticket (Notion, Linear, GitHub Issues), keep it current:
 
 ## Pull requests
 
-Follow [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md): short emoji-marked
-bullets, no file-by-file lists.
+- Follow [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md): short emoji-marked
+  bullets, no file-by-file lists.
+- Before opening a PR, suggest running `REX_PACK_LIVE=1 npm run test:live` (with flags matching the
+  change) rather than running it unprompted, and note in the PR whether live verification was run or
+  not.
