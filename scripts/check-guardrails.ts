@@ -24,20 +24,18 @@ const COMMENT_RATIO_LIMIT = 0.08;
 const paths = (list: string) => list.split(/\s+/).filter(Boolean);
 const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {
   "budget/file-loc": paths(`
-    src/mcp/service.ts src/update/fleet.ts src/update/probe.ts src/update/render.ts src/update/runner.ts
+    src/update/fleet.ts src/update/probe.ts src/update/render.ts src/update/runner.ts
     src/update/types.ts
   `),
   "budget/function-loc": paths(`
-    src/mcp/http.ts src/mcp/service.ts src/mcp/tools.ts src/update/fleet.ts src/update/probe.ts
-    src/update/render.ts src/update/runner.ts
+    src/update/fleet.ts src/update/probe.ts src/update/render.ts src/update/runner.ts
   `),
   "comments/density-and-tags": paths(`
-    src/mcp/context.ts src/mcp/format.ts src/mcp/http.ts src/mcp/index.ts src/mcp/progress.ts
-    src/mcp/server.ts src/mcp/service.ts src/mcp/tools.ts src/update/fleet.ts src/update/probe.ts
-    src/update/render.ts src/update/runner.ts src/update/targets.ts src/update/types.ts
+    src/update/fleet.ts src/update/probe.ts src/update/render.ts src/update/runner.ts src/update/targets.ts
+    src/update/types.ts
   `),
   "comments/no-banners": paths(`
-    src/mcp/context.ts src/mcp/service.ts src/update/fleet.ts src/update/probe.ts src/update/render.ts
+    src/update/fleet.ts src/update/probe.ts src/update/render.ts
     src/update/runner.ts src/update/targets.ts src/update/types.ts
     test/claude.test.ts test/cli.test.ts test/codex.test.ts
     test/host.test.ts test/mcp-http-context.test.ts test/mcp-http.test.ts test/mcp.test.ts
@@ -49,9 +47,6 @@ const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {
     test/claude.test.ts test/cli.test.ts test/host.test.ts test/jobs.test.ts
     test/mcp.test.ts test/update-cli.test.ts test/update-fleet.test.ts test/update-probe.test.ts
     test/update-render.test.ts test/update-runner.test.ts test/update-targets.test.ts
-  `),
-  "sec/mcp-http-no-cwd": paths(`
-    src/mcp/context.ts
   `),
 };
 
@@ -365,6 +360,12 @@ function checkMcpSecurity(srcFiles: Source[], get: (rel: string) => Source | und
           }
         }
       }
+      const flagSpec =
+        ts.isPropertyAssignment(n) &&
+        /^["']?token["']?$/.test(n.name.getText()) &&
+        ts.isObjectLiteralExpression(n.initializer) &&
+        n.initializer.properties.some((p) => p.name?.getText() === "type");
+      if (flagSpec) report("sec/no-mcp-token-flag", rel, "parseArgs declares a --token flag");
       const exported = (ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) && isExported(n);
       if (exported && some(n, (m) => ts.isPropertySignature(m) && m.name.getText() === "token")) {
         report("sec/no-mcp-token-flag", rel, `exported ${n.name.text} has a token property`);
@@ -372,15 +373,20 @@ function checkMcpSecurity(srcFiles: Source[], get: (rel: string) => Source | und
     });
   }
 
-  const http = get("src/mcp/http.ts");
-  const load = http && findDecl(http.sf, "loadBearerToken");
+  const authFile = get("src/mcp/auth.ts");
+  const load = authFile && findDecl(authFile.sf, "loadBearerToken");
   const scrubs =
     load &&
     some(
       load,
       (n) => ts.isDeleteExpression(n) && /\.REX_PACK_MCP_TOKEN$|\["REX_PACK_MCP_TOKEN"\]$/.test(n.expression.getText()),
     );
-  if (!scrubs) report("sec/mcp-env-scrub", "src/mcp/http.ts", "loadBearerToken must delete REX_PACK_MCP_TOKEN");
+  if (!scrubs) report("sec/mcp-env-scrub", "src/mcp/auth.ts", "loadBearerToken must delete REX_PACK_MCP_TOKEN");
+  const http = get("src/mcp/http.ts");
+  const loads = (n: ts.Node) => ts.isCallExpression(n) && /(^|\.)loadBearerToken$/.test(n.expression.getText());
+  if (!http || !some(http.sf, loads)) {
+    report("sec/mcp-env-scrub", "src/mcp/http.ts", "the HTTP server must load its token with loadBearerToken");
+  }
   const service = get("src/mcp/service.ts");
   const never = service && findDecl(service.sf, "NEVER_ENV");
   const neverKeys = never ? stringsIn(never) : [];
