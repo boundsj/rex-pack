@@ -23,10 +23,10 @@ import {
   wrapWidthWithFirstLine,
   type RenderOptions,
   stripUnsafeControls,
+  shortenPath,
 } from "../ui/format.ts";
 import type { LogEvent, PendingRequest } from "../protocol/host.ts";
 import type { Failure, ToolKind, ToolLines, ToolProgress, ToolTests } from "../protocol/session.ts";
-import { shortenPath } from "./tool-summary.ts";
 
 // Provider output is untrusted, including terminal control sequences.
 export const safeText = stripUnsafeControls;

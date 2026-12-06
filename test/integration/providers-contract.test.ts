@@ -1,0 +1,1108 @@
+// Contract tests: every provider in the registry, driven through PROVIDERS[id].createSession() against its
+// real fake as a child process. Also direct tests for the JsonRpc framing and the RpcProcess lifecycle.
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { PassThrough } from "node:stream";
+import { type TestContext, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { type Approvals, PROVIDER_IDS, type ProviderId } from "../../src/protocol/common.ts";
+import type { HostSpec } from "../../src/protocol/host.ts";
+import {
+  type Decision,
+  type PolicyDecision,
+  type ProviderSession,
+  type RequestDraft,
+  type SessionEvent,
+  SteerRefused,
+} from "../../src/protocol/session.ts";
+import { JsonRpc, RpcError, RpcTimeoutError, RpcTransportError } from "../../src/providers/jsonrpc.ts";
+import {
+  type AuthStatus,
+  grokAcp,
+  opencodeAcp,
+  PROVIDERS,
+  type ProviderDescriptor,
+  providerFor,
+} from "../../src/providers/registry.ts";
+import { RpcProcess } from "../../src/providers/rpc-process.ts";
+import { processInfo } from "../../src/sys/process.ts";
+import { type FakeClaudeScript, fakeClaudeCli, PLAN_AUTH_STATUS } from "../helpers/fake-claude-cli.ts";
+
+const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
+const CLAUDE_WORKER = here("../../libexec/claude-worker");
+const FAKE_CODEX = here("../fake-codex.ts");
+const FAKE_MUSE = here("../fake-muse.ts");
+const FAKE_ACP = here("../fake-acp.ts");
+
+type TurnEnd = Extract<SessionEvent, { type: "turn.ended" }>;
+type Spawned = Extract<SessionEvent, { type: "spawned" }>;
+type Verdict = "approve" | "deny";
+type Decide = (draft: RequestDraft, signal: AbortSignal) => Promise<Decision>;
+
+/** Approves commands and denies everything else, which is what each fake's approval script expects. */
+const byKind: Decide = async (draft) => ({ kind: draft.kind === "command" ? "approve" : "deny" });
+/** Keeps a request pending until the provider withdraws it. */
+const hold: Decide = (_draft, signal) =>
+  new Promise((resolve) => signal.addEventListener("abort", () => resolve({ kind: "cancel" }), { once: true }));
+
+async function until<T>(read: () => T | undefined | null | false, what: string, ms = 8000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = read();
+    if (value) return value;
+    if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
+    await sleep(10);
+  }
+}
+
+const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+function script(path: string, lines: string[]): string {
+  writeFileSync(path, ["#!/bin/sh", ...lines, ""].join("\n"), { mode: 0o755 });
+  return path;
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
+    return false;
+  }
+}
+
+interface Dirs {
+  root: string;
+  workdir: string;
+  jobDir: string;
+  report: string;
+}
+
+function dirs(t: TestContext, id: string): Dirs {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), `rex-pack-contract-${id}-`)));
+  const workdir = join(root, "work");
+  const jobDir = join(root, "job");
+  mkdirSync(workdir);
+  mkdirSync(jobDir);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return { root, workdir, jobDir, report: join(jobDir, "result.md") };
+}
+
+/** One scripted run of a fake. `prompts` are sent in order; each waits for its turn to end unless `settle` is false. */
+interface Scenario {
+  name: string;
+  prompts: string[];
+  settle?: boolean;
+  approvals?: Approvals;
+  effort?: string | null;
+  decide?: Decide;
+  /** Wait for a request to reach hooks.request before acting on a live turn. */
+  waitForRequest?: boolean;
+  claude?: FakeClaudeScript;
+  codex?: Record<string, unknown>;
+  /** HostSpec fields that override the fake's own. */
+  spec?: Partial<HostSpec>;
+}
+
+interface Installed {
+  spec: Partial<HostSpec> & { command: string };
+  /** The fake Claude CLI's handles, for Claude only. */
+  claude?: ReturnType<typeof fakeClaudeCli>;
+  /** The decisions the fake itself received, in order. */
+  verdicts(h: Harness): Verdict[];
+}
+
+interface ProviderFake {
+  install(t: TestContext, d: Dirs, scenario: Scenario): Installed;
+  /** A turn that streams text and completes. */
+  turn: Scenario;
+  /** A turn that raises approval requests. */
+  approval: Scenario;
+  denySkip?: string;
+  /** A turn that stays live until interrupted or closed. */
+  blocking: Scenario;
+  interruptSkip?: string;
+  /** A turn whose process exits mid-turn, or "kill" to SIGKILL the group during `blocking`. */
+  crash: Scenario | "kill";
+  /** A harmless command for the descriptor's checkAuth, and the status it must report. */
+  auth: { scenario: Scenario; expect: AuthStatus };
+}
+
+interface Harness {
+  session: ProviderSession;
+  events: SessionEvent[];
+  drafts: RequestDraft[];
+  policy: PolicyDecision[];
+  dirs: Dirs;
+  installed: Installed;
+  start(text: string): Promise<string>;
+  ended(nativeTurnId: string): TurnEnd | undefined;
+  spawned(): Promise<Spawned>;
+}
+
+function harness(t: TestContext, id: ProviderId, scenario: Scenario): Harness {
+  const d = dirs(t, id);
+  const installed = FAKES[id].install(t, d, scenario);
+  const spec: HostSpec = {
+    ...{ version: 1, jobId: `contract-${id}`, stateDir: d.root, hostDir: d.root, jobDir: d.jobDir },
+    ...{ workdir: d.workdir, provider: id, model: null, effort: scenario.effort ?? null },
+    ...{ approvals: scenario.approvals ?? "auto", configHome: d.root, configDirEnv: null, cliDecisions: false },
+    trust: { folder: true, hooks: false, reason: "contract fixture" },
+    retry: { usageLimits: true, afterInterruption: true },
+    epoch: 1,
+    ...installed.spec,
+    ...scenario.spec,
+  };
+  const events: SessionEvent[] = [];
+  const drafts: RequestDraft[] = [];
+  const policy: PolicyDecision[] = [];
+  const decide = scenario.decide ?? byKind;
+  const session = PROVIDERS[id].createSession(spec, {
+    emit: (event) => events.push(event),
+    request: (draft, signal) => {
+      drafts.push(draft);
+      return decide(draft, signal);
+    },
+    policyDecision: (event) => policy.push(event),
+  });
+  t.after(() => session.close().catch(() => undefined));
+  let turn = 0;
+  const ended = (nativeTurnId: string) =>
+    events.find((e): e is TurnEnd => e.type === "turn.ended" && e.nativeTurnId === nativeTurnId);
+  return {
+    session,
+    events,
+    drafts,
+    policy,
+    dirs: d,
+    installed,
+    ended,
+    start: async (text) => (await session.startTurn(++turn, text, randomUUID())).nativeTurnId,
+    spawned: () => until(() => events.find((e): e is Spawned => e.type === "spawned"), `${id} spawned event`),
+  };
+}
+
+/** Runs every prompt of a scenario, waiting for each turn to end when the scenario settles. */
+async function run(h: Harness, scenario: Scenario): Promise<{ ids: string[]; ends: TurnEnd[] }> {
+  const ids: string[] = [];
+  const ends: TurnEnd[] = [];
+  for (const prompt of scenario.prompts) {
+    const id = await h.start(prompt);
+    ids.push(id);
+    if (scenario.settle === false) continue;
+    ends.push(await until(() => h.ended(id), `turn.ended for ${prompt}`));
+  }
+  return { ids, ends };
+}
+
+/** Starts the blocking turn and waits until it is observably live. */
+async function startLive(h: Harness, scenario: Scenario): Promise<string> {
+  const id = await h.start(scenario.prompts[0] ?? "");
+  if (scenario.waitForRequest) await until(() => h.drafts.length > 0, "a pending request");
+  else await sleep(150);
+  return id;
+}
+
+/** For fakes that only proceed when the reply matches their script, a completed turn is the proof. */
+const scriptedVerdicts = (h: Harness): Verdict[] =>
+  h.events.some((e) => e.type === "turn.ended" && e.status === "completed")
+    ? h.drafts.map((draft) => (draft.kind === "command" ? "approve" : "deny"))
+    : [];
+
+function claudeInstall(t: TestContext, d: Dirs, scenario: Scenario): Installed {
+  const fake = fakeClaudeCli(t, scenario.claude ?? {});
+  // SAFETY: libexec/claude-worker execs `claude` from PATH, so the fake must come first for this test.
+  const path = process.env.PATH;
+  process.env.PATH = [fake.bin, path].filter(Boolean).join(delimiter);
+  t.after(() => {
+    process.env.PATH = path;
+  });
+  const config = join(d.root, "claude-config");
+  mkdirSync(config);
+  return {
+    spec: { command: CLAUDE_WORKER, configDirEnv: config },
+    claude: fake,
+    verdicts: () =>
+      fake.decisions().map((entry) => {
+        const response = (entry.decision as { response?: { behavior?: string } }).response;
+        return response?.behavior === "allow" ? "approve" : "deny";
+      }),
+  };
+}
+
+function codexInstall(_t: TestContext, d: Dirs, scenario: Scenario): Installed {
+  writeFileSync(join(d.root, "fake.json"), JSON.stringify({ scenario: scenario.name, ...scenario.codex }));
+  const wire = () =>
+    readFileSync(join(d.root, "wire.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { method?: string; result?: { decision?: string } });
+  return {
+    spec: { command: FAKE_CODEX, configDirEnv: d.root },
+    verdicts: () =>
+      wire().flatMap((frame) => {
+        const decision = frame.method ? undefined : frame.result?.decision;
+        return decision === "accept" ? ["approve"] : decision === "decline" ? ["deny"] : [];
+      }),
+  };
+}
+
+function museInstall(_t: TestContext, d: Dirs, scenario: Scenario): Installed {
+  const args = [process.execPath, FAKE_MUSE, scenario.name, d.report].map(quote).join(" ");
+  return {
+    spec: {
+      command: script(join(d.root, "muse"), [`exec ${args} "$@"`]),
+      trust: { folder: true, hooks: true, reason: "contract" },
+    },
+    // fake-muse streams the turn's message only after approval/decide carried allow_once.
+    verdicts: (h) => (h.drafts.length && h.events.some((e) => e.type === "message") ? ["approve"] : []),
+  };
+}
+
+function acpInstall(provider: "grok" | "opencode") {
+  const expected = (provider === "grok" ? grokAcp : opencodeAcp).args.join(" ");
+  return (_t: TestContext, d: Dirs, scenario: Scenario): Installed => {
+    const args = [process.execPath, FAKE_ACP, scenario.name, d.report, provider, d.jobDir].map(quote).join(" ");
+    const lines = [`[ "$*" = ${quote(expected)} ] || exit 64`, `exec ${args}`];
+    return { spec: { command: script(join(d.root, provider), lines) }, verdicts: scriptedVerdicts };
+  };
+}
+
+const codexCommand = {
+  id: 21,
+  method: "item/commandExecution/requestApproval",
+  params: {
+    ...{ threadId: "fixture-thread", turnId: "native-1", itemId: "cmd", command: "printf demo" },
+    ...{ cwd: "/fixture/work", reason: "fixture", availableDecisions: ["accept", "decline", "cancel"] },
+  },
+};
+const codexPatch = {
+  id: 22,
+  method: "item/fileChange/requestApproval",
+  params: { threadId: "fixture-thread", turnId: "native-1", itemId: "patch", grantRoot: null },
+};
+
+const FAKES: Record<ProviderId, ProviderFake> = {
+  claude: {
+    install: claudeInstall,
+    turn: { name: "text", prompts: ["hello"], claude: { turns: [{ text: "hello back" }] } },
+    approval: {
+      name: "tools",
+      prompts: ["run date", "write a file"],
+      claude: {
+        turns: [
+          { tool: { name: "Bash", input: { command: "date" } } },
+          { tool: { name: "Write", input: { file_path: "/nonexistent/contract/other.md", content: "no\n" } } },
+        ],
+      },
+    },
+    blocking: { name: "slow", prompts: ["slow"], decide: hold, claude: { turns: [{ delayMs: 20_000 }] } },
+    crash: { name: "exit", prompts: ["exit"], claude: { turns: [{ exitCode: 19 }] } },
+    auth: { scenario: { name: "auth", prompts: [] }, expect: "signed_in" },
+  },
+  codex: {
+    install: codexInstall,
+    turn: { name: "immediate", prompts: ["fixture"] },
+    approval: {
+      name: "requests",
+      prompts: ["fixture"],
+      settle: false,
+      codex: { requests: [codexCommand, codexPatch] },
+    },
+    blocking: { name: "default", prompts: ["fixture"] },
+    crash: { name: "exit", prompts: ["fixture"] },
+    auth: { scenario: { name: "auth", prompts: [] }, expect: "unverified" },
+  },
+  grok: {
+    install: acpInstall("grok"),
+    turn: { name: "plain", prompts: ["permissions"] },
+    approval: { name: "plain", prompts: ["permissions"] },
+    blocking: { name: "plain", prompts: ["cancel"], decide: hold, waitForRequest: true },
+    crash: { name: "exit", prompts: ["exit"] },
+    auth: { scenario: { name: "passive", prompts: [] }, expect: "signed_in" },
+  },
+  opencode: {
+    install: acpInstall("opencode"),
+    turn: { name: "opencode-permissions", prompts: ["permissions"] },
+    approval: { name: "opencode-permissions", prompts: ["permissions"] },
+    blocking: { name: "opencode-permissions", prompts: ["permissions"], decide: hold, waitForRequest: true },
+    interruptSkip:
+      "fake-acp's OpenCode modes never answer session/cancel, and a cancelled reply to its held request " +
+      "fails the fake's scripted assertion",
+    crash: "kill",
+    auth: { scenario: { name: "passive", prompts: [] }, expect: "unverified" },
+  },
+  muse: {
+    install: museInstall,
+    turn: { name: "report", prompts: ["report"] },
+    approval: { name: "one-shot", prompts: ["one-shot"], approvals: "ask", effort: "low", decide: byKind },
+    denySkip: "fake-muse asserts approval/decide always carries allow_once, so a deny would crash the fake",
+    blocking: {
+      name: "cancel",
+      prompts: ["cancel"],
+      approvals: "ask",
+      effort: "low",
+      decide: hold,
+      waitForRequest: true,
+    },
+    crash: { name: "exit", prompts: ["exit"] },
+    auth: { scenario: { name: "usage", prompts: [] }, expect: "unverified" },
+  },
+};
+
+const opts = { timeout: 30_000 };
+
+for (const id of PROVIDER_IDS) {
+  const fake = FAKES[id];
+
+  test(`${id}: open returns model, nativeSessionId and effective settings`, opts, async (t) => {
+    const h = harness(t, id, fake.turn);
+    const ready = await h.session.open();
+    assert.ok(ready.model === null || typeof ready.model === "string", "model is a string or null");
+    assert.equal(typeof ready.nativeSessionId, "string");
+    assert.ok(ready.nativeSessionId, "nativeSessionId is non-empty");
+    assert.equal(typeof ready.effective, "object");
+    assert.ok(ready.effective !== null && !Array.isArray(ready.effective));
+    const spawned = await h.spawned();
+    assert.equal(spawned.pgid, spawned.pid, "the provider runs in its own process group");
+  });
+
+  test(`${id}: a turn streams text and ends completed`, opts, async (t) => {
+    const h = harness(t, id, fake.turn);
+    await h.session.open();
+    const {
+      ends: [end],
+    } = await run(h, fake.turn);
+    assert.ok(end);
+    assert.equal(end.status, "completed", JSON.stringify(end));
+    const at = h.events.indexOf(end);
+    const text = h.events
+      .slice(0, at)
+      .filter((e) => (e.type === "text.delta" || e.type === "message") && e.nativeTurnId === end.nativeTurnId);
+    assert.ok(text.length > 0, "text arrives before turn.ended");
+    assert.ok(
+      text.some((e) => "text" in e && e.text.length > 0),
+      "some streamed text is non-empty",
+    );
+    assert.equal(h.events.filter((e) => e.type === "turn.ended").at(-1), end, "turn.ended comes last");
+  });
+
+  for (const verdict of ["approve", "deny"] as const) {
+    test(
+      `${id}: an approval request is routed through hooks.request and its ${verdict} reaches the fake`,
+      opts,
+      async (t) => {
+        if (verdict === "deny" && fake.denySkip) return t.skip(fake.denySkip);
+        const h = harness(t, id, fake.approval);
+        await h.session.open();
+        const { ids } = await run(h, fake.approval);
+        await until(() => h.installed.verdicts(h).includes(verdict), `the fake to receive ${verdict}`);
+        const sent = h.drafts.map((draft) => (draft.kind === "command" ? "approve" : "deny"));
+        assert.ok(sent.includes(verdict), `hooks.request saw a request answered with ${verdict}`);
+        const nativeIds = h.drafts.map((draft) => draft.nativeId);
+        assert.equal(new Set(nativeIds).size, nativeIds.length, "each request has its own nativeId");
+        for (const draft of h.drafts) {
+          assert.equal(typeof draft.title, "string");
+          assert.equal(typeof draft.blocking, "boolean");
+          assert.ok(draft.nativeTurnId !== null && ids.includes(draft.nativeTurnId), "the request names its turn");
+        }
+      },
+    );
+  }
+
+  test(`${id}: interrupt ends the live turn as interrupted`, opts, async (t) => {
+    if (fake.interruptSkip) return t.skip(fake.interruptSkip);
+    const h = harness(t, id, fake.blocking);
+    await h.session.open();
+    const turn = await startLive(h, fake.blocking);
+    assert.equal(h.ended(turn), undefined, "the turn is still running before interrupt");
+    await h.session.interrupt();
+    const end = await until(() => h.ended(turn), "turn.ended after interrupt");
+    assert.equal(end.status, "interrupted", JSON.stringify(end));
+  });
+
+  test(`${id}: a process exit mid-turn is a typed transport failure`, opts, async (t) => {
+    const scenario = fake.crash === "kill" ? fake.blocking : fake.crash;
+    const h = harness(t, id, scenario);
+    await h.session.open();
+    const spawned = await h.spawned();
+    const turn = await (fake.crash === "kill" ? startLive(h, scenario) : h.start(scenario.prompts[0] ?? ""));
+    if (fake.crash === "kill") process.kill(-spawned.pgid, "SIGKILL");
+    await until(
+      () => h.events.some((e) => e.type === "exited") || h.ended(turn)?.status === "failed",
+      "an exit or failed turn",
+    );
+    const end = h.ended(turn);
+    if (end) {
+      assert.notEqual(end.status, "completed");
+      if (end.status === "failed") assert.equal(end.failure?.class, "transport", JSON.stringify(end));
+    }
+    assert.equal(h.session.isUsable?.() ?? false, false, "the session is no longer usable");
+    await assert.rejects(h.session.startTurn(99, "after crash", randomUUID()), { class: "transport" });
+  });
+
+  test(`${id}: close() reaps the provider's process group`, opts, async (t) => {
+    const h = harness(t, id, fake.blocking);
+    await h.session.open();
+    const spawned = await h.spawned();
+    await startLive(h, fake.blocking);
+    assert.ok(alive(spawned.pid), "the provider is alive before close");
+    await h.session.close();
+    // A leader that just exited can linger briefly as a zombie until Node reaps it.
+    await until(() => !alive(-spawned.pgid), "the process group to be gone", 2000);
+    assert.equal(processInfo(spawned.pid), null);
+    assert.throws(() => process.kill(spawned.pid, 0), { code: "ESRCH" });
+  });
+
+  test(`${id}: descriptor surface`, opts, async (t) => {
+    const descriptor: ProviderDescriptor = PROVIDERS[id];
+    assert.equal(providerFor(id), descriptor);
+    assert.equal(typeof descriptor.label, "string");
+    assert.ok(descriptor.label.length > 0);
+    assert.equal(typeof descriptor.configDirectory, "string");
+    assert.ok(descriptor.configDirectory.length > 0 && !descriptor.configDirectory.startsWith("/"));
+    assert.ok(descriptor.configDirEnv === undefined || /^[A-Z_]+$/.test(descriptor.configDirEnv));
+    assert.ok(["saved", "none"].includes(descriptor.folderTrust));
+    assert.equal(typeof descriptor.cliDecisions, "boolean");
+    const roots = descriptor.extraForbiddenStateRoots();
+    assert.ok(Array.isArray(roots));
+    assert.ok(roots.every((root) => typeof root === "string" && root.startsWith("/")));
+    assert.equal(typeof descriptor.scrubHostEnv, "function");
+    assert.equal(typeof descriptor.scrubHostEnv("PATH"), "boolean");
+    assert.equal(descriptor.scrubHostEnv("PATH"), false, "PATH is never scrubbed");
+    assert.ok(descriptor.panePreflight === undefined || typeof descriptor.panePreflight === "function");
+    assert.equal(typeof descriptor.checkAuth, "function");
+    assert.equal(typeof descriptor.createSession, "function");
+    const { spec } = fake.install(t, dirs(t, id), fake.auth.scenario);
+    assert.equal(await descriptor.checkAuth(spec.command, 10_000), fake.auth.expect);
+  });
+}
+
+test("PROVIDERS is exhaustive over PROVIDER_IDS", () => {
+  const exhaustive: Record<ProviderId, ProviderDescriptor> = PROVIDERS;
+  assert.deepEqual(Object.keys(exhaustive).sort(), [...PROVIDER_IDS].sort());
+  assert.deepEqual(Object.keys(FAKES).sort(), [...PROVIDER_IDS].sort());
+  assert.equal(providerFor("not-a-provider"), undefined);
+  assert.equal(providerFor("toString"), undefined);
+  const labels = PROVIDER_IDS.map((id) => PROVIDERS[id].label);
+  assert.equal(new Set(labels).size, labels.length, "labels are unique");
+  const dirsSeen = PROVIDER_IDS.map((id) => PROVIDERS[id].configDirectory);
+  assert.equal(new Set(dirsSeen).size, dirsSeen.length, "config folders are unique");
+});
+
+function rpcPair(timeoutLabel = "Fixture") {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const faults: RpcTransportError[] = [];
+  const notes: [string, unknown][] = [];
+  const rpc = new JsonRpc(
+    input,
+    output,
+    {
+      notification: (method, params) => notes.push([method, params]),
+      request: (method, params) => ({ method, params }),
+      fault: (error) => faults.push(error),
+    },
+    { versioned: true, label: timeoutLabel },
+  );
+  const sent: Record<string, unknown>[] = [];
+  output.setEncoding("utf8");
+  let buffer = "";
+  output.on("data", (chunk: string) => {
+    buffer += chunk;
+    for (let lf = buffer.indexOf("\n"); lf !== -1; lf = buffer.indexOf("\n")) {
+      sent.push(JSON.parse(buffer.slice(0, lf)) as Record<string, unknown>);
+      buffer = buffer.slice(lf + 1);
+    }
+  });
+  const feed = (frame: unknown) => input.write(`${typeof frame === "string" ? frame : JSON.stringify(frame)}\n`);
+  return { rpc, input, sent, faults, notes, feed };
+}
+
+test("JsonRpc correlates a request with its response and serves peer frames", async () => {
+  const { rpc, sent, notes, feed } = rpcPair();
+  const reply = rpc.call("ping", { n: 1 });
+  const frame = await until(() => sent.find((f) => f.method === "ping"), "ping frame");
+  assert.deepEqual(frame, { jsonrpc: "2.0", id: 1, method: "ping", params: { n: 1 } });
+  feed({ jsonrpc: "2.0", id: 1, result: { pong: true } });
+  assert.deepEqual(await reply, { pong: true });
+  feed({ jsonrpc: "2.0", method: "note", params: { a: 1 } });
+  feed({ jsonrpc: "2.0", id: "peer-1", method: "ask", params: { q: 2 } });
+  const answer = await until(() => sent.find((f) => f.id === "peer-1"), "peer reply");
+  assert.deepEqual(answer, { jsonrpc: "2.0", id: "peer-1", result: { method: "ask", params: { q: 2 } } });
+  assert.deepEqual(notes, [["note", { a: 1 }]]);
+  assert.equal(rpc.stopped, false);
+});
+
+test("JsonRpc rejects an error reply with RpcError and keeps the connection", async () => {
+  const { rpc, faults, feed } = rpcPair();
+  const reply = rpc.call("fail");
+  feed({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "nope", data: { why: "fixture" } } });
+  await assert.rejects(reply, (error: unknown) => {
+    assert.ok(error instanceof RpcError);
+    assert.equal(error.code, -32000);
+    assert.equal(error.message, "nope");
+    assert.deepEqual(error.data, { why: "fixture" });
+    return true;
+  });
+  assert.deepEqual(faults, []);
+  assert.equal(rpc.stopped, false);
+});
+
+test("JsonRpc faults on a truncated frame at end of stream and rejects pending calls", async () => {
+  const { rpc, input, faults } = rpcPair();
+  const pending = rpc.call("waiting", undefined, null);
+  input.write('{"jsonrpc":"2.0","id":1,"res');
+  input.end();
+  await assert.rejects(
+    pending,
+    (error: unknown) => error instanceof RpcTransportError && /Truncated/.test(error.message),
+  );
+  assert.equal(faults.length, 1);
+  assert.match(faults[0]?.message ?? "", /Truncated Fixture frame/);
+  assert.equal(rpc.stopped, true);
+  await assert.rejects(rpc.call("later"), RpcTransportError);
+});
+
+test("JsonRpc faults on a frame over the size limit", async () => {
+  const { rpc, input, faults } = rpcPair();
+  const pending = rpc.call("waiting", undefined, null);
+  const chunk = "x".repeat(4 * 1024 * 1024);
+  for (let i = 0; i < 9; i++) input.write(chunk);
+  await until(() => faults.length > 0, "size fault");
+  assert.match(faults[0]?.message ?? "", /exceeds the size limit/);
+  await assert.rejects(pending, /exceeds the size limit/);
+  assert.equal(rpc.stopped, true);
+});
+
+test("JsonRpc faults on a malformed frame", async () => {
+  const { rpc, faults, feed } = rpcPair();
+  feed("not-json");
+  await until(() => faults.length > 0, "invalid frame fault");
+  assert.match(faults[0]?.message ?? "", /Invalid Fixture frame/);
+  assert.equal(rpc.stopped, true);
+});
+
+test("JsonRpc times out a missing reply with RpcTimeoutError, and ignores the late reply", async () => {
+  const { rpc, faults, feed } = rpcPair();
+  await assert.rejects(rpc.call("slow", {}, 20), (error: unknown) => {
+    assert.ok(error instanceof RpcTimeoutError);
+    assert.ok(error instanceof RpcTransportError, "a timeout is still a transport error");
+    assert.match(error.message, /request timed out \(slow\)/);
+    return true;
+  });
+  feed({ jsonrpc: "2.0", id: 1, result: "late" });
+  await sleep(20);
+  assert.deepEqual(faults, []);
+  assert.equal(rpc.stopped, false);
+});
+
+// A JSON-RPC child: echoes each request's method, spawns a grandchild in its group, floods stderr, or exits.
+const CHILD = `
+const { spawn } = require("node:child_process");
+const rl = require("node:readline").createInterface({ input: process.stdin });
+const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\\n");
+rl.on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "grandchild") {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    send({ id, result: child.pid });
+  } else if (method === "noise") {
+    process.stderr.write("x".repeat(10000) + "END", () => send({ id, result: "ok" }));
+  } else if (method === "exit") {
+    process.exit(7);
+  } else send({ id, result: method });
+});
+rl.on("close", () => setTimeout(() => process.exit(0), 5000));
+`;
+
+function rpcChild(t: TestContext, extra: Partial<ConstructorParameters<typeof RpcProcess>[0]> = {}) {
+  const events: SessionEvent[] = [];
+  const faults: RpcTransportError[] = [];
+  let exitedCalls = 0;
+  const proc = new RpcProcess({
+    label: "Fixture child",
+    command: process.execPath,
+    args: ["-e", CHILD],
+    cwd: tmpdir(),
+    env: { PATH: process.env.PATH ?? "" },
+    versioned: true,
+    emit: (event) => events.push(event),
+    notification: () => undefined,
+    request: () => null,
+    onFault: (error) => faults.push(error),
+    onExited: () => exitedCalls++,
+    ...extra,
+  });
+  t.after(() => proc.close().catch(() => undefined));
+  const spawned = () => until(() => events.find((e): e is Spawned => e.type === "spawned"), "spawned");
+  const exited = () =>
+    until(() => events.find((e): e is Extract<SessionEvent, { type: "exited" }> => e.type === "exited"), "exited");
+  return { proc, events, faults, spawned, exited, exitedCalls: () => exitedCalls };
+}
+
+test("RpcProcess emits spawned with a verified process group and answers calls", opts, async (t) => {
+  const c = rpcChild(t);
+  const spawned = await c.spawned();
+  assert.equal(spawned.pid, c.proc.child.pid);
+  assert.equal(spawned.pgid, spawned.pid, "the child leads its own group");
+  assert.notEqual(spawned.pgid, processInfo(process.pid)?.pgid);
+  const info = processInfo(spawned.pid);
+  assert.equal(info?.pgid, spawned.pid);
+  assert.equal(info?.startedAt, spawned.startedAt);
+  assert.equal(await c.proc.rpc.call("hello"), "hello");
+  assert.equal(c.proc.usable, true);
+  assert.equal(
+    c.events.some((e) => e.type === "spawn.unverified"),
+    false,
+  );
+});
+
+test("RpcProcess close() reaps a grandchild in the group", opts, async (t) => {
+  const c = rpcChild(t, { graceMs: 50 });
+  const spawned = await c.spawned();
+  const grandchild = (await c.proc.rpc.call("grandchild")) as number;
+  assert.equal(processInfo(grandchild)?.pgid, spawned.pgid, "the grandchild shares the group");
+  await c.proc.close();
+  await until(() => !alive(grandchild) && !alive(-spawned.pgid), "the group to be gone", 3000);
+  assert.equal(c.proc.usable, false);
+  assert.equal(c.exitedCalls(), 1);
+  await assert.rejects(c.proc.rpc.call("after"), RpcTransportError);
+});
+
+test("RpcProcess keeps only the last 4 KiB of stderr", opts, async (t) => {
+  const c = rpcChild(t);
+  await c.spawned();
+  assert.equal(await c.proc.rpc.call("noise"), "ok");
+  void c.proc.rpc.call("exit").catch(() => undefined);
+  const exited = await c.exited();
+  assert.equal(exited.code, 7);
+  assert.equal(exited.stderrTail.length, 4096);
+  assert.ok(exited.stderrTail.endsWith("xEND"));
+});
+
+test("RpcProcess runs onExited and fails pending calls on an unexpected exit", opts, async (t) => {
+  const c = rpcChild(t);
+  const spawned = await c.spawned();
+  const pending = c.proc.rpc.call("exit", undefined, null);
+  await assert.rejects(
+    pending,
+    (error: unknown) => error instanceof RpcTransportError && /closed stdout|exited/.test(error.message),
+  );
+  const exited = await c.exited();
+  assert.deepEqual([exited.code, exited.signal], [7, null]);
+  assert.equal(c.exitedCalls(), 1);
+  assert.equal(c.proc.exited, true);
+  assert.equal(c.proc.usable, false);
+  await c.proc.close();
+  assert.equal(c.exitedCalls(), 1, "onExited runs once");
+  assert.equal(alive(-spawned.pgid), false);
+});
+
+// Provider-specific security perimeter and protocol edges, each against its real fake as a child process.
+
+/** Sets or removes an environment variable for one test and restores it afterwards. */
+function setEnv(t: TestContext, key: string, value: string | undefined): void {
+  const saved = process.env[key];
+  t.after(() => {
+    if (saved === undefined) delete process.env[key];
+    else process.env[key] = saved;
+  });
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+}
+
+const approveAll: Decide = async () => ({ kind: "approve" });
+const userFrames = (h: Harness) => h.installed.claude?.received().filter((frame) => frame.type === "user") ?? [];
+const claudeScenario = (name: string, claude: FakeClaudeScript, extra: Partial<Scenario> = {}): Scenario => ({
+  name,
+  prompts: [name],
+  claude,
+  ...extra,
+});
+
+test("claude: ANTHROPIC_* and CLAUDE_CODE_* credentials in the parent env never reach the CLI", opts, async (t) => {
+  setEnv(t, "ANTHROPIC_API_KEY", "sk-ant-contract-fixture");
+  setEnv(t, "ANTHROPIC_AUTH_TOKEN", "contract-fixture");
+  setEnv(t, "CLAUDE_CODE_OAUTH_TOKEN", "contract-fixture");
+  const scenario = claudeScenario("scrub", { turns: [{ text: "clean" }] });
+  const h = harness(t, "claude", scenario);
+  await h.session.open();
+  const {
+    ends: [end],
+  } = await run(h, scenario);
+  assert.equal(end?.status, "completed", JSON.stringify(end));
+  const [launch] = h.installed.claude?.launches() ?? [];
+  assert.ok(launch, "the fake CLI was launched");
+  for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]) {
+    assert.ok(!launch.env.includes(name), `${name} is scrubbed (saw ${launch.env.join(", ")})`);
+  }
+  assert.ok(launch.env.includes("CLAUDE_CONFIG_DIR"), "the worker's config folder is set");
+});
+
+test("claude: a non-plan account is refused as sign_in before any prompt", opts, async (t) => {
+  const accounts = [
+    { subscriptionType: "max", apiProvider: "firstParty", apiKeySource: "ANTHROPIC_API_KEY" },
+    { subscriptionType: "max", apiProvider: "bedrock" },
+    { apiProvider: "firstParty" },
+  ];
+  for (const account of accounts) {
+    const h = harness(t, "claude", claudeScenario("api-key", { account }));
+    await assert.rejects(h.session.open(), { class: "sign_in", code: "subscription_unverified" });
+    assert.equal(h.installed.claude?.launches().length, 1, JSON.stringify(account));
+    assert.deepEqual(userFrames(h), [], `no prompt was sent for ${JSON.stringify(account)}`);
+    await assert.rejects(h.session.startTurn(1, "after refusal", randomUUID()), { class: "transport" });
+  }
+});
+
+test("claude: checkAuth reports a non-plan auth status as unverified", opts, async (t) => {
+  const statuses = [
+    { loggedIn: true, authMethod: "api_key", apiProvider: "firstParty", subscriptionType: "max" },
+    { ...PLAN_AUTH_STATUS, apiProvider: "vertex" },
+    { ...PLAN_AUTH_STATUS, loggedIn: false },
+    { ...PLAN_AUTH_STATUS, subscriptionType: "" },
+  ];
+  for (const authStatus of statuses) {
+    const { spec } = FAKES.claude.install(t, dirs(t, "claude"), claudeScenario("auth", { authStatus }));
+    assert.equal(await PROVIDERS.claude.checkAuth(spec.command, 10_000), "unverified", JSON.stringify(authStatus));
+  }
+  const { spec } = FAKES.claude.install(t, dirs(t, "claude"), claudeScenario("auth", {}));
+  assert.equal(await PROVIDERS.claude.checkAuth(spec.command, 10_000), "signed_in");
+});
+
+test("claude: on-disk settings that make host state writable are refused before spawn", opts, async (t) => {
+  const h = harness(t, "claude", claudeScenario("writable-disk", {}));
+  const settings = { permissions: { additionalDirectories: [h.dirs.root] } };
+  writeFileSync(join(h.dirs.root, "claude-config", "settings.json"), JSON.stringify(settings));
+  await assert.rejects(h.session.open(), { class: "provider", code: "claude_host_state_writable" });
+  assert.deepEqual(h.installed.claude?.launches(), [], "the CLI never started");
+  assert.equal(
+    h.events.some((e) => e.type === "spawned"),
+    false,
+  );
+});
+
+test("claude: loaded remote settings that make host state writable are refused after spawn", opts, async (t) => {
+  const h = harness(t, "claude", claudeScenario("writable-remote", {}));
+  const policy = { permissions: { additionalDirectories: [h.dirs.jobDir] } };
+  h.installed.claude?.setScript({
+    settings: { effective: policy, sources: [{ source: "policySettings", settings: policy }] },
+  });
+  await assert.rejects(h.session.open(), { class: "provider", code: "claude_host_state_writable" });
+  assert.equal(h.installed.claude?.launches().length, 1, "the CLI started, so the refusal came from get_settings");
+  const asked = h.installed.claude?.received().some((frame) => {
+    const request = frame.request as { subtype?: string } | undefined;
+    return frame.type === "control_request" && request?.subtype === "get_settings";
+  });
+  assert.ok(asked, "the host asked the running CLI for its loaded settings");
+  assert.deepEqual(userFrames(h), []);
+});
+
+test("claude: a regular Write to the canonical report is approved by policy and logged", opts, async (t) => {
+  const h = harness(t, "claude", { name: "report", prompts: ["write the report"] });
+  const tool = { name: "Write", input: { file_path: h.dirs.report, content: "done\n" } };
+  h.installed.claude?.setScript({ turns: [{ tool }] });
+  await h.session.open();
+  const {
+    ends: [end],
+  } = await run(h, { name: "report", prompts: ["write the report"] });
+  assert.equal(end?.status, "completed", JSON.stringify(end));
+  assert.deepEqual(h.drafts, [], "hooks.request was not asked");
+  assert.deepEqual(
+    h.policy.map(({ outcome, method }) => ({ outcome, method })),
+    [{ outcome: "approve", method: "Write" }],
+  );
+  assert.equal(readFileSync(h.dirs.report, "utf8"), "done\n");
+  const log = readFileSync(join(h.dirs.jobDir, "approvals.log"), "utf8");
+  assert.match(log, /approved write .*result\.md" by:policy/);
+  assert.deepEqual(h.installed.verdicts(h), ["approve"]);
+});
+
+for (const link of ["symlink", "hardlink"] as const) {
+  test(`claude: a ${link} at the canonical report name is routed to hooks.request`, opts, async (t) => {
+    const h = harness(t, "claude", { name: link, prompts: ["write the report"], decide: byKind });
+    const target = join(h.dirs.root, "elsewhere.md");
+    writeFileSync(target, "original\n");
+    if (link === "symlink") symlinkSync(target, h.dirs.report);
+    else linkSync(target, h.dirs.report);
+    const tool = { name: "Write", input: { file_path: h.dirs.report, content: "redirected\n" } };
+    h.installed.claude?.setScript({ turns: [{ tool }] });
+    await h.session.open();
+    const {
+      ends: [end],
+    } = await run(h, { name: link, prompts: ["write the report"] });
+    assert.equal(end?.status, "completed", JSON.stringify(end));
+    assert.deepEqual(
+      h.drafts.map(({ kind, method, paths }) => ({ kind, method, paths })),
+      [{ kind: "file_change", method: "Write", paths: [h.dirs.report] }],
+    );
+    assert.deepEqual(h.policy, [], "no policy approval");
+    assert.deepEqual(h.installed.verdicts(h), ["deny"]);
+    assert.equal(readFileSync(target, "utf8"), "original\n", "the link target is untouched");
+    assert.throws(() => readFileSync(join(h.dirs.jobDir, "approvals.log")), { code: "ENOENT" });
+  });
+}
+
+test("claude: fast mode is confirmed on init and on the result when the CLI reports it on", opts, async (t) => {
+  const scenario = claudeScenario(
+    "fast-on",
+    { fastModeState: "on", turns: [{ text: "quick" }] },
+    { spec: { speed: "fast" } },
+  );
+  const h = harness(t, "claude", scenario);
+  const ready = await h.session.open();
+  assert.equal(ready.speed, "fast");
+  assert.equal(ready.effective.fastMode, true);
+  assert.ok(h.installed.claude?.launches()[0]?.args.includes("--settings"), "fast mode is passed as flag settings");
+  const {
+    ends: [end],
+  } = await run(h, scenario);
+  assert.equal(end?.status, "completed", JSON.stringify(end));
+  assert.equal(end?.speed, "fast");
+});
+
+for (const fastModeState of ["off", "cooldown"] as const) {
+  test(`claude: fast mode ${fastModeState} on init is refused before any prompt`, opts, async (t) => {
+    const scenario = claudeScenario(`fast-${fastModeState}`, { fastModeState }, { spec: { speed: "fast" } });
+    const h = harness(t, "claude", scenario);
+    await assert.rejects(h.session.open(), (error: unknown) => {
+      const failure = error as { class?: string; code?: string; retryable?: boolean };
+      assert.equal(failure.class, "model_unavailable");
+      assert.equal(failure.code, "speed_unavailable");
+      assert.equal(failure.retryable, fastModeState === "cooldown");
+      return true;
+    });
+    assert.deepEqual(userFrames(h), []);
+  });
+}
+
+const OPENCODE_MODEL = "deepseek/deepseek-v4-pro";
+const OPENCODE_EFFORT = "high";
+
+/** Makes the installed ACP wrapper record the child's environment before it execs the fake. */
+function recordEnv(h: Harness): () => string[] {
+  const wrapper = h.installed.spec.command;
+  const file = join(h.dirs.root, "child.env");
+  const [shebang, ...rest] = readFileSync(wrapper, "utf8").split("\n");
+  writeFileSync(wrapper, [shebang, `env > ${quote(file)}`, ...rest].join("\n"), { mode: 0o755 });
+  return () => readFileSync(file, "utf8").split("\n");
+}
+
+const opencodeConfig = (trust: HostSpec["trust"]): Scenario => ({
+  name: "opencode-config",
+  prompts: [],
+  spec: { model: OPENCODE_MODEL, effort: OPENCODE_EFFORT, trust },
+});
+
+test("opencode: config mode selects the model then the effort", opts, async (t) => {
+  const h = harness(t, "opencode", opencodeConfig({ folder: true, hooks: false, reason: "contract" }));
+  const ready = await h.session.open();
+  assert.equal(ready.model, OPENCODE_MODEL);
+  assert.equal(ready.effective.reasoningEffort, OPENCODE_EFFORT);
+});
+
+test(
+  "opencode: project config is suppressed and in-workdir overrides scrubbed unless hooks are explicitly trusted",
+  opts,
+  async (t) => {
+    const suppressed = ["OPENCODE_CONFIG_PROJECT_DISABLE=1", "OPENCODE_DISABLE_PROJECT_CONFIG=1"];
+    setEnv(t, "OPENCODE_CONFIG_PROJECT_DISABLE", undefined);
+    setEnv(t, "OPENCODE_DISABLE_PROJECT_CONFIG", undefined);
+    setEnv(t, "OPENCODE_CONFIG", "./opencode.json");
+    setEnv(t, "OPENCODE_CONFIG_DIR", undefined);
+    const untrusted = [
+      { folder: true, hooks: false, reason: "unset" },
+      { folder: true, hooks: false, explicitHooks: false, reason: "explicitly false" },
+    ];
+    for (const trust of untrusted) {
+      const h = harness(t, "opencode", opencodeConfig(trust));
+      process.env.OPENCODE_CONFIG_DIR = join(h.dirs.workdir, ".opencode");
+      const env = recordEnv(h);
+      await h.session.open();
+      await h.session.close();
+      const lines = env();
+      for (const entry of suppressed) assert.ok(lines.includes(entry), `${entry} (${trust.reason})`);
+      assert.ok(
+        !lines.some((line) => line.startsWith("OPENCODE_CONFIG=")),
+        `relative OPENCODE_CONFIG (${trust.reason})`,
+      );
+      assert.ok(!lines.some((line) => line.startsWith("OPENCODE_CONFIG_DIR=")), `in-workdir dir (${trust.reason})`);
+    }
+
+    // An explicitly trusted child loads project config even when this process inherited suppression.
+    process.env.OPENCODE_CONFIG_PROJECT_DISABLE = "1";
+    process.env.OPENCODE_DISABLE_PROJECT_CONFIG = "1";
+    const h = harness(
+      t,
+      "opencode",
+      opencodeConfig({ folder: true, hooks: true, explicitHooks: true, reason: "trusted" }),
+    );
+    process.env.OPENCODE_CONFIG_DIR = join(h.dirs.workdir, ".opencode");
+    const env = recordEnv(h);
+    await h.session.open();
+    await h.session.close();
+    const lines = env();
+    assert.ok(!lines.some((line) => line.startsWith("OPENCODE_CONFIG_PROJECT_DISABLE=")));
+    assert.ok(!lines.some((line) => line.startsWith("OPENCODE_DISABLE_PROJECT_CONFIG=")));
+    assert.ok(lines.includes("OPENCODE_CONFIG=./opencode.json"));
+    assert.ok(lines.includes(`OPENCODE_CONFIG_DIR=${join(h.dirs.workdir, ".opencode")}`));
+  },
+);
+
+for (const mode of ["opencode-report-symlink", "opencode-report-hardlink"] as const) {
+  test(`opencode: ${mode} is not approved by policy and reaches hooks.request`, opts, async (t) => {
+    const scenario: Scenario = { name: mode, prompts: ["negative"], decide: byKind };
+    const h = harness(t, "opencode", scenario);
+    await h.session.open();
+    const {
+      ends: [end],
+    } = await run(h, scenario);
+    assert.equal(end?.status, "completed", JSON.stringify(end));
+    assert.deepEqual(
+      h.drafts.map(({ nativeId, kind }) => ({ nativeId, kind })),
+      [{ nativeId: "301", kind: "file_change" }],
+    );
+    assert.deepEqual(h.policy, []);
+    if (mode === "opencode-report-symlink")
+      assert.equal(readFileSync(join(h.dirs.jobDir, "decoy.md"), "utf8"), "decoy\n");
+    else assert.equal(readFileSync(h.dirs.report, "utf8"), "already written\n");
+    assert.throws(() => readFileSync(join(h.dirs.jobDir, "approvals.log")), { code: "ENOENT" });
+  });
+}
+
+const elicitation = {
+  method: "mcpServer/elicitation/request",
+  params: {
+    ...{ threadId: "fixture-thread", turnId: null, serverName: "computer-use", mode: "form" },
+    ...{ message: "Allow Computer Use to use Calculator?", requestedSchema: { type: "object", properties: {} } },
+    _meta: {
+      ...{ connector_id: "computer-use", codex_approval_kind: "mcp_tool_call" },
+      ...{ tool_name: "click", tool_params: { app: "com.apple.calculator" } },
+    },
+  },
+};
+
+test(
+  "codex: computer-use elicitation asks hooks.request; any other elicitation is declined by policy",
+  opts,
+  async (t) => {
+    const requests = [
+      { id: 40, ...elicitation },
+      { id: 41, ...elicitation, params: { ...elicitation.params, serverName: "another-server" } },
+    ];
+    const scenario: Scenario = {
+      name: "requests",
+      prompts: ["fixture"],
+      settle: false,
+      decide: approveAll,
+      codex: { requests },
+    };
+    const h = harness(t, "codex", scenario);
+    await h.session.open();
+    const [turn] = (await run(h, scenario)).ids;
+    const wire = () =>
+      readFileSync(join(h.dirs.root, "wire.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { id?: unknown; method?: string; result?: { action?: string } });
+    const replies = await until(() => {
+      const frames = wire().filter((frame) => !frame.method && frame.result?.action);
+      return frames.length === 2 ? new Map(frames.map((frame) => [frame.id, frame.result?.action])) : undefined;
+    }, "both elicitation replies");
+    assert.deepEqual([replies.get(40), replies.get(41)], ["accept", "decline"]);
+    assert.deepEqual(
+      h.drafts.map(({ nativeId, nativeTurnId, kind, method }) => ({ nativeId, nativeTurnId, kind, method })),
+      [{ nativeId: "40", nativeTurnId: turn, kind: "permission", method: elicitation.method }],
+    );
+    assert.deepEqual(h.policy, [{ outcome: "deny", method: elicitation.method, nativeId: "41", nativeTurnId: null }]);
+  },
+);
+
+test("codex: a requested service tier is verified on open and reported on turn end", opts, async (t) => {
+  const scenario: Scenario = {
+    name: "immediate",
+    prompts: ["fixture"],
+    codex: { thread: { serviceTier: "priority" } },
+    spec: { speed: "priority" },
+  };
+  const h = harness(t, "codex", scenario);
+  const ready = await h.session.open();
+  assert.equal(ready.speed, "priority");
+  assert.equal(ready.effective.serviceTier, "priority");
+  const {
+    ends: [end],
+  } = await run(h, scenario);
+  assert.equal(end?.status, "completed", JSON.stringify(end));
+  assert.equal(end?.speed, "priority");
+});
+
+test("codex: a service tier Codex did not apply is refused as speed_unavailable", opts, async (t) => {
+  for (const thread of [{ serviceTier: null }, { serviceTier: "default" }]) {
+    const scenario: Scenario = { name: "immediate", prompts: [], codex: { thread }, spec: { speed: "priority" } };
+    const h = harness(t, "codex", scenario);
+    await assert.rejects(h.session.open(), { class: "model_unavailable", code: "speed_unavailable" });
+    const started = readFileSync(join(h.dirs.root, "wire.jsonl"), "utf8").includes('"method":"turn/start"');
+    assert.equal(started, false, "no turn was sent");
+  }
+});
+
+test("muse: the requested model and effort are confirmed and a one-shot approval completes", opts, async (t) => {
+  const scenario: Scenario = {
+    name: "one-shot",
+    prompts: ["one-shot"],
+    approvals: "ask",
+    decide: approveAll,
+    spec: { model: "muse-ember-1.0", effort: "low" },
+  };
+  const h = harness(t, "muse", scenario);
+  const ready = await h.session.open();
+  assert.equal(ready.model, "muse-ember-1.0");
+  assert.equal(ready.effective.reasoningEffort, "low");
+  assert.equal(ready.effective.approvalMode, "promptUnmatched");
+  const {
+    ends: [end],
+  } = await run(h, scenario);
+  assert.equal(end?.status, "completed", JSON.stringify(end));
+  assert.deepEqual(
+    h.drafts.map(({ kind, nativeTurnId }) => ({ kind, nativeTurnId })),
+    [{ kind: "command", nativeTurnId: end?.nativeTurnId }],
+  );
+  assert.deepEqual(h.installed.verdicts(h), ["approve"]);
+});
+
+test("muse: a steer resolves only after both the ack and the steered item arrive", opts, async (t) => {
+  const scenario: Scenario = { name: "steer", prompts: ["steer"], spec: { effort: "high" } };
+  const h = harness(t, "muse", scenario);
+  await h.session.open();
+  const turn = await h.start("steer");
+  await h.session.steer?.(turn, "more", randomUUID());
+  const end = await until(() => h.ended(turn), "turn.ended after steer");
+  assert.equal(end.status, "completed", JSON.stringify(end));
+});
+
+test("muse: a steer after the turn ended is refused with SteerRefused", opts, async (t) => {
+  const scenario: Scenario = { name: "steer-late", prompts: ["steer-late"], spec: { effort: "high" } };
+  const h = harness(t, "muse", scenario);
+  await h.session.open();
+  const turn = await h.start("steer-late");
+  await assert.rejects(
+    h.session.steer?.(turn, "more", randomUUID()) ?? Promise.resolve(),
+    (error: unknown) => error instanceof SteerRefused && /already finished/.test(error.message),
+  );
+  await h.session.interrupt();
+  assert.equal((await until(() => h.ended(turn), "turn.ended after interrupt")).status, "interrupted");
+});

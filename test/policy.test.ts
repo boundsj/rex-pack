@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { allowsClaudeReportWrite, logReportWrite } from "../src/providers/policy.ts";
+import { allowsClaudeReportWrite, logReportWrite } from "../src/providers/shared.ts";
 
 function directory(t: TestContext) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "rex-claude-policy-"));

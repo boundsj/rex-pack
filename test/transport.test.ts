@@ -14,7 +14,8 @@ import { saveScreen, screenPath } from "../src/jobfiles.ts";
 import { cleanup, followUp, launch, transportFor, wait, type Ctx } from "../src/jobs.ts";
 import { Store, type Job } from "../src/store.ts";
 import { HostTransport } from "../src/transports/host.ts";
-import { adapters, opencodeAcp, resolveWorker } from "../src/workers.ts";
+import { opencodeAcp } from "../src/providers/registry.ts";
+import { adapters, resolveWorker } from "../src/workers.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 
 function setup(t: TestContext, config: Config = {}) {

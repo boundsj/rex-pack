@@ -22,7 +22,7 @@ import { readEvents } from "../src/host/eventlog.ts";
 import { socketFor } from "../src/host/hoststate.ts";
 import { TOOL_NAMES } from "../src/mcp/tools.ts";
 import { HostSpec } from "../src/protocol/host.ts";
-import { CLAUDE_SDK_VERSION } from "../src/providers/claude-errors.ts";
+import { CLAUDE_SDK_VERSION } from "../src/providers/errors.ts";
 
 test("packed CLI and host work before and after installing the optional Claude SDK", async (t) => {
   const repo = fileURLToPath(new URL("../", import.meta.url));

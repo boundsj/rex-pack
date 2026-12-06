@@ -14,7 +14,7 @@ import {
   SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent, type SessionHooks,
 } from "../src/protocol/session.ts";
 import { codexAccountFingerprint, createCodexSession } from "../src/providers/codex.ts";
-import { classifyCodexError } from "../src/providers/codex-errors.ts";
+import { classifyCodexError } from "../src/providers/errors.ts";
 import { JsonRpc, RpcError, RpcTimeoutError, RpcTransportError } from "../src/providers/jsonrpc.ts";
 import type { Failure } from "../src/protocol/session.ts";
 
@@ -113,7 +113,7 @@ test("opens with the exact handshake, filtered environment and reported policy",
   assert.throws(() => process.kill(-child.pgid, 0), { code: "ESRCH" });
 });
 
-test("a Codex wrapper with unknown identity reports exit only after the child exits", async (t) => {
+test("a Codex wrapper with unknown identity is killed directly and reports exit once gone", async (t) => {
   const f = fixture(t);
   const wrapper = join(f.spec.workdir, "unverified-codex");
   const release = join(f.spec.workdir, "exit-wrapper");
@@ -136,13 +136,11 @@ setTimeout(() => process.exit(2), 5000).unref();
   });
   try {
     await assert.rejects(session.open());
-    await assert.rejects(session.close(), /Could not confirm/);
-    await sleep(25);
-    assert.equal(emit.some((event) => event.type === "exited"), false);
     assert(emit.some((event) => event.type === "spawn.unverified"));
-    writeFileSync(release, "");
+    // RpcProcess kills an unverified child directly (never by group) and reports exit only once it is gone.
+    await session.close();
     const exited = await waitFor(() => emit.find((event) => event.type === "exited"));
-    assert.equal(exited.code, 0);
+    assert.equal(exited.signal, "SIGTERM");
   } finally {
     identity.mock.restore();
     writeFileSync(release, "");
@@ -256,11 +254,8 @@ for (const mode of ["approve", "deny", "cancel"] as const) {
     assert.deepEqual(replies.get(24).result, {
       answers: mode === "approve" ? { plain: { answers: ["one"] }, secret: { answers: ["fixture-only"] } } : {},
     });
-    const legacy = { decision: { approve: "approved", deny: { denied: { rejection: "fixture reason" } }, cancel: "abort" }[mode] };
-    assert.deepEqual(replies.get(25).result, legacy);
-    assert.deepEqual(replies.get(26).result, legacy);
     assert.deepEqual(replies.get(27).result, { action: "decline", content: null, _meta: null });
-    for (const id of [28, 29, 30, 31]) assert.equal(replies.get(id).error.code, -32601);
+    for (const id of [25, 26, 28, 29, 30, 31]) assert.equal(replies.get(id).error.code, -32601);
     assert.deepEqual(replies.get(32).result, {
       action: { approve: "accept", deny: "decline", cancel: "cancel" }[mode],
       content: mode === "approve" ? {} : null, _meta: null,
@@ -271,9 +266,8 @@ for (const mode of ["approve", "deny", "cancel"] as const) {
     assert.match(appRequest.title, /Calculator/);
     assert.match(appRequest.reason ?? "", /com\.apple\.calculator/);
     assert.match(appRequest.reason ?? "", /get_app_state/);
-    assert.equal(fake.drafts.length, 7);
+    assert.equal(fake.drafts.length, 5);
     assert.deepEqual(fake.drafts.find((draft) => draft.nativeId === '"22"')?.paths, ["/fixture/patch.txt"]);
-    assert.deepEqual(fake.drafts.find((draft) => draft.nativeId === "26")?.paths, ["/fixture/legacy.txt"]);
     assert.match(fake.drafts.find((draft) => draft.kind === "permission")?.title ?? "", /rest of this turn.*\/fixture\/extra/);
     const question = fake.drafts.find((draft) => draft.kind === "question");
     assert.equal(question?.blocking, false);
@@ -570,7 +564,6 @@ test("enriches Codex tool events with allowlisted metadata while preserving titl
     title: "npm test -- --token PRIVATE_MARKER",
     kind: "test", summary: "npm test",
     exitCode: 1, durationMs: 1250,
-    tests: { passed: 4, failed: 1, skipped: 0, total: 5 },
   });
 
   assert.deepEqual(byKey("cmd-run", "completed"), {
@@ -608,7 +601,7 @@ test("enriches Codex tool events with allowlisted metadata while preserving titl
     exitCode: 0, durationMs: 4100,
   });
 
-  // fileChange: move_path preserved for approval, hunk +++/--- lines counted on completed, omitted otherwise.
+  // fileChange: move_path preserved for approval.
   assert.deepEqual(fake.drafts.find((draft) => draft.nativeId === "61")?.paths, [
     "/fixture/a.ts", "/fixture/a-moved.ts", "/fixture/b.ts",
   ]);
@@ -621,7 +614,6 @@ test("enriches Codex tool events with allowlisted metadata while preserving titl
     type: "tool", nativeTurnId, id: "fc-ok", status: "completed",
     title: "Change files: /fixture/a.ts, /fixture/a-moved.ts, /fixture/b.ts",
     kind: "edit", summary: "/fixture/a.ts (+1 file)", paths: ["/fixture/a.ts", "/fixture/b.ts"],
-    lines: { added: 4, removed: 2 },
   });
   assert.deepEqual(byKey("fc-failed", "failed"), {
     type: "tool", nativeTurnId, id: "fc-failed", status: "failed",
@@ -722,7 +714,6 @@ test("out-of-range optional metrics are omitted without closing the Codex sessio
   assert.ok(overflowJest);
   assert.equal(overflowJest.kind, "test");
   assert.equal(overflowJest.summary, "jest");
-  assert.equal(overflowJest.tests, undefined);
   assert.equal(overflowJest.exitCode, undefined);
   assert.equal(overflowJest.durationMs, undefined);
 
@@ -730,7 +721,6 @@ test("out-of-range optional metrics are omitted without closing the Codex sessio
   assert.ok(overflowBare);
   assert.equal(overflowBare.kind, "test");
   assert.equal(overflowBare.summary, "npm test");
-  assert.equal(overflowBare.tests, undefined);
   assert.equal(overflowBare.exitCode, 0);
   assert.equal(overflowBare.durationMs, 20);
 

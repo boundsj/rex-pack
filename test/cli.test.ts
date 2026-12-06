@@ -13,7 +13,7 @@ import { main } from "../src/cli.ts";
 import type { Config } from "../src/config.ts";
 import { randomUUID } from "node:crypto";
 import { HostTransport } from "../src/transports/host.ts";
-import { providers } from "../src/providers/index.ts";
+import { PROVIDERS as providers } from "../src/providers/registry.ts";
 import { hostDirectory, readHostLease, socketFor, stopRecordPath, turnInputPath, writeStopIntent } from "../src/host/hoststate.ts";
 import { readEvents } from "../src/host/eventlog.ts";
 import { HostSpec, LogEvent } from "../src/protocol/host.ts";

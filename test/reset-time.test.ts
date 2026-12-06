@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { OVERDUE_RESET_CAP_MS, parseResetTime, validateResetWindow } from "../src/host/reset-time.ts";
+import { OVERDUE_RESET_CAP_MS, parseResetTime, validateResetWindow } from "../src/providers/reset-time.ts";
 
 // 2026-12-01 12:00 PST, 15:00 EST.
 const NOW = Date.parse("2026-12-01T20:00:00.000Z");

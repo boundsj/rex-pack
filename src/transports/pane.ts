@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { closePane, realClock, send, start, waitTurn, type Clock, type Dispatch, type HandledApprovals } from "../driver.ts";
 import { resultPath, saveScreen, screenPath } from "../jobfiles.ts";
 import { Failure, type Decision } from "../protocol/session.ts";
-import { claudePaneCommand } from "../providers/claude-pane.ts";
+import { providerFor } from "../providers/registry.ts";
 import { paneState, type Rex, type StatusRecord } from "../rex.ts";
 import type { Job } from "../store.ts";
 import type { LaunchOutcome, LaunchSpec, Transport, TurnOutcome } from "../transport.ts";
@@ -44,10 +44,10 @@ export class PaneTransport implements Transport {
     // The pane runs the file launch located from the caller's folder, never a bare name its own
     // folder could resolve differently. `worker.command` stays the configured name for display.
     const executable = spec.located ?? worker.command;
-    const preflightDir = worker.adapter.name === "claude"
-      ? mkdtempSync(join(dirname(job.job_dir), ".claude-preflight-")) : null;
+    const preflight = providerFor(worker.adapter.name)?.panePreflight;
+    const preflightDir = preflight ? mkdtempSync(join(dirname(job.job_dir), `.${worker.adapter.name}-preflight-`)) : null;
     const report = preflightDir && join(preflightDir, "failure.json");
-    const pane = report ? claudePaneCommand(executable, args, report, worker.speed) : { command: executable, args };
+    const pane = preflight && report ? preflight(executable, args, report, worker.speed) : { command: executable, args };
     let started: LaunchOutcome;
     try {
       const result = await start(this.rex, {
