@@ -8,7 +8,7 @@
 ### 🧪 Testing and proof
 
 - [ ] `npm run check && npm test && npm run test:pack`
-- [ ] Live run if behavior changed: `REX_PACK_LIVE=1 npm run test:live -- ...` (see `docs/live-verification.md`)
+- Live verification (`REX_PACK_LIVE=1 npm run test:live -- ...`, see `docs/live-verification.md`): ran / not run (note flags or reason)
 - Not tested:
 
 ### ⚠️ Caveats and tradeoffs
