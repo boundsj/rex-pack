@@ -8,6 +8,8 @@
       "src/ui/**",
       "src/sys/**",
       "src/providers/**",
+      "src/host/**",
+      "src/resume.ts",
       "src/secrets.ts",
       "src/trust.ts",
       "test/helpers/**",

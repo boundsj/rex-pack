@@ -1,15 +1,23 @@
-// Scripted provider used by source-level integration tests and opt-in Rex smoke checks.
-import { spawn, type ChildProcess } from "node:child_process";
+// Scripted provider for host tests: test/helpers/fake-host.ts runs the real host loop with it.
+import { type ChildProcess, spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { processInfo } from "./hoststate.ts";
-import type { HostSpec } from "../protocol/host.ts";
+import type { HostSpec } from "../../src/protocol/host.ts";
 import {
-  Failure, PolicyDecision, RequestDraft, SteerRefused, ToolOptionalFields,
-  type Decision, type ProviderSession, type SessionHooks, type TurnInspection, type TurnProbeResult,
-} from "../protocol/session.ts";
+  type Decision,
+  Failure,
+  PolicyDecision,
+  type ProviderSession,
+  RequestDraft,
+  type SessionHooks,
+  SteerRefused,
+  ToolOptionalFields,
+  type TurnInspection,
+  type TurnProbeResult,
+} from "../../src/protocol/session.ts";
+import { processInfo } from "../../src/sys/process.ts";
 
 const FakeTool = z.strictObject({
   id: z.string(),
@@ -47,9 +55,13 @@ const Step = z.strictObject({
   policyDecisions: z.array(PolicyDecision.omit({ nativeTurnId: true })).default([]),
   ignoreInterrupt: z.boolean().default(false),
   startFailure: Failure.optional(),
-  requests: z.array(RequestDraft.omit({ nativeTurnId: true }).extend({
-    withdrawMs: z.int().nonnegative().optional(),
-  })).default([]),
+  requests: z
+    .array(
+      RequestDraft.omit({ nativeTurnId: true }).extend({
+        withdrawMs: z.int().nonnegative().optional(),
+      }),
+    )
+    .default([]),
   waitForRequests: z.boolean().default(true),
   // "steer" holds the turn until a steer arrives, then writes the report and completes.
   ending: z.enum(["completed", "hold", "exited", "steer"]).default("completed"),
@@ -88,10 +100,12 @@ const Script = z.strictObject({
   // probeTurn() answers this (a turn's own `probe` wins). Without either, the fake has no probeTurn.
   probeResult: ProbeResult.optional(),
   // verifyIdentity() answers this. Without it, the fake has no verifyIdentity.
-  verifyIdentityResult: z.strictObject({
-    accountFingerprint: z.string().min(1).nullable(),
-    effectiveModel: z.string().min(1).nullable(),
-  }).optional(),
+  verifyIdentityResult: z
+    .strictObject({
+      accountFingerprint: z.string().min(1).nullable(),
+      effectiveModel: z.string().min(1).nullable(),
+    })
+    .optional(),
   readySpeed: z.string().nullable().optional(),
   openDelayMs: z.int().nonnegative().default(0),
   openFailure: Failure.optional(),
@@ -134,7 +148,9 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
     active = null;
     activeStep = undefined;
     hooks.emit({
-      type: "turn.ended", nativeTurnId, status,
+      type: "turn.ended",
+      nativeTurnId,
+      status,
       ...(step?.speed !== undefined ? { speed: step.speed } : {}),
       ...(step?.speedNote !== undefined ? { speedNote: step.speedNote } : {}),
     });
@@ -143,10 +159,13 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
   const run = (nativeTurnId: string, step: Step | undefined, text: string): void => {
     const requests = (step?.requests ?? []).map(({ withdrawMs, ...draft }) => {
       const withdrawn = new AbortController();
-      const timeout = withdrawMs === undefined ? undefined : setTimeout(() => {
-        withdrawn.abort();
-        hooks.emit({ type: "request.withdrawn", nativeId: draft.nativeId });
-      }, withdrawMs).unref();
+      const timeout =
+        withdrawMs === undefined
+          ? undefined
+          : setTimeout(() => {
+              withdrawn.abort();
+              hooks.emit({ type: "request.withdrawn", nativeId: draft.nativeId });
+            }, withdrawMs).unref();
       return hooks.request({ ...draft, nativeTurnId }, withdrawn.signal).finally(() => clearTimeout(timeout));
     });
     const toolsWork = (async () => {
@@ -183,7 +202,7 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         const report = step.report;
         const summary = decisions.map((decision) => decision.kind).join(",");
         const answersSummary = decisions
-          .map((decision) => decision.kind === "answer" ? JSON.stringify(decision.answers) : decision.kind)
+          .map((decision) => (decision.kind === "answer" ? JSON.stringify(decision.answers) : decision.kind))
           .join(",");
         writeReport = async () => {
           // Distinguish the acceptance timestamp from even an immediate fake report.
@@ -199,7 +218,9 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         };
       }
       if (step?.ending === "steer" && steers.length === 0) {
-        await new Promise<void>((resolve) => { steerArrived = resolve; });
+        await new Promise<void>((resolve) => {
+          steerArrived = resolve;
+        });
       }
       if (writeReport) {
         await writeReport();
@@ -220,15 +241,24 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
     capabilities: { approvals: true, questions: true, interrupt: true, modelList: "none" },
     async open() {
       if (script.child) {
-        const detached = spawn(process.execPath, ["-e", `
+        const detached = spawn(
+          process.execPath,
+          [
+            "-e",
+            `
           ${script.child === "ignore-term" ? 'process.on("SIGTERM", () => {});' : ""}
           setInterval(() => {}, 1000);
-        `], { detached: true, stdio: "ignore", env: {} });
+        `,
+          ],
+          { detached: true, stdio: "ignore", env: {} },
+        );
         child = detached;
-        childExit = new Promise<void>((resolve) => detached.once("exit", (code, signal) => {
-          hooks.emit({ type: "exited", code, signal, stderrTail: "" });
-          resolve();
-        }));
+        childExit = new Promise<void>((resolve) =>
+          detached.once("exit", (code, signal) => {
+            hooks.emit({ type: "exited", code, signal, stderrTail: "" });
+            resolve();
+          }),
+        );
         await new Promise<void>((resolve, reject) => {
           detached.once("spawn", resolve);
           detached.once("error", reject);
@@ -250,7 +280,10 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         if (script.resumeAccountFingerprint !== undefined) accountFingerprint = script.resumeAccountFingerprint;
         if (script.resumeEffectiveModel !== undefined) effectiveModel = script.resumeEffectiveModel;
         const mismatch = (message: string): z.infer<typeof Failure> => ({
-          class: "provider", message, code: "resume_identity_mismatch", retryable: false,
+          class: "provider",
+          message,
+          code: "resume_identity_mismatch",
+          retryable: false,
         });
         const expectedAccount = spec.resume.expectedAccountFingerprint ?? null;
         if (expectedAccount !== null && accountFingerprint !== expectedAccount) {
@@ -266,14 +299,19 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         setTimeout(() => {
           if (closed) return;
           hooks.emit({
-            type: "session.identified", nativeSessionId,
-            ...(script.identifyAccountFingerprint !== undefined ? { accountFingerprint: script.identifyAccountFingerprint } : {}),
+            type: "session.identified",
+            nativeSessionId,
+            ...(script.identifyAccountFingerprint !== undefined
+              ? { accountFingerprint: script.identifyAccountFingerprint }
+              : {}),
             ...(script.identifyEffectiveModel !== undefined ? { effectiveModel: script.identifyEffectiveModel } : {}),
           });
         }, script.identifyDelayMs);
       }
       return {
-        model: script.model, account: null, effective: { fake: true },
+        model: script.model,
+        account: null,
+        effective: { fake: true },
         ...(script.readySpeed !== undefined ? { speed: script.readySpeed } : {}),
         ...(script.nativeSessionId !== undefined ? { nativeSessionId: script.nativeSessionId } : {}),
         ...(accountFingerprint !== undefined ? { accountFingerprint } : {}),
@@ -297,8 +335,10 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         const scripted = step.failAfterConfirm;
         const resetInMs = step.resetInMs;
         setTimeout(() => {
-          const failure: z.infer<typeof Failure> = resetInMs === undefined ? scripted
-            : { ...scripted, resetAt: new Date(Date.now() + resetInMs).toISOString() };
+          const failure: z.infer<typeof Failure> =
+            resetInMs === undefined
+              ? scripted
+              : { ...scripted, resetAt: new Date(Date.now() + resetInMs).toISOString() };
           if (closed || active !== nativeTurnId) return;
           // The turn's model, reported before it fails.
           if (step.model) hooks.emit({ type: "model", nativeTurnId, model: step.model });
@@ -322,12 +362,12 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       }
     },
   };
-  provider.isUsable = () => !closed && script.usable
-    && (script.unusableAfterTurn === undefined || startedTurn < script.unusableAfterTurn);
+  provider.isUsable = () =>
+    !closed && script.usable && (script.unusableAfterTurn === undefined || startedTurn < script.unusableAfterTurn);
   if (script.probeResult || script.turns.some((step) => step.probe)) {
     provider.probeTurn = async (nativeTurnId): Promise<TurnProbeResult> => {
-      const result = (active === nativeTurnId ? activeStep?.probe : undefined) ?? script.probeResult
-        ?? { state: "unknown" as const, detail: "fake has no probe answer for this turn" };
+      const result = (active === nativeTurnId ? activeStep?.probe : undefined) ??
+        script.probeResult ?? { state: "unknown" as const, detail: "fake has no probe answer for this turn" };
       if (result.state === "failed" && active === nativeTurnId) {
         // The scripted provider gave up on the turn: it says nothing more about it.
         active = null;
@@ -363,10 +403,10 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
   }
   if (script.steer !== "none") {
     provider.steer = async (nativeTurnId, text) => {
-      appendFileSync(`${path}.steers`, text + "\n");
+      appendFileSync(`${path}.steers`, `${text}\n`);
       if (active !== nativeTurnId) throw new Error(`fake steer: ${nativeTurnId} is not the active turn`);
       if (script.steer === "refuse") throw new SteerRefused("fake refused");
-      if (script.steer === "hold") return new Promise<void>(() => {});
+      if (script.steer === "hold") return new Promise<void>(() => undefined);
       steers.push(text);
       steerArrived?.();
       // Ack and completion in one tick.

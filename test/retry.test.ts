@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { LogEvent } from "../src/protocol/host.ts";
 import {
   BACKOFF_BUDGET_MS, BACKOFF_SCHEDULE_MS, chainForRootTurn, deterministicContinuationId, isRetryableTransient, nextBackoffDelay,
-  QUIET_PROBE_MS, supportsAutoRetry, TRANSIENT_NUDGE, USAGE_LIMIT_NUDGE,
+  QUIET_PROBE_MS, supportsAutoRetry, CONTINUE_NUDGE,
 } from "../src/host/retry.ts";
 
 const UUID_V5 = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -57,9 +57,9 @@ test("nextBackoffDelay stops once the delay would pass the 10-minute budget", ()
   assert.equal(nextBackoffDelay(2, 990, [10, 20], 1_000), null);
 });
 
-test("supportsAutoRetry is on for Claude, Codex, and the fake provider only", () => {
-  for (const provider of ["claude", "codex", "fake"]) assert.equal(supportsAutoRetry(provider), true, provider);
-  for (const provider of ["grok", "opencode", "muse", "pi", "agy", "", "Claude"]) assert.equal(supportsAutoRetry(provider), false, provider);
+test("supportsAutoRetry is on for Claude and Codex only", () => {
+  for (const provider of ["claude", "codex"]) assert.equal(supportsAutoRetry(provider), true, provider);
+  for (const provider of ["fake", "grok", "opencode", "muse", "pi", "agy", "", "Claude"]) assert.equal(supportsAutoRetry(provider), false, provider);
 });
 
 test("isRetryableTransient takes only retryable overload and transport failures", () => {
@@ -74,7 +74,7 @@ test("isRetryableTransient takes only retryable overload and transport failures"
 });
 
 test("the fixed nudges never repeat the brief", () => {
-  for (const nudge of [USAGE_LIMIT_NUDGE, TRANSIENT_NUDGE]) {
+  for (const nudge of [CONTINUE_NUDGE]) {
     assert.match(nudge, /^Continue where you left off\./);
     assert.match(nudge, /write your report/);
   }

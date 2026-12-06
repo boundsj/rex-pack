@@ -7,9 +7,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import {
-  hostLiveness, processInfo, readStopIntent, reapGroup, stopKey, stopRecordPath, UTC_TAG, verifyIdentity, writeStopIntent,
-} from "../src/host/hoststate.ts";
+import { hostLiveness, readStopIntent, stopKey, stopRecordPath, writeStopIntent } from "../src/host/state.ts";
+import { processInfo, reapGroup, UTC_TAG, verifyIdentity } from "../src/sys/process.ts";
 
 function stateDir(t: TestContext): string {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-stop-")));

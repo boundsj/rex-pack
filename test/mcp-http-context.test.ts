@@ -13,7 +13,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Config } from "../src/config.ts";
-import { hostDirectory, socketFor } from "../src/host/hoststate.ts";
+import { hostDirectory, socketFor } from "../src/host/state.ts";
 import type { LogEvent } from "../src/protocol/host.ts";
 import { transportFor, type Ctx } from "../src/jobs.ts";
 import { resolveHttpDefaultDir, type McpDeps } from "../src/mcp/context.ts";
@@ -28,6 +28,7 @@ import { HostTransport } from "../src/transports/host.ts";
 import { PaneTransport } from "../src/transports/pane.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 import { fakeRex as fakeRexCli } from "./fake-rex-cli.ts";
+import { fakeHostArgs } from "./helpers/fake-host.ts";
 
 interface ToolResult {
   isError?: boolean;
@@ -151,7 +152,7 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
   const scriptPath = join(root, "fake.json");
   /** A pane opened: start its fake host. */
   const attach = shared?.attach ?? ((block: string, o: OpenPane) => {
-    const host = spawn(o.command, [...o.args, "--fake", scriptPath], { cwd: o.dir, env: { PATH: process.env.PATH ?? "" } });
+    const host = spawn(o.command, fakeHostArgs(o.args, scriptPath), { cwd: o.dir, env: { PATH: process.env.PATH ?? "" } });
     hosts.set(block, host);
     openBlocks.add(block);
   });

@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { readEvents } from "../src/host/eventlog.ts";
-import { socketFor } from "../src/host/hoststate.ts";
+import { socketFor } from "../src/host/state.ts";
 import { TOOL_NAMES } from "../src/mcp/tools.ts";
 import { HostSpec } from "../src/protocol/host.ts";
 import { CLAUDE_SDK_VERSION } from "../src/providers/errors.ts";

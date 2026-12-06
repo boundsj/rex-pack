@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
-import { PROVIDER_IDS, type ProviderId } from "../protocol/common.ts";
+import { PROVIDER_IDS, PROVIDER_LABELS, type ProviderId } from "../protocol/common.ts";
 import type { HostSpec } from "../protocol/host.ts";
 import type { ProviderSession, SessionHooks } from "../protocol/session.ts";
 import { type AcpAgent, AcpSession } from "./acp.ts";
@@ -115,7 +115,7 @@ function cliAuth(args: string[], defaultTimeoutMs: number, signedOut: (text: str
 
 export const PROVIDERS = {
   claude: {
-    label: "Claude",
+    label: PROVIDER_LABELS.claude,
     configDirEnv: "CLAUDE_CONFIG_DIR",
     configDirectory: ".claude",
     folderTrust: "saved",
@@ -135,7 +135,7 @@ export const PROVIDERS = {
     createSession: (spec, hooks) => new ClaudeSession(spec, hooks),
   },
   codex: {
-    label: "Codex",
+    label: PROVIDER_LABELS.codex,
     configDirEnv: "CODEX_HOME",
     configDirectory: ".codex",
     folderTrust: "saved",
@@ -147,7 +147,7 @@ export const PROVIDERS = {
     createSession: createCodexSession,
   },
   grok: {
-    label: "Grok",
+    label: PROVIDER_LABELS.grok,
     configDirEnv: "GROK_HOME",
     configDirectory: ".grok",
     folderTrust: "saved",
@@ -162,7 +162,7 @@ export const PROVIDERS = {
     createSession: (spec, hooks) => new AcpSession(spec, hooks, grokAcp),
   },
   opencode: {
-    label: "OpenCode",
+    label: PROVIDER_LABELS.opencode,
     configDirEnv: "OPENCODE_CONFIG_DIR",
     configDirectory: ".config/opencode",
     folderTrust: "none",
@@ -174,7 +174,7 @@ export const PROVIDERS = {
     createSession: (spec, hooks) => new AcpSession(spec, hooks, opencodeAcp),
   },
   muse: {
-    label: "Muse",
+    label: PROVIDER_LABELS.muse,
     configDirectory: ".config/muse",
     folderTrust: "saved",
     cliDecisions: false,
