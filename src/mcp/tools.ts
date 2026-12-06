@@ -18,15 +18,15 @@ import { usageOp } from "../usage/index.ts";
 import { type CallerContext, httpLaunched, type McpDeps, type OpenedCtx, resolveDir, withCtx } from "./context.ts";
 import { errResult, maskConfig, okResult, projectPane } from "./format.ts";
 
-export type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
-export const PROGRESS_INTERVAL_MS = 15_000;
+type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
+const PROGRESS_INTERVAL_MS = 15_000;
 const DEFAULT_SKILL_URI = "skill://rex-pack/SKILL.md";
 const DEFAULT_SKILL_FILE = new URL("../../skills/rex-pack/SKILL.md", import.meta.url);
 const DEFAULT_WAIT = "540s";
 const STDIO_DIR_BASE = "relative to the client's first root, else the server's folder";
 
 /** PROTOCOL: clients reset their request timeout on each progress notification, so long waits never look hung. */
-export async function withProgressHeartbeat<T>(
+async function withProgressHeartbeat<T>(
   extra: Pick<ToolExtra, "_meta" | "sendNotification">,
   { intervalMs = PROGRESS_INTERVAL_MS, label }: { intervalMs?: number; label: string },
   fn: () => Promise<T>,
@@ -197,7 +197,7 @@ const respond =
       return okResult({ request: r.request, ...optional("note", r.note) });
     });
 
-export const TOOLS: readonly ToolDef[] = [
+const TOOLS: readonly ToolDef[] = [
   defineTool({
     name: "launch",
     title: "Launch a worker",

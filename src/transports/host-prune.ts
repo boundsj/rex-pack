@@ -18,7 +18,7 @@ import type { LogEvent } from "../protocol/host.ts";
 import type { Job } from "../store.ts";
 import { endedStatus, endOf, groupGone, providerExitUnconfirmed, unlinkHostSocket } from "./host-channel.ts";
 
-export interface HostEvidence {
+interface HostEvidence {
   events: LogEvent[];
   /** The epoch the lease named when the folder was judged (1 for a folder from before leases). */
   epoch: number;
@@ -33,7 +33,7 @@ const newestEpoch = (hostDir: string, lease: HostLease | null) =>
   Math.max(0, lease?.epoch ?? 0, claimedEpochs(hostDir).at(-1) ?? 0);
 
 /** Why the newest claimant or the lease owner, of any protocol, may still run; null when none may. */
-export function ownerReason(hostDir: string): string | null {
+function ownerReason(hostDir: string): string | null {
   try {
     const newest = claimedEpochs(hostDir).at(-1);
     const owners = [newest === undefined ? null : readEpochClaim(hostDir, newest), readHostLease(hostDir)];
@@ -96,7 +96,7 @@ export function hostEvidence(hostDir: string): HostEvidence {
 }
 
 /** Why a folder judged at `epoch` (newest claim `newest`) now belongs to a newer epoch, or null. */
-export function newerEpoch(hostDir: string, epoch: number, newest: number): string | null {
+function newerEpoch(hostDir: string, epoch: number, newest: number): string | null {
   try {
     const current = readHostLease(hostDir);
     const lease = current?.epoch ?? 1;

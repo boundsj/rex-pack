@@ -57,12 +57,12 @@ import { HostTransport, type ResumePlan } from "../../src/transports/host.ts";
 import { stripTerminalEscapes } from "../../src/ui/format.ts";
 import { resolveWorker } from "../../src/workers.ts";
 import { FAKE_HOST, fakeHostArgs } from "../helpers/fake-host.ts";
-import type { ChildCommand, ChildEvent } from "../lock-child.ts";
-import { backdateClaim, seedClaim } from "../lock-registry.ts";
+import type { ChildCommand, ChildEvent } from "../helpers/lock-child.ts";
+import { backdateClaim, seedClaim } from "../helpers/lock-registry.ts";
 
 const REPO = fileURLToPath(new URL("../..", import.meta.url));
 const DIST_HOST = join(REPO, "dist", "host", "main.js");
-const LOCK_CHILD = join(REPO, "test", "lock-child.ts");
+const LOCK_CHILD = join(REPO, "test", "helpers", "lock-child.ts");
 const TS_ARGS = ["--experimental-strip-types", "--no-warnings"];
 const HAS_PTY = spawnSync("python3", ["-c", "import pty"]).status === 0;
 

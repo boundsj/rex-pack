@@ -49,14 +49,10 @@ import {
 } from "./host-channel.ts";
 
 export {
-  type Acceptance,
   type AcceptedEvent,
   chainState,
   deadHostReason,
-  endOf,
-  groupGone,
   providerExitUnconfirmed,
-  SEND_BUDGET_MS,
   sentNothing,
   undeliveredRequests,
 } from "./host-channel.ts";
@@ -76,7 +72,7 @@ export type ResumeOutcome =
       /** The caller's deadline passed or it went away before anything changed. */
       ended?: "deadline" | "aborted";
     };
-export interface ResumeOpen {
+interface ResumeOpen {
   anchor: string;
   split: "right" | "below";
   session?: string;

@@ -7,7 +7,7 @@ import { SocketRequest } from "../protocol/host.ts";
 import { writeFileAtomic } from "../sys/fs.ts";
 import { isCurrentEpoch, readHostLease } from "./state.ts";
 
-export const MAX_SOCKET_FRAME = 4 * 1024 * 1024;
+const MAX_SOCKET_FRAME = 4 * 1024 * 1024;
 const socketIdentityPath = (hostDir: string): string => join(hostDir, "socket-identity");
 type WithoutToken<T> = T extends SocketRequest ? Omit<T, "token"> : never;
 export type ControlOperation = WithoutToken<SocketRequest>;

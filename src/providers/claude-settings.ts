@@ -15,11 +15,11 @@ type SettingsFile = ClaudeSettingsFile & { base: string; editBase?: string };
 const managedDir = process.platform === "darwin" ? "/Library/Application Support/ClaudeCode" : "/etc/claude-code";
 const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
-export function claudeHome(env: NodeJS.ProcessEnv): string {
+function claudeHome(env: NodeJS.ProcessEnv): string {
   return env.HOME || homedir();
 }
 
-export function claudeSettingsHome(cwd: string, env: NodeJS.ProcessEnv): string {
+function claudeSettingsHome(cwd: string, env: NodeJS.ProcessEnv): string {
   return resolve(cwd, env.CLAUDE_CONFIG_DIR || join(claudeHome(env), ".claude"));
 }
 
@@ -128,7 +128,7 @@ function overlapsHost(pattern: string, state: string, host: string): boolean {
   return false;
 }
 
-export function checkClaudeWritableSettings(
+function checkClaudeWritableSettings(
   spec: Pick<HostSpec, "stateDir" | "hostDir" | "workdir">,
   home: string,
   files: readonly SettingsFile[],

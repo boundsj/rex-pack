@@ -91,7 +91,7 @@ export interface TurnOutcome {
 
 export type ObservedJob = Job & { requests?: PendingRequest[] };
 export type SentJob = Job & { steered?: true };
-export type LiveObservation = { job: Job; requests: PendingRequest[] };
+type LiveObservation = { job: Job; requests: PendingRequest[] };
 export type JobLiveStatus = { job: Job; pane: unknown; requests: PendingRequest[]; failure: Failure | null };
 
 export interface ResumeResult {
@@ -139,7 +139,7 @@ export interface LaunchOptions {
   originalDiagnostics?: boolean;
 }
 
-export const activeTurn = ["running", "blocked", "waiting"] as const;
+const activeTurn = ["running", "blocked", "waiting"] as const;
 export const nonTerminal = ["launching", ...activeTurn] as const;
 export const settled: readonly JobStatus[] = ["done", "no_result", "error", "exited"];
 export const isActive = (status: JobStatus) => activeTurn.some((s) => s === status);
@@ -188,10 +188,6 @@ export function stopRequested(ctx: Pick<Ctx, "stateDir" | "store">, job: Job): b
   return job.cancel_requested_at !== null || ctx.store.get(job.id).cancel_requested_at !== null;
 }
 
-export function assertNotStopped(ctx: Ctx, job: Job): void {
-  if (stopRequested(ctx, job)) throw new Error(`job ${job.id} was stopped; it takes no more input`);
-}
-
 /** INVARIANT: the private stop record is written, then mirrored in SQLite, before any signal or close. */
 export function recordStop(ctx: Ctx, job: Job, by: Extract<StopIntent["by"], "cli_cancel" | "cli_cleanup">) {
   return withDispatchLock(ctx, job.id, () => {
@@ -223,8 +219,6 @@ export function parentStopped(ctx: Ctx, job: Job): boolean {
   }
 }
 
-export const readStop = (ctx: Pick<Ctx, "stateDir">, id: string) => readStopIntent(ctx.stateDir, id);
-
 /** The newest open worker pane of `parentBlock` to stack below, else the parent pane itself. Null when `look` gave up. */
 export async function findAnchor(
   ctx: Ctx,
@@ -242,7 +236,7 @@ export async function findAnchor(
 }
 
 /** The row fields a settled or observed turn outcome sets. */
-export function outcomeFields(ctx: Ctx, outcome: TurnOutcome) {
+function outcomeFields(ctx: Ctx, outcome: TurnOutcome) {
   const unfinished = isActive(outcome.status);
   const waiting = outcome.status === "waiting";
   return {
@@ -355,7 +349,7 @@ export const holdJob = (ctx: Ctx, job: Job, reason: string) =>
 type Accepted = Extract<LogEvent, { type: "turn.accepted" }>;
 
 /** What a resume is judged on, beyond what each transport observes. */
-export interface ResumeFacts {
+interface ResumeFacts {
   events: LogEvent[];
   latest: Accepted | undefined;
   recentAutoResumes?: number;
@@ -434,7 +428,7 @@ export function settleDecision(
 }
 
 /** The caller's durable parent identity, or null when it has none. */
-export function parentIdentityOf(ctx: Pick<Ctx, "parentIdentity">): string | null {
+function parentIdentityOf(ctx: Pick<Ctx, "parentIdentity">): string | null {
   if (ctx.parentIdentity !== undefined) return ctx.parentIdentity || null;
   return process.env.REX_PACK_PARENT_ID || process.env.REX_SESSION || null;
 }

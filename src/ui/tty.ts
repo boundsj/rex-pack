@@ -8,13 +8,13 @@ import {
   truncateWidth,
 } from "./format.ts";
 
-export interface PaneStream {
+interface PaneStream {
   write(chunk: string): unknown;
   isTTY?: boolean | undefined;
   columns?: number | undefined;
 }
 
-export interface PaneWriterOptions {
+interface PaneWriterOptions {
   isTTY?: boolean | undefined;
   columns?: number | undefined;
   utf8?: boolean | undefined;

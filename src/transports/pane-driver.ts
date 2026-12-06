@@ -9,11 +9,11 @@ import type { Kind } from "../workers.ts";
 export const realClock: Clock = { now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
 
 /** `diagnostic` is the raw error for CLI display only, when `detail` is its safe form; never saved. */
-export type StartResult =
+type StartResult =
   | { ok: true; block: string }
   | { ok: false; block: string | null; status: "blocked" | "exited" | "error"; detail: string; diagnostic?: string }
   | { ok: false; block: string; status: "launching"; detail: string };
-export type TurnResult =
+type TurnResult =
   | { status: "done" | "blocked" | "error" | "exited"; detail: string }
   | { status: "running"; detail: string; unreachable?: true; stopped?: true };
 /** The critical section shared with stop recording, around the final stop check and each submitting key. */
@@ -21,9 +21,8 @@ export type Dispatch = <T>(work: () => Promise<T>) => Promise<T>;
 const direct: Dispatch = (work) => work();
 type Guard = { isStopped?: (() => boolean) | undefined; dispatch?: Dispatch };
 type PaneSpec = Pick<OpenPane, "dir" | "label" | "command" | "args" | "anchor" | "split">;
-export type StartOptions = PaneSpec &
-  Guard & { kind?: Kind; trust: boolean; timeoutMs?: number; opened?(b: string): void };
-export const STOPPED_WAITING = "stopped waiting: another job needs attention";
+type StartOptions = PaneSpec & Guard & { kind?: Kind; trust: boolean; timeoutMs?: number; opened?(b: string): void };
+const STOPPED_WAITING = "stopped waiting: another job needs attention";
 const UNREACHABLE = "Rex is unreachable; worker status could not be confirmed";
 const NO_FRESH_STATUS = "the worker reported no status for this turn, so its state could not be confirmed";
 const STOPPED_NOT_SENT = "the job was stopped, so the prompt was not sent";
@@ -52,7 +51,7 @@ function abortable(promise: Promise<void>, signal: AbortSignal | undefined): Pro
   return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
 }
 
-export function namesDir(screen: string, dir: string): boolean {
+function namesDir(screen: string, dir: string): boolean {
   const home = homedir();
   const forms = dir.startsWith(`${home}/`) ? [dir, `~${dir.slice(home.length)}`] : [dir];
   const lines = screen.split("\n").map((l) => l.trim());
@@ -183,13 +182,12 @@ export async function send(
 }
 
 /** `since`: only status reported after it counts. `approveIn`: approve the agent's plain-file writes there. */
-export type WaitOptions = Guard &
-  Hooks & { since: number; timeoutMs: number; approveIn?: string; signal?: AbortSignal };
+type WaitOptions = Guard & Hooks & { since: number; timeoutMs: number; approveIn?: string; signal?: AbortSignal };
 type Hooks = { finished?: () => boolean; onApproved?: (path: string) => void; handled?: HandledApprovals };
 // SAFETY: per-job log of answered write prompts, one fsynced "reserved <key>" line before the Enter and
 // "sent <key>" once Rex took it. Any entry means never press again; "reserved" alone is reported.
 type Seen = "none" | "reserved" | "sent";
-export type HandledApprovals = { state(key: string): Seen; reserve(key: string): void; markSent(key: string): void };
+type HandledApprovals = { state(key: string): Seen; reserve(key: string): void; markSent(key: string): void };
 
 export function handledApprovals(jobDir: string): HandledApprovals {
   const file = join(jobDir, "approved-prompts.log");
@@ -243,7 +241,7 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
   }
 }
 
-export function writePath(app: string, msg: string): string | null {
+function writePath(app: string, msg: string): string | null {
   const claude = /^approve (?:Write|Edit|Update|Create|MultiEdit): (\/.+)$/;
   const m = (
     app === "claude-code" ? claude : app === "antigravity" ? /^Approve (?:WriteFile|EditFile): Write: (\/.+)$/ : null
@@ -251,7 +249,7 @@ export function writePath(app: string, msg: string): string | null {
   return m?.[1] && !m[1].endsWith("…") ? m[1] : null;
 }
 
-export const approvalKey = (rec: StatusRecord): string => `${rec.updated_at ?? ""} ${rec.msg ?? ""}`;
+const approvalKey = (rec: StatusRecord): string => `${rec.updated_at ?? ""} ${rec.msg ?? ""}`;
 // HANDLED: answered already, not the user's question. RECHECK: the record changed or could not be
 // read before Enter, so read it again. UNCERTAIN: an Enter was reserved but never confirmed.
 const HANDLED = Symbol("handled");
@@ -271,7 +269,7 @@ const namesExactFile = (text: string, name: string) =>
   new RegExp(`(?:^|[\\s/"'\`([:])(${escapeRe(name)})(?=$|[\\s"'\\x60)\\]?!,:;])`).test(text);
 
 /** Whether the last selected option is "1. Yes" under a question (wrapped lines joined) to write that exact file. */
-export const showsYes = (screen: string, path: string) => {
+const showsYes = (screen: string, path: string) => {
   const trim = (l: string) => l.replace(/^[\s│|]+|[\s│|]+$/g, "");
   const lines = screen.split("\n").slice(-30).map(trim);
   const selected = lines.findLastIndex((l) => SELECTED_OPTION.test(l));

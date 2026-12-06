@@ -9,11 +9,14 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { type FakeClaudeScript, type FakeClaudeTurn, fakeClaudeCli } from "../helpers/fake-claude-cli.ts";
@@ -108,9 +111,10 @@ function world(t: TestContext, script: FakeClaudeScript = {}) {
   git("add", ".");
   git("commit", "-q", "-m", "init");
 
-  const cli = (args: string[], block = parent.blockId): Promise<Run> =>
+  const cli = (args: string[], block = parent.blockId, extraEnv: Record<string, string> = {}): Promise<Run> =>
     new Promise((resolve) => {
-      const child = spawn(process.execPath, [DIST_CLI, ...args], { cwd: repo, env: { ...env, REX_BLOCK: block } });
+      const childEnv = { ...env, REX_BLOCK: block, ...extraEnv };
+      const child = spawn(process.execPath, [DIST_CLI, ...args], { cwd: repo, env: childEnv });
       let [stdout, stderr] = ["", ""];
       child.stdout.on("data", (d) => (stdout += d));
       child.stderr.on("data", (d) => (stderr += d));
@@ -628,4 +632,87 @@ test("prune keeps an old done job while its pane is open or its worktree is stil
   assert.match(reason(tree.id), /worktree \S+ is still recorded/);
   for (const dir of [open.job_dir, tree.job_dir, tree.workdir]) assert.ok(existsSync(dir), dir);
   assert.equal(await w.statusOf(open.id), "done");
+});
+
+test("prune refuses linked state folders, never follows a row out of jobs/, and a dry run creates no state", async (t) => {
+  const w = world(t, { turns: [report("old work")] });
+  const none = join(w.root, "no-state");
+  const dry = await w.cli(["prune", "--older-than", "10ms", "--dry-run"], undefined, { REX_PACK_STATE_DIR: none });
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.deepEqual(dry.json.jobs, []);
+  assert.equal(existsSync(none), false, "a dry run on missing state creates no folder or jobs.sqlite");
+
+  const old = await w.launch("claude");
+  assert.equal((await w.wait(old.id)).code, 0);
+  assert.equal((await w.cli(["result", old.id])).code, 0);
+  const hostDir = join(w.state, "hosts", old.id);
+  assert.ok(existsSync(old.job_dir) && existsSync(hostDir));
+  await sleep(50);
+
+  // (a) A linked state folder, hosts folder, or stops folder is refused before anything is removed.
+  const stateLink = join(w.root, "state-link");
+  symlinkSync(w.state, stateLink);
+  const linkedState = await w.cli(["prune", "--older-than", "10ms"], undefined, { REX_PACK_STATE_DIR: stateLink });
+  assert.notEqual(linkedState.code, 0, linkedState.stdout);
+  assert.match(linkedState.stderr, /not a plain folder; nothing was pruned/);
+  for (const name of ["hosts", "stops"]) {
+    const root = join(w.state, name);
+    const real = join(w.root, `${name}-real`);
+    if (existsSync(root)) renameSync(root, real);
+    else mkdirSync(real);
+    const sentinel = join(real, "sentinel");
+    writeFileSync(sentinel, "keep\n");
+    symlinkSync(real, root);
+    const linked = await w.cli(["prune", "--older-than", "10ms"]);
+    assert.notEqual(linked.code, 0, linked.stdout);
+    assert.match(linked.stderr, new RegExp(`${name} is not a plain folder; nothing was pruned`));
+    assert.ok(existsSync(sentinel), `${name}: the link's target is intact`);
+    assert.ok(existsSync(old.job_dir), `${name}: the job folder is intact`);
+    rmSync(root);
+    renameSync(real, root);
+  }
+  assert.ok(existsSync(hostDir), "the host folder survived every refused prune");
+  assert.equal(await w.statusOf(old.id), "done");
+
+  // (b) Rows whose folder leaves jobs/, or whose ID is ".." or holds a separator, never delete outside.
+  const outside = join(w.root, "outside-dir");
+  const traversed = join(w.root, "outside-trav");
+  for (const dir of [outside, traversed]) {
+    mkdirSync(dir);
+    writeFileSync(join(dir, "precious"), "keep\n");
+  }
+  const outsideFile = join(w.root, "outside-file");
+  writeFileSync(outsideFile, "keep\n");
+  const db = new DatabaseSync(join(w.state, "jobs.sqlite"), { timeout: 5000 });
+  const row = db.prepare("SELECT * FROM jobs WHERE id = ?").get(old.id) as Record<string, string | null>;
+  const forge = (id: string, jobDir: string) => {
+    const values = { ...row, id, job_dir: jobDir, block_id: null };
+    const cols = Object.keys(values);
+    db.prepare(`INSERT INTO jobs (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(
+      ...Object.values(values),
+    );
+  };
+  const travId = "../../outside-trav";
+  forge("escape-dir", outside);
+  forge("escape-file", outsideFile);
+  forge(travId, join(w.state, "jobs", travId));
+  forge("..", join(w.state, "jobs", ".."));
+  db.close();
+  assert.equal(join(w.state, "jobs", travId), traversed, "the traversal ID's folder resolves outside jobs/");
+
+  const pruned = await w.cli(["prune", "--older-than", "10ms"]);
+  assert.equal(pruned.code, 0, pruned.stderr + pruned.stdout);
+  assert.deepEqual(
+    pruned.json.jobs.map((j: Json) => j.id),
+    [old.id],
+  );
+  assert.equal(existsSync(old.job_dir), false, "the real old job is still pruned");
+  const reason = (id: string) => pruned.json.kept.find((k: Json) => k.id === id)?.reason;
+  assert.match(reason("escape-dir"), /is not .*jobs/);
+  assert.match(reason("escape-file"), /is not .*jobs/);
+  assert.match(reason(travId), /not a plain folder name/);
+  assert.match(reason(".."), /not a plain folder name/);
+  for (const path of [join(outside, "precious"), join(traversed, "precious"), outsideFile, w.state])
+    assert.ok(existsSync(path), `${path} is intact`);
+  assert.ok(existsSync(join(w.state, "jobs.sqlite")));
 });

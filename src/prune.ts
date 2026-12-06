@@ -2,24 +2,26 @@
 import { lstatSync, readdirSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isJobId, isPathComponent, LegacyHostError, stopRecordPath, takeJobLock, withLeaseLock } from "./host/state.ts";
-import { type Ctx, nonTerminal, transportFor, worktreeOf } from "./jobs.ts";
+import { worktreeOf } from "./jobs.ts";
+import { type Ctx, nonTerminal } from "./lifecycle.ts";
 import { paneState } from "./rex.ts";
 import { type Job, type JobStatus, Store } from "./store.ts";
 import { inside } from "./sys/fs.ts";
 import type { PruneInspection } from "./transport.ts";
+import { transportFor } from "./transport.ts";
 import { hostEvidence, recheckHost, removeDeadSocket } from "./transports/host-prune.ts";
 
 export const DEFAULT_PRUNE_AGE = "30d";
-export const PRUNE_HINT_BYTES = 500 * 1024 * 1024;
+const PRUNE_HINT_BYTES = 500 * 1024 * 1024;
 
-export interface PrunedJob {
+interface PrunedJob {
   id: string;
   status: JobStatus;
   finished_at: string;
   bytes: number;
 }
 
-export interface KeptJob {
+interface KeptJob {
   id: string;
   status: JobStatus;
   reason: string;
@@ -40,7 +42,7 @@ export interface PruneReport {
 }
 
 /** Disk use of a file or folder tree, in bytes (allocated blocks, as `du` counts them). */
-export function diskUsage(path: string): number {
+function diskUsage(path: string): number {
   let entry: ReturnType<typeof lstatSync>;
   try {
     entry = lstatSync(path);
@@ -60,7 +62,7 @@ export function diskUsage(path: string): number {
   return total;
 }
 
-export function formatBytes(bytes: number): string {
+function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -70,7 +72,7 @@ const databaseFiles = (stateDir: string) =>
   ["jobs.sqlite", "jobs.sqlite-wal", "jobs.sqlite-shm"].map((f) => join(stateDir, f));
 const databaseBytes = (stateDir: string) => databaseFiles(stateDir).reduce((sum, f) => sum + diskUsage(f), 0);
 
-export function prunableBytes(stateDir: string): number {
+function prunableBytes(stateDir: string): number {
   return diskUsage(join(stateDir, "jobs")) + diskUsage(join(stateDir, "hosts")) + databaseBytes(stateDir);
 }
 

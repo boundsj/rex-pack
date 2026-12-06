@@ -10,8 +10,8 @@ export { Approvals };
 
 /** Retry after a usage limit resets, and resume after an interruption. Both default to true. */
 const flag = z.boolean().optional();
-export const RetryConfig = z.strictObject({ usageLimits: flag, afterInterruption: flag });
-export type RetryConfig = z.infer<typeof RetryConfig>;
+const RetryConfig = z.strictObject({ usageLimits: flag, afterInterruption: flag });
+type RetryConfig = z.infer<typeof RetryConfig>;
 
 export const WorkerConfig = z.strictObject({
   /** Built-in worker this one is a variant of (for a wrapper script or a second account). */
@@ -30,8 +30,7 @@ export const WorkerConfig = z.strictObject({
 export type WorkerConfig = z.infer<typeof WorkerConfig>;
 
 /** HTTP MCP server settings, edited by hand only. `defaultDir` anchors a remote caller's relative `dir`. */
-export const McpConfig = z.strictObject({ defaultDir: z.string().min(1).optional() });
-export type McpConfig = z.infer<typeof McpConfig>;
+const McpConfig = z.strictObject({ defaultDir: z.string().min(1).optional() });
 
 export const Config = z.strictObject({
   workers: z.record(z.string(), WorkerConfig).optional(),

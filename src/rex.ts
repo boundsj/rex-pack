@@ -23,7 +23,7 @@ export interface OpenPane {
 }
 
 /** Bounds for a read-only query: on abort or timeout the `rex` child is killed and reaped before it settles. */
-export type RexCallOptions = { signal?: AbortSignal; timeoutMs?: number };
+type RexCallOptions = { signal?: AbortSignal; timeoutMs?: number };
 
 export interface Rex {
   open(o: OpenPane): Promise<string>;
@@ -40,13 +40,13 @@ export interface Rex {
   sessionId?(): string | null;
 }
 
-export type RexProcessOptions = { env?: NodeJS.ProcessEnv; rexBin?: string };
+type RexProcessOptions = { env?: NodeJS.ProcessEnv; rexBin?: string };
 
 type RunOptions = RexCallOptions & RexProcessOptions;
 type RunResult = { code: number; stdout: string; stderr: string };
 
 /** The env without REX_SESSION and REX_BLOCK, so `rex` resolves block IDs across every session. */
-export function sanitizedRexEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+function sanitizedRexEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const { REX_SESSION: _session, REX_BLOCK: _block, ...rest } = env;
   return rest;
 }
@@ -139,7 +139,7 @@ async function ok(args: string[], input?: string, opts?: RunOptions): Promise<st
   return r.stdout;
 }
 
-export function rootRecord(records: StatusRecord[]): StatusRecord | null {
+function rootRecord(records: StatusRecord[]): StatusRecord | null {
   const roots = records.filter((r) => !r.id && (r.app || r.effective_app));
   roots.sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""));
   return roots[0] ?? null;
@@ -258,15 +258,15 @@ function firstBlockId(out: string, what: string): string {
 export type BlockVerification = "open" | "gone" | "unknown";
 type VerifyOptions = { rexBin?: string; timeoutMs?: number };
 const PROBE_TIMEOUT_MS = 5_000;
-export type VerifyBlockRun = { status: number | null; signal: NodeJS.Signals | null; stdout: string; error?: Error };
+type VerifyBlockRun = { status: number | null; signal: NodeJS.Signals | null; stdout: string; error?: Error };
 
 /** `--autostart=false` never starts a dormant Rex Server; `--` keeps an option-shaped block from being a flag. */
-export function buildVerifyBlockArgs(block: string): string[] {
+function buildVerifyBlockArgs(block: string): string[] {
   return ["block", "inspect", "--autostart=false", "--json", "--", block];
 }
 
 /** "open" only when Rex exits 0 and names this exact block; exit 3 is "gone"; anything else is "unknown". */
-export function classifyVerifyBlockResult(block: string, res: VerifyBlockRun): BlockVerification {
+function classifyVerifyBlockResult(block: string, res: VerifyBlockRun): BlockVerification {
   if (res.error || res.signal || (res.status !== 0 && res.status !== 3)) return "unknown";
   if (res.status === 3) return "gone";
   const parsed = parseReply(res.stdout) as { block?: { block_id?: unknown } } | null;
@@ -289,11 +289,11 @@ export type RexSessionInfo = { sessionId: string; sessionLabel: string | null };
 
 export type HttpRexSessionState = { attachedBlockId: string | null; session: RexSessionInfo | null };
 
-export type RexProbeOptions = RunOptions;
+type RexProbeOptions = RunOptions;
 
 type Missing = { status: "gone" | "unknown" };
-export type BlockInspection = { status: "open"; blockId: string; sessionId: string | null } | Missing;
-export type SessionInspection =
+type BlockInspection = { status: "open"; blockId: string; sessionId: string | null } | Missing;
+type SessionInspection =
   | { status: "open"; sessionId: string; sessionLabel: string | null; focusedBlockId: string | null }
   | Missing;
 
@@ -330,7 +330,7 @@ export async function inspectSession(target: string, opts: RexProbeOptions = {})
   return { status: "open", sessionId, sessionLabel: nonEmpty(parsed?.label), focusedBlockId: nonEmpty(focused) };
 }
 
-export async function checkRexReachable(opts: RexProbeOptions = {}): Promise<boolean> {
+async function checkRexReachable(opts: RexProbeOptions = {}): Promise<boolean> {
   return (await run(["api", "call", "server.status", "--autostart=false"], undefined, probeOptions(opts))).code === 0;
 }
 

@@ -47,9 +47,9 @@ type EndedEvent = Extract<LogEvent, { type: "turn.ended" }>;
 export type Liveness = "alive" | "dead" | "unknown";
 export const UNCONFIRMED = "host liveness could not be confirmed";
 const Acceptance = z.object({ turn: z.int().positive(), sentAt: z.number(), steered: z.literal(true).exactOptional() });
-export type Acceptance = z.infer<typeof Acceptance>;
+type Acceptance = z.infer<typeof Acceptance>;
 /** The longest one send may take across its attempts: well under the 30 s abandoned-lock age. */
-export const SEND_BUDGET_MS = 20_000;
+const SEND_BUDGET_MS = 20_000;
 const CRASHES: ReadonlySet<string> = new Set(["host_stopped", "provider_exited", "machine_restarted"]);
 const DEFAULT_HOST_ENTRYPOINT = fileURLToPath(
   new URL(import.meta.url.endsWith(".ts") ? "../host/main.ts" : "../host/main.js", import.meta.url),

@@ -5,15 +5,27 @@
 // its delete, before COMMIT) so the test can kill it there.
 import { writeFileSync } from "node:fs";
 import {
-  hostLockKey, pendingReleaseCount, takeLock, takeLockSync, tryTakeLockSync, type LockHooks, type LockRelease, type LockTarget,
-} from "../src/sys/locks.ts";
+  hostLockKey,
+  type LockHooks,
+  type LockRelease,
+  type LockTarget,
+  pendingReleaseCount,
+  takeLock,
+  takeLockSync,
+  tryTakeLockSync,
+} from "../../src/sys/locks.ts";
 
 export type ChildCommand =
   | {
-    op: "take"; target: LockTarget; mode: "async" | "sync" | "try"; pauseBeforeHandoff?: boolean; freezeBeforeCommit?: string; timeoutMs?: number;
-    /** Take the host lock `hostLock` of the host folder `target` (a path), keyed in this process. */
-    hostLock?: string;
-  }
+      op: "take";
+      target: LockTarget;
+      mode: "async" | "sync" | "try";
+      pauseBeforeHandoff?: boolean;
+      freezeBeforeCommit?: string;
+      timeoutMs?: number;
+      /** Take the host lock `hostLock` of the host folder `target` (a path), keyed in this process. */
+      hostLock?: string;
+    }
   | { op: "resume" }
   | { op: "release" }
   | { op: "pending" }
@@ -38,13 +50,17 @@ process.on("message", async (command: ChildCommand) => {
   try {
     switch (command.op) {
       case "take": {
-        const hooks: LockHooks = { afterHandoff: (claim, won) => send({ ev: "handoff", claimId: String(claim.claimId), won }) };
+        const hooks: LockHooks = {
+          afterHandoff: (claim, won) => send({ ev: "handoff", claimId: String(claim.claimId), won }),
+        };
         if (command.pauseBeforeHandoff) {
           // Only the first takeover pauses; a retry after a lost handoff runs straight through.
           hooks.beforeHandoff = (claim) => {
             hooks.beforeHandoff = undefined;
             send({ ev: "handoff-pending", claimId: String(claim.claimId) });
-            return new Promise<void>((done) => { resume = done; });
+            return new Promise<void>((done) => {
+              resume = done;
+            });
           };
         }
         if (command.freezeBeforeCommit) {
@@ -57,10 +73,14 @@ process.on("message", async (command: ChildCommand) => {
           };
         }
         const options = command.timeoutMs === undefined ? { hooks } : { hooks, timeoutMs: command.timeoutMs };
-        const target = command.hostLock === undefined ? command.target : hostLockKey(command.target as string, command.hostLock);
-        held = command.mode === "async" ? await takeLock(target, options)
-          : command.mode === "sync" ? takeLockSync(target, options)
-          : tryTakeLockSync(target, { hooks });
+        const target =
+          command.hostLock === undefined ? command.target : hostLockKey(command.target as string, command.hostLock);
+        held =
+          command.mode === "async"
+            ? await takeLock(target, options)
+            : command.mode === "sync"
+              ? takeLockSync(target, options)
+              : tryTakeLockSync(target, { hooks });
         if (held) send({ ev: "entered", claimId: String(held.claimId), at: now() });
         else send({ ev: "busy" });
         break;
@@ -83,6 +103,9 @@ process.on("message", async (command: ChildCommand) => {
       case "exit-holding":
         // Dies holding the claim, as a crashed command does.
         process.exit(0);
+        break;
+      default:
+        break;
     }
   } catch (error) {
     send({ ev: "error", message: error instanceof Error ? error.message : String(error) });
