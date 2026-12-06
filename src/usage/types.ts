@@ -1,242 +1,187 @@
-// Shared types, strict zod schemas, and pure helpers for `rex-pack usage` (zero I/O).
-
 import { z } from "zod";
-import { PROVIDER_IDS } from "../protocol/common.ts";
+import type { ProviderId } from "../protocol/common.ts";
+
+export { asRecord } from "../providers/shared.ts";
 export { safeLabel, sanitizeConfigText } from "../secrets.ts";
 
-const [claude, codex, grok, opencode, muse] = PROVIDER_IDS;
-export const USAGE_PROVIDERS = [claude, codex, "agy", grok, opencode, "pi", muse] as const;
-export type UsageProvider = (typeof USAGE_PROVIDERS)[number];
-
-export function isUsageProvider(name: string): name is UsageProvider {
-  return (USAGE_PROVIDERS as readonly string[]).includes(name);
-}
-
-export type WindowKind = "5h" | "daily" | "weekly" | "monthly" | "other";
-export type ReadingStatus = "ok" | "partial" | "unknown" | "local";
-/** cached: the provider served an earlier observation. stale: older than STALE_AFTER_MS, or a
- *  reset time has passed. blocked: the provider says ordinary usage is not allowed now. */
-export type UsageFlag = "cached" | "stale" | "blocked";
-
+/** Chart accent per usage provider, in display order. */
+export const USAGE_ACCENTS = {
+  claude: "38;5;208",
+  codex: "38;5;252",
+  agy: "38;5;33",
+  grok: "38;5;141",
+  opencode: "38;5;75",
+  pi: "38;5;178",
+  muse: "38;5;213",
+} satisfies Record<ProviderId | "agy" | "pi", string>;
+export const LOCAL_ACCENT = "38;5;108";
+export type UsageProvider = keyof typeof USAGE_ACCENTS;
+export const USAGE_PROVIDERS = Object.keys(USAGE_ACCENTS) as [UsageProvider, ...UsageProvider[]];
+export const isUsageProvider = (name: string): name is UsageProvider => Object.hasOwn(USAGE_ACCENTS, name);
 export const STALE_AFTER_MS = 15 * 60_000;
-/** Under this much left: red. */
-export const LOW_LEFT = 20;
-/** Under this much left: yellow; otherwise green. */
-export const MID_LEFT = 50;
-
-/** One account that several saved workers share. Probed once. */
-export interface UsageAccount {
-  /** JSON of the grouping tuple. Internal; never printed. */
-  key: string;
-  provider: UsageProvider;
-  /** Group title: the built-in's name when it is in the group, else the first worker's name. */
-  title: string;
-  /** Resolved executable, or null when it is not installed. */
-  command: string | null;
-  /** Value of the provider's config variable (CLAUDE_CONFIG_DIR, CODEX_HOME, GROK_HOME, OPENCODE_CONFIG_DIR) when set. */
-  configDir: string | null;
-  /** True when the worker's configured command overrides the built-in adapter's default command. */
-  customCommand: boolean;
-  /** True when the saved worker has non-empty extra args. */
-  hasExtraArgs: boolean;
-  /** In `rex-pack workers` order. model is null for the CLI's default. */
-  workers: { name: string; model: string | null }[];
-  /** "local" when the workers in this group set usage: local. */
-  declared: "local" | null;
-}
-
-export interface UsageWindow {
-  id: string;
-  /** Display label, at most 14 columns. */
-  label: string;
-  kind: WindowKind;
-  durationMins: number | null;
-  /** Model or model group the window limits, as the provider names it. Null: account-wide. */
-  scope: string | null;
-  /** As the provider reports it. May exceed 100. */
-  usedPercent: number;
-  /** clamp(100 - usedPercent, 0, 100). */
-  leftPercent: number;
-  /** ISO 8601 (UTC), or null when no window is running. */
-  resetsAt: string | null;
-}
-
-export interface UsageReading {
-  status: ReadingStatus;
-  plan: string | null;
-  windows: UsageWindow[];
-  /** rex-pack's own words for unknown or partial. Never provider text. */
-  reason: string | null;
-  source: string | null;
-  /** When rex-pack finished the read (ISO). */
-  readAt: string | null;
-  /** The provider's own observation time when it has one (ISO). */
-  asOf: string | null;
-  flags: UsageFlag[];
-}
-
-export interface UsageGroup extends UsageReading {
-  title: string;
-  provider: UsageProvider;
-  /** model "cli-default" when none is picked (same as `rex-pack workers`). */
-  workers: { name: string; model: string }[];
-  /** Lowest leftPercent across windows. Null with no windows. */
-  minLeftPercent: number | null;
-}
-
-export interface UsageReport {
-  version: 1;
-  generatedAt: string;
-  groups: UsageGroup[];
-}
-
-export interface SourceContext {
-  timeoutMs: number;
-  /** Aborted on timeout. Sources must kill their child process group when it fires. */
-  signal: AbortSignal;
-  now: () => number;
-  env: NodeJS.ProcessEnv;
-}
-
-export type UsageSource = (account: UsageAccount, ctx: SourceContext) => Promise<UsageReading>;
-export type SourceRegistry = Record<UsageProvider, UsageSource>;
-
-// ---------------------------------------------------------------------------------------------
-// Schemas
-// ---------------------------------------------------------------------------------------------
-
-const nullableString = z.string().nullable();
-
+export const [LOW_LEFT, MID_LEFT] = [20, 50];
+export const COULDNT_READ = "couldn't read usage.";
+const text = z.string().nullable();
+const percent = z.number().finite().min(0).max(100);
 export const UsageWindowSchema = z.strictObject({
   id: z.string().min(1),
   label: z.string().min(1),
   kind: z.enum(["5h", "daily", "weekly", "monthly", "other"]),
   durationMins: z.number().finite().nullable(),
-  scope: nullableString,
+  scope: text,
   usedPercent: z.number().finite().min(0),
-  leftPercent: z.number().finite().min(0).max(100),
-  resetsAt: nullableString,
+  leftPercent: percent,
+  resetsAt: text,
 });
-
 export const UsageGroupSchema = z.strictObject({
   title: z.string(),
   provider: z.enum(USAGE_PROVIDERS),
   workers: z.array(z.strictObject({ name: z.string(), model: z.string() })),
   status: z.enum(["ok", "partial", "unknown", "local"]),
-  plan: nullableString,
+  plan: text,
   windows: z.array(UsageWindowSchema),
-  reason: nullableString,
-  source: nullableString,
-  readAt: nullableString,
-  asOf: nullableString,
+  reason: text,
+  source: text,
+  readAt: text,
+  asOf: text,
   flags: z.array(z.enum(["cached", "stale", "blocked"])),
-  minLeftPercent: z.number().finite().min(0).max(100).nullable(),
+  minLeftPercent: percent.nullable(),
 });
-
 export const UsageReportSchema = z.strictObject({
   version: z.literal(1),
   generatedAt: z.string(),
   groups: z.array(UsageGroupSchema),
 });
+export type UsageWindow = z.infer<typeof UsageWindowSchema>;
+export type WindowKind = UsageWindow["kind"];
+export type UsageGroup = z.infer<typeof UsageGroupSchema>;
+export type UsageReading = Omit<UsageGroup, "title" | "provider" | "workers" | "minLeftPercent">;
+export type UsageReport = z.infer<typeof UsageReportSchema>;
 
-// ---------------------------------------------------------------------------------------------
-// Window helpers
-// ---------------------------------------------------------------------------------------------
-
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
+/** One account several saved workers share, probed once. `key` groups them and is never printed. */
+export interface UsageAccount {
+  key: string;
+  provider: UsageProvider;
+  title: string;
+  command: string | null;
+  configDir: string | null;
+  customCommand: boolean;
+  hasExtraArgs: boolean;
+  workers: { name: string; model: string | null }[];
+  declared: "local" | null;
 }
 
-function clamp(n: number, lo: number, hi: number): number {
-  return Math.min(hi, Math.max(lo, n));
-}
+/** INVARIANT: a source kills its child process group when `signal` aborts. */
+export type SourceContext = { timeoutMs: number; signal: AbortSignal; now: () => number; env: NodeJS.ProcessEnv };
+export type UsageSource = (account: UsageAccount, ctx: SourceContext) => Promise<UsageReading>;
+export type SourceRegistry = Record<UsageProvider, UsageSource>;
 
-/** Build a window from a used percent. Returns null for non-finite or negative input. */
+const round2 = (n: number) => Math.round(n * 100) / 100;
+const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
+export const stampOf = (ctx: { now: () => number }) => new Date(ctx.now()).toISOString();
+export const capLabel = (label: string, max = 14) => Array.from(label).slice(0, max).join("").trimEnd();
+
 export function makeWindow(input: Omit<UsageWindow, "leftPercent">): UsageWindow | null {
   const used = input.usedPercent;
-  if (typeof used !== "number" || !Number.isFinite(used) || used < 0) return null;
-  const usedPercent = round2(used);
-  return { ...input, usedPercent, leftPercent: clamp(round2(100 - used), 0, 100) };
+  if (!finite(used) || used < 0) return null;
+  const leftPercent = Math.min(100, Math.max(0, round2(100 - used)));
+  return { ...input, label: capLabel(input.label), usedPercent: round2(used), leftPercent };
 }
 
-/** Build a window from a 0..1 remaining fraction, avoiding float artifacts (0.58 -> 58, not 57.999...). */
-export function makeWindowFromFraction(
-  input: Omit<UsageWindow, "usedPercent" | "leftPercent"> & { remainingFraction: number },
-): UsageWindow | null {
-  const { remainingFraction, ...rest } = input;
-  if (typeof remainingFraction !== "number" || !Number.isFinite(remainingFraction)) return null;
-  if (remainingFraction < 0 || remainingFraction > 1) return null;
-  const leftPercent = Math.round(remainingFraction * 10000) / 100;
-  const usedPercent = Math.round((100 - leftPercent) * 100) / 100;
-  return { ...rest, usedPercent, leftPercent };
+/** From a 0..1 remaining fraction, without float artifacts (0.58 is 58, not 57.99). */
+type FractionInput = Omit<UsageWindow, "usedPercent" | "leftPercent"> & { remainingFraction: number };
+export function makeWindowFromFraction(input: FractionInput): UsageWindow | null {
+  const { remainingFraction: left, ...rest } = input;
+  if (!finite(left) || left < 0 || left > 1) return null;
+  const leftPercent = Math.round(left * 10000) / 100;
+  return { ...rest, usedPercent: round2(100 - leftPercent), leftPercent };
 }
 
-/** Returns [kind, accountLabel, scopedSuffix]. */
+/** [kind, account-wide label, scoped suffix] for a window length. */
 export function windowNames(mins: number | null): [WindowKind, string, string] {
-  if (mins === null || typeof mins !== "number" || !Number.isFinite(mins) || mins <= 0) {
-    return ["other", "window", "win"];
-  }
+  if (!finite(mins) || mins <= 0) return ["other", "window", "win"];
   if (mins === 300) return ["5h", "5-hour", "5h"];
   if (mins === 1440) return ["daily", "daily", "day"];
   if (mins === 10080) return ["weekly", "weekly", "wk"];
-  if (mins % 1440 === 0) {
-    const label = `${mins / 1440}d`;
-    return ["other", label, label];
-  }
-  const label = `${Math.round((mins / 60) * 10) / 10}h`;
+  const label = mins % 1440 === 0 ? `${mins / 1440}d` : `${Math.round((mins / 60) * 10) / 10}h`;
   return ["other", label, label];
 }
 
-// ---------------------------------------------------------------------------------------------
-// Timestamps
-// ---------------------------------------------------------------------------------------------
-
 const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i;
-const MIN_TS = Date.UTC(1971, 0, 1);
-const MAX_TS = Date.UTC(2100, 0, 1);
+type TimeUnit = "iso" | "epoch_s" | "epoch_ms";
 
-/** Returns a UTC ISO string for a plausible timestamp (1971..2100), else null. Never throws. */
-export function normalizeTimestamp(input: unknown, unit?: "iso" | "epoch_s" | "epoch_ms"): string | null {
-  let ms: number;
-  const mode = unit ?? (typeof input === "string" ? "iso" : typeof input === "number" && Math.abs(input) < 1e11 ? "epoch_s" : "epoch_ms");
-  if (mode === "iso") {
-    if (typeof input !== "string") return null;
-    const m = ISO_RE.exec(input.trim());
-    if (m === null) return null;
-    const [Y, M, D, hh, mm, ss] = m.slice(1, 7).map(Number) as [number, number, number, number, number, number];
-    if (M < 1 || M > 12 || D < 1 || D > 31 || hh > 23 || mm > 59 || ss > 59) return null;
-    const cal = new Date(Date.UTC(Y, M - 1, D));
-    if (cal.getUTCFullYear() !== Y || cal.getUTCMonth() !== M - 1 || cal.getUTCDate() !== D) return null;
-    ms = Date.parse(input.trim());
-  } else {
-    if (typeof input !== "number" || !Number.isFinite(input)) return null;
-    ms = mode === "epoch_s" ? input * 1000 : input;
+function validIso(input: string): boolean {
+  const m = ISO_RE.exec(input);
+  if (!m) return false;
+  const [Y, M, D, hh, mm, ss] = m.slice(1, 7).map(Number) as [number, number, number, number, number, number];
+  const cal = new Date(Date.UTC(Y, M - 1, D));
+  return hh < 24 && mm < 60 && ss < 60 && cal.getUTCMonth() === M - 1 && cal.getUTCDate() === D;
+}
+
+/** A UTC ISO string for a plausible timestamp (1971..2100), else null. Never throws. */
+export function normalizeTimestamp(input: unknown, unit?: TimeUnit): string | null {
+  const epoch = finite(input) && Math.abs(input) < 1e11 ? "epoch_s" : "epoch_ms";
+  const mode = unit ?? (typeof input === "string" ? "iso" : epoch);
+  let ms = Number.NaN;
+  if (mode === "iso" && typeof input === "string" && validIso(input.trim())) ms = Date.parse(input.trim());
+  else if (mode !== "iso" && finite(input)) ms = mode === "epoch_s" ? input * 1000 : input;
+  return ms >= Date.UTC(1971, 0, 1) && ms < Date.UTC(2100, 0, 1) ? new Date(ms).toISOString() : null;
+}
+
+/** An absent reset is no reset; a present one that doesn't parse is `bad`. */
+export function parseReset(raw: unknown, unit: TimeUnit): { value: string | null; bad: boolean } {
+  if (raw === null || raw === undefined) return { value: null, bad: false };
+  const value = normalizeTimestamp(raw, unit);
+  return { value, bad: value === null };
+}
+
+export function unknownReading(reason: string, source: string | null = null, at: string | null = null): UsageReading {
+  return { status: "unknown", plan: null, windows: [], reason, source, readAt: at, asOf: null, flags: [] };
+}
+
+type WindowBase = Omit<UsageWindow, "usedPercent" | "leftPercent" | "resetsAt">;
+/** Windows read so far: one that doesn't parse, or a present reset that doesn't, makes the reading partial. */
+export class WindowList {
+  readonly windows: UsageWindow[] = [];
+  dropped = 0;
+  add(window: UsageWindow | null, badReset = false): void {
+    if (window) this.windows.push(window);
+    this.dropped += window ? Number(badReset) : 1;
   }
-  if (!Number.isFinite(ms) || ms < MIN_TS || ms >= MAX_TS) return null;
-  try {
-    return new Date(ms).toISOString();
-  } catch {
-    return null;
+  parse(base: WindowBase, used: unknown, reset: unknown, unit: TimeUnit): void {
+    const { value, bad } = parseReset(reset, unit);
+    this.add(makeWindow({ ...base, usedPercent: used as number, resetsAt: value }), bad);
+  }
+  /** With no windows: partial for `empty`, unknown when it is null. */
+  reading(base: Omit<UsageReading, "status" | "reason" | "windows">, empty: string | null): UsageReading {
+    const { windows, dropped } = this;
+    if (!windows.length && !empty) return unknownReading(COULDNT_READ, base.source, base.readAt);
+    const reason = !windows.length ? empty : dropped ? "some usage windows were unavailable." : null;
+    return { ...base, windows, status: reason ? "partial" : "ok", reason };
   }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Provider and config text
-// ---------------------------------------------------------------------------------------------
-
-/** Reading for a group that could not be read. reason is a fixed rex-pack sentence. */
-export function unknownReading(reason: string, source: string | null = null, readAt: string | null = null): UsageReading {
-  return { status: "unknown", plan: null, windows: [], reason, source, readAt, asOf: null, flags: [] };
+/** Rejects once `signal` aborts; `dispose` drops the listener. */
+export function abortion(signal: AbortSignal) {
+  let onAbort: () => void = () => undefined;
+  const promise = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new Error("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+  promise.catch(() => undefined);
+  return { promise, dispose: () => signal.removeEventListener("abort", onAbort) };
 }
 
-/** 20000 -> "20s", 500 -> "500ms", 90000 -> "1m30s". */
+export function unsupportedSource(name: string): UsageSource {
+  return async (_account, ctx) => unknownReading(`${name} doesn't report usage.`, null, stampOf(ctx));
+}
+
+/** 20000 is "20s", 500 is "500ms", 90000 is "1m30s". */
 export function formatTimeout(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return "0ms";
-  const whole = Math.round(ms);
+  const whole = Number.isFinite(ms) && ms > 0 ? Math.round(ms) : 0;
   if (whole < 1000 || (whole < 60_000 && whole % 1000 !== 0)) return `${whole}ms`;
-  const totalSeconds = Math.round(whole / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  if (minutes === 0) return `${seconds}s`;
-  return seconds === 0 ? `${minutes}m` : `${minutes}m${seconds}s`;
+  const total = Math.round(whole / 1000);
+  const [minutes, seconds] = [Math.floor(total / 60), total % 60];
+  return minutes === 0 ? `${seconds}s` : seconds === 0 ? `${minutes}m` : `${minutes}m${seconds}s`;
 }

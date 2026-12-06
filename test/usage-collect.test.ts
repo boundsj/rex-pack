@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Config } from "../src/config.ts";
-import { UsageSelectionError, usageAccounts } from "../src/usage/accounts.ts";
+import { UsageSelectionError, usageAccounts } from "../src/usage/collect.ts";
 import { collectUsage } from "../src/usage/collect.ts";
 import { defaultSources, usage } from "../src/usage/index.ts";
 import type { SourceRegistry, UsageReading, UsageSource, UsageWindow } from "../src/usage/types.ts";

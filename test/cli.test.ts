@@ -20,7 +20,7 @@ import { HostSpec, LogEvent } from "../src/protocol/host.ts";
 import { briefPath, resultPath, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
 import type { OpenPane } from "../src/rex.ts";
 import { Job, Store } from "../src/store.ts";
-import { UsageSelectionError } from "../src/usage/accounts.ts";
+import { UsageSelectionError } from "../src/usage/collect.ts";
 import { UsageReportSchema, type UsageReport } from "../src/usage/types.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 import { fakeHostArgs } from "./helpers/fake-host.ts";

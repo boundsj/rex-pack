@@ -27,6 +27,7 @@
       "src/transports/**",
       "src/trust.ts",
       "src/update/cli.ts",
+      "src/usage/**",
       "src/workers.ts",
       "src/worktrees.ts",
       "test/helpers/**",
