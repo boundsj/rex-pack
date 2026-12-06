@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
 import { z } from "zod";
 import { Approvals, loadConfig } from "./config.ts";
+import { runInstallCli } from "./install-cli.ts";
 import { type McpCliDeps, runMcp } from "./mcp/cli.ts";
 import * as ops from "./ops.ts";
 import { DEFAULT_PRUNE_AGE } from "./prune.ts";
@@ -65,6 +66,10 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
                                              --json needs --yes or --dry-run. Never uses sudo and never
                                              installs a missing CLI. Exit 0 ok, 1 any failure or
                                              unreachable host, 2 bad flags. Does not need REX_BLOCK.
+  rex-pack install-cli [--dir DIR] [--force] [--dry-run] [--json]
+                                             Install a rex-pack launcher (default ~/.local/bin) that runs
+                                             this checkout with the current Node, so version-manager
+                                             switches do not break it. See rex-pack install-cli --help.
   rex-pack config                            Show the config file and its path
   rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
                                              (retry.FIELD sets the default for every worker)
@@ -398,6 +403,9 @@ const COMMANDS: Record<string, Command> = {
     return report.errors.length ? 1 : 0;
   }),
   mcp: command(LOCAL, (io, _, raw) => runMcp(raw, { ...io, env: io.deps.env, mcp: io.deps.mcp })),
+  "install-cli": command(LOCAL, (io, _, raw) =>
+    runInstallCli(raw, { stdout: io.stdout, stderr: io.stderr, env: io.deps.env, cwd: io.deps.cwd }),
+  ),
   ls: command({ needsRexBlock: true }, (io, _, raw) =>
     io.print(ops.listJobs(io.ctx(), { all: raw.includes("--all") })),
   ),
