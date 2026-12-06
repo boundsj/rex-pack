@@ -44,6 +44,7 @@ export function recordedSocketIdentity(hostDir: string): string | undefined {
     return readFileSync(socketIdentityPath(hostDir), "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return undefined;
   }
 }
 
