@@ -1,10 +1,10 @@
 // `rex-pack mcp` and `rex-pack mcp service`: flag parsing and human-readable output.
-import { parseArgs } from "node:util";
+import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
 import type { loadConfig } from "../config.ts";
+import { formatHttpUrl } from "./auth.ts";
 import type { McpHttpDeps, McpHttpOptions } from "./http.ts";
 import type { InstallResult, ServiceDeps, ServiceStatus, TailscaleServeHint, UninstallResult } from "./service.ts";
 
-/** Injectable pieces of `rex-pack mcp --http` and `rex-pack mcp service`, for tests. */
 export interface McpCliDeps {
   runHttp?: (opts: McpHttpOptions, deps: McpHttpDeps) => Promise<number>;
   service?: Partial<ServiceDeps>;
@@ -59,143 +59,93 @@ const MCP_SERVICE_USAGE = `rex-pack mcp service: run rex-pack mcp --http as a la
 The token itself is never printed. --json prints the full result as JSON.
 Exit 0 ok, 2 bad flags or a service error.`;
 
-const HTTP_ONLY_FLAGS = ["host", "port", "path", "default-dir", "token-file"] as const;
-
-const COMMON = { help: { type: "boolean", short: "h" }, json: { type: "boolean" } } as const;
-const DRY_RUN = { "dry-run": { type: "boolean" } } as const;
+const bool = { type: "boolean" } as const;
+const BIND = {
+  host: { type: "string" },
+  port: { type: "string" },
+  path: { type: "string" },
+  "default-dir": { type: "string" },
+  "token-file": { type: "string" },
+} as const;
+const BIND_ENV = { host: "REX_PACK_MCP_HOST", port: "REX_PACK_MCP_PORT", path: "REX_PACK_MCP_PATH" } as const;
+const COMMON = { help: { ...bool, short: "h" }, json: bool } as const;
+const SERVICE_FLAGS = {
+  install: { ...COMMON, ...BIND, "dry-run": bool, "generate-token": bool, "no-auth": bool },
+  uninstall: { ...COMMON, "dry-run": bool },
+  status: COMMON,
+} as const;
 
 class CliUsageError extends Error {}
 
-/** A port from a flag or environment variable: an integer from 1 to 65535. */
-function parsePort(raw: string, source: string): number {
-  const port = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new CliUsageError(`${source} must be an integer from 1 to 65535: ${JSON.stringify(raw)}`);
-  }
-  return port;
-}
-
-function checkPath(raw: string, source: string): string {
-  if (raw.startsWith("/")) return raw;
-  throw new CliUsageError(`${source} must start with /: ${JSON.stringify(raw)}`);
-}
-
-function checkNonEmpty(raw: string, source: string): string {
-  if (raw.trim() === "") throw new CliUsageError(`${source} is empty`);
-  return raw;
-}
-
-/** Run parseArgs, turning its errors (unknown flag, missing value, stray argument) into CliUsageError. */
-function strictArgs<T>(parse: () => T): T {
+function parse<T extends ParseArgsOptionsConfig>(args: string[], options: T) {
   try {
-    return parse();
+    return parseArgs({ args, strict: true, allowPositionals: false, options });
   } catch (error) {
     throw new CliUsageError(error instanceof Error ? error.message : String(error));
   }
 }
 
-const parseMcpArgs = (args: string[]) =>
-  strictArgs(() =>
-    parseArgs({
-      args,
-      strict: true,
-      allowPositionals: false,
-      options: {
-        help: { type: "boolean", short: "h" },
-        http: { type: "boolean" },
-        host: { type: "string" },
-        port: { type: "string" },
-        path: { type: "string" },
-        "default-dir": { type: "string" },
-        "token-file": { type: "string" },
-      },
-    }),
-  );
-
-const parseInstallArgs = (args: string[]) =>
-  strictArgs(() =>
-    parseArgs({
-      args,
-      strict: true,
-      allowPositionals: false,
-      options: {
-        ...COMMON,
-        ...DRY_RUN,
-        host: { type: "string" },
-        port: { type: "string" },
-        path: { type: "string" },
-        "default-dir": { type: "string" },
-        "token-file": { type: "string" },
-        "generate-token": { type: "boolean" },
-        "no-auth": { type: "boolean" },
-      },
-    }),
-  );
-
-/** The HTTP server options: a flag wins over its environment variable, which wins over the server's default. */
-function httpOptions(values: ReturnType<typeof parseMcpArgs>["values"], env: NodeJS.ProcessEnv) {
-  const pick = (name: "host" | "port" | "path", envName: string): [string, string] | undefined => {
-    const flagValue = values[name];
-    if (flagValue !== undefined) return [flagValue, `--${name}`];
-    const fromEnv = env[envName];
-    return fromEnv !== undefined && fromEnv !== "" ? [fromEnv, envName] : undefined;
+/** Bind flags, each checked; with `env`, host/port/path fall back to their environment variables. */
+function bindOptions(values: Record<string, unknown>, env?: NodeJS.ProcessEnv) {
+  const raw = (name: keyof typeof BIND): [string, string] | undefined => {
+    const value = values[name];
+    if (typeof value === "string") return [value, `--${name}`];
+    const fromEnv = name in BIND_ENV && env ? env[BIND_ENV[name as keyof typeof BIND_ENV]] : undefined;
+    return fromEnv ? [fromEnv, BIND_ENV[name as keyof typeof BIND_ENV]] : undefined;
   };
-  const host = pick("host", "REX_PACK_MCP_HOST");
-  const port = pick("port", "REX_PACK_MCP_PORT");
-  const path = pick("path", "REX_PACK_MCP_PATH");
-  const defaultDir = values["default-dir"];
-  const tokenFile = values["token-file"];
-  return {
-    ...(host ? { host: checkNonEmpty(host[0], host[1]) } : {}),
-    ...(port ? { port: parsePort(port[0], port[1]) } : {}),
-    ...(path ? { path: checkPath(path[0], path[1]) } : {}),
-    ...(defaultDir !== undefined ? { defaultDir: checkNonEmpty(defaultDir, "--default-dir") } : {}),
-    ...(tokenFile !== undefined ? { tokenFile: checkNonEmpty(tokenFile, "--token-file") } : {}),
+  const check = (name: keyof typeof BIND, ok: (v: string) => boolean, rule: string) => {
+    const found = raw(name);
+    if (found && !ok(found[0])) throw new CliUsageError(`${found[1]} ${rule}: ${JSON.stringify(found[0])}`);
+    return found?.[0];
   };
+  const nonEmpty = (v: string) => v.trim() !== "";
+  const host = check("host", nonEmpty, "is empty");
+  const port = check(
+    "port",
+    (v) => /^\d+$/.test(v.trim()) && +v >= 1 && +v <= 65535,
+    "must be an integer from 1 to 65535",
+  );
+  const picked = {
+    host,
+    port: port === undefined ? undefined : Number(port.trim()),
+    path: check("path", (v) => v.startsWith("/"), "must start with /"),
+    defaultDir: check("default-dir", nonEmpty, "is empty"),
+    tokenFile: check("token-file", nonEmpty, "is empty"),
+  };
+  return Object.fromEntries(Object.entries(picked).filter(([, v]) => v !== undefined)) as McpHttpOptions;
 }
 
 export async function runMcp(args: string[], io: McpIo): Promise<number> {
   if (args[0] === "service") return await runMcpService(args.slice(1), io);
-  let opts: McpHttpOptions | null;
+  let opts: McpHttpOptions | null = null;
   try {
-    const { values } = parseMcpArgs(args);
+    const { values } = parse(args, { help: COMMON.help, http: bool, ...BIND });
     if (values.help) {
       io.stdout.write(`${MCP_USAGE}\n`);
       return 0;
     }
-    if (values.http === true) opts = httpOptions(values, io.env ?? process.env);
-    else {
-      const given = HTTP_ONLY_FLAGS.filter((name) => values[name] !== undefined);
-      if (given.length) throw new CliUsageError(`${given.map((name) => `--${name}`).join(", ")} needs --http`);
-      opts = null;
-    }
+    const given = Object.keys(BIND).filter((name) => values[name as keyof typeof BIND] !== undefined);
+    if (!values.http && given.length)
+      throw new CliUsageError(`${given.map((name) => `--${name}`).join(", ")} needs --http`);
+    if (values.http) opts = bindOptions(values, io.env ?? process.env);
   } catch (error) {
     if (!(error instanceof CliUsageError)) throw error;
     io.stderr.write(`rex-pack mcp: ${error.message}\n\n${MCP_USAGE}\n`);
     return 2;
   }
-  // Loaded only here, so other commands don't pay for the MCP SDK.
-  if (!opts) {
-    const { runMcpServer } = await import("./index.ts");
-    return await runMcpServer();
-  }
+  if (!opts) return await (await import("./index.ts")).runMcpServer();
   const { HttpConfigError, runMcpHttpServer } = await import("./http.ts");
-  const runHttp = io.mcp?.runHttp ?? runMcpHttpServer;
   const httpDeps: McpHttpDeps = { loadConfig: io.readConfig, stderr: io.stderr, ...(io.env ? { env: io.env } : {}) };
   try {
-    return await runHttp(opts, httpDeps);
+    return await (io.mcp?.runHttp ?? runMcpHttpServer)(opts, httpDeps);
   } catch (error) {
-    if (error instanceof HttpConfigError) {
-      io.stderr.write(`rex-pack mcp: ${error.message}\n`); // Never holds the token.
-      return 2;
-    }
-    throw error;
+    if (!(error instanceof HttpConfigError)) throw error;
+    io.stderr.write(`rex-pack mcp: ${error.message}\n`);
+    return 2;
   }
 }
 
-async function runMcpService(rest: string[], io: McpIo): Promise<number> {
-  const [sub, ...args] = rest;
-  const { stdout, stderr } = io;
+async function runMcpService([sub, ...args]: string[], { stdout, stderr, mcp }: McpIo): Promise<number> {
   const usageError = (message: string) => {
     stderr.write(`rex-pack mcp service: ${message}\n\n${MCP_SERVICE_USAGE}\n`);
     return 2;
@@ -206,80 +156,53 @@ async function runMcpService(rest: string[], io: McpIo): Promise<number> {
   };
   if (sub === "--help" || sub === "-h" || sub === "help") return help();
   if (sub === undefined) return usageError("missing subcommand (install, uninstall, or status)");
-  if (sub !== "install" && sub !== "uninstall" && sub !== "status") {
+  if (sub !== "install" && sub !== "uninstall" && sub !== "status")
     return usageError(`unknown subcommand ${JSON.stringify(sub)}`);
-  }
   const service = await import("./service.ts");
-  const serviceDeps = io.mcp?.service ?? {};
-  const show = <T>(json: boolean | undefined, value: T, render: (value: T) => string) => {
-    stdout.write(json ? `${JSON.stringify(value, null, 2)}\n` : render(value));
-    return 0;
-  };
+  const deps = mcp?.service ?? {};
   try {
-    if (sub === "install") {
-      const { values } = parseInstallArgs(args);
-      if (values.help) return help();
-      const result = await service.installService(
-        {
-          ...(values.host !== undefined ? { host: checkNonEmpty(values.host, "--host") } : {}),
-          ...(values.port !== undefined ? { port: parsePort(values.port, "--port") } : {}),
-          ...(values.path !== undefined ? { path: checkPath(values.path, "--path") } : {}),
-          ...(values["default-dir"] !== undefined
-            ? { defaultDir: checkNonEmpty(values["default-dir"], "--default-dir") }
-            : {}),
-          ...(values["token-file"] !== undefined
-            ? { tokenFile: checkNonEmpty(values["token-file"], "--token-file") }
-            : {}),
-          ...(values["generate-token"] ? { generateToken: true } : {}),
-          ...(values["no-auth"] ? { noAuth: true } : {}),
-          ...(values["dry-run"] ? { dryRun: true } : {}),
-        },
-        serviceDeps,
-      );
-      return show(values.json, result, renderInstall);
-    }
-    if (sub === "uninstall") {
-      const { values } = strictArgs(() =>
-        parseArgs({ args, strict: true, allowPositionals: false, options: { ...COMMON, ...DRY_RUN } }),
-      );
-      if (values.help) return help();
-      const result = await service.uninstallService({ ...(values["dry-run"] ? { dryRun: true } : {}) }, serviceDeps);
-      return show(values.json, result, renderUninstall);
-    }
-    const { values } = strictArgs(() => parseArgs({ args, strict: true, allowPositionals: false, options: COMMON }));
-    if (values.help) return help();
-    return show(values.json, await service.serviceStatus({}, serviceDeps), renderStatus);
+    const { values } = parse(args, SERVICE_FLAGS[sub]);
+    const v = values as Record<string, unknown>;
+    if (v.help) return help();
+    const flags = { ...(v["dry-run"] ? { dryRun: true } : {}) };
+    const install = {
+      ...bindOptions(v),
+      ...flags,
+      ...(v["generate-token"] ? { generateToken: true } : {}),
+      ...(v["no-auth"] ? { noAuth: true } : {}),
+    };
+    const result =
+      sub === "install"
+        ? renderOr(await service.installService(install, deps), renderInstall)
+        : sub === "uninstall"
+          ? renderOr(await service.uninstallService(flags, deps), renderUninstall)
+          : renderOr(await service.serviceStatus({}, deps), renderStatus);
+    stdout.write(v.json ? `${JSON.stringify(result.value, null, 2)}\n` : result.text());
+    return 0;
   } catch (error) {
     if (error instanceof CliUsageError) return usageError(error.message);
-    if (error instanceof service.ServiceError) {
-      stderr.write(`rex-pack mcp service: ${error.message}\n`); // Never holds the token.
-      return 2;
-    }
-    throw error;
+    if (!(error instanceof service.ServiceError)) throw error;
+    stderr.write(`rex-pack mcp service: ${error.message}\n`);
+    return 2;
   }
 }
 
-function bindUrl(o: { host: string; port: number; path: string }): string {
-  const host = o.host.includes(":") && !o.host.startsWith("[") ? `[${o.host}]` : o.host;
-  return `http://${host}:${o.port}${o.path}`;
-}
-
-function authLine(o: { authEnabled: boolean; tokenFile?: string }): string {
-  return o.authEnabled ? `on (token file ${o.tokenFile ?? "?"})` : "off (loopback only)";
-}
-
+const renderOr = <T>(value: T, render: (value: T) => string) => ({ value, text: () => render(value) });
+const authLine = (o: { authEnabled: boolean; tokenFile?: string }) =>
+  o.authEnabled ? `on (token file ${o.tokenFile ?? "?"})` : "off (loopback only)";
 const runningText = (running: boolean | undefined, pid: number | undefined) =>
   running ? `yes${pid !== undefined ? ` (pid ${pid})` : ""}` : "no";
-
-function hintLines(hint: TailscaleServeHint | undefined): string[] {
-  if (!hint) return [];
-  const lines = ["Tailscale:"];
-  if (hint.command) lines.push(`  ${hint.command}`);
-  if (hint.url) lines.push(`  URL: ${hint.url}`);
-  lines.push(`  ${hint.note}`);
-  return lines;
-}
-
+const SERVER_DEFAULT = "(server default: ~/Developer if present, else ~)";
+const hintLines = (h?: TailscaleServeHint) =>
+  h
+    ? ["Tailscale:", ...(h.command ? [`  ${h.command}`] : []), ...(h.url ? [`  URL: ${h.url}`] : []), `  ${h.note}`]
+    : [];
+const would = (r: { dryRun: boolean; commands: string[] }) =>
+  r.dryRun && r.commands.length ? ["Would run:", ...r.commands.map((c) => `  ${c}`)] : [];
+const logLines = (r: { logPath?: string; errLogPath?: string }, pad: string, width: number) => [
+  ...(r.logPath ? [`${pad}${"Log:".padEnd(width)}${r.logPath}`] : []),
+  ...(r.errLogPath ? [`${pad}${"Error log:".padEnd(width)}${r.errLogPath}`] : []),
+];
 const TOKEN_NOTE: Record<InstallResult["tokenAction"], string> = {
   generated: " (new token written)",
   reused: " (existing token)",
@@ -289,46 +212,38 @@ const TOKEN_NOTE: Record<InstallResult["tokenAction"], string> = {
 };
 
 function renderInstall(r: InstallResult): string {
-  const lines = [
+  return `${[
     r.dryRun ? "Dry run: nothing was written or started." : "Installed the rex-pack MCP service.",
     `  Service file: ${r.servicePath}`,
-    `  URL:          ${bindUrl(r)}`,
-    `  Default dir:  ${r.defaultDir ?? "(server default: ~/Developer if present, else ~)"}`,
+    `  URL:          ${formatHttpUrl(r)}`,
+    `  Default dir:  ${r.defaultDir ?? SERVER_DEFAULT}`,
     `  Auth:         ${authLine(r)}${r.authEnabled ? TOKEN_NOTE[r.tokenAction] : ""}`,
-  ];
-  if (!r.dryRun) lines.push(`  Running:      ${runningText(r.running, r.pid)}`);
-  if (r.logPath) lines.push(`  Log:          ${r.logPath}`);
-  if (r.errLogPath) lines.push(`  Error log:    ${r.errLogPath}`);
-  if (r.dryRun && r.commands.length) lines.push("Would run:", ...r.commands.map((c) => `  ${c}`));
-  lines.push(...r.warnings.map((w) => `Warning: ${w}`));
-  lines.push(...r.notes.map((n) => `Note: ${n}`));
-  lines.push(...hintLines(r.tailscaleServeHint));
-  return `${lines.join("\n")}\n`;
+    ...(r.dryRun ? [] : [`  Running:      ${runningText(r.running, r.pid)}`]),
+    ...logLines(r, "  ", 14),
+    ...would(r),
+    ...r.warnings.map((w) => `Warning: ${w}`),
+    ...r.notes.map((n) => `Note: ${n}`),
+    ...hintLines(r.tailscaleServeHint),
+  ].join("\n")}\n`;
 }
 
 function renderUninstall(r: UninstallResult): string {
-  const removed = r.removed ? `Removed ${r.servicePath}.` : `Not installed (${r.servicePath} did not exist).`;
-  const lines = [r.dryRun ? `Dry run: would remove ${r.servicePath}${r.removed ? "" : " (not installed)"}.` : removed];
-  if (r.dryRun && r.commands.length) lines.push("Would run:", ...r.commands.map((c) => `  ${c}`));
-  if (r.tokenFile) lines.push(`Kept the token file ${r.tokenFile}.`);
-  lines.push(...r.warnings.map((w) => `Warning: ${w}`));
-  return `${lines.join("\n")}\n`;
+  const done = r.removed ? `Removed ${r.servicePath}.` : `Not installed (${r.servicePath} did not exist).`;
+  const head = r.dryRun ? `Dry run: would remove ${r.servicePath}${r.removed ? "" : " (not installed)"}.` : done;
+  const kept = r.tokenFile ? [`Kept the token file ${r.tokenFile}.`] : [];
+  return `${[head, ...would(r), ...kept, ...r.warnings.map((w) => `Warning: ${w}`)].join("\n")}\n`;
 }
 
 function renderStatus(s: ServiceStatus): string {
-  const lines = [
-    `Installed: ${s.installed ? `yes (${s.servicePath})` : `no (${s.servicePath})`}`,
-    `Running:   ${runningText(s.running, s.pid)}${s.state ? ` [${s.state}]` : ""}`,
+  const details = [
+    `URL:       ${formatHttpUrl(s)}`,
+    `Default:   ${s.defaultDir ?? SERVER_DEFAULT}`,
+    `Auth:      ${authLine(s)}`,
   ];
-  if (s.installed) {
-    lines.push(
-      `URL:       ${bindUrl(s)}`,
-      `Default:   ${s.defaultDir ?? "(server default: ~/Developer if present, else ~)"}`,
-      `Auth:      ${authLine(s)}`,
-    );
-    if (s.logPath) lines.push(`Log:       ${s.logPath}`);
-    if (s.errLogPath) lines.push(`Error log: ${s.errLogPath}`);
-  }
-  lines.push(...hintLines(s.tailscaleServeHint));
-  return `${lines.join("\n")}\n`;
+  return `${[
+    `Installed: ${s.installed ? "yes" : "no"} (${s.servicePath})`,
+    `Running:   ${runningText(s.running, s.pid)}${s.state ? ` [${s.state}]` : ""}`,
+    ...(s.installed ? [...details, ...logLines(s, "", 11)] : []),
+    ...hintLines(s.tailscaleServeHint),
+  ].join("\n")}\n`;
 }
