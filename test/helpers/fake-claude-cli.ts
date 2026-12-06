@@ -43,6 +43,8 @@ export interface FakeClaudeScript {
   fastModeState?: "on" | "off" | "cooldown";
   /** The account reported in the initialize reply. Default: a firstParty max plan. */
   account?: Record<string, unknown>;
+  /** The `get_usage` control reply, for `rex-pack usage` reads. Default: an empty reply. */
+  usage?: Record<string, unknown>;
   version?: string;
 }
 
@@ -169,6 +171,9 @@ function cli(dir: string): void {
         break;
       case "get_settings":
         reply(frame.request_id, script.settings ?? { effective: {}, sources: [] });
+        break;
+      case "get_usage":
+        reply(frame.request_id, script.usage ?? {});
         break;
       case "interrupt":
         interrupted = true;
