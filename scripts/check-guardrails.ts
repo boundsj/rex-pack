@@ -23,20 +23,7 @@ const COMMENT_RATIO_LIMIT = 0.08;
 // removed: a listed pair that no longer violates is reported as stale, and any unlisted pair fails.
 const paths = (list: string) => list.split(/\s+/).filter(Boolean);
 const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {
-  "budget/file-loc": paths(`
-    src/update/fleet.ts src/update/probe.ts src/update/render.ts src/update/runner.ts
-    src/update/types.ts
-  `),
-  "budget/function-loc": paths(`
-    src/update/fleet.ts src/update/probe.ts src/update/render.ts src/update/runner.ts
-  `),
-  "comments/density-and-tags": paths(`
-    src/update/fleet.ts src/update/probe.ts src/update/render.ts src/update/runner.ts src/update/targets.ts
-    src/update/types.ts
-  `),
   "comments/no-banners": paths(`
-    src/update/fleet.ts src/update/probe.ts src/update/render.ts
-    src/update/runner.ts src/update/targets.ts src/update/types.ts
     test/claude.test.ts test/cli.test.ts test/codex.test.ts
     test/host.test.ts test/mcp-http-context.test.ts test/mcp-http.test.ts test/mcp.test.ts
     test/rex-session.test.ts test/update-cli.test.ts test/update-fleet.test.ts test/update-probe.test.ts
