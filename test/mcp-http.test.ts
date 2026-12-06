@@ -14,7 +14,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { LATEST_PROTOCOL_VERSION, ProgressNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Config } from "../src/config.ts";
-import { hostDirectory, socketFor } from "../src/host/hoststate.ts";
+import { hostDirectory, socketFor } from "../src/host/state.ts";
 import { transportFor, type Ctx } from "../src/jobs.ts";
 import {
   HttpConfigError, startMcpHttpServer, type McpHttpDeps, type McpHttpOptions, type McpHttpServer,
@@ -23,6 +23,7 @@ import * as mcpIndex from "../src/mcp/index.ts";
 import type { BlockInspection, HttpRexSessionState, OpenPane, Rex, SessionInspection, SessionRexOptions } from "../src/rex.ts";
 import { Store, type Job } from "../src/store.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
+import { fakeHostArgs } from "./helpers/fake-host.ts";
 
 const TOKEN = "tok-3f9a1c0d7e2b4a6f8c5d9e1b";
 const TAILNET = "example-node.example-tailnet.ts.net";
@@ -136,7 +137,7 @@ async function serve(t: TestContext, o: ServeOptions = {}) {
     const open = rex.open.bind(rex);
     rex.open = async (p: OpenPane) => {
       const block = await open(p);
-      const host = spawn(p.command, [...p.args, "--fake", scriptPath], { cwd: p.dir, env: { PATH: process.env.PATH ?? "" } });
+      const host = spawn(p.command, fakeHostArgs(p.args, scriptPath), { cwd: p.dir, env: { PATH: process.env.PATH ?? "" } });
       hosts.set(block, host);
       openBlocks.add(block);
       return block;

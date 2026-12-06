@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { LogEvent, type HostSpec } from "../src/protocol/host.ts";
-import { renderEvents, renderTranscript } from "../src/host/render.ts";
+import { renderEvents } from "../src/host/render.ts";
 import { SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/protocol/session.ts";
 import { PROVIDERS } from "../src/providers/registry.ts";
 
@@ -199,27 +199,6 @@ test("MSP enriches Muse toolCall items with fixed-vocabulary kinds and safe summ
 
   const optionalJson = JSON.stringify(tools.map(({ summary, paths, progress }) => ({ summary, paths, progress })));
   assert.doesNotMatch(optionalJson, /PRIVATE_MARKER|custom_secret/);
-
-  const pane = renderTranscript({
-    worker: "muse",
-    provider: "muse",
-    model: "muse-wonder-1.0",
-    effort: null,
-    approvals: "auto",
-    workdir: "/work",
-    branch: null,
-  }, enrichedLog, { width: 80, color: false, utf8: true });
-  assert.doesNotMatch(pane, /PRIVATE_MARKER|custom_secret/);
-  assert.match(pane, /Read file/);
-  assert.match(pane, /Edited file/);
-  assert.match(pane, /Deleted file/);
-  assert.match(pane, /Moved file/);
-  assert.match(pane, /Ran command/);
-  assert.match(pane, /Searched/);
-  assert.match(pane, /Fetched URL/);
-  assert.match(pane, /Delegated/);
-  assert.match(pane, /Ran github\/list_prs/);
-  assert.match(pane, /Ran tool/);
 });
 
 // Unknown, not refused: the input may still land, so the host must not tell the user to resend it.

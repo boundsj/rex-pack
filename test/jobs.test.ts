@@ -8,9 +8,9 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { EventLog } from "../src/host/eventlog.ts";
-import {
-  claimHostEpoch, hostDirectory, legacyLiveHost, processInfo, publishHostLease, readLockClaim, readStopIntent, snapshotPath, socketFor, stopRecordPath, takeJobLock, writeStopIntent,
-} from "../src/host/hoststate.ts";
+import { claimHostEpoch, hostDirectory, legacyLiveHost, publishHostLease, readStopIntent, snapshotPath, socketFor, stopRecordPath, takeJobLock, writeStopIntent } from "../src/host/state.ts";
+import { processInfo } from "../src/sys/process.ts";
+import { readLockClaim } from "../src/sys/locks.ts";
 import { isUnknownDelivery, recordedSocketIdentity, RejectedOperation, socketIdentity, UnknownDelivery } from "../src/host/control.ts";
 import { HostTransport, sentNothing } from "../src/transports/host.ts";
 import { briefPath, cancel, cleanup, closeSettledPane, followUp, launch, recover, result, resultPath, resume, wait, type Ctx } from "../src/jobs.ts";
@@ -762,7 +762,7 @@ test("a live host from before the lock registry is never driven: followUp and ca
 });
 
 // The current epoch, not the log's last host.started, decides; and liveness is judged conservatively.
-test("legacy fencing follows the current epoch's lease, never trusts a malformed start time, and covers a parent's legacy child (R1)", async (t) => {
+test("legacy fencing follows the current epoch's lease and never trusts a malformed start time (R1)", async (t) => {
   const { ctx, rex } = setup(t);
   const at = new Date(rex.clock.t).toISOString();
   const row = (id: string, parent: string | null = null) => {
@@ -799,8 +799,8 @@ test("legacy fencing follows the current epoch's lease, never trusts a malformed
   const driven: string[] = [];
   proto.send = async () => { driven.push("send"); throw new RejectedOperation("stub: not driven further"); };
   proto.stop = async () => { driven.push("stop"); return "closed"; };
-  const legacy = (check: (error: Error & { host?: { verified?: boolean; childJobId?: string } }) => boolean = () => true) =>
-    (error: Error & { host?: { verified?: boolean; childJobId?: string } }) => error.name === "LegacyHostError" && check(error);
+  const legacy = (check: (error: Error & { host?: { verified?: boolean } }) => boolean = () => true) =>
+    (error: Error & { host?: { verified?: boolean } }) => error.name === "LegacyHostError" && check(error);
 
   // (a) Epoch 1's host (protocol 3, dead) is the log's last host.started, but a protocol-2 host has
   // claimed and published epoch 2 and is live, before logging its own start.
@@ -830,23 +830,9 @@ test("legacy fencing follows the current epoch's lease, never trusts a malformed
   await assert.rejects(cancel(ctx, "malformed"), legacy());
   assert.equal(readStopIntent(ctx.stateDir, "malformed"), null);
 
-  // (c) A live protocol-2 child (its spec names the parent) takes the parent's dispatch lock as a
-  // folder: cancelling the parent is refused before any stop is recorded.
-  row("parent");
-  const child = row("child", "parent");
-  writeFileSync(join(child, "spec.json"), JSON.stringify({ parentJobId: "parent" }));
-  log(child, { epoch: 1, protocolVersion: 2, startedAt: me });
-  await assert.rejects(cancel(ctx, "parent"), legacy((e) => e.host?.childJobId === "child" && /child job child/.test(e.message)));
-  assert.equal(readStopIntent(ctx.stateDir, "parent"), null, "a stop was recorded while a legacy child could dispatch");
-  assert.equal(readLockClaim(join(ctx.stateDir, "parent.dispatch.lock")), null, "the refused cancel left its dispatch claim");
-  assert.deepEqual(driven.filter((what) => what === "stop"), [], "a host was stopped beside a legacy host");
-  // Once the child is proven dead, the parent's cancel goes ahead.
-  log(child, { epoch: 1, protocolVersion: 2, startedAt: old, pid: gone });
-  assert.equal((await cancel(ctx, "parent")).status, "cancelled");
-  assert.notEqual(readStopIntent(ctx.stateDir, "parent"), null);
 });
 
-test("legacy fencing: a v2 epoch published mid-followUp, a spaced parent ID, and a reworded start time (R1)", async (t) => {
+test("legacy fencing: a v2 epoch published mid-followUp and a reworded start time (R1)", async (t) => {
   const { ctx, rex } = setup(t);
   const at = new Date(rex.clock.t).toISOString();
   const me = processInfo(process.pid)!.startedAt;
@@ -875,8 +861,8 @@ test("legacy fencing: a v2 epoch published mid-followUp, a spaced parent ID, and
   const delivered: unknown[] = [];
   proto.call = async (_job: unknown, op: unknown) => { delivered.push(op); throw new RejectedOperation("stub: delivered"); };
   proto.stop = async () => "closed";
-  const isLegacy = (check: (error: Error & { host?: { verified?: boolean; childJobId?: string } }) => boolean = () => true) =>
-    (error: Error & { host?: { verified?: boolean; childJobId?: string } }) => error.name === "LegacyHostError" && check(error);
+  const isLegacy = (check: (error: Error & { host?: { verified?: boolean } }) => boolean = () => true) =>
+    (error: Error & { host?: { verified?: boolean } }) => error.name === "LegacyHostError" && check(error);
 
   // (1a) Epoch 1 is a current host. While followUp waits on Rex for the pane's state, a protocol-2
   // rex-pack publishes epoch 2. The send pins epoch 2 and refuses it before anything reaches a socket.
@@ -899,14 +885,6 @@ test("legacy fencing: a v2 epoch published mid-followUp, a spaced parent ID, and
   assert.deepEqual(delivered, [], "the send reached a socket while a v2 host held the job");
   assert.equal(ctx.store.get("mid-send").pending_command_id, null, "a refused send left its command pending");
   rex.lookup = lookup;
-
-  // (2) A pane parent whose ID (an alias) has a space, and a live protocol-2 child naming it.
-  row("pane parent", "pane");
-  const childDir = hostFolder("spaced-child");
-  writeFileSync(join(childDir, "spec.json"), JSON.stringify({ parentJobId: "pane parent" }));
-  started(childDir, 2);
-  await assert.rejects(cancel(ctx, "pane parent"), isLegacy((e) => e.host?.childJobId === "spaced-child"));
-  assert.equal(readStopIntent(ctx.stateDir, "pane parent"), null, "a stop was recorded while a legacy child could dispatch");
 
   // (3) A live v2 host whose recorded start time names the same instant with another weekday is
   // not proven dead (only a gone PID is): it is fenced, unverified.
@@ -1238,42 +1216,6 @@ test("stop is fenced on a live legacy host before host.started, and again right 
   assert.equal(await rex.exists("block:dead-v3"), true);
 });
 
-test("a live protocol-2 child whose spec.json can't be read fences its parent's cancel (R1)", async (t) => {
-  const { ctx, rex } = setup(t);
-  const at = new Date(rex.clock.t).toISOString();
-  const me = processInfo(process.pid)!.startedAt;
-  mkdirSync(join(ctx.stateDir, "jobs", "eio-parent"), { recursive: true });
-  ctx.store.insert({
-    id: "eio-parent", status: "running", job_dir: join(ctx.stateDir, "jobs", "eio-parent"), workdir: ctx.stateDir, block_id: "block:eio-parent",
-    parent_block: ctx.parentBlock, provider: "codex", model: "cli-default", label: "eio-parent", created_at: at, sent_at: at,
-    detail: null, finished_at: null, transport: "pane", turn: 1, command_id: "c1", pending_command_id: null,
-    event_seq: 1, failure: null, origin_dir: null, branch: null, base_commit: null, effort: null, requested_speed: null,
-    speed: null, speed_note: null, cancel_requested_at: null, host_epoch: 1,
-  });
-  const childDir = hostDirectory(ctx.stateDir, "eio-child");
-  mkdirSync(join(childDir, "epochs"), { recursive: true });
-  const spec = join(childDir, "spec.json");
-  writeFileSync(spec, JSON.stringify({ parentJobId: "eio-parent" }));
-  writeFileSync(join(childDir, "events.jsonl"), JSON.stringify({ seq: 1, at, type: "host.started", pid: process.pid, startedAt: me, protocolVersion: 2, epoch: 1 }) + "\n");
-  const readFile = fs.readFileSync;
-  let faults = 0;
-  t.after(() => { fs.readFileSync = readFile; syncBuiltinESMExports(); });
-  fs.readFileSync = ((path: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-    if (path === spec) {
-      faults += 1;
-      throw Object.assign(new Error(`EIO: i/o error, open '${spec}'`), { code: "EIO", errno: -5, syscall: "open", path: spec });
-    }
-    return (readFile as (...args: unknown[]) => unknown)(path, ...rest);
-  }) as typeof fs.readFileSync;
-  syncBuiltinESMExports();
-
-  await assert.rejects(cancel(ctx, "eio-parent"), (error: Error & { host?: { childJobId?: string } }) =>
-    error.name === "LegacyHostError" && error.host?.childJobId === "eio-child");
-  assert.ok(faults > 0, "the spec read fault never ran");
-  assert.equal(readStopIntent(ctx.stateDir, "eio-parent"), null, "a stop was recorded while a legacy child could dispatch");
-  assert.deepEqual(rex.calls.filter(([what]) => what === "close" || what === "key"), []);
-});
-
 test("status of a live protocol-2 host with a reworded start time never unlinks its socket (R1)", async (t) => {
   const { ctx, rex } = setup(t);
   const at = new Date(rex.clock.t).toISOString();
@@ -1300,65 +1242,6 @@ test("status of a live protocol-2 host with a reworded start time never unlinks 
   assert.notEqual(live.alive, false, "a live legacy host was reported dead");
   assert.equal(existsSync(path), true, "status unlinked a live legacy host's socket");
   assert.equal(transport.hostExited(ctx.store.get(id)), false);
-});
-
-test("child fence: a missing or null spec.json on a live protocol-2 host fences the parent; a readable spec naming another parent skips even an unreadable lease (R1)", async (t) => {
-  const { ctx, rex } = setup(t);
-  const at = new Date(rex.clock.t).toISOString();
-  const me = processInfo(process.pid)!.startedAt;
-  const paneRow = (id: string) => {
-    mkdirSync(join(ctx.stateDir, "jobs", id), { recursive: true });
-    ctx.store.insert({
-      id, status: "running", job_dir: join(ctx.stateDir, "jobs", id), workdir: ctx.stateDir, block_id: `block:${id}`,
-      parent_block: ctx.parentBlock, provider: "codex", model: "cli-default", label: id, created_at: at, sent_at: at,
-      detail: null, finished_at: null, transport: "pane", turn: 1, command_id: "c1", pending_command_id: null,
-      event_seq: 1, failure: null, origin_dir: null, branch: null, base_commit: null, effort: null, requested_speed: null,
-      speed: null, speed_note: null, cancel_requested_at: null, host_epoch: 1,
-    });
-  };
-  const liveV2 = (id: string) => {
-    const dir = hostDirectory(ctx.stateDir, id);
-    mkdirSync(join(dir, "epochs"), { recursive: true });
-    writeFileSync(join(dir, "events.jsonl"), JSON.stringify({ seq: 1, at, type: "host.started", pid: process.pid, startedAt: me, protocolVersion: 2, epoch: 1 }) + "\n");
-    return dir;
-  };
-  const isChildFence = (child: string) => (error: Error & { host?: { childJobId?: string } }) =>
-    error.name === "LegacyHostError" && error.host?.childJobId === child;
-
-  // (a) No spec at all, then a spec that is JSON null: nothing rules this parent out, so it is fenced.
-  paneRow("fenced-parent");
-  const orphan = liveV2("no-spec-child");
-  await assert.rejects(cancel(ctx, "fenced-parent"), isChildFence("no-spec-child"));
-  assert.equal(readStopIntent(ctx.stateDir, "fenced-parent"), null, "a stop was recorded beside a child with no spec");
-  writeFileSync(join(orphan, "spec.json"), "null");
-  await assert.rejects(cancel(ctx, "fenced-parent"), isChildFence("no-spec-child"));
-  assert.equal(readStopIntent(ctx.stateDir, "fenced-parent"), null, "a stop was recorded beside a child with a null spec");
-  rmSync(orphan, { recursive: true, force: true });
-
-  // (b) An unrelated child (its readable spec names another parent) whose lease reads fail with EIO.
-  paneRow("free-parent");
-  const other = liveV2("other-child");
-  writeFileSync(join(other, "spec.json"), JSON.stringify({ parentJobId: "someone-else" }));
-  const lease = JSON.stringify({ epoch: 1, pid: process.pid, startedAt: me, socketPath: join(other, "host.sock"), claimedAt: at }) + "\n";
-  writeFileSync(join(other, "lease.json"), lease);
-  writeFileSync(join(other, "epochs", "1.lease"), lease);
-  const readFile = fs.readFileSync;
-  let faults = 0;
-  t.after(() => { fs.readFileSync = readFile; syncBuiltinESMExports(); });
-  fs.readFileSync = ((path: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-    if (typeof path === "string" && path.startsWith(other) && path.endsWith(".lease") || path === join(other, "lease.json")) {
-      faults += 1;
-      throw Object.assign(new Error(`EIO: i/o error, open '${String(path)}'`), { code: "EIO", errno: -5, syscall: "open", path });
-    }
-    return (readFile as (...args: unknown[]) => unknown)(path, ...rest);
-  }) as typeof fs.readFileSync;
-  syncBuiltinESMExports();
-  assert.throws(() => legacyLiveHost(other), /EIO/, "the lease fault isn't in place");
-  faults = 0;
-  const done = await cancel(ctx, "free-parent");
-  assert.equal(faults, 0, "the unrelated child's lease was read");
-  assert.notEqual(readStopIntent(ctx.stateDir, "free-parent"), null, "the parent's stop was not recorded");
-  assert.equal(done.status, "cancelled");
 });
 
 test("wait never reaps the provider group or reports exited once a live legacy host claims the job after the probe (R1)", async (t) => {
@@ -1401,29 +1284,6 @@ test("wait never reaps the provider group or reports exited once a live legacy h
   assert.ok(probes > 1, "wait didn't look again after the legacy claim appeared");
   assert.equal(outcome.status, "running", `wait settled ${outcome.status}: ${outcome.detail}`);
   assert.doesNotThrow(() => process.kill(-groupInfo.pgid, 0), "the provider group was reaped beside a live legacy host");
-});
-
-test("child fence: a live protocol-2 child whose parentJobId is not one path component (\"\", \"../other\") fences the parent (R1)", async (t) => {
-  const { ctx, rex } = setup(t);
-  const at = new Date(rex.clock.t).toISOString();
-  const me = processInfo(process.pid)!.startedAt;
-  mkdirSync(join(ctx.stateDir, "jobs", "odd-parent"), { recursive: true });
-  ctx.store.insert({
-    id: "odd-parent", status: "running", job_dir: join(ctx.stateDir, "jobs", "odd-parent"), workdir: ctx.stateDir, block_id: "block:odd-parent",
-    parent_block: ctx.parentBlock, provider: "codex", model: "cli-default", label: "odd-parent", created_at: at, sent_at: at,
-    detail: null, finished_at: null, transport: "pane", turn: 1, command_id: "c1", pending_command_id: null,
-    event_seq: 1, failure: null, origin_dir: null, branch: null, base_commit: null, effort: null, requested_speed: null,
-    speed: null, speed_note: null, cancel_requested_at: null, host_epoch: 1,
-  });
-  const child = hostDirectory(ctx.stateDir, "odd-child");
-  mkdirSync(join(child, "epochs"), { recursive: true });
-  writeFileSync(join(child, "events.jsonl"), JSON.stringify({ seq: 1, at, type: "host.started", pid: process.pid, startedAt: me, protocolVersion: 2, epoch: 1 }) + "\n");
-  for (const parentJobId of ["", "../other"]) {
-    writeFileSync(join(child, "spec.json"), JSON.stringify({ parentJobId }));
-    await assert.rejects(cancel(ctx, "odd-parent"), (error: Error & { host?: { childJobId?: string } }) =>
-      error.name === "LegacyHostError" && error.host?.childJobId === "odd-child", `parentJobId ${JSON.stringify(parentJobId)} didn't fence`);
-    assert.equal(readStopIntent(ctx.stateDir, "odd-parent"), null, `a stop was recorded beside a child naming ${JSON.stringify(parentJobId)}`);
-  }
 });
 
 test("wait rechecks the legacy fence right before reaping and after the screen capture: a claim arriving at either point is never reported exited (R1)", async (t) => {
@@ -1515,9 +1375,13 @@ function hostRow(ctx: Ctx, id: string, at: string) {
     speed: null, speed_note: null, cancel_requested_at: null, host_epoch: 1,
   });
   const hostDir = hostDirectory(ctx.stateDir, id);
-  mkdirSync(hostDir, { recursive: true });
+  mkdirSync(join(hostDir, "epochs"), { recursive: true });
   writeFileSync(join(hostDir, "spec.json"), "{}");
   writeFileSync(join(hostDir, "token"), "0".repeat(64) + "\n");
+  // Epoch 1's claim, which every protocol 3 host writes before it logs, from a PID that no longer exists.
+  writeFileSync(join(hostDir, "epochs", "1.lease"), JSON.stringify({
+    epoch: 1, pid: 2147483646, startedAt: "Mon Jan  1 00:00:00 2001 UTC", socketPath: join(hostDir, "host.sock"), claimedAt: at, protocolVersion: 3,
+  }) + "\n");
   return hostDir;
 }
 

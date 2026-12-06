@@ -7,12 +7,14 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { TestContext } from "node:test";
 
-const hoststate = fileURLToPath(new URL("../src/host/hoststate.ts", import.meta.url));
+const hoststate = fileURLToPath(new URL("../src/host/state.ts", import.meta.url));
+const sysProcess = fileURLToPath(new URL("../src/sys/process.ts", import.meta.url));
 
 const CHILD = `
 import { writeFileSync } from "node:fs";
-const [mod, hostDir, epoch, marker, done] = process.argv.slice(1);
-const { claimHostEpoch, publishHostLease, processInfo } = await import(mod);
+const [mod, proc, hostDir, epoch, marker, done] = process.argv.slice(1);
+const { claimHostEpoch, publishHostLease } = await import(mod);
+const { processInfo } = await import(proc);
 writeFileSync(marker, "");
 try {
   const me = { pid: process.pid, startedAt: processInfo(process.pid).startedAt, socketPath: hostDir + "/host-e" + epoch + ".sock" };
@@ -39,7 +41,7 @@ export function racer(t: TestContext, hostDir: string, epoch: number) {
   const done = join(scratch, "published");
   let output = "";
   const child = spawn(process.execPath, [
-    "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", CHILD, hoststate, hostDir, String(epoch), marker, done,
+    "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", CHILD, hoststate, sysProcess, hostDir, String(epoch), marker, done,
   ], { stdio: ["ignore", "ignore", "pipe"] });
   child.stderr.on("data", (data: Buffer) => { output += data.toString(); });
   const exited = once(child, "exit") as Promise<[number | null, string | null]>;

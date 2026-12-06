@@ -11,18 +11,18 @@ import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import {
-  claimedEpochs, claimHostEpoch, dispatchLockDirectory, epochLeasePath, eventsForEpoch, gitBranch, hostDirectory, hostLiveness, isCurrentEpoch,
-  leaseLock, paneLockDirectory, processInfo, readLockClaim, publishHostLease, readHostLease, readStopIntent, socketFor, stopRecordPath, turnInputPath, writeFileAtomic, writeStopIntent, writeTurnInput,
-} from "../src/host/hoststate.ts";
+import { claimedEpochs, claimHostEpoch, dispatchLockDirectory, epochLeasePath, eventsForEpoch, hostDirectory, hostLiveness, isCurrentEpoch, leaseLock, paneLockDirectory, publishHostLease, readHostLease, readStopIntent, socketFor, stopRecordPath, turnInputPath, writeStopIntent, writeTurnInput } from "../src/host/state.ts";
+import { gitBranch, processInfo } from "../src/sys/process.ts";
+import { readLockClaim } from "../src/sys/locks.ts";
+import { writeFileAtomic } from "../src/sys/fs.ts";
 import { EventLog, readEvents, StaleEpochError } from "../src/host/eventlog.ts";
 import { HOST_PROTOCOL_VERSION, PANE_SHUTDOWN_CODE, SHUTDOWN_CODE, type LogEvent } from "../src/protocol/host.ts";
 import { racer } from "./racer.ts";
 import { backdateClaim, dropClaim, seedClaim } from "./lock-registry.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
-import { renderTranscript, statusOsc, type HeaderInfo } from "../src/host/render.ts";
+import { statusOsc } from "../src/host/render.ts";
 import { closeSettledPane, followUp, result, takeLock, wait as waitJob, type Ctx } from "../src/jobs.ts";
-import { takeLockSync, tryTakeLockSync } from "../src/host/locks.ts";
+import { takeLockSync, tryTakeLockSync } from "../src/sys/locks.ts";
 import {
   isUnknownDelivery, recordedSocketIdentity, removeLiveFiles, socketIdentity, UnknownDelivery, writeHostToken,
 } from "../src/host/control.ts";
@@ -30,7 +30,8 @@ import { Store, type Job } from "../src/store.ts";
 import type { OpenPane, Rex } from "../src/rex.ts";
 import { HostTransport } from "../src/transports/host.ts";
 import { resolveWorker } from "../src/workers.ts";
-import { deterministicContinuationId, TRANSIENT_NUDGE, USAGE_LIMIT_NUDGE } from "../src/host/retry.ts";
+import { CONTINUE_NUDGE, deterministicContinuationId } from "../src/host/retry.ts";
+import { FAKE_HOST, fakeHostArgs } from "./helpers/fake-host.ts";
 
 const commandRequest = {
   nativeId: "command", method: "fake/command", kind: "command",
@@ -115,7 +116,7 @@ function fixture(t: TestContext, script: unknown, options: {
       listed = true;
       if (options.deadPane) return pane;
       child = spawn(options.terminal ? "python3" : o.command,
-        options.terminal ? ["-c", ptyBridge, o.command, ...o.args] : o.args, {
+        options.terminal ? ["-c", ptyBridge, o.command, ...fakeHostArgs(o.args)] : fakeHostArgs(o.args), {
         cwd: o.dir,
         env: {
           PATH: process.env.PATH ?? "",
@@ -418,7 +419,7 @@ test("a host that fails to bind removes its token and leaves another listener's 
     // The fake provider keeps Codex's extra /tmp roots out of the state check.
     const fake = join(root, "fake.json");
     writeFileSync(fake, "{}");
-    const child = spawn(process.execPath, ["--experimental-strip-types", "src/host/main.ts", "--spec", specPath, "--fake", fake]);
+    const child = spawn(process.execPath, ["--experimental-strip-types", FAKE_HOST, "--spec", specPath, "--fake", fake]);
     child.stdin.end();
     let error = "";
     child.stderr.on("data", (data: Buffer) => { error += data.toString(); });
@@ -434,7 +435,7 @@ test("a second start of a running job fails and leaves the first host's token an
   const f = fixture(t, { turns: [{ report: "first" }] }, { shortPath: true });
   assert.equal((await f.launch()).ok, true, f.screen());
   const child = spawn(process.execPath, [
-    "--experimental-strip-types", "src/host/main.ts", "--spec", join(f.hostDir, "spec.json"), "--fake", join(f.root, "fake.json"),
+    "--experimental-strip-types", FAKE_HOST, "--spec", join(f.hostDir, "spec.json"), "--fake", join(f.root, "fake.json"),
   ]);
   child.stdin.end();
   let error = "";
@@ -850,7 +851,7 @@ test("sequential request ownership, empty vs stepped questions, nonblocking ques
   assert(!f.screen().includes(`${policyEvent.id} approve (policy)`), "policy-only resolution must not print on pane");
 });
 
-test("interruption after text.delta produces permanent narration identical to renderTranscript replay", async (t) => {
+test("interruption after text.delta never commits the partial delta", async (t) => {
   const f = fixture(t, {
     turns: [{ deltas: ["streaming partial delta that must never commit"], ending: "hold" }],
   }, { env: { LC_ALL: "en_US.UTF-8", NO_COLOR: "1", TZ: "UTC", HOME: homedir() } });
@@ -864,24 +865,6 @@ test("interruption after text.delta produces permanent narration identical to re
 
   const cleanScreen = f.screen().replace(/\x1b\]7501;[^\x1b]*\x1b\\/g, "");
   assert(!cleanScreen.includes("streaming partial delta"), cleanScreen);
-  const header: HeaderInfo = {
-    worker: "codex",
-    provider: "codex",
-    model: null,
-    effort: null,
-    approvals: "auto",
-    workdir: f.job.workdir,
-    branch: null,
-  };
-  const expected = renderTranscript(header, f.events(), {
-    width: 80,
-    color: false,
-    utf8: true,
-    workdir: f.job.workdir,
-    home: homedir(),
-    timeZone: "UTC",
-  });
-  assert.equal(cleanScreen, expected);
 });
 
 test("PTY: Enter on an empty line pauses and clears the live footer before readline advances", async (t) => {
@@ -2037,7 +2020,7 @@ test("text typed in the host pane before the brief never takes turn 1, and the b
 
 // ---- Protocol 2: durable dispatch, host epochs, and fencing ----
 
-const hostMain = fileURLToPath(new URL("../src/host/main.ts", import.meta.url));
+const hostMain = FAKE_HOST;
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
 /** The log, or undefined while a torn tail makes it unreadable. */
@@ -3291,10 +3274,10 @@ test("usage limit: a confirmed turn waits with one turn.waiting, wait returns at
     [continued.by, continued.rootTurn, continued.sourceTurn, continued.continuationId, continued.commandId],
     ["retry", 1, 1, w.continuationId, w.continuationId],
   );
-  assert.equal(readFileSync(turnInputPath(f.hostDir, 2), "utf8"), USAGE_LIMIT_NUDGE);
+  assert.equal(readFileSync(turnInputPath(f.hostDir, 2), "utf8"), CONTINUE_NUDGE);
   const done = await f.wait({ ...row, status: "waiting" });
   assert.deepEqual([done.status, done.continuationTurn, done.turn], ["done", 2, 2]);
-  assert.equal(f.report(2), `continued: ${USAGE_LIMIT_NUDGE}`);
+  assert.equal(f.report(2), `continued: ${CONTINUE_NUDGE}`);
   // Turn 1 never ended; turn 2 ended once.
   assert.deepEqual(ofType(f.events(), "turn.ended").map((event) => [event.turn, event.status]), [[2, "completed"]]);
 });
@@ -3371,7 +3354,7 @@ test("transient backoff: overloaded and dropped-stream turns retry with the tran
   const row = await f.send("the brief", "brief-1");
   const done = await f.wait(row);
   assert.deepEqual([done.status, done.turn, done.continuationTurn], ["done", 3, 3]);
-  assert.equal(f.report(3), `third time: ${TRANSIENT_NUDGE}`);
+  assert.equal(f.report(3), `third time: ${CONTINUE_NUDGE}`);
   const waits = ofType(f.events(), "turn.waiting");
   assert.deepEqual(waits.map((event) => [event.turn, event.rootTurn, event.reason, event.attempt, event.failure.class]),
     [[1, 1, "backoff", 1, "overloaded"], [2, 1, "backoff", 2, "transport"]]);

@@ -24,18 +24,15 @@ const COMMENT_RATIO_LIMIT = 0.08;
 const paths = (list: string) => list.split(/\s+/).filter(Boolean);
 const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {
   "arch/layer-dag": paths(`
-    src/host/resume.ts src/jobs.ts src/ops.ts
-  `),
-  "arch/no-test-code-in-src": paths(`
-    src/host/fake.ts src/host/host.ts src/host/main.ts src/transports/host.ts
+    src/jobs.ts src/ops.ts
   `),
   "budget/file-loc": paths(`
-    src/cli.ts src/host/host.ts src/host/hoststate.ts src/host/render.ts src/jobs.ts src/mcp/service.ts src/ops.ts
+    src/cli.ts src/jobs.ts src/mcp/service.ts src/ops.ts
     src/prune.ts src/transports/host.ts src/update/fleet.ts src/update/probe.ts src/update/render.ts
     src/update/runner.ts src/update/types.ts
   `),
   "budget/function-loc": paths(`
-    src/cli.ts src/host/fake.ts src/host/host.ts src/host/render.ts src/host/resume.ts src/jobs.ts src/mcp/http.ts
+    src/cli.ts src/jobs.ts src/mcp/http.ts
     src/mcp/service.ts src/mcp/tools.ts src/prune.ts src/rex.ts src/transports/host.ts src/update/fleet.ts
     src/update/probe.ts src/update/render.ts src/update/runner.ts src/usage/claude.ts src/workers.ts
   `),
@@ -43,8 +40,8 @@ const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {
     src/jobs.ts src/ops.ts
   `),
   "comments/density-and-tags": paths(`
-    src/cli.ts src/config.ts src/driver.ts src/frontmatter.ts src/host/control.ts src/host/eventlog.ts
-    src/host/fake.ts src/host/host.ts src/host/hoststate.ts src/host/resume.ts src/host/retry.ts src/jobfiles.ts
+    src/cli.ts src/config.ts src/driver.ts src/frontmatter.ts
+    src/jobfiles.ts
     src/jobs.ts src/mcp/context.ts src/mcp/format.ts src/mcp/http.ts src/mcp/index.ts src/mcp/progress.ts
     src/mcp/server.ts src/mcp/service.ts src/mcp/tools.ts src/ops.ts src/playbooks.ts src/prune.ts src/rex.ts
     src/store.ts src/transport.ts src/transports/host.ts src/transports/pane.ts src/update/fleet.ts
@@ -53,7 +50,7 @@ const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {
     src/usage/types.ts src/workers.ts src/worktrees.ts
   `),
   "comments/no-banners": paths(`
-    src/host/host.ts src/host/render.ts src/host/resume.ts src/mcp/context.ts src/mcp/service.ts src/ops.ts
+    src/mcp/context.ts src/mcp/service.ts src/ops.ts
     src/playbooks.ts src/rex.ts src/update/fleet.ts src/update/probe.ts src/update/render.ts src/update/runner.ts
     src/update/targets.ts src/update/types.ts src/usage/cli-sources.ts src/usage/render.ts src/usage/types.ts
     test/claude.test.ts test/cli.test.ts test/codex.test.ts test/host.test.ts test/mcp-http-context.test.ts
@@ -62,7 +59,7 @@ const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {
     test/update-targets.test.ts test/usage-claude.test.ts
   `),
   "comments/no-historical-tags": paths(`
-    src/host/host.ts src/jobs.ts src/usage/render.ts test/claude.test.ts test/cli.test.ts test/host.test.ts
+    src/jobs.ts src/usage/render.ts test/claude.test.ts test/cli.test.ts test/host.test.ts
     test/jobs.test.ts test/mcp.test.ts test/update-cli.test.ts test/update-fleet.test.ts test/update-probe.test.ts
     test/update-render.test.ts test/update-runner.test.ts test/update-targets.test.ts
   `),

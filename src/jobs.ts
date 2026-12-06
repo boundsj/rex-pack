@@ -9,12 +9,13 @@ import { paneState, raceRead, type Rex } from "./rex.ts";
 import type { Approvals, Config } from "./config.ts";
 import { isUnknownDelivery, RejectedOperation } from "./host/control.ts";
 import {
-  assertNoLegacyHost, claimedEpochs, eventsForEpoch, hostDirectory, hostLiveness, LegacyHostError, LockWaitEnded, readHostLease, readStopIntent, snapshot, takeJobLock, takeLock, withLeaseLock,
+  assertSupportedProtocol, claimedEpochs, eventsForEpoch, hostDirectory, hostLiveness, LegacyHostError, readHostLease, readStopIntent, snapshot, takeJobLock, withLeaseLock,
   writeStopIntent, type StopIntent,
-} from "./host/hoststate.ts";
-import { evaluateResume, recentAutoResumeCount, reserveAutoResume, type ResumeDecision } from "./host/resume.ts";
+} from "./host/state.ts";
+import { LockWaitEnded, takeLock } from "./sys/locks.ts";
+import { evaluateResume, recentAutoResumeCount, reserveAutoResume, type ResumeDecision } from "./resume.ts";
 
-export { takeLock } from "./host/hoststate.ts";
+export { takeLock } from "./sys/locks.ts";
 import type { LogEvent, PendingRequest } from "./protocol/host.ts";
 import { Failure, type Decision } from "./protocol/session.ts";
 import { briefPath, resultPath, screenPath } from "./jobfiles.ts";
@@ -1000,7 +1001,7 @@ export async function resume(ctx: Ctx, id: string, opts: ResumeOptions = {}): Pr
       // reaped, and the pane lookup awaited Rex, so a host may have claimed or published since. A
       // legacy host refuses; a newer published lease, a lease or claim that changed since the log was
       // read, or a live (or unverifiable) claimant of a newer epoch leaves the row as it is.
-      assertNoLegacyHost(ctx.stateDir, job.id);
+      assertSupportedProtocol(ctx.stateDir, job.id);
       const published = readHostLease(hostDir)?.epoch;
       if ((published !== undefined && published !== epoch) || hostOwners(hostDir) !== owners || transport.newerClaimant(job, epoch)) {
         return notResumed({ action: "none", reason: "" }, `a newer host epoch took over job ${job.id}; it was not resumed`);

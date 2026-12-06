@@ -414,3 +414,16 @@ export function gitRepoRoot(dir: string): GitRoots | null {
     return null;
   }
 }
+
+/** The checked-out branch, else the short HEAD commit, else null (outside git, unborn HEAD, no git). */
+export function gitBranch(workdir: string): string | null {
+  const git = (...args: string[]) => {
+    try {
+      const stdio: ("ignore" | "pipe")[] = ["ignore", "pipe", "ignore"];
+      return execFileSync("git", ["-C", workdir, ...args], { encoding: "utf8", timeout: 500, stdio }).trim();
+    } catch {
+      return "";
+    }
+  };
+  return git("symbolic-ref", "--short", "HEAD") || git("rev-parse", "--short", "HEAD") || null;
+}

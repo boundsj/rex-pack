@@ -14,7 +14,7 @@ import type { Config } from "../src/config.ts";
 import { randomUUID } from "node:crypto";
 import { HostTransport } from "../src/transports/host.ts";
 import { PROVIDERS as providers } from "../src/providers/registry.ts";
-import { hostDirectory, readHostLease, socketFor, stopRecordPath, turnInputPath, writeStopIntent } from "../src/host/hoststate.ts";
+import { hostDirectory, readHostLease, socketFor, stopRecordPath, turnInputPath, writeStopIntent } from "../src/host/state.ts";
 import { readEvents } from "../src/host/eventlog.ts";
 import { HostSpec, LogEvent } from "../src/protocol/host.ts";
 import { briefPath, resultPath, transportFor, type Ctx, type ObservedJob } from "../src/jobs.ts";
@@ -23,6 +23,7 @@ import { Job, Store } from "../src/store.ts";
 import { UsageSelectionError } from "../src/usage/accounts.ts";
 import { UsageReportSchema, type UsageReport } from "../src/usage/types.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
+import { fakeHostArgs } from "./helpers/fake-host.ts";
 
 const command = {
   nativeId: "command", method: "item/commandExecution/requestApproval", kind: "command",
@@ -67,7 +68,7 @@ function fixture(t: TestContext, script?: unknown, cliDecisions?: boolean, optio
     rex.open = async (opts: OpenPane) => {
       const block = await open(opts);
       rex.screenText = "";
-      host = spawn(opts.command, [...opts.args, "--fake", scriptPath], { cwd: opts.dir, env: { PATH: process.env.PATH ?? "" } });
+      host = spawn(opts.command, fakeHostArgs(opts.args, scriptPath), { cwd: opts.dir, env: { PATH: process.env.PATH ?? "" } });
       hosts.set(block, host);
       host.stdout.on("data", (data: Buffer) => { rex.screenText += data.toString(); });
       host.stderr.on("data", (data: Buffer) => { rex.screenText += data.toString(); });
