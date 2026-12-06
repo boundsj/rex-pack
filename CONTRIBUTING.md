@@ -149,6 +149,10 @@ checks that it fails with the right rule and file.
 
 ## 📬 Pull requests
 
+GitHub Actions runs the fast Ubuntu gate (`npm run check`, `security-tables`, and `guardrails`) on
+every push and PR to keep CI under a minute. Run the full integration and pack suite locally before
+opening a PR (or trigger `workflow_dispatch` with `full_suite: true`):
+
 Use [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). Before opening one:
 
 ```sh
