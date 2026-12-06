@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { LogEvent, type HostSpec } from "../src/protocol/host.ts";
 import { renderEvents, renderTranscript } from "../src/host/render.ts";
 import { SteerRefused, type Decision, type PolicyDecision, type RequestDraft, type SessionEvent } from "../src/protocol/session.ts";
-import { providers } from "../src/providers/index.ts";
+import { PROVIDERS } from "../src/providers/registry.ts";
 
 type TurnEnd = Extract<SessionEvent, { type: "turn.ended" }>;
 const fixture = fileURLToPath(new URL("fake-muse.ts", import.meta.url));
@@ -28,7 +28,7 @@ function setup(t: TestContext, scenario: string, config: Partial<Pick<HostSpec, 
   const requests: RequestDraft[] = [];
   const firstRequest = Promise.withResolvers<RequestDraft>();
   const end = Promise.withResolvers<TurnEnd>();
-  const session = providers.muse.create({
+  const session = PROVIDERS.muse.createSession({
     version: 1, provider: "muse", jobId: "test", stateDir: root, hostDir: join(root, "host"), command,
     workdir, jobDir, model: null, effort: null, approvals: "auto", ...config,
     trust: { folder: true, hooks: true, reason: "test" }, configHome: root, configDirEnv: null, cliDecisions: false,
@@ -55,7 +55,7 @@ function setup(t: TestContext, scenario: string, config: Partial<Pick<HostSpec, 
 test("MSP selects the advertised model and effort and sends a one-shot pane decision", { timeout: 8000 }, async (t) => {
   const { session, start, end, requests, events } = setup(t, "one-shot",
     { approvals: "ask", model: "muse-ember-1.0", effort: "low" });
-  assert.equal(providers.muse.cliDecisions, false);
+  assert.equal(PROVIDERS.muse.cliDecisions, false);
   const ready = await session.open();
   assert.equal(ready.model, "muse-ember-1.0");
   assert.equal(ready.effective.reasoningEffort, "low");

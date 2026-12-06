@@ -1,6 +1,6 @@
 import { type ChildProcess, execFileSync, type SpawnSyncReturns, spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
-import { delimiter, join, resolve } from "node:path";
+import { accessSync, constants, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -363,4 +363,54 @@ export function gitRevParse(dir: string, args: string[]): SpawnSyncReturns<strin
   for (const name of GIT_LOCATION_ENV) delete env[`GIT_${name}`];
   const stdio: ("ignore" | "pipe")[] = ["ignore", "pipe", "pipe"];
   return spawnSync("git", ["-C", dir, "rev-parse", ...args], { encoding: "utf8", env, stdio, timeout: 5_000 });
+}
+
+export type GitRoots = { checkout: string; main: string | null };
+const entry = (path: string) => lstatSync(path, { throwIfNoEntry: false });
+/** A small git metadata file (.git, gitdir, commondir), never one behind a symlink. */
+const gitFile = (path: string) => {
+  const stat = entry(path);
+  return stat?.isFile() && stat.size <= 64 * 1024 ? readFileSync(path, "utf8").trim() : undefined;
+};
+const gitdirPointer = (dotGit: string) => {
+  const target = /^gitdir:\s*(.+)$/.exec(gitFile(dotGit) ?? "")?.[1]?.trim();
+  return target ? resolve(dirname(dotGit), target) : undefined;
+};
+
+/**
+ * SAFETY: the checkout holding dir, and the main repository's root when it is a linked worktree, read
+ * from git's files without running git. Every link between worktree and main repository must point
+ * back the other way, so a forged .git pointer gives no main root.
+ */
+export function gitRepoRoot(dir: string): GitRoots | null {
+  try {
+    let checkout = dir;
+    // A .git folder without HEAD isn't a repository; keep looking above it.
+    for (let dotGit = entry(join(checkout, ".git")); ; dotGit = entry(join(checkout, ".git"))) {
+      if (dotGit && (!dotGit.isDirectory() || entry(join(checkout, ".git", "HEAD")))) break;
+      if (checkout === dirname(checkout)) return null;
+      checkout = dirname(checkout);
+    }
+    const dotGit = join(checkout, ".git");
+    if (lstatSync(dotGit).isDirectory()) return { checkout, main: checkout };
+    const unlinked = { checkout, main: null };
+    const gitDir = gitdirPointer(dotGit);
+    const realGitDir = gitDir && entry(gitDir)?.isDirectory() ? realpathSync(gitDir) : "";
+    if (!gitDir || basename(dirname(realGitDir)) !== "worktrees") return unlinked;
+    const commonDir = dirname(dirname(realGitDir));
+    const [registered, common] = [gitFile(join(realGitDir, "gitdir")), gitFile(join(realGitDir, "commondir"))];
+    const back = registered && resolve(realGitDir, registered);
+    if (!back || !common || basename(back) !== ".git" || realpathSync(dirname(back)) !== realpathSync(checkout)) {
+      return unlinked;
+    }
+    if (realpathSync(resolve(realGitDir, common)) !== commonDir) return unlinked;
+    // The main checkout must own that common folder, through its .git folder or a gitdir pointer.
+    const main = dirname(dirname(dirname(gitDir)));
+    const mainGitDir = entry(join(main, ".git"))?.isDirectory()
+      ? join(main, ".git")
+      : gitdirPointer(join(main, ".git"));
+    return { checkout, main: mainGitDir && realpathSync(mainGitDir) === commonDir ? main : null };
+  } catch {
+    return null;
+  }
 }

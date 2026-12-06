@@ -17,7 +17,7 @@ import {
 import { chainForRootTurn } from "../host/retry.ts";
 import { renderEvents } from "../host/render.ts";
 import { transportFailure, type Decision, type Failure } from "../protocol/session.ts";
-import { providers } from "../providers/index.ts";
+import { PROVIDERS, type ProviderDescriptor } from "../providers/registry.ts";
 import { paneState, raceRead, safeReplyText, type Rex } from "../rex.ts";
 import { saveScreen } from "../jobfiles.ts";
 import type { Job } from "../store.ts";
@@ -349,7 +349,8 @@ export class HostTransport implements Transport {
     try {
       const provider = worker.adapter.structured;
       if (!provider) throw new Error(`${worker.adapter.label} has no structured transport`);
-      const { configVariable, configDirectory, folderTrust } = providers[provider];
+      const descriptor: ProviderDescriptor = PROVIDERS[provider];
+      const { configDirEnv: configVariable, configDirectory, folderTrust } = descriptor;
       const workdir = realpathSync(job.workdir);
       const configDir = configVariable ? process.env[configVariable] : undefined;
       const configDirEnv = configDir ? resolve(configDir) : configDir ?? null;
@@ -379,7 +380,7 @@ export class HostTransport implements Transport {
           reason: folderTrust === "none" ? `${worker.adapter.label} does not prompt for folder trust`
             : trust ? "explicit folder trust or rex-pack worktree" : "saved folder trust",
         },
-        configHome, configDirEnv, cliDecisions: this.options.cliDecisions?.(provider) ?? providers[provider].cliDecisions,
+        configHome, configDirEnv, cliDecisions: this.options.cliDecisions?.(provider) ?? descriptor.cliDecisions,
         ...(worker.name ? { worker: worker.name } : {}),
         ...(job.label && job.label !== job.id ? { label: job.label } : {}),
         ...(job.branch ? { branch: job.branch } : {}),

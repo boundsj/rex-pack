@@ -1,8 +1,6 @@
 // Shared command operations: the business logic behind each CLI command, used by both the CLI
 // (src/cli.ts) and the MCP server so the two never drift. Nothing here writes to stdout or stderr.
-import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cliRex, MalformedReplyError, safeMessageOf } from "./rex.ts";
 import { emptyReport, prune, pruneHint, type PruneReport } from "./prune.ts";
@@ -12,9 +10,8 @@ import {
 } from "./jobs.ts";
 import { configPath, loadConfig, saveConfig, setField, type Config } from "./config.ts";
 import type { Decision } from "./protocol/session.ts";
-import { AcpSession } from "./providers/acp.ts";
-import { checkClaudeAuthStatus, claudeConfigDirEnv, claudeEnvironment } from "./providers/claude-auth.ts";
-import { grokAcp, listWorkers, onPath, pinCommand, resolveCommand, resolveWorker, type Worker } from "./workers.ts";
+import { providerFor } from "./providers/registry.ts";
+import { listWorkers, onPath, pinCommand, resolveCommand, resolveWorker, type Worker } from "./workers.ts";
 import { listPlaybooks, playbooksDir, removePlaybook, type PlaybookListing, type PlaybookRemoval } from "./playbooks.ts";
 import { Store, type Job } from "./store.ts";
 import { MAX_USAGE_TIMEOUT_MS, MIN_USAGE_TIMEOUT_MS, UsageSelectionError, usage } from "./usage/index.ts";
@@ -70,70 +67,6 @@ export function sdkInstalled(): boolean {
   }
 }
 
-interface ProbeRun {
-  status: number | null;
-  signal: NodeJS.Signals | null;
-  stdout: string;
-  stderr: string;
-  error?: Error;
-}
-
-/**
- * Run a short probe without blocking the event loop: no stdin, captured output. The timeout bounds
- * the whole probe, pipes included: a helper the command left running with its output open can't
- * hold the answer past it. On timeout the child is killed, its pipes released, and the run reports
- * a timeout error.
- */
-function probe(command: string, args: string[], opts: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number; maxBuffer: number }): Promise<ProbeRun> {
-  return new Promise((done) => {
-    // Raw bytes, so the bound is counted in bytes (as spawnSync's maxBuffer is), not decoded characters.
-    const chunks: Record<"stdout" | "stderr", Buffer[]> = { stdout: [], stderr: [] };
-    // One bound for both pipes together, as spawnSync's maxBuffer effectively was for a probe.
-    let size = 0;
-    let finished = false;
-    let timer: NodeJS.Timeout | undefined;
-    let child: ReturnType<typeof spawn>;
-    const text = (which: "stdout" | "stderr") => Buffer.concat(chunks[which]).toString("utf8");
-    const finish = (run: Omit<ProbeRun, "stdout" | "stderr">) => {
-      if (finished) return;
-      finished = true;
-      if (timer) clearTimeout(timer);
-      done({ ...run, stdout: text("stdout"), stderr: text("stderr") });
-    };
-    /** Stop now: kill the child and release its pipes, which a helper it left behind may still hold. */
-    const abandon = (signal: NodeJS.Signals | null, error: Error) => {
-      child.kill("SIGKILL");
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      child.unref();
-      finish({ status: null, signal, error });
-    };
-    try {
-      child = spawn(command, args, { env: opts.env, cwd: opts.cwd, stdio: ["ignore", "pipe", "pipe"] });
-    } catch (e) {
-      finish({ status: null, signal: null, error: e instanceof Error ? e : new Error(String(e)) });
-      return;
-    }
-    timer = setTimeout(() => abandon("SIGKILL", new Error("probe timed out")), opts.timeoutMs);
-    const collect = (which: "stdout" | "stderr") => (chunk: Buffer) => {
-      if (finished) return;
-      size += chunk.length;
-      if (size > opts.maxBuffer) {
-        abandon(null, new Error(`output maxBuffer exceeded (${which})`));
-        return;
-      }
-      chunks[which].push(chunk);
-    };
-    child.stdout!.on("data", collect("stdout"));
-    child.stderr!.on("data", collect("stderr"));
-    // A destroyed pipe can report an error after the probe ended; it changes nothing.
-    child.stdout!.on("error", () => undefined);
-    child.stderr!.on("error", () => undefined);
-    child.on("error", (e) => finish({ status: null, signal: null, error: e }));
-    child.on("close", (status, signal) => finish({ status, signal }));
-  });
-}
-
 export interface WorkerCheck {
   status: string;
   sdkInstalled?: boolean;
@@ -146,41 +79,14 @@ export interface WorkerCheck {
 export async function checkWorker(
   worker: Worker, opts: { installed?: boolean; cwd?: string; timeoutMs?: number } = {},
 ): Promise<WorkerCheck | null> {
-  const provider = worker.adapter.name;
-  if (provider !== "claude" && provider !== "codex" && provider !== "grok" && provider !== "opencode" && provider !== "muse") return null;
-  const sdk = provider === "claude" ? { sdkInstalled: sdkInstalled() } : {};
+  const provider = providerFor(worker.adapter.name);
+  if (!provider) return null;
+  const sdk = worker.adapter.name === "claude" ? { sdkInstalled: sdkInstalled() } : {};
   const installed = opts.installed ?? onPath(worker.command, opts.cwd);
   if (!installed) return { status: "not_installed", ...sdk };
-  if (provider === "opencode") {
-    // Neither ACP authenticate nor a saved connection proves the provider will accept a turn,
-    // so an installed OpenCode is always an inconclusive reading. Probing would only claim more.
-    return { status: "unverified" };
-  }
-  const claude = provider === "claude";
   // The probe runs from a scratch folder: run the very file the lookup from `cwd` found.
   const command = resolveCommand(worker.command, opts.cwd) ?? pinCommand(worker.command, opts.cwd);
-  if (provider === "grok") {
-    const workdir = tmpdir();
-    const session = new AcpSession({ command, workdir, jobDir: workdir, model: null, effort: null, approvals: "auto" }, {
-      emit: () => {}, request: async () => ({ kind: "cancel" }), policyDecision: () => {},
-    }, grokAcp);
-    return { status: await session.checkAuth() };
-  }
-  const run = await probe(command, claude ? ["auth", "status", "--json"] : provider === "muse" ? ["usage"] : ["login", "status"], {
-    env: claude ? claudeEnvironment(claudeConfigDirEnv()) : process.env,
-    cwd: tmpdir(), timeoutMs: opts.timeoutMs ?? (provider === "muse" ? 20_000 : 5_000), maxBuffer: 128 * 1024,
-  });
-  if (run.error || run.signal) return { status: "unverified", ...sdk };
-  if (claude) {
-    const signedIn = run.status === 0 && !checkClaudeAuthStatus(run.stdout);
-    return { status: signedIn ? "signed_in" : "unverified", ...sdk };
-  }
-  if (run.status === 0) return { status: "signed_in" };
-  const output = `${run.stdout}\n${run.stderr}`;
-  const signedOut = provider === "muse"
-    ? /muse usage: not logged in/i.test(output) && !/couldn't read your saved .*credentials/i.test(output)
-    : /^Not logged in\.?$/im.test(output);
-  return { status: signedOut ? "signed_out" : "unverified" };
+  return { status: await provider.checkAuth(command, opts.timeoutMs), ...sdk };
 }
 
 export type WorkerSummary = ReturnType<typeof listWorkers>[number];

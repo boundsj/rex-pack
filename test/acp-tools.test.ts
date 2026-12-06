@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LogEvent } from "../src/protocol/host.ts";
-import { mapAcpToolCall } from "../src/providers/acp-tools.ts";
+import { mapAcpToolCall } from "../src/providers/acp.ts";
 
 function asLogTool(payload: ReturnType<typeof mapAcpToolCall>) {
   return LogEvent.parse({
@@ -53,7 +53,6 @@ test("mapAcpToolCall maps every ACP kind with structured provenance and fixed vo
     kind: "edit",
     summary: "src/a.ts",
     paths: ["src/a.ts"],
-    lines: { added: 2, removed: 1 },
   });
   asLogTool(edit);
 
@@ -171,7 +170,7 @@ test("mapAcpToolCall merges sparse tool_call_update frames with previous and kee
   assert.equal(omittedStatus.status, "started");
   assert.deepEqual(omittedStatus.progress, { current: 2, total: 5, label: "testing" });
 
-  // Sparse completion frame inherits kind/summary and parses pytest tail counts without truncated flag.
+  // Sparse completion frame inherits kind/summary.
   const finished = mapAcpToolCall(
     {
       toolCallId: "u1",
@@ -192,12 +191,11 @@ test("mapAcpToolCall merges sparse tool_call_update frames with previous and kee
     summary: "pytest",
     exitCode: 1,
     durationMs: 420,
-    tests: { passed: 4, failed: 1 },
   });
   asLogTool(finished);
 });
 
-test("mapAcpToolCall enforces progress label allowlist and omits lines on failed or incomplete edits", () => {
+test("mapAcpToolCall enforces progress label allowlist", () => {
   const withSecretLabel = mapAcpToolCall({
     toolCallId: "p1",
     kind: "execute",
@@ -215,98 +213,6 @@ test("mapAcpToolCall enforces progress label allowlist and omits lines on failed
     progress: { current: 1, total: 3, label: "Building" },
   });
   assert.deepEqual(withAllowedLabel.progress, { current: 1, total: 3, label: "building" });
-
-  const validDiff = "@@ -1,1 +1,2 @@\n a\n+b\n";
-  const truncatedDiff = "@@ -1,3 +1,3 @@\n-a\n+b\n";
-
-  const failedEdit = mapAcpToolCall({
-    toolCallId: "e1",
-    kind: "edit",
-    status: "failed",
-    content: [{ type: "diff", path: "src/a.ts", diff: validDiff }],
-  });
-  assert.equal(failedEdit.lines, undefined);
-
-  const incompleteMultiEdit = mapAcpToolCall({
-    toolCallId: "e2",
-    kind: "edit",
-    status: "completed",
-    content: [
-      { type: "diff", path: "src/a.ts", diff: validDiff },
-      { type: "diff", path: "src/b.ts", diff: truncatedDiff },
-    ],
-  });
-  assert.equal(incompleteMultiEdit.lines, undefined);
-
-  const missingDiffEntry = mapAcpToolCall({
-    toolCallId: "e3",
-    kind: "edit",
-    status: "completed",
-    content: [
-      { type: "diff", path: "src/a.ts", diff: validDiff },
-      { type: "diff", path: "src/b.ts" },
-    ],
-  });
-  assert.equal(missingDiffEntry.lines, undefined);
-});
-
-test("mapAcpToolCall gates multi-suite test counts on truncated=false while allowing single-summary tails", () => {
-  const cargoOutput = [
-    "test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s",
-    "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
-  ].join("\n");
-
-  const cargoUnknown = mapAcpToolCall({
-    toolCallId: "t1",
-    kind: "execute",
-    status: "completed",
-    rawInput: { command: "cargo test" },
-    rawOutput: { exitCode: 0, stdout: cargoOutput },
-  });
-  assert.equal(cargoUnknown.tests, undefined);
-
-  const cargoTruncated = mapAcpToolCall({
-    toolCallId: "t2",
-    kind: "execute",
-    status: "completed",
-    rawInput: { command: "cargo test" },
-    rawOutput: { exitCode: 0, stdout: cargoOutput, truncated: true },
-  });
-  assert.equal(cargoTruncated.tests, undefined);
-
-  const cargoComplete = mapAcpToolCall({
-    toolCallId: "t3",
-    kind: "execute",
-    status: "completed",
-    rawInput: { command: "cargo test" },
-    rawOutput: { exitCode: 0, stdout: cargoOutput, truncated: false },
-  });
-  assert.deepEqual(cargoComplete.tests, { passed: 8, failed: 0, skipped: 1, total: 9 });
-
-  const nodeUnknown = mapAcpToolCall({
-    toolCallId: "t4",
-    kind: "execute",
-    status: "completed",
-    rawInput: { command: "node --test test/a.test.ts" },
-    rawOutput: {
-      exitCode: 0,
-      stdout: "ℹ tests 4\nℹ pass 4\nℹ fail 0\nℹ skipped 0\nℹ duration_ms 9.1\n",
-    },
-  });
-  assert.deepEqual(nodeUnknown.tests, { passed: 4, failed: 0, skipped: 0, total: 4 });
-
-  // Partial Cargo run containing nested Jest/Vitest lines must not report nested counts.
-  const cargoNested = mapAcpToolCall({
-    toolCallId: "t5",
-    kind: "execute",
-    status: "completed",
-    rawInput: { command: "cargo test" },
-    rawOutput: {
-      exitCode: 0,
-      stdout: "Test Suites: 1 passed, 1 total\nTests: 2 passed, 2 total\nTime: 0.1 s\n",
-    },
-  });
-  assert.equal(cargoNested.tests, undefined);
 });
 
 test("mapAcpToolCall never discloses untyped rawInput paths or unrecognized content entries", () => {
@@ -363,7 +269,6 @@ test("mapAcpToolCall never discloses untyped rawInput paths or unrecognized cont
     title: "edit",
     kind: "edit",
   });
-  assert.equal(editUnknownContent.lines, undefined);
   asLogTool(editUnknownContent);
 
   const otherRawCases = [

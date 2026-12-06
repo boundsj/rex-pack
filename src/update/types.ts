@@ -5,6 +5,7 @@
 
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { PROVIDER_IDS } from "../protocol/common.ts";
 import { redactMarkdownSecrets, redactSecrets, stripTerminalEscapes } from "../secrets.ts";
 
 export { redactMarkdownSecrets, redactSecrets, stripTerminalEscapes };
@@ -13,7 +14,8 @@ export { redactMarkdownSecrets, redactSecrets, stripTerminalEscapes };
 // Targets
 
 /** Agent CLIs that `rex-pack update` knows how to update, in display order. */
-export const BUILTIN_CLI_TARGETS = ["claude", "codex", "agy", "pi", "grok", "muse"] as const;
+const [claude, codex, grok, , muse] = PROVIDER_IDS;
+export const BUILTIN_CLI_TARGETS = [claude, codex, "agy", "pi", grok, muse] as const;
 export type BuiltinCliTarget = (typeof BUILTIN_CLI_TARGETS)[number];
 
 /** Canonical target IDs: every built-in CLI plus the Rex server. */

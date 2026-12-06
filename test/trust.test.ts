@@ -4,7 +4,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gitTrustRoots, hasProjectHooks, recordsFolderTrust } from "../src/trust.ts";
+import { gitRepoRoot as gitTrustRoots } from "../src/sys/process.ts";
+import { hasProjectHooks, recordsFolderTrust } from "../src/trust.ts";
 
 /** A repository with one commit, a worktree inside it (.worktrees/a), and one beside it. */
 function repo(t: TestContext) {

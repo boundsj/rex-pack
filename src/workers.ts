@@ -20,28 +20,6 @@ import { isExecutableFile, resolveCommand, searchPath } from "./sys/process.ts";
 export const CLAUDE_WORKER = fileURLToPath(new URL("../libexec/claude-worker", import.meta.url));
 /** Pi extension that reports Pi's state to Rex (Pi has no built-in Rex status). */
 export const PI_REX_STATUS = fileURLToPath(new URL("../extensions/pi-rex-status.ts", import.meta.url));
-export const grokAcp = {
-  args: ["agent", "stdio"],
-  cachedAuthMethod: "cached_token",
-  signInHint: "Sign in with `grok`.",
-  reportWriteTarget: (input: Record<string, unknown>) =>
-    input.variant === "Write" || input.variant === "SearchReplace" ? input.file_path : undefined,
-} as const;
-
-export const opencodeAcp = {
-  args: ["acp"],
-  signInHint: "Run `opencode auth login` to sign in.",
-  addJobDirectory: true,
-  // OpenCode loads project config (plugins, local MCP servers, formatters) as code. Suppress it
-  // unless the launch explicitly passed --trust-hooks.
-  disableProjectConfig: true,
-  // OpenCode's built-in write/edit tools put the target in rawInput.path. A custom tool with the
-  // same shape is not a known built-in operation, so it must still ask.
-  reportWriteTools: ["write", "edit", "patch"],
-  reportWriteTarget: (input: Record<string, unknown>) =>
-    typeof input.path === "string" ? input.path : undefined,
-} as const;
-
 /** The driver's --kind values. */
 export type Kind = "claude" | "codex" | "grok" | "gemini" | "muse";
 

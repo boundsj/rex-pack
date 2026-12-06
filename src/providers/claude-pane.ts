@@ -1,10 +1,14 @@
 import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { safeText } from "../host/render.ts";
 import type { Failure } from "../protocol/session.ts";
+import { stripUnsafeControls } from "../ui/format.ts";
 import {
-  checkClaudeAuthStatus, checkClaudePaneSettings, claudeConfigDirEnv, claudeEnvironment, signIn,
+  checkClaudeAuthStatus,
+  checkClaudePaneSettings,
+  claudeConfigDirEnv,
+  claudeEnvironment,
+  signIn,
 } from "./claude-auth.ts";
 import { readClaudeSettings } from "./claude-settings.ts";
 
@@ -16,8 +20,12 @@ function claudePaneProbe(command: string, args: string[], env: NodeJS.ProcessEnv
     return signIn("auth_settings_unreadable", (error as Error).message);
   }
   const probe = spawnSync("/usr/bin/env", ["--", command, "auth", "status", "--json"], {
-    env, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
-    maxBuffer: 128 * 1024, stdio: ["ignore", "pipe", "pipe"],
+    env,
+    encoding: "utf8",
+    timeout: 10_000,
+    killSignal: "SIGKILL",
+    maxBuffer: 128 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
   });
   if (probe.error) return signIn("auth_status_failed", "Could not run Claude auth status.");
   const failure = checkClaudeAuthStatus(probe.stdout ?? "");
@@ -36,13 +44,24 @@ export function withClaudeSpeed(args: string[], speed: string | undefined): stri
 
 // The command a Rex pane runs: this module, which probes Claude and then execs it.
 export function claudePaneCommand(
-  command: string, args: string[], report: string, speed?: string | null,
+  command: string,
+  args: string[],
+  report: string,
+  speed?: string | null,
 ): { command: string; args: string[] } {
   const entry = fileURLToPath(import.meta.url);
   return {
     command: process.execPath,
-    args: [...(entry.endsWith(".ts") ? ["--experimental-strip-types"] : []),
-      entry, JSON.stringify(claudeConfigDirEnv()), process.env.PATH ?? "/usr/bin:/bin", report, speed ?? "", command, ...args],
+    args: [
+      ...(entry.endsWith(".ts") ? ["--experimental-strip-types"] : []),
+      entry,
+      JSON.stringify(claudeConfigDirEnv()),
+      process.env.PATH ?? "/usr/bin:/bin",
+      report,
+      speed ?? "",
+      command,
+      ...args,
+    ],
   };
 }
 
@@ -57,12 +76,13 @@ if (import.meta.main) {
   // The probe sees only the user's args. The speed setting is added after it passes.
   const failure = claudePaneProbe(command, args, env);
   if (failure) {
+    // The caller may have already timed out, so a failed report write still shows the failure in the pane.
     try {
       writeFileSync(report, JSON.stringify(failure), { flag: "wx", mode: 0o600 });
     } catch {
-      // The caller may have already timed out. The pane still shows the failure.
+      process.exitCode = 1;
     }
-    console.error(safeText(failure.message));
+    console.error(stripUnsafeControls(failure.message));
     process.exitCode = 1;
   } else {
     if (!process.execve) throw new Error("Claude pane launch requires execve");
