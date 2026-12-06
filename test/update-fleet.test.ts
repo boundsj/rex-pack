@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import {
-  createDefaultRexExec, discoverFleet, normalizeEndpoint, parseHostsFilter, resolveGuardedCommand, type FleetHost,
-} from "../src/update/fleet.ts";
+import { discoverFleet, normalizeEndpoint, parseHostsFilter, type FleetHost } from "../src/update/fleet.ts";
+import { localRexExec } from "../src/update/runners.ts";
+import { resolveNonShimCommand } from "../src/sys/process.ts";
 import { UpdateError, type ExecResult, type RexExec } from "../src/update/types.ts";
 
 // ---------------------------------------------------------------------------------------------------
@@ -452,14 +452,14 @@ test("an already aborted signal stops discovery before any Rex call", async () =
 // Default runner
 
 test("default runner reports a missing binary as a transport error", async () => {
-  const exec = createDefaultRexExec({ bin: "rex-pack-definitely-not-installed" });
+  const exec = localRexExec({ bin: "rex-pack-definitely-not-installed" });
   const result = await exec.runRex(["version"]);
   assert.equal(result.exitCode, null);
   assert.match(result.transportError ?? "", /not found/);
 });
 
 test("default runner captures output and exit code", async () => {
-  const exec = createDefaultRexExec({ bin: process.execPath });
+  const exec = localRexExec({ bin: process.execPath });
   const result = await exec.runRex(["-e", "process.stdout.write('hi'); process.stderr.write('err'); process.exit(3)"]);
   assert.equal(result.exitCode, 3);
   assert.equal(result.stdout, "hi");
@@ -468,13 +468,13 @@ test("default runner captures output and exit code", async () => {
 });
 
 test("default runner gives the child no stdin", async () => {
-  const exec = createDefaultRexExec({ bin: process.execPath });
+  const exec = localRexExec({ bin: process.execPath });
   const result = await exec.runRex(["-e", "let n=0;process.stdin.on('data',d=>n+=d.length).on('end',()=>console.log(n))"], { timeoutMs: 5_000 });
   assert.equal(result.stdout.trim(), "0");
 });
 
 test("default runner enforces its timeout and honors abort", async () => {
-  const exec = createDefaultRexExec({ bin: process.execPath });
+  const exec = localRexExec({ bin: process.execPath });
   const timed = await exec.runRex(["-e", "setTimeout(() => {}, 60_000)"], { timeoutMs: 200 });
   assert.equal(timed.timedOut, true);
   assert.equal(timed.exitCode, null);
@@ -529,7 +529,7 @@ test("default runner applies env changes and unsets a null variable (Finding 2)"
   const previous = process.env.REX_SERVER;
   process.env.REX_SERVER = "https://remote.example";
   try {
-    const exec = createDefaultRexExec({ bin: process.execPath });
+    const exec = localRexExec({ bin: process.execPath });
     const script = "process.stdout.write(JSON.stringify([process.env.REX_SERVER ?? null, process.env.EXTRA ?? null]))";
     const cleared = await exec.runRex(["-e", script], { timeoutMs: 5_000, env: { REX_SERVER: null, EXTRA: "x" } });
     assert.deepEqual(JSON.parse(cleared.stdout), [null, "x"]);
@@ -636,7 +636,7 @@ test("a failed rex hosts listing sets discoveryError in fleet mode only (Finding
 });
 
 test("default runner returns within its deadline when a helper inherits its pipes (Finding 20)", async () => {
-  const exec = createDefaultRexExec({ bin: "/bin/sh" });
+  const exec = localRexExec({ bin: "/bin/sh" });
   const result = await exec.runRex(["-c", "sleep 30 & echo $!; exit 0"], { timeoutMs: 3_000 });
   assert.ok(result.durationMs < 2_000, `took ${result.durationMs} ms`);
   assert.equal(result.exitCode, 0);
@@ -663,13 +663,13 @@ test("default runner resolves rex past version-manager shims and never runs a la
     chmodSync(join(shims, "rex"), 0o755);
     chmodSync(join(real, "rex"), 0o755);
 
-    assert.deepEqual(resolveGuardedCommand("rex", [shims, real].join(delimiter)), { path: join(real, "rex"), shimOnly: false });
-    const exec = createDefaultRexExec({ pathEnv: [shims, real].join(delimiter) });
+    assert.deepEqual(resolveNonShimCommand("rex", [shims, real].join(delimiter)), { path: join(real, "rex"), shimOnly: false });
+    const exec = localRexExec({ env: { ...process.env, PATH: [shims, real].join(delimiter) } });
     const result = await exec.runRex(["version"], { timeoutMs: 5_000 });
     assert.equal(result.stdout.trim(), "real version");
     assert.equal(existsSync(marker), false);
 
-    const shimOnly = createDefaultRexExec({ pathEnv: shims });
+    const shimOnly = localRexExec({ env: { ...process.env, PATH: shims } });
     const refused = await shimOnly.runRex(["version"], { timeoutMs: 5_000 });
     assert.equal(refused.exitCode, null);
     assert.match(refused.transportError ?? "", /shim/);
@@ -798,11 +798,11 @@ test("the guarded lookup refuses mise command wrappers by PATH spelling and by r
     chmodSync(join(real, "rex"), 0o755);
     symlinkSync(join(wrappers, "rex"), join(linked, "rex"));
 
-    assert.deepEqual(resolveGuardedCommand("rex", [wrappers, real].join(delimiter)), { path: join(real, "rex"), shimOnly: false });
-    assert.deepEqual(resolveGuardedCommand("rex", [linked, real].join(delimiter)), { path: join(real, "rex"), shimOnly: false });
-    assert.deepEqual(resolveGuardedCommand("rex", [wrappers, linked].join(delimiter)), { path: null, shimOnly: true });
-    assert.deepEqual(resolveGuardedCommand(join(linked, "rex"), real), { path: null, shimOnly: true });
-    assert.deepEqual(resolveGuardedCommand(join(real, "rex"), ""), { path: join(real, "rex"), shimOnly: false });
+    assert.deepEqual(resolveNonShimCommand("rex", [wrappers, real].join(delimiter)), { path: join(real, "rex"), shimOnly: false });
+    assert.deepEqual(resolveNonShimCommand("rex", [linked, real].join(delimiter)), { path: join(real, "rex"), shimOnly: false });
+    assert.deepEqual(resolveNonShimCommand("rex", [wrappers, linked].join(delimiter)), { path: null, shimOnly: true });
+    assert.deepEqual(resolveNonShimCommand(join(linked, "rex"), real), { path: null, shimOnly: true });
+    assert.deepEqual(resolveNonShimCommand(join(real, "rex"), ""), { path: join(real, "rex"), shimOnly: false });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import type { Config } from "../src/config.ts";
 import { CLAUDE_WORKER } from "../src/workers.ts";
 import {
-  classifyCliInstall, classifyRexServerInstall, orderTargets, parseOnlyFilter, resolveConfiguredTargets,
-} from "../src/update/targets.ts";
+  classifyCliInstall, classifyRexServerInstall, orderTargets, parseOnlyFilter, parseVersion, resolveConfiguredTargets,
+} from "../src/update/adapters.ts";
 import {
-  compareUpdateVersions, formatDisplayCommand, logSlug, parseVersion, redactEndpoint, redactHostText, redactSecrets, toPublicHostPlan,
+  compareUpdateVersions, formatDisplayCommand, logSlug, redactEndpoint, redactHostText, redactSecrets, toPublicHostPlan,
   toPublicTargetPlan, toPublicUpdatePlan, toPublicUpdateReport, UpdateError, UpdatePlanSchema, UpdateReportSchema,
   type CliProbeInfo, type ExecAction, type HostPlan, type RexServerProbeInfo, type TargetSpec, type UpdateReport,
 } from "../src/update/types.ts";
@@ -44,8 +44,9 @@ function cli(overrides: Partial<CliProbeInfo> = {}): CliProbeInfo {
     npmPackage: null,
     npmPrefixWritable: true,
     brewFormula: null,
-    piSelfUpdateOverride: null,
-    isMuseLauncher: false,
+    resolvedExecutable: null,
+    npmBinaryPath: null,
+    extras: {},
     inUse: false,
     inUseReason: null,
     inUseUnknown: false,
@@ -455,7 +456,7 @@ test("Homebrew installs use brew upgrade", () => {
 });
 
 test("pi with a custom self-update command is skipped", () => {
-  const plan = classifyCliInstall(spec("pi"), cli({ piSelfUpdateOverride: "sudo /usr/local/bin/update-pi" }));
+  const plan = classifyCliInstall(spec("pi"), cli({ extras: { piOverride: "sudo /usr/local/bin/update-pi" } }));
   assert.equal(plan.status, "skipped");
   assert.equal(plan.reason, "custom_update_override");
   assert.match(plan.note!, /PI_SELF_UPDATE_COMMAND/);
@@ -464,7 +465,7 @@ test("pi with a custom self-update command is skipped", () => {
 });
 
 test("the Muse launcher updates through its own sync-update path with a clean env", () => {
-  const plan = classifyCliInstall(spec("muse"), cli({ resolvedPath: "/Users/jesse/.local/bin/muse", isMuseLauncher: true, versionRaw: "Muse Code 1.4.25 (1.4.25-R9361.1)" }));
+  const plan = classifyCliInstall(spec("muse"), cli({ resolvedPath: "/Users/jesse/.local/bin/muse", extras: { museLauncher: "1" }, versionRaw: "Muse Code 1.4.25 (1.4.25-R9361.1)" }));
   assert.equal(plan.status, "planned");
   assert.equal(plan.method, "muse_launcher");
   assert.equal(plan.currentVersion, "1.4.25-R9361.1");
@@ -877,7 +878,7 @@ test("classifyCliInstall with force overrides in_use and inUseUnknown but keeps 
   // Other safety rails still hold under --force.
   assert.equal(classifyCliInstall(spec("codex"), cli({ installed: false }), { force: true }).reason, "not_installed");
   assert.equal(classifyCliInstall(spec("pi"), cli({
-    resolvedPath: "/usr/local/bin/pi", piSelfUpdateOverride: "PI_SELF_UPDATE_COMMAND",
+    resolvedPath: "/usr/local/bin/pi", extras: { piOverride: "PI_SELF_UPDATE_COMMAND" },
   }), { force: true }).reason, "custom_update_override");
   assert.equal(classifyCliInstall(spec("codex"), cli({
     resolvedPath: "/opt/homebrew/bin/codex", npmPrefix: "/opt/homebrew", currentNpmGlobalPrefix: "/other",

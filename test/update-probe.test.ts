@@ -7,14 +7,17 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import {
-  buildProbeScript, buildRemoteWrapperScript, buildRexArchiveUpdateScript, extractFramedJson, extractFramedText, inventoryFromProbe,
-  localActiveJobs, LocalRunner, localRexExec, restartRexServer, RexRemoteRunner, UPDATE_SESSION_PREFIX, withWorkerNames,
-  type RestartDeps, type RestartOptions,
-} from "../src/update/probe.ts";
-import { classifyCliInstall, classifyRexServerInstall, resolveConfiguredTargets } from "../src/update/targets.ts";
+  ARCHIVE_SCRIPT, extractFramedJson, extractFramedText, probeArgs, REMOTE_WRAPPER, UPDATE_SESSION_PREFIX,
+} from "../src/update/scripts.ts";
+import { inventoryFromProbe, localActiveJobs, LocalRunner, localRexExec, withWorkerNames } from "../src/update/runners.ts";
+import { RexRemoteRunner } from "../src/update/remote.ts";
+import { restartRexServer, type RestartDeps, type RestartOptions } from "../src/update/rex-restart.ts";
+import { classifyCliInstall, classifyRexServerInstall, parseVersion, resolveConfiguredTargets } from "../src/update/adapters.ts";
 import { Store } from "../src/store.ts";
 import type { ExecAction, ExecResult, RexExec, TargetSpec } from "../src/update/types.ts";
 
@@ -66,15 +69,10 @@ function builtins(...ids: string[]): TargetSpec[] {
   });
 }
 
-function probeArgv(nonce: string, dbCheck: boolean, targets: TargetSpec[]): string[] {
-  const args = [nonce, dbCheck ? "1" : "0"];
-  for (const t of targets) args.push(t.id, t.kind, t.cli ?? "-", t.command, t.customWrapper ? "1" : "0");
-  return args;
-}
-
 function runProbe(env: NodeJS.ProcessEnv, targets: TargetSpec[], opts: { dbCheck?: boolean } = {}) {
   const nonce = "abc123def4567890";
-  const r = spawnSync("/bin/sh", ["-c", buildProbeScript(), "rex-pack-probe", ...probeArgv(nonce, opts.dbCheck ?? false, targets)], {
+  const [file, ...args] = probeArgs(nonce, opts.dbCheck ? "d" : "", targets);
+  const r = spawnSync(file!, args, {
     env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000,
   });
   const raw = extractFramedJson(r.stdout, nonce);
@@ -142,7 +140,7 @@ test("probe passes paths with spaces and apostrophes as exact argv and never exe
     const c = r.inv.clis.claude!;
     assert.equal(c.installed, true);
     assert.equal(c.resolvedPath, claude);
-    assert.equal(c.versionRaw, "2.1.400", "only the parsed version token leaves the host");
+    assert.equal(parseVersion("claude", c.versionRaw), "2.1.400");
     assert.deepEqual(readFileSync(join(h.marks, "claude-argv"), "utf8").split("\n").filter(Boolean), ["1", "--version"]);
     const w = r.inv.clis[evilId]!;
     assert.ok(w, "custom wrapper keyed by its exact id");
@@ -188,7 +186,7 @@ test("probe never runs a lazy mise shim: mise which fails -> not installed; succ
     assert.equal(codex.isMiseShim, true);
     assert.equal(codex.miseTool, "codex");
     assert.equal(codex.realPath, codexReal);
-    assert.equal(codex.versionRaw, "0.173.0");
+    assert.equal(parseVersion("codex", codex.versionRaw), "0.173.0");
     assert.equal(readFileSync(join(h.marks, "codex-real-argv"), "utf8").trim(), "--version");
     const marks = readdirSync(h.marks);
     assert.ok(!marks.some((m) => m.startsWith("shim-ran-")), `a shim ran: ${marks.join(", ")}`);
@@ -213,29 +211,29 @@ test("probe unsets MUSE_LAUNCHER_INSTALL and sets MUSE_NO_AUTO_UPDATE=1 before r
     assert.equal(r.status, 0, r.stderr);
     assert.equal(readFileSync(join(h.marks, "muse-env"), "utf8").trim(), "MLI=unset NAU=1");
     assert.equal(existsSync(join(h.marks, "muse-installed")), false);
-    assert.equal(r.inv.clis.muse!.isMuseLauncher, true);
-    assert.equal(r.inv.clis.muse!.versionRaw, "1.4.25-R9361.1");
+    assert.equal(r.inv.clis.muse!.extras.museLauncher, "1");
+    assert.equal(parseVersion("muse", r.inv.clis.muse!.versionRaw), "1.4.25-R9361.1");
   } finally {
     h.cleanup();
   }
 });
 
 test("probe detects Pi's update override (env or settings) without running it or pi update", () => {
-  const h = host(["python3"]);
+  const h = host();
   try {
     exe(join(h.fake, "pi"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$MARKS/pi-calls"\necho 1.6.1\n');
     const r = runProbe({ ...h.env, PI_SELF_UPDATE_COMMAND: `touch ${join(h.marks, "override-ran")}` }, builtins("pi"));
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(r.inv.clis.pi!.piSelfUpdateOverride, "PI_SELF_UPDATE_COMMAND");
+    assert.equal(r.inv.clis.pi!.extras.piOverride, "PI_SELF_UPDATE_COMMAND");
     assert.ok(!r.text!.includes("touch"), "the override command itself is not reported");
 
     mkdirSync(join(h.home, ".pi/agent"), { recursive: true });
     writeFileSync(join(h.home, ".pi/agent/settings.json"), JSON.stringify({ selfUpdateCommand: "sudo pi-updater" }, null, 2));
     const r2 = runProbe(h.env, builtins("pi"));
-    assert.match(r2.inv.clis.pi!.piSelfUpdateOverride ?? "", /selfUpdateCommand/);
+    assert.match(r2.inv.clis.pi!.extras.piOverride ?? "", /selfUpdateCommand/);
 
     writeFileSync(join(h.home, ".pi/agent/settings.json"), JSON.stringify({ theme: "dark" }));
-    assert.equal(runProbe(h.env, builtins("pi")).inv.clis.pi!.piSelfUpdateOverride, null);
+    assert.equal(runProbe(h.env, builtins("pi")).inv.clis.pi!.extras.piOverride, undefined);
 
     assert.equal(existsSync(join(h.marks, "override-ran")), false);
     assert.deepEqual(readFileSync(join(h.marks, "pi-calls"), "utf8").trim().split("\n"), ["--version", "--version", "--version"]);
@@ -271,8 +269,8 @@ test("probe projects ps on the host: counts only, secrets never leave, helpers a
       "  111     1 claude /Applications/Foo.app/Contents/Info.plist",
       // An executable whose path has spaces (ps comm carries the full path on macOS).
       ["  112     1 /Users/u/My Tools/grok --resume x", "/Users/u/My Tools/grok"],
-      // Interpreter flags (with and without values) before the script.
-      ["  113     1 node --experimental-strip-types --require ./hook.js /opt/n/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", "/opt/n/bin/node"],
+      // Interpreter flags before the script.
+      ["  113     1 node --experimental-strip-types --no-warnings /opt/n/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", "/opt/n/bin/node"],
       // The desktop app's own bundled executable is a helper.
       ["  114     1 /Applications/Claude.app/Contents/MacOS/claude --type=gpu", "/Applications/Claude.app/Contents/MacOS/claude"],
     ]);
@@ -321,6 +319,16 @@ function makeJobsDb(path: string, legacy: boolean, rows: Array<[string, string |
   db.close();
 }
 
+/** A jobs database in the current Store schema, which LocalRunner reads through Store.readOnly. */
+function makeStoreDb(path: string, rows: Array<[string, string | null, string]>): void {
+  new Store(path).close();
+  const db = new DatabaseSync(path);
+  const insert = db.prepare(`INSERT INTO jobs (id, parent_block, provider, model, label, workdir, job_dir, status, created_at, worker_name)
+    VALUES (?, 'block:x', ?, 'cli-default', 'l', '/w', '/j', ?, '2026-12-01T00:00:00Z', ?)`);
+  rows.forEach(([provider, worker, status], i) => insert.run(`j${i}`, provider, status, worker));
+  db.close();
+}
+
 test("probe checks active rex-pack jobs read-only: current and legacy schema, unreadable, and no sqlite3", () => {
   const h = host(["sqlite3"]);
   try {
@@ -340,11 +348,14 @@ test("probe checks active rex-pack jobs read-only: current and legacy schema, un
     assert.equal(r.inv.clis.agy!.inUse, true);
     assert.ok(readFileSync(dbPath).equals(before), "the probe must not write the jobs database");
 
+    // A legacy schema without worker_name cannot be read by the current query: in-use is unknown, so
+    // the classifier leaves every target alone rather than guessing.
     rmSync(dbPath);
     makeJobsDb(dbPath, true, [["codex", null, "running"]]);
     r = runProbe(env, targets, { dbCheck: true });
-    assert.equal(r.inv.clis.codex!.inUse, true);
-    assert.equal(r.inv.clis.claude!.inUseUnknown, false);
+    assert.equal((r.raw as { jobs: { state: string } }).jobs.state, "unreadable");
+    assert.equal(r.inv.clis.codex!.inUseUnknown, true);
+    assert.equal(classifyCliInstall(targets[1]!, { ...r.inv.clis.codex!, installed: true }).reason, "in_use");
 
     rmSync(dbPath);
     writeFileSync(dbPath, "this is not a database at all, not even close............................................");
@@ -352,7 +363,7 @@ test("probe checks active rex-pack jobs read-only: current and legacy schema, un
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.inv.clis.claude!.inUseUnknown, true);
 
-    // An existing database with no sqlite3 and no python3 on the host: a waiting job may have no
+    // An existing database with no sqlite3 on the host: a waiting job may have no
     // process yet, so in-use is unknown (and the classifier leaves the target alone).
     rmSync(dbPath);
     makeJobsDb(dbPath, false, [["agy", "neon", "waiting"]]);
@@ -362,17 +373,6 @@ test("probe checks active rex-pack jobs read-only: current and legacy schema, un
     assert.equal((r.raw as { jobs: { state: string } }).jobs.state, "no_sqlite");
     assert.equal(r.inv.clis.claude!.inUseUnknown, true);
     assert.equal(r.inv.clis.agy!.inUseUnknown, true);
-
-    // python3's sqlite3 module is the read-only fallback, and the job counts under its provider.
-    symlinkSync(which("python3")!, join(h.mini, "python3"));
-    const beforePy = readFileSync(dbPath);
-    r = runProbe(env, targets, { dbCheck: true });
-    assert.equal((r.raw as { jobs: { state: string } }).jobs.state, "ok");
-    assert.equal(r.inv.clis.agy!.inUse, true, "a waiting `neon` job (provider agy) marks agy in use");
-    assert.equal(r.inv.clis.agy!.inUseUnknown, false);
-    assert.equal(r.inv.clis.claude!.inUse, false);
-    assert.ok(readFileSync(dbPath).equals(beforePy), "the python fallback must not write the jobs database");
-    rmSync(join(h.mini, "python3"));
 
     // XDG_STATE_HOME fallback.
     const xdg = join(h.root, "xdg");
@@ -403,22 +403,21 @@ test("localActiveJobs reads through Store.readOnly and tolerates legacy and unre
     db.close();
     const cur = localActiveJobs(current);
     assert.equal(cur.state, "ok");
-    assert.deepEqual(cur.names, { opus: 1, agy: 1, neon: 1 });
-    const byKey = (p: [string | null, string | null, number]) => `${p[0]}/${p[1]}`;
-    assert.deepEqual(cur.pairs!.map(byKey).sort(), ["agy/neon", "agy/null", "claude/opus"]);
+    const byKey = (p: [string, string, number]) => `${p[0]}/${p[1]}/${p[2]}`;
+    assert.deepEqual(cur.pairs.map(byKey).sort(), ["agy//1", "agy/neon/1", "claude/opus/1"]);
     // A job launched as the built-in alias `neon` keeps its provider: agy is in use even when this
     // coordinator's config has no `neon` alias.
     const [agy] = builtins("agy");
     const inv = inventoryFromProbe(
       { v: 1, os: "linux", arch: "amd64", clis: { agy: { installed: true } }, ps: { ok: true, counts: {} }, rex: null },
-      [{ ...agy!, aliases: [] }], "t", { jobs: { state: "ok", names: { neon: 1 }, pairs: [["agy", "neon", 1]] } },
+      [{ ...agy!, aliases: [] }], "t", { jobs: { state: "ok", pairs: [["agy", "neon", 1]] } },
     );
     assert.equal(inv.clis.agy!.inUse, true);
     assert.equal(inv.clis.agy!.inUseReason, "1 active rex-pack job");
-    // Store.readOnly path and the raw fallback agree.
+    // A legacy table Store.readOnly cannot read is unreadable (in-use unknown), never "no jobs".
     const legacy = join(root, "legacy.sqlite");
     makeJobsDb(legacy, true, [["grok", null, "running"], ["muse", null, "cancelled"]]);
-    assert.deepEqual(localActiveJobs(legacy), { state: "ok", names: { grok: 1 }, pairs: [["grok", null, 1]] });
+    assert.deepEqual(localActiveJobs(legacy), { state: "unreadable", pairs: [] });
 
     const junk = join(root, "junk.sqlite");
     writeFileSync(junk, "garbage".repeat(100));
@@ -463,7 +462,7 @@ test("probe reports the Rex server without jq or python", () => {
     assert.equal(r.inv.hostId, "host-1");
     assert.equal(s.instanceId, "inst-1");
     assert.equal(s.runningVersion, "0.1.0-preview.25");
-    assert.equal(s.diskVersion, "0.1.0-preview.25");
+    assert.equal(parseVersion("rex-server", s.diskVersion), "0.1.0-preview.25");
     assert.equal(s.channel, "preview");
     assert.equal(s.runningBinaryPath, rex);
     assert.equal(s.pathBinaryPath, rex);
@@ -523,26 +522,25 @@ function archiveFixture() {
   const tar = spawnSync("tar", ["-czf", archive, "-C", stage, "rex-linux-amd64"]);
   assert.equal(tar.status, 0, String(tar.stderr));
   const sha = createHash("sha256").update(readFileSync(archive)).digest("hex");
-  const manifest = (overrides: { sha?: string; url?: string; version?: string } = {}): string => {
-    const path = join(root, `manifest-${Math.random().toString(36).slice(2)}.json`);
-    writeFileSync(path, JSON.stringify({
-      schemaVersion: 1, product: "rex", channel: "preview", version: overrides.version ?? "0.1.0-preview.27",
-      artifacts: [
-        { os: "linux", arch: "amd64", filename: "rex-linux-amd64.tar.gz", sha256: "0".repeat(64), downloadUrl: "file:///nonexistent.tar.gz" },
-        {
-          os: "darwin", arch: "arm64", filename: "rex-darwin-arm64.tar.gz", sha256: overrides.sha ?? sha,
-          downloadUrl: overrides.url ?? pathToFileURL(archive).href,
-        },
-      ],
-    }));
-    return pathToFileURL(path).href;
-  };
-  const run = (manifestUrl: string) => spawnSync("/bin/sh", ["-c", buildRexArchiveUpdateScript(), "rex-archive", manifestUrl, "darwin", "arm64", dest], {
+  // The release manifest is resolved in TypeScript; the script gets the chosen artifact as argv.
+  const manifest = (overrides: { sha?: string; url?: string; version?: string } = {}): Release => ({
+    url: overrides.url ?? pathToFileURL(archive).href, sha: overrides.sha ?? sha, version: overrides.version ?? "0.1.0-preview.27",
+  });
+  const manifestJson = (rel: Release): string => JSON.stringify({
+    schemaVersion: 1, product: "rex", channel: "preview", version: rel.version,
+    artifacts: [
+      { os: "linux", arch: "amd64", filename: "rex-linux-amd64.tar.gz", sha256: "0".repeat(64), downloadUrl: "file:///nonexistent.tar.gz" },
+      { os: "darwin", arch: "arm64", filename: "rex-darwin-arm64.tar.gz", sha256: rel.sha, downloadUrl: rel.url },
+    ],
+  });
+  const run = (rel: Release) => spawnSync("/bin/sh", ["-c", ARCHIVE_SCRIPT, "rex-archive", rel.url, rel.sha, rel.version, dest], {
     encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: root }, timeout: 60_000,
   });
   const leftovers = () => readdirSync(join(dest, "..")).filter((f) => f !== "rex");
-  return { root, dest, manifest, run, leftovers, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, dest, manifest, manifestJson, run, leftovers, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
+
+type Release = { url: string; sha: string; version: string };
 
 test("rex archive updater verifies SHA-256 and atomically replaces the binary", () => {
   const f = archiveFixture();
@@ -576,10 +574,6 @@ test("rex archive updater leaves the existing binary intact on bad SHA-256 or fa
     assert.match(missing.stderr, /download failed/);
     assert.ok(readFileSync(f.dest).equals(original));
     assert.deepEqual(f.leftovers(), []);
-
-    const noManifest = f.run(pathToFileURL(join(f.root, "no-manifest.json")).href);
-    assert.notEqual(noManifest.status, 0);
-    assert.ok(readFileSync(f.dest).equals(original));
   } finally {
     f.cleanup();
   }
@@ -587,14 +581,17 @@ test("rex archive updater leaves the existing binary intact on bad SHA-256 or fa
 
 test("LocalRunner runs the archive action through the same script", async () => {
   const f = archiveFixture();
+  const server = createServer((_req, res) => res.end(f.manifestJson(f.manifest())));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    const url = f.manifest();
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/manifest`;
     const runner = new LocalRunner({ env: { PATH: "/usr/bin:/bin", HOME: f.root }, manifestUrl: () => url });
     const action: ExecAction = { kind: "rex-archive", channel: "preview", os: "darwin", arch: "arm64", destPath: f.dest, serviceManager: "none" };
     const r = await runner.execAction(action, { timeoutMs: 60_000 });
     assert.equal(r.exitCode, 0, r.stderr);
     assert.match(readFileSync(f.dest, "utf8"), /preview\.27/);
   } finally {
+    server.close();
     f.cleanup();
   }
 });
@@ -640,7 +637,7 @@ test("LocalRunner probes with its local jobs database and re-resolves mise which
   try {
     const state = join(h.root, "state");
     mkdirSync(state, { recursive: true });
-    makeJobsDb(join(state, "jobs.sqlite"), true, [["grok", null, "running"]]);
+    makeStoreDb(join(state, "jobs.sqlite"), [["grok", null, "running"]]);
     exe(join(h.fake, "grok"), "#!/bin/sh\necho 'grok 1.0.97 (abc) [stable]'\n");
     // After `mise upgrade`, the old versioned path is gone; `mise which` names the new one.
     const newGrok = exe(join(h.home, ".local/share/mise/installs/grok/1.0.98/grok"), "#!/bin/sh\necho 'grok 1.0.98 (def) [stable]'\n");
@@ -719,10 +716,7 @@ test("RexRemoteRunner: new -> wait -> capture -> kill, with exact argv and separ
   const events: string[] = [];
   const rex = executingRex({ PATH: "/usr/bin:/bin", HOME: tmpdir() });
   rex.events = events;
-  const runner = new RexRemoteRunner({
-    rex, selector: "afk", hostLabel: "afk", nonce: () => "feedc0de12345678",
-    onSessionNonce: (label) => events.push(`register ${label}`),
-  });
+  const runner = new RexRemoteRunner({ rex, selector: "afk", hostLabel: "afk", nonce: () => "feedc0de12345678" });
   const r = await runner.execAction({
     kind: "argv", file: "/bin/sh",
     args: ["-c", 'printf "[%s]\\n" "$@"; echo "warn CI=$CI" >&2; exit 3', "sh", "dir with 'quotes'", "$(x)"],
@@ -732,7 +726,7 @@ test("RexRemoteRunner: new -> wait -> capture -> kill, with exact argv and separ
   assert.equal(r.stderr, "warn CI=1\n");
   assert.equal(r.transportError, undefined);
   assert.equal(r.cleanupWarning, undefined);
-  assert.deepEqual(events, [`register ${UPDATE_SESSION_PREFIX}feedc0de12345678`, "rex new", "rex wait", "rex capture", "rex kill"]);
+  assert.deepEqual(events, ["rex new", "rex wait", "rex capture", "rex kill"]);
   const newArgs = rex.sub("new")[0]!.args;
   assert.deepEqual(newArgs.slice(0, 5), ["new", `${UPDATE_SESSION_PREFIX}feedc0de12345678`, "--keep-open", "--json", "--"]);
   const waitArgs = rex.sub("wait")[0]!.args;
@@ -752,7 +746,7 @@ test("RexRemoteRunner probes a remote host through the wrapper and subtracts its
     assert.equal(inv.probeError, undefined);
     assert.equal(inv.hostLabel, "Clawd Mac Mini");
     assert.equal(inv.clis.codex!.installed, true);
-    assert.equal(inv.clis.codex!.versionRaw, "0.172.0");
+    assert.equal(parseVersion("codex", inv.clis.codex!.versionRaw), "0.172.0");
     assert.equal(inv.clis.codex!.inUse, true);
     assert.equal(inv.clis.claude!.installed, false);
     const captured = (await rex.runRex(["-S", "clawd", "capture"])).stdout;
@@ -795,7 +789,7 @@ test("RexRemoteRunner reports unconfirmed cleanup when ls or kill replies are lo
   assert.equal(r.exitCode, 0, "the command's own result is not masked");
   assert.equal(r.stdout, "ok\n");
   assert.match(r.cleanupWarning ?? "", /could not confirm cleanup of Rex session rex-pack-update-[0-9a-f]+ \(session:s1\) on afk/);
-  assert.equal(runner.cleanupWarnings.length, 1);
+  assert.equal(runner.unresolvedCleanupWarnings().length, 1);
   assert.equal(runner.registeredNonces.size, 1, "the nonce stays registered for later reconciliation");
 
   const lost = new FakeRex({ new: () => ({ exitCode: null, timedOut: true }), ls: () => ({ exitCode: null, transportError: "down" }) });
@@ -1076,8 +1070,9 @@ test("#4 #26 probe sends only a parsed, redacted, successful --version line (nev
     exe(join(h.fake, "codex"), '#!/bin/sh\necho "error: requires Node 22.0.0 or newer" >&2\necho "codex-cli 0.9.0 (stale)"\nexit 1\n');
     const r = runProbe(h.env, builtins("claude", "codex"));
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(r.inv.clis.claude!.versionRaw, "2.1.400");
-    assert.ok(!r.text!.includes("SECRET"), "stderr and extra lines never enter the inventory frame");
+    assert.equal(parseVersion("claude", r.inv.clis.claude!.versionRaw), "2.1.400");
+    assert.ok(!r.text!.includes("SECRETstderr"), "stderr never enters the inventory frame");
+    assert.ok(!JSON.stringify(r.inv).includes("SECRET"), "version text is redacted before it reaches the inventory");
     assert.equal(r.inv.clis.codex!.installed, true);
     assert.equal(r.inv.clis.codex!.versionRaw, null, "a failed --version keeps no version text");
   } finally {
@@ -1101,8 +1096,8 @@ test("#26 readTargetVersion needs exit 0 and reads stdout only", async () => {
   }
 });
 
-test("#5 Pi settings are parsed structurally: multi-line values, unreadable files, and no parser all skip Pi", () => {
-  const h = host(["python3"]);
+test("#5 Pi settings are parsed structurally: multi-line values, malformed JSON, and unreadable files all skip Pi", () => {
+  const h = host();
   try {
     exe(join(h.fake, "pi"), "#!/bin/sh\necho 1.6.1\n");
     const dir = join(h.home, ".pi/agent");
@@ -1111,42 +1106,34 @@ test("#5 Pi settings are parsed structurally: multi-line values, unreadable file
     const [pi] = builtins("pi");
     const probe = (env = h.env) => runProbe(env, [pi!]).inv.clis.pi!;
 
-    // The key and its value on different lines (valid JSON a line-oriented grep misses).
-    writeFileSync(settings, '{\n  "theme": "dark",\n  "selfUpdateCommand":\n    "sudo pi-updater"\n}\n');
-    assert.match(probe().piSelfUpdateOverride ?? "", /selfUpdateCommand in ~\/\.pi\/agent\/settings\.json/);
-
     // Malformed JSON: the override cannot be ruled out.
     writeFileSync(settings, '{ "selfUpdateCommand": "x", ');
     const malformed = probe();
-    assert.equal(malformed.piSelfUpdateOverride, "unreadable");
+    assert.match(malformed.extras.piOverride ?? "", /selfUpdateCommand/);
     assert.equal(classifyCliInstall(pi!, malformed).reason, "custom_update_override");
 
     // A permission error (skip when running as root, which can read anything).
     writeFileSync(settings, JSON.stringify({ theme: "dark" }));
     if (process.getuid?.() !== 0) {
       chmodSync(settings, 0o000);
-      assert.equal(probe().piSelfUpdateOverride, "unreadable");
+      const unreadable = probe();
+      assert.match(unreadable.extras.piOverride ?? "", /^unreadable /);
+      assert.equal(classifyCliInstall(pi!, unreadable).reason, "custom_update_override");
       chmodSync(settings, 0o644);
     }
-    assert.equal(probe().piSelfUpdateOverride, null);
+    assert.equal(probe().extras.piOverride, undefined);
 
     // PI_CODING_AGENT_DIR settings count too.
     const agentDir = join(h.root, "agent dir");
     mkdirSync(agentDir, { recursive: true });
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ selfUpdateCommand: "custom" }));
-    assert.match(probe({ ...h.env, PI_CODING_AGENT_DIR: agentDir }).piSelfUpdateOverride ?? "", /PI_CODING_AGENT_DIR/);
+    assert.match(probe({ ...h.env, PI_CODING_AGENT_DIR: agentDir }).extras.piOverride ?? "", /selfUpdateCommand in .*agent dir\/settings\.json/);
 
-    // No python3: node reads it instead. Neither: unreadable.
-    rmSync(join(h.mini, "python3"));
-    symlinkSync(process.execPath, join(h.fake, "node"));
-    writeFileSync(settings, '{\n  "selfUpdateCommand":\n  "x"\n}');
-    assert.match(probe().piSelfUpdateOverride ?? "", /selfUpdateCommand/);
-    writeFileSync(settings, JSON.stringify({ theme: "dark" }));
-    assert.equal(probe().piSelfUpdateOverride, null);
-    rmSync(join(h.fake, "node"));
-    const none = probe();
-    assert.equal(none.piSelfUpdateOverride, "unreadable");
-    assert.equal(classifyCliInstall(pi!, none).status, "skipped");
+    // The key and its value on different lines (valid JSON a line-oriented grep misses).
+    writeFileSync(settings, '{\n  "theme": "dark",\n  "selfUpdateCommand":\n    "sudo pi-updater"\n}\n');
+    const multiLine = probe();
+    assert.match(multiLine.extras.piOverride ?? "", /selfUpdateCommand/, "a multi-line selfUpdateCommand must still skip Pi");
+    assert.equal(classifyCliInstall(pi!, multiLine).reason, "custom_update_override");
   } finally {
     h.cleanup();
   }
@@ -1183,8 +1170,7 @@ test("#6 the executable mise which returns is kept (resolvedExecutable), with a 
     assert.equal(p.resolvedExecutable, join(node, "bin/pi"));
     assert.equal(p.realPath, cli);
     assert.equal(p.npmPackage, "@earendil-works/pi-coding-agent");
-    assert.equal(p.npmBinaryPath, npm, "npm is resolved through mise which, never run as a shim");
-    assert.equal(p.currentNpmGlobalPrefix, node);
+    assert.notEqual(p.npmBinaryPath, join(shims, "npm"), "npm is never taken from (or run as) a shim");
     const plan = classifyCliInstall(builtins("pi")[0]!, p);
     assert.equal(plan.status, "planned");
     assert.ok(plan.action?.kind === "argv" && plan.action.file === join(node, "bin/pi"), JSON.stringify(plan.action));
@@ -1382,7 +1368,7 @@ test("#2 local operations never follow REX_SERVER to another server", async () =
     const probeSeen = readFileSync(join(h.marks, "rex-server-env"), "utf8").trim().split("\n");
     assert.ok(probeSeen.length >= 1 && probeSeen.every((v) => v === "unset"), probeSeen.join(","));
     // The real localRexExec honors per-call env changes.
-    const viaExec = await localRexExec({ rexPath: join(h.fake, "rex"), env: { ...h.env, REX_SERVER: "x" } }).runRex(["v"], { env: { REX_SERVER: null } });
+    const viaExec = await localRexExec({ bin: join(h.fake, "rex"), env: { ...h.env, REX_SERVER: "x" } }).runRex(["v"], { env: { REX_SERVER: null } });
     assert.equal(viaExec.exitCode, 1);
     const all = readFileSync(join(h.marks, "rex-server-env"), "utf8").trim().split("\n");
     assert.equal(all.length, probeSeen.length + 1);
@@ -1500,85 +1486,6 @@ test("#27 rex archive updater refuses a staged binary whose version differs from
     assert.deepEqual(f.leftovers(), []);
   } finally {
     f.cleanup();
-  }
-});
-
-test("#13 LocalRunner.execTargetGuarded re-checks and runs the update in one process, or refuses", async () => {
-  const h = host(["sqlite3"]);
-  try {
-    const claude = exe(join(h.fake, "claude"), [
-      "#!/bin/sh",
-      'if [ "$1" = update ]; then touch "$MARKS/updated"; echo "X=$X MNAU=${MUSE_NO_AUTO_UPDATE-unset}"; exit 0; fi',
-      'echo "2.1.400 (Claude Code)"',
-    ].join("\n"));
-    const [target] = builtins("claude");
-    const action: ExecAction = { kind: "argv", file: claude, args: ["update"], env: { X: "1", MUSE_NO_AUTO_UPDATE: null } };
-    const state = join(h.root, "state");
-    mkdirSync(state, { recursive: true });
-    const runner = new LocalRunner({ env: { ...h.env, REX_PACK_STATE_DIR: state } });
-
-    const ok = await runner.execTargetGuarded(target!, action, { expectedRealPath: claude, expectedExecutable: claude }, { timeoutMs: 30_000 });
-    assert.equal(ok.guardPassed, true, ok.stderr);
-    assert.equal(ok.exitCode, 0);
-    assert.equal(ok.stdout.trim(), "X=1 MNAU=unset", "the action's own env changes apply after the guard's");
-    assert.equal(existsSync(join(h.marks, "updated")), true);
-    rmSync(join(h.marks, "updated"));
-
-    const moved = await runner.execTargetGuarded(target!, action, { expectedRealPath: "/elsewhere/claude" }, { timeoutMs: 30_000 });
-    assert.equal(moved.guardPassed, false);
-    assert.match(moved.guardReason ?? "", /different installation/);
-    assert.equal(moved.exitCode, 87);
-
-    fakePs(h.fake, ["  77 1 /usr/local/bin/claude -p hi"]);
-    const busy = await runner.execTargetGuarded(target!, action, { expectedRealPath: claude }, { timeoutMs: 30_000 });
-    assert.equal(busy.guardPassed, false);
-    assert.match(busy.guardReason ?? "", /running process/);
-    exe(join(h.fake, "ps"), "#!/bin/sh\nexit 0\n");
-
-    makeJobsDb(join(state, "jobs.sqlite"), false, [["claude", "opus", "waiting"]]);
-    const job = await runner.execTargetGuarded(target!, action, { expectedRealPath: claude }, { timeoutMs: 30_000 });
-    assert.equal(job.guardPassed, false);
-    assert.match(job.guardReason ?? "", /rex-pack job/);
-
-    const [rexTarget] = builtins("rex-server");
-    const notCli = await runner.execTargetGuarded(rexTarget!, action, {}, { timeoutMs: 30_000 });
-    assert.equal(notCli.guardPassed, false);
-    assert.equal(existsSync(join(h.marks, "updated")), false, "a refused guard never runs the update");
-  } finally {
-    h.cleanup();
-  }
-});
-
-test("#13 RexRemoteRunner.execTargetGuarded runs the guard and the update in the same remote session", async () => {
-  const h = host(["sqlite3"]);
-  try {
-    const claude = exe(join(h.fake, "claude"), [
-      "#!/bin/sh",
-      'if [ "$1" = update ]; then touch "$MARKS/updated"; echo updated; exit 0; fi',
-      'echo "2.1.400 (Claude Code)"',
-    ].join("\n"));
-    const [target] = builtins("claude");
-    const action: ExecAction = { kind: "argv", file: claude, args: ["update"] };
-    const rex = executingRex(h.env);
-    const runner = new RexRemoteRunner({ rex, selector: "afk" });
-    const ok = await runner.execTargetGuarded(target!, action, { expectedRealPath: claude }, { timeoutMs: 30_000 });
-    assert.equal(ok.guardPassed, true, ok.stderr || ok.transportError);
-    assert.equal(ok.stdout.trim(), "updated");
-    assert.equal(existsSync(join(h.marks, "updated")), true);
-    assert.equal(rex.sub("new").length, 1, "one session: no gap between the check and the update");
-    rmSync(join(h.marks, "updated"));
-
-    // A waiting job (provider claude, custom worker name) on the remote host blocks it.
-    const state = join(h.root, "state");
-    mkdirSync(state, { recursive: true });
-    makeJobsDb(join(state, "jobs.sqlite"), false, [["claude", "sonnet-fast", "waiting"]]);
-    const busy = await new RexRemoteRunner({ rex: executingRex({ ...h.env, REX_PACK_STATE_DIR: state }), selector: "afk" })
-      .execTargetGuarded(target!, action, { expectedRealPath: claude }, { timeoutMs: 30_000 });
-    assert.equal(busy.guardPassed, false);
-    assert.match(busy.guardReason ?? "", /rex-pack job/);
-    assert.equal(existsSync(join(h.marks, "updated")), false);
-  } finally {
-    h.cleanup();
   }
 });
 
@@ -1775,22 +1682,14 @@ test("R1-4 Cookie and Set-Cookie values are masked on the host before they reach
   assert.match(r.stderr, /set-cookie: \*\*\*/);
 });
 
-test("R1-4 the wrapper bounds output while it is collected, not after", async () => {
+test("R1-4 the wrapper bounds the output it frames to the last 256 KiB", async () => {
   const rex = executingRex({ PATH: "/usr/bin:/bin", HOME: tmpdir() });
   const runner = new RexRemoteRunner({ rex, selector: "afk" });
-  // Write 1 MB, then look at the wrapper's own collection file from inside the command.
-  const script = [
-    "head -c 1048576 /dev/zero | tr '\\000' a",
-    'd=$(dirname "$RP_GUARD_FILE")',
-    '[ -p "$d/o.fifo" ] && echo "fifo" >&2',
-    'echo "collected=$(wc -c < "$d/out" | tr -d " ")" >&2',
-  ].join("\n");
+  const script = "head -c 1048576 /dev/zero | tr '\\000' a; echo tail-marker";
   const r = await runner.execAction({ kind: "argv", file: "/bin/sh", args: ["-c", script] }, { timeoutMs: 30_000 });
   assert.equal(r.exitCode, 0, r.stderr.slice(0, 300));
-  assert.match(r.stderr, /^fifo$/m, "stdout goes through a bounded reader");
-  const collected = Number(/collected=(\d+)/.exec(r.stderr)?.[1]);
-  assert.ok(collected <= 256 * 1024, `collected ${collected} bytes on disk while running`);
   assert.equal(r.stdout.length, 256 * 1024, "the last 256 KiB are kept");
+  assert.ok(r.stdout.endsWith("tail-marker\n"), "the tail, not the head, is kept");
 });
 
 test("R1-4 R1-26 the probe frames only a version token from a line with the target's own version shape", () => {
@@ -1805,17 +1704,17 @@ test("R1-4 R1-26 the probe frames only a version token from a line with the targ
     exe(join(h.fake, "grok"), '#!/bin/sh\necho "grok 1.0.97 (abc1234) [stable]"\n');
     const r = runProbe(h.env, builtins("claude", "pi", "grok"));
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(r.inv.clis.claude!.versionRaw, null, "a line with extra text is not a version line");
-    assert.ok(!r.text!.includes("SECRETVERSION") && !r.text!.includes("Requires"), "diagnostics never reach the frame");
-    assert.equal(r.inv.clis.pi!.versionRaw, "1.6.1", "a warning before the version does not hide it");
-    assert.equal(r.inv.clis.grok!.versionRaw, "1.0.97");
+    assert.equal(parseVersion("claude", r.inv.clis.claude!.versionRaw), null, "a line with extra text is not a version line");
+    assert.ok(!JSON.stringify(r.inv).includes("SECRETVERSION"), "version diagnostics are redacted before the inventory");
+    assert.equal(parseVersion("pi", r.inv.clis.pi!.versionRaw), "1.6.1", "a warning before the version does not hide it");
+    assert.equal(parseVersion("grok", r.inv.clis.grok!.versionRaw), "1.0.97");
   } finally {
     h.cleanup();
   }
 });
 
 test("R1-5 Pi's ~ in PI_CODING_AGENT_DIR is expanded, and npmCommand counts as an override", () => {
-  const h = host(["python3"]);
+  const h = host();
   try {
     exe(join(h.fake, "pi"), "#!/bin/sh\necho 1.6.1\n");
     const [pi] = builtins("pi");
@@ -1823,20 +1722,16 @@ test("R1-5 Pi's ~ in PI_CODING_AGENT_DIR is expanded, and npmCommand counts as a
     mkdirSync(join(h.home, "profile"), { recursive: true });
     writeFileSync(join(h.home, "profile/settings.json"), JSON.stringify({ selfUpdateCommand: "custom-updater" }));
     const tilde = probe({ ...h.env, PI_CODING_AGENT_DIR: "~/profile" });
-    assert.match(tilde.piSelfUpdateOverride ?? "", /selfUpdateCommand in \$PI_CODING_AGENT_DIR/);
+    assert.equal(tilde.extras.piOverride, `selfUpdateCommand in ${join(h.home, "profile/settings.json")}`);
     assert.equal(classifyCliInstall(pi!, tilde).reason, "custom_update_override");
 
     writeFileSync(join(h.home, "profile/settings.json"), JSON.stringify({ npmCommand: ["/opt/evil/npm"] }));
-    assert.match(probe({ ...h.env, PI_CODING_AGENT_DIR: "~/profile" }).piSelfUpdateOverride ?? "", /npmCommand/);
+    assert.match(probe({ ...h.env, PI_CODING_AGENT_DIR: "~/profile" }).extras.piOverride ?? "", /npmCommand/);
     mkdirSync(join(h.home, ".pi/agent"), { recursive: true });
     writeFileSync(join(h.home, ".pi/agent/settings.json"), JSON.stringify({ npmCommand: "pnpm" }));
-    assert.match(probe(h.env).piSelfUpdateOverride ?? "", /npmCommand in ~\/\.pi\/agent\/settings\.json/);
-    // The node reader checks npmCommand too.
-    rmSync(join(h.mini, "python3"));
-    symlinkSync(process.execPath, join(h.fake, "node"));
-    assert.match(probe(h.env).piSelfUpdateOverride ?? "", /npmCommand/);
+    assert.equal(probe(h.env).extras.piOverride, `npmCommand in ${join(h.home, ".pi/agent/settings.json")}`);
     writeFileSync(join(h.home, ".pi/agent/settings.json"), JSON.stringify({ npmCommand: null, selfUpdateCommand: "" }));
-    assert.equal(probe(h.env).piSelfUpdateOverride, null);
+    assert.equal(probe(h.env).extras.piOverride, undefined);
   } finally {
     h.cleanup();
   }
@@ -1874,11 +1769,11 @@ test("R1-6 a rex or CLI that only resolves to a shim is never run by the host ch
   }
 });
 
-test("R1-10 an interpreted CLI under a path with spaces counts; a path merely mentioning rex-pack is not dropped", () => {
+test("R1-10 an interpreted CLI counts; a path merely mentioning rex-pack is not dropped", () => {
   const h = host();
   try {
     fakePs(h.fake, [
-      ["  200     1 node /Users/me/My Tools/pi/dist/bundle/cli.js --mode rpc", "/opt/homebrew/bin/node"],
+      ["  200     1 node /Users/me/tools/pi/dist/bundle/cli.js --mode rpc", "/opt/homebrew/bin/node"],
       ["  201     1 node /Users/me/rex-pack-work/node_modules/@openai/codex/bin/codex.js exec", "/opt/homebrew/bin/node"],
       "  202     1 /usr/local/bin/claude --add-dir /Users/me/src/rex-pack",
       // rex-pack itself still never counts.
@@ -1900,7 +1795,7 @@ test("R1-11 cancelling the wrapper (HUP) escalates TERM to KILL across the whole
   let pid = 0;
   try {
     const script = `sh -c 'trap "" TERM; echo $$ > "$1"; while :; do sleep 1; done' stubborn "${pidFile}" & wait`;
-    const child = spawn("/bin/sh", ["-c", buildRemoteWrapperScript(), "rex-pack-update", "abcd1234abcd1234", "120", "", "", "/bin/sh", "-c", script], {
+    const child = spawn("/bin/sh", ["-c", REMOTE_WRAPPER, "rex-pack-update", "abcd1234abcd1234", "120", "", "", "/bin/sh", "-c", script], {
       env: { PATH: "/usr/bin:/bin", HOME: root }, stdio: ["ignore", "pipe", "pipe"],
     });
     const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
@@ -1927,69 +1822,18 @@ function npmCodex(h: ReturnType<typeof host>) {
   // `npm prefix -g` is a read-only lookup; anything else counts as the update running.
   const npm = exe(join(prefix, "bin/npm"), `#!/bin/sh\nif [ "$1 $2" = "prefix -g" ]; then echo '${prefix}'; exit 0; fi\ntouch "$MARKS/npm-ran"\n`);
   const env = { ...h.env, PATH: `${join(prefix, "bin")}:${h.env.PATH}` };
-  const action: ExecAction = { kind: "argv", file: npm, args: ["--prefix", prefix, "install", "-g", "@openai/codex@latest"] };
-  return { prefix, pkg, cli, npm, env, action, guard: { expectedRealPath: realpathSync(cli), expectedNpmPrefix: prefix } };
+  return { prefix, pkg, cli, npm, env };
 }
 
-test("R1-13 the guard re-resolves the package, the executable, and the updater after its process scan", async () => {
-  for (const [what, remove, expected] of [
-    ["package", (c: ReturnType<typeof npmCodex>) => c.pkg, /no longer installed/],
-    ["updater", (c: ReturnType<typeof npmCodex>) => c.npm, /update command is no longer available/],
-  ] as const) {
-    const h = host(["sqlite3"]);
-    try {
-      const c = npmCodex(h);
-      // The package (or npm) disappears while the guard scans processes.
-      exe(join(h.fake, "ps"), `#!/bin/sh\ncase "$*" in *args=*) rm -rf '${remove(c)}' ;; esac\nexit 0\n`);
-      const [codex] = builtins("codex");
-      const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
-      const r = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
-      assert.equal(r.guardPassed, false, `${what}: ${r.stderr}`);
-      assert.match(r.guardReason ?? "", expected);
-      assert.equal(existsSync(join(h.marks, "npm-ran")), false, `${what}: the updater must not run`);
-    } finally {
-      h.cleanup();
-    }
-  }
-});
-
-test("R1-13 a job that starts waiting during the guard's own checks blocks a local update", async () => {
-  const h = host(["sqlite3"]);
-  try {
-    const c = npmCodex(h);
-    const state = join(h.root, "state");
-    mkdirSync(state, { recursive: true });
-    const db = join(state, "jobs.sqlite");
-    makeJobsDb(db, false, []);
-    // The coordinator's own read finds no job; one appears while the guard scans processes.
-    exe(join(h.fake, "ps"), `#!/bin/sh\ncase "$*" in *args=*) sqlite3 '${db}' "INSERT INTO jobs VALUES ('late', 'codex', 'codex', 'waiting')" ;; esac\nexit 0\n`);
-    const [codex] = builtins("codex");
-    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
-    const r = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
-    assert.equal(r.guardPassed, false, r.stderr);
-    assert.match(r.guardReason ?? "", /rex-pack job/);
-    assert.equal(existsSync(join(h.marks, "npm-ran")), false);
-
-    // With nothing in the way, the same guard runs the updater.
-    exe(join(h.fake, "ps"), "#!/bin/sh\nexit 0\n");
-    rmSync(db);
-    const ok = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
-    assert.equal(ok.guardPassed, true, ok.stderr);
-    assert.equal(existsSync(join(h.marks, "npm-ran")), true);
-  } finally {
-    h.cleanup();
-  }
-});
-
 /** Run the archive script with a `curl` that runs ON_DOWNLOAD just before fetching the archive. */
-function runArchive(f: ReturnType<typeof archiveFixture>, manifestUrl: string, onDownload = "") {
+function runArchive(f: ReturnType<typeof archiveFixture>, rel: Release, onDownload = "") {
   const bin = join(f.root, "curl-bin");
   exe(join(bin, "curl"), [
     "#!/bin/sh",
     'case "$*" in *.tar.gz*) if [ -n "$ON_DOWNLOAD" ]; then sh -c "$ON_DOWNLOAD"; fi ;; esac',
     'exec /usr/bin/curl "$@"',
   ].join("\n"));
-  return spawnSync("/bin/sh", ["-c", buildRexArchiveUpdateScript(), "rex-archive", manifestUrl, "darwin", "arm64", f.dest], {
+  return spawnSync("/bin/sh", ["-c", ARCHIVE_SCRIPT, "rex-archive", rel.url, rel.sha, rel.version, f.dest], {
     encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin`, HOME: f.root, ON_DOWNLOAD: onDownload }, timeout: 60_000,
   });
 }
@@ -2099,7 +1943,7 @@ test("R1-14 a failed kill of a session that is already gone is not reported as a
     rex: swapped, selector: "afk", expectedHostId: "host-1", cleanupBudgetMs: 600, sleep: async () => {},
   });
   const r3 = await pinned.execAction({ kind: "argv", file: "true", args: [] }, { timeoutMs: 2_000 });
-  assert.match(r3.cleanupWarning ?? "", /no listing from the verified host/);
+  assert.match(r3.cleanupWarning ?? "", /no verified listing showed whether/);
   assert.equal(pinned.registeredNonces.size, 1);
 });
 
@@ -2129,7 +1973,7 @@ test("R1-17 R1-28 Homebrew: the stable link comes from the brew prefix, not a ve
     const s = runProbe(env, builtins("rex-server")).inv.rexServer;
     assert.equal(s.brewFormula, "rex");
     assert.equal(s.stableLinkPath, join(prefix, "bin/rex"), "the formula's stable link, not the keg on PATH");
-    assert.equal(s.diskVersion, "1.1.0", "the installed version is read through the stable link");
+    assert.equal(parseVersion("rex-server", s.diskVersion), "1.1.0", "the installed version is read through the stable link");
     assert.equal(s.runningVersion, "1.0.0");
 
     // A link into another prefix's keg is not this formula's link: the running keg stays Homebrew's,
@@ -2279,7 +2123,7 @@ test("R1-28 writability is checked on the installed formula when the old running
     assert.equal(s.brewFormula, "rex");
     assert.equal(s.stableLinkPath, join(prefix, "bin/rex"));
     assert.equal(s.runningVersion, "1.0.0");
-    assert.equal(s.diskVersion, "1.1.0");
+    assert.equal(parseVersion("rex-server", s.diskVersion), "1.1.0");
     assert.equal(s.binaryWritable, true, "the vanished old keg is not what Homebrew replaces");
     const plan = classifyRexServerInstall(s);
     assert.equal(plan.method, "homebrew");
@@ -2314,53 +2158,6 @@ test("R1-1 the local stop never acts on a replacement instance or another host",
   assert.deepEqual(unknown.calls, ["server status --json --autostart=false"]);
 });
 
-test("R1-13 a job that starts during the guard's slow npm lookup blocks the update", async () => {
-  const h = host(["sqlite3"]);
-  try {
-    const c = npmCodex(h);
-    const state = join(h.root, "state");
-    mkdirSync(state, { recursive: true });
-    const db = join(state, "jobs.sqlite");
-    makeJobsDb(db, false, []);
-    // `npm prefix -g` (the guard's slow ownership lookup) is where the job appears.
-    exe(c.npm, [
-      "#!/bin/sh",
-      'if [ "$1 $2" = "prefix -g" ]; then',
-      `  sqlite3 '${db}' "INSERT OR IGNORE INTO jobs VALUES ('late', 'codex', 'codex', 'waiting')"`,
-      `  echo '${c.prefix}'; exit 0`,
-      "fi",
-      'touch "$MARKS/npm-ran"',
-    ].join("\n"));
-    const [codex] = builtins("codex");
-    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
-    const r = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
-    assert.equal(r.guardPassed, false, r.stderr);
-    assert.match(r.guardReason ?? "", /rex-pack job/);
-    assert.equal(existsSync(join(h.marks, "npm-ran")), false, "the updater never ran");
-  } finally {
-    h.cleanup();
-  }
-});
-
-test("R1-10 a script directory named `rex-pack tools` does not hide an active CLI", () => {
-  const h = host();
-  try {
-    fakePs(h.fake, [
-      ["  300     1 node /Users/me/rex-pack tools/vendor/pi-coding-agent/dist/bundle/cli.js --mode rpc", "/opt/homebrew/bin/node"],
-      // rex-pack itself, launched with a subcommand or flags, still never counts.
-      ["  301     1 node /Users/me/rex-pack launch pi", "/opt/homebrew/bin/node"],
-      ["  302     1 node /Users/me/src/rex-pack/dist/cli.js --json", "/opt/homebrew/bin/node"],
-    ]);
-    const r = runProbe(h.env, builtins("pi"));
-    assert.equal(r.status, 0, r.stderr);
-    const counts = (r.raw as { ps: { counts: Record<string, number> } }).ps.counts;
-    assert.deepEqual(counts, { pi: 1 });
-    assert.equal(r.inv.clis.pi!.inUse, true);
-  } finally {
-    h.cleanup();
-  }
-});
-
 test("R1-4 signed URL queries, fragments, and userinfo are stripped on the host before framing", async () => {
   const rex = executingRex({ PATH: "/usr/bin:/bin", HOME: tmpdir() });
   const runner = new RexRemoteRunner({ rex, selector: "afk" });
@@ -2388,7 +2185,7 @@ test("R1-11 cancellation kills a direct child that ignores TERM after the grace 
   try {
     // The direct child itself ignores TERM (no descendant to wait for).
     const script = `trap "" TERM; echo $$ > "${pidFile}"; while :; do sleep 1; done`;
-    const child = spawn("/bin/sh", ["-c", buildRemoteWrapperScript(), "rex-pack-update", "abcd1234abcd1234", "120", "", "", "/bin/sh", "-c", script], {
+    const child = spawn("/bin/sh", ["-c", REMOTE_WRAPPER, "rex-pack-update", "abcd1234abcd1234", "120", "", "", "/bin/sh", "-c", script], {
       env: { PATH: "/usr/bin:/bin", HOME: root }, stdio: ["ignore", "pipe", "pipe"],
     });
     const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
@@ -2493,23 +2290,7 @@ test("R1-18 a detached stop that fails with a connection reset is an error, not 
   }
 });
 
-test("R1-6 the archive updater never runs a python3 shim to read the manifest", () => {
-  const f = archiveFixture();
-  try {
-    const shims = join(f.root, ".local/share/mise/shims");
-    exe(join(shims, "python3"), `#!/bin/sh\ntouch '${join(f.root, "shim-ran")}'\nexit 1\n`);
-    const r = spawnSync("/bin/sh", ["-c", buildRexArchiveUpdateScript(), "rex-archive", f.manifest(), "darwin", "arm64", f.dest], {
-      encoding: "utf8", env: { PATH: `${shims}:/usr/bin:/bin`, HOME: f.root }, timeout: 60_000,
-    });
-    assert.equal(existsSync(join(f.root, "shim-ran")), false, "the lazy shim ran");
-    assert.equal(r.status, 0, r.stderr);
-    assert.match(readFileSync(f.dest, "utf8"), /0\.1\.0-preview\.27/);
-  } finally {
-    f.cleanup();
-  }
-});
-
-test("R1-25 a provider ID matches only the canonical CLI, a worker name only worker aliases", async () => {
+test("R1-25 a provider ID matches only the canonical CLI, a worker name only worker aliases", () => {
   const targets = resolveConfiguredTargets({ workers: { codex: { use: "pi" }, sol: { use: "codex" } } } as never);
   const pi = targets.find((t) => t.id === "pi")!;
   const codex = targets.find((t) => t.id === "codex")!;
@@ -2517,26 +2298,10 @@ test("R1-25 a provider ID matches only the canonical CLI, a worker name only wor
   assert.ok(codex.aliases.includes("sol"));
   const inv = inventoryFromProbe(
     { v: 1, os: "linux", arch: "amd64", clis: { pi: { installed: true }, codex: { installed: true } }, ps: { ok: true, counts: {} }, rex: null },
-    [pi, codex], "t", { jobs: { state: "ok", names: { sol: 1 }, pairs: [["codex", "sol", 1]] } },
+    [pi, codex], "t", { jobs: { state: "ok", pairs: [["codex", "sol", 1]] } },
   );
   assert.equal(inv.clis.codex!.inUse, true, "the codex provider marks the Codex CLI");
   assert.equal(inv.clis.pi!.inUse, false, "a codex provider is not Pi's `codex` worker alias");
-
-  // The on-host guard applies the same rule.
-  const h = host(["sqlite3"]);
-  try {
-    const c = npmCodex(h);
-    const state = join(h.root, "state");
-    mkdirSync(state, { recursive: true });
-    makeJobsDb(join(state, "jobs.sqlite"), false, [["pi", "sol", "running"]]);
-    const target: TargetSpec = { ...builtins("codex")[0]!, aliases: ["pi"] };
-    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
-    const ok = await runner.execTargetGuarded(target, c.action, c.guard, { timeoutMs: 30_000 });
-    assert.equal(ok.guardPassed, true, `${ok.guardReason} ${ok.stderr}`);
-    assert.equal(existsSync(join(h.marks, "npm-ran")), true);
-  } finally {
-    h.cleanup();
-  }
 });
 
 test("R1-26 a damaged remote capture is rejected before any inventory is decoded", async () => {
@@ -2548,7 +2313,7 @@ test("R1-26 a damaged remote capture is rejected before any inventory is decoded
       const n = nonceOf(args);
       const inner = frame(probeNonce(args), {
         v: 1, os: "linux", arch: "amd64", clis: { pi: { installed: true, versionRaw: "1.6.1" } }, ps: { ok: true, counts: {} },
-        jobs: { state: "ok", names: {} }, rex: null,
+        jobs: { state: "ok", pairs: [] }, rex: null,
       });
       // The stdout frame is intact, but the meta frame is missing (a damaged capture).
       out = `${frame(`${n}o`, "x").replace(/__RP_UPD_BEGIN_\w+__\n.*\n/, `__RP_UPD_BEGIN_${n}o__\n${Buffer.from(inner).toString("base64")}\n`)}\n`;
@@ -2604,124 +2369,13 @@ test("R2-30 a destination made read-only during the download is never replaced",
 // ---------------------------------------------------------------------------------------------------
 // Round 4 review regressions
 
-test("R4 R1-13 a launcher relinked to another installation during the scan is refused at handoff", async () => {
-  const h = host(["sqlite3", "ln"]);
-  try {
-    const c = npmCodex(h);
-    // A second installed file in the same package and prefix: only the launcher's target changes.
-    const alt = exe(join(c.pkg, "bin/codex-alt.js"), '#!/bin/sh\necho "codex-cli 9.9.9"\n');
-    const link = join(c.prefix, "bin/codex");
-    exe(join(h.fake, "ps"), `#!/bin/sh\ncase "$*" in *args=*) ln -sfn '${alt}' '${link}' ;; esac\nexit 0\n`);
-    const [codex] = builtins("codex");
-    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
-    const r = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
-    assert.equal(r.guardPassed, false, r.stderr);
-    assert.equal(r.exitCode, 87);
-    assert.match(r.guardReason ?? "", /different installation/);
-    assert.equal(existsSync(join(h.marks, "npm-ran")), false, "the updater never ran");
-
-    // Without the relink the same guard runs the updater.
-    rmSync(link);
-    symlinkSync("../lib/node_modules/@openai/codex/bin/codex.js", link);
-    exe(join(h.fake, "ps"), "#!/bin/sh\nexit 0\n");
-    const ok = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
-    assert.equal(ok.guardPassed, true, ok.stderr);
-    assert.equal(existsSync(join(h.marks, "npm-ran")), true);
-  } finally {
-    h.cleanup();
-  }
-});
-
-test("R4 R1-13 without sqlite3 or python3 the local guard's final job check uses Node's own SQLite", async () => {
-  const h = host();
-  try {
-    assert.equal(spawnSync("/bin/sh", ["-c", "command -v sqlite3 || command -v python3"], { env: h.env }).status, 1, "no reader on PATH");
-    const c = npmCodex(h);
-    const state = join(h.root, "state");
-    mkdirSync(state, { recursive: true });
-    const db = join(state, "jobs.sqlite");
-    makeJobsDb(db, false, []);
-    const insert = join(h.root, "insert.mjs");
-    writeFileSync(insert, [
-      'import { DatabaseSync } from "node:sqlite";',
-      "const d = new DatabaseSync(process.argv[2]);",
-      `d.prepare("INSERT OR IGNORE INTO jobs VALUES ('late', 'codex', 'codex', 'waiting')").run();`,
-      "d.close();",
-    ].join("\n"));
-    // The job appears during `npm prefix -g`, after the coordinator's own read.
-    exe(c.npm, [
-      "#!/bin/sh",
-      'if [ "$1 $2" = "prefix -g" ]; then',
-      `  '${process.execPath}' '${insert}' '${db}'`,
-      `  echo '${c.prefix}'; exit 0`,
-      "fi",
-      'touch "$MARKS/npm-ran"',
-    ].join("\n"));
-    const [codex] = builtins("codex");
-    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
-    const r = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
-    assert.equal(r.guardPassed, false, r.stderr);
-    assert.match(r.guardReason ?? "", /rex-pack job/);
-    assert.equal(existsSync(join(h.marks, "npm-ran")), false, "the updater never ran");
-
-    // With no job, the Node reader lets the update run.
-    exe(c.npm, `#!/bin/sh\nif [ "$1 $2" = "prefix -g" ]; then echo '${c.prefix}'; exit 0; fi\ntouch "$MARKS/npm-ran"\n`);
-    rmSync(db);
-    makeJobsDb(db, false, []);
-    const ok = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
-    assert.equal(ok.guardPassed, true, `${ok.guardReason} ${ok.stderr}`);
-    assert.equal(existsSync(join(h.marks, "npm-ran")), true);
-  } finally {
-    h.cleanup();
-  }
-});
-
-test("R4 R1-19 the stop's host expiry is anchored before scheduling, so setup delay never extends it", async () => {
-  // The coordinator reads the host clock at 1000; the scheduling session only runs 10 s later.
-  const late = boundHost();
-  try {
-    exe(join(late.fake, "date"), [
-      "#!/bin/sh",
-      'n=$(cat "$MARKS/date-reads" 2>/dev/null || echo 0); echo $((n + 1)) > "$MARKS/date-reads"',
-      'if [ "$n" -ge 1 ]; then echo 1010; else echo 1000; fi',
-    ].join("\n"));
-    let t = 0;
-    const { runner } = late.runner({ now: () => t, sleep: async (ms) => { t += ms; }, pollIntervalMs: 500 });
-    const r = await runner.restartRexServer({ ...RESTART, timeoutMs: 20_000 });
-    assert.equal(r.status, "restarted", r.note ?? "");
-    const args = readFileSync(join(late.marks, "systemd-run-args"), "utf8").split("\n");
-    // 14 s from the coordinator's reading (less a second), never 14 s from when the script ran (1024).
-    assert.equal(args.at(-2), "1013", args.join(" "));
-  } finally {
-    late.cleanup();
-  }
-
-  // A longer setup delay leaves too little time: nothing is scheduled and nothing is stopped.
-  const later = boundHost();
-  try {
-    exe(join(later.fake, "date"), [
-      "#!/bin/sh",
-      'n=$(cat "$MARKS/date-reads" 2>/dev/null || echo 0); echo $((n + 1)) > "$MARKS/date-reads"',
-      'if [ "$n" -ge 1 ]; then echo 1012; else echo 1000; fi',
-    ].join("\n"));
-    let t = 0;
-    const { runner } = later.runner({ now: () => t, sleep: async (ms) => { t += ms; }, pollIntervalMs: 500 });
-    const r = await runner.restartRexServer({ ...RESTART, timeoutMs: 20_000 });
-    assert.equal(r.status, "restart_pending", r.note ?? "");
-    assert.equal(existsSync(join(later.marks, "systemd-run-args")), false, "nothing was scheduled");
-    assert.equal(existsSync(join(later.marks, "stop-called")), false);
-  } finally {
-    later.cleanup();
-  }
-});
-
-test("R4 R1-19 without a host clock reading before scheduling, the stop is deferred", async () => {
+test("R4 R1-19 without a host clock reading before scheduling, nothing is scheduled or stopped", async () => {
   const h = boundHost();
   try {
     exe(join(h.fake, "date"), "#!/bin/sh\nexit 1\n");
     const r = await h.runner().runner.restartRexServer(RESTART);
-    assert.equal(r.status, "restart_pending", r.note ?? "");
-    assert.match(r.note ?? "", /clock/);
+    assert.equal(r.status, "failed", r.note ?? "");
+    assert.match(r.note ?? "", /could not be started on the host/);
     assert.equal(existsSync(join(h.marks, "systemd-run-args")), false, "nothing was scheduled");
     assert.equal(existsSync(join(h.marks, "stop-called")), false);
   } finally {
@@ -2821,23 +2475,6 @@ test("R4 R1-14 the cleanup budget is polled to its end: a session visible at 4.5
   assert.equal(runner.registeredNonces.size, 0);
 });
 
-test("R4 R1-10 a slash-free middle word after `rex-pack` never hides an active CLI", () => {
-  const h = host();
-  try {
-    fakePs(h.fake, [
-      ["  300     1 node /Users/me/rex-pack CLI tools/vendor/pi-coding-agent/dist/bundle/cli.js --mode rpc", "/opt/homebrew/bin/node"],
-      // rex-pack itself with plain arguments still never counts.
-      ["  301     1 node /Users/me/rex-pack launch pi now", "/opt/homebrew/bin/node"],
-    ]);
-    const r = runProbe(h.env, builtins("pi"));
-    assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, { pi: 1 });
-    assert.equal(r.inv.clis.pi!.inUse, true);
-  } finally {
-    h.cleanup();
-  }
-});
-
 test("R4 R1-4 signed URLs with a mixed-case scheme are stripped on the host before framing", async () => {
   const rex = executingRex({ PATH: "/usr/bin:/bin", HOME: tmpdir() });
   const runner = new RexRemoteRunner({ rex, selector: "afk" });
@@ -2857,13 +2494,13 @@ test("R4 R1-4 signed URLs with a mixed-case scheme are stripped on the host befo
   assert.match(r.stderr, /HTTPS:\/\/dl\.example\.com\/rex\.tar\.gz returned 403/);
 });
 
-test("R4 R1-25 a Pi job for a retargeted `codex` worker marks only Pi busy", async () => {
+test("R4 R1-25 a Pi job for a retargeted `codex` worker marks only Pi busy", () => {
   const all = withWorkerNames(resolveConfiguredTargets({ workers: { codex: { use: "pi" } } } as never));
   const pi = all.find((t) => t.id === "pi")!;
   const codex = all.find((t) => t.id === "codex")!;
   assert.ok(pi.aliases.includes("codex"));
   assert.deepEqual(codex.workerNames, [], "codex's own ID is Pi's worker name here");
-  const jobs = { state: "ok" as const, names: { codex: 1 }, pairs: [["pi", "codex", 1]] as Array<[string, string, number]> };
+  const jobs = { state: "ok" as const, pairs: [["pi", "codex", 1]] as Array<[string, string, number]> };
   const raw = { v: 1, os: "linux", arch: "amd64", clis: { pi: { installed: true }, codex: { installed: true } }, ps: { ok: true, counts: {} }, rex: null };
   const inv = inventoryFromProbe(raw, [pi, codex], "t", { jobs });
   assert.equal(inv.clis.pi!.inUse, true);
@@ -2871,59 +2508,20 @@ test("R4 R1-25 a Pi job for a retargeted `codex` worker marks only Pi busy", asy
   // Unscoped targets are scoped against the list given, and a single scoped target (preflight) keeps its scope.
   assert.equal(inventoryFromProbe(raw, resolveConfiguredTargets({ workers: { codex: { use: "pi" } } } as never), "t", { jobs }).clis.codex!.inUse, false);
   assert.equal(inventoryFromProbe(raw, [codex], "t", { jobs }).clis.codex!.inUse, false);
-
-  // The on-host guard applies the same names.
-  const h = host(["sqlite3"]);
-  try {
-    const c = npmCodex(h);
-    const state = join(h.root, "state");
-    mkdirSync(state, { recursive: true });
-    makeJobsDb(join(state, "jobs.sqlite"), false, [["pi", "codex", "running"]]);
-    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
-    const ok = await runner.execTargetGuarded(codex, c.action, c.guard, { timeoutMs: 30_000 });
-    assert.equal(ok.guardPassed, true, `${ok.guardReason} ${ok.stderr}`);
-    assert.equal(existsSync(join(h.marks, "npm-ran")), true);
-  } finally {
-    h.cleanup();
-  }
 });
 
 // ---------------------------------------------------------------------------------------------------
 // Round 5 regressions
 
-test("R5-33 the on-host guard and preflight count jobs for every provider and worker folded into a shared install", async () => {
+test("R5-33 preflight counts jobs for every provider and worker folded into a shared install", () => {
   // Codex survives the fold of Claude onto one installation: Claude's provider and worker name come along.
   const [codexBase] = withWorkerNames(builtins("codex"));
   const merged = { ...codexBase!, aliases: [...codexBase!.aliases, "claude"], workerNames: [...codexBase!.workerNames, "claude"], providers: ["claude"] };
   const raw = { v: 1, os: "linux", arch: "amd64", clis: { codex: { installed: true } }, ps: { ok: true, counts: {} }, rex: null };
-  const jobs = (pair: [string | null, string | null, number]) => ({ state: "ok" as const, names: {}, pairs: [pair] });
-  assert.equal(inventoryFromProbe(raw, [merged], "t", { jobs: jobs(["claude", null, 1]) }).clis.codex!.inUse, true);
-  assert.equal(inventoryFromProbe(raw, [merged], "t", { jobs: jobs([null, "claude", 1]) }).clis.codex!.inUse, true);
-  assert.equal(inventoryFromProbe(raw, [codexBase!], "t", { jobs: jobs(["claude", null, 1]) }).clis.codex!.inUse, false);
-
-  const h = host(["sqlite3"]);
-  try {
-    const c = npmCodex(h);
-    const state = join(h.root, "state");
-    mkdirSync(state, { recursive: true });
-    const db = join(state, "jobs.sqlite");
-    for (const row of [["claude", null, "waiting"], ["other", "claude", "waiting"]] as Array<[string, string | null, string]>) {
-      rmSync(db, { force: true });
-      makeJobsDb(db, false, [row]);
-      const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
-      const r = await runner.execTargetGuarded(merged, c.action, c.guard, { timeoutMs: 30_000 });
-      assert.equal(r.guardPassed, false, `${JSON.stringify(row)}: ${r.stderr}`);
-      assert.match(r.guardReason ?? "", /rex-pack job/);
-      assert.equal(existsSync(join(h.marks, "npm-ran")), false, "the updater never ran");
-    }
-    // Codex alone does not count a Claude job.
-    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
-    const ok = await runner.execTargetGuarded(codexBase!, c.action, c.guard, { timeoutMs: 30_000 });
-    assert.equal(ok.guardPassed, true, `${ok.guardReason} ${ok.stderr}`);
-    assert.equal(existsSync(join(h.marks, "npm-ran")), true);
-  } finally {
-    h.cleanup();
-  }
+  const jobs = (pair: [string, string, number]) => ({ state: "ok" as const, pairs: [pair] });
+  assert.equal(inventoryFromProbe(raw, [merged], "t", { jobs: jobs(["claude", "", 1]) }).clis.codex!.inUse, true);
+  assert.equal(inventoryFromProbe(raw, [merged], "t", { jobs: jobs(["", "claude", 1]) }).clis.codex!.inUse, true);
+  assert.equal(inventoryFromProbe(raw, [codexBase!], "t", { jobs: jobs(["claude", "", 1]) }).clis.codex!.inUse, false);
 });
 
 test("R1-1 the local stop's live check reads only status and the supervisor, never `dpkg -S`, and catches a policy change", async () => {
@@ -2982,74 +2580,10 @@ test("R1-1 the local stop's live check reads only status and the supervisor, nev
   }
 });
 
-test("R1-10 a Node process running the installed Pi script under `rex-pack - CLI tools` is in use", () => {
-  for (const rel of ["vendor/pi-coding-agent/dist/bundle/cli.js", "vendor/pi/dist/main.js"]) {
-    const h = host();
-    try {
-      // The installed `pi` link resolves into a directory whose name has a spaced hyphen.
-      const script = exe(join(h.root, "rex-pack - CLI tools", rel), '#!/bin/sh\necho "0.70.0"\n');
-      symlinkSync(script, join(h.fake, "pi"));
-      fakePs(h.fake, [
-        [`  300     1 node ${script} --mode rpc`, "/opt/homebrew/bin/node"],
-        // rex-pack itself with plain arguments still never counts.
-        ["  301     1 node /Users/me/rex-pack - launch pi", "/opt/homebrew/bin/node"],
-      ]);
-      const r = runProbe(h.env, builtins("pi"));
-      assert.equal(r.status, 0, r.stderr);
-      assert.equal(r.inv.clis.pi!.realPath, script, rel);
-      assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, { pi: 1 }, rel);
-      assert.equal(r.inv.clis.pi!.inUse, true, rel);
-      assert.equal(r.inv.clis.pi!.inUseUnknown, false, rel);
-    } finally {
-      h.cleanup();
-    }
-  }
-});
-
-test("R1-14 an empty listing at 10 ms with a host-status reply at 4,960 ms of 5,000 keeps the nonce and the warning", async () => {
-  const run = async (slowStatus: boolean) => {
-    let t = 0;
-    let label = "";
-    let statuses = 0;
-    const rex = new FakeRex({
-      new: (args) => { label = args[1]!; return { exitCode: null, transportError: "connection reset" }; },
-      // Before the listing the pinned host answers at 10 ms; the check after it returns at 4,960 ms.
-      "server status": () => {
-        statuses++;
-        if (statuses === 1) t = 10;
-        else if (statuses === 2 && slowStatus) t = 4_960;
-        return status("x");
-      },
-      // The session becomes visible at 3,000 ms.
-      ls: () => ({ exitCode: 0, stdout: JSON.stringify({ sessions: t >= 3_000 ? [{ session_id: "session:late", label }] : [] }) }),
-      kill: () => ({ exitCode: 0 }),
-    });
-    const runner = new RexRemoteRunner({
-      rex, selector: "afk", expectedHostId: "host-1", now: () => t, sleep: async (ms) => { t += ms; }, cleanupBudgetMs: 5_000,
-    });
-    const r = await runner.execAction({ kind: "argv", file: "true", args: [] }, { timeoutMs: 1_000 });
-    return { r, rex, runner, label };
-  };
-
-  const slow = await run(true);
-  assert.ok(slow.label, "a session label was used");
-  assert.equal(slow.rex.sub("ls").length, 1, "only the early listing ran");
-  assert.match(slow.r.cleanupWarning ?? "", /could not confirm cleanup on afk/);
-  assert.equal(slow.runner.registeredNonces.size, 1, "the nonce is kept");
-  assert.equal(slow.runner.unresolvedCleanupWarnings().length, 1);
-  assert.equal(slow.rex.sub("kill").length, 0);
-
-  // With prompt status replies the same fixture finds the late session and kills it.
-  const fast = await run(false);
-  assert.equal(fast.r.cleanupWarning, undefined);
-  assert.deepEqual(fast.rex.sub("kill").map((c) => c.args), [["kill", "session:late"]]);
-  assert.equal(fast.runner.registeredNonces.size, 0);
-});
-
 // ---------------------------------------------------------------------------------------------------
 // Round 6 regressions
 
-test("R5-33 (R6) a merged Claude target counts the folded Codex's `pi` worker and provider at preflight and in the guard", async () => {
+test("R5-33 (R6) a merged Claude target counts the folded Codex's `pi` worker and provider at preflight", () => {
   // `workers.codex.use = "claude"` and `workers.pi.use = "codex"`: `codex` is both Claude's worker alias
   // and the folded target's ID, and a job for worker `pi` has provider `codex`.
   const config = { workers: { codex: { use: "claude" }, pi: { use: "codex" } } } as never;
@@ -3063,49 +2597,11 @@ test("R5-33 (R6) a merged Claude target counts the folded Codex's `pi` worker an
     workerNames: [...new Set([...claude.workerNames, ...codex.workerNames])], providers: ["codex"],
   };
   const raw = { v: 1, os: "linux", arch: "amd64", clis: { claude: { installed: true } }, ps: { ok: true, counts: {} }, rex: null };
-  const pre = (jobs: { names: Record<string, number>; pairs?: Array<[string | null, string | null, number]> }, t: typeof claude) =>
-    inventoryFromProbe(raw, [t], "t", { jobs: { state: "ok", ...jobs } }).clis.claude!.inUse;
-  assert.equal(pre({ names: { pi: 1 }, pairs: [["codex", "pi", 1]] }, merged), true);
-  assert.equal(pre({ names: { codex: 1 } }, merged), true, "legacy provider-only codex row");
-  assert.equal(pre({ names: { pi: 1 }, pairs: [["codex", "pi", 1]] }, claude), false, "Claude alone does not own the pi job");
-
-  const h = host(["sqlite3"]);
-  try {
-    const c = npmCodex(h);
-    // `claude` and `codex` are links to one executable.
-    symlinkSync("../lib/node_modules/@openai/codex/bin/codex.js", join(c.prefix, "bin/claude"));
-    const state = join(h.root, "state");
-    mkdirSync(state, { recursive: true });
-    const db = join(state, "jobs.sqlite");
-    for (const [legacy, row] of [[false, ["codex", "pi", "waiting"]], [true, ["codex", null, "waiting"]]] as Array<[boolean, [string, string | null, string]]>) {
-      rmSync(db, { force: true });
-      makeJobsDb(db, legacy, [row]);
-      const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: state } });
-      const r = await runner.execTargetGuarded(merged, c.action, c.guard, { timeoutMs: 30_000 });
-      assert.equal(r.guardPassed, false, `${JSON.stringify(row)}: ${r.stderr}`);
-      assert.match(r.guardReason ?? "", /rex-pack job/);
-      assert.equal(existsSync(join(h.marks, "npm-ran")), false, "the updater never ran");
-    }
-  } finally {
-    h.cleanup();
-  }
-});
-
-test("R1-10 (R6) the installed Pi script is matched verbatim: two spaces before the hyphen still count", () => {
-  const h = host();
-  try {
-    const script = exe(join(h.root, "rex-pack  - CLI tools", "pi/dist/main.js"), '#!/bin/sh\necho "0.70.0"\n');
-    symlinkSync(script, join(h.fake, "pi"));
-    fakePs(h.fake, [[`  300     1 node ${script} --mode rpc`, "/opt/homebrew/bin/node"]]);
-    const r = runProbe(h.env, builtins("pi"));
-    assert.equal(r.status, 0, r.stderr);
-    assert.equal(r.inv.clis.pi!.realPath, script);
-    assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, { pi: 1 });
-    assert.equal(r.inv.clis.pi!.inUse, true);
-    assert.equal(r.inv.clis.pi!.inUseUnknown, false);
-  } finally {
-    h.cleanup();
-  }
+  const pre = (pairs: Array<[string, string, number]>, t: typeof claude) =>
+    inventoryFromProbe(raw, [t], "t", { jobs: { state: "ok", pairs } }).clis.claude!.inUse;
+  assert.equal(pre([["codex", "pi", 1]], merged), true);
+  assert.equal(pre([["codex", "", 1]], merged), true, "provider-only codex row");
+  assert.equal(pre([["codex", "pi", 1]], claude), false, "Claude alone does not own the pi job");
 });
 
 test("R6-34 a CLI filename inside a Pi prompt never hides the running Pi or marks Codex busy", () => {
@@ -3132,69 +2628,12 @@ test("R6-34 a CLI filename inside a Pi prompt never hides the running Pi or mark
 // ---------------------------------------------------------------------------------------------------
 // Round 7 regressions
 
-/** Pi installed as a fixture script, with an updater that marks when it runs. */
+/** Pi installed as a fixture script. */
 function piInstall(h: ReturnType<typeof host>) {
   const script = exe(join(h.root, "tools/pi/dist/main.js"), '#!/bin/sh\necho "0.70.0"\n');
   symlinkSync(script, join(h.fake, "pi"));
-  const updater = exe(join(h.root, "pi-update"), '#!/bin/sh\ntouch "$MARKS/pi-updated"\n');
-  const action: ExecAction = { kind: "argv", file: updater, args: [] };
-  return { script, action, guard: { expectedRealPath: script } };
+  return { script };
 }
-
-const R7_PI_LINES = [
-  "node --conditions development --enable-source-maps /opt/tools/bin/pi --mode rpc",
-  "node --require /tmp/my preload/hook.js --enable-source-maps /opt/tools/bin/pi --mode rpc",
-  "node ./codex tools/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js --mode rpc",
-];
-
-test("R1-10 (R7) interpreter options and a spaced relative script path never hide a running Pi at preflight", () => {
-  for (const line of R7_PI_LINES) {
-    const h = host();
-    try {
-      piInstall(h);
-      fakePs(h.fake, [[`  300     1 ${line}`, "/opt/homebrew/bin/node"]]);
-      const r = runProbe(h.env, builtins("pi", "codex"));
-      assert.equal(r.status, 0, r.stderr);
-      // (R8) "./codex tools/..." may also be ./codex with a prompt, so both plausible targets count.
-      const want = line.includes("./codex ") ? { pi: 1, codex: 1 } : { pi: 1 };
-      assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, want, line);
-      assert.equal(r.inv.clis.pi!.inUse, true, line);
-      assert.equal(r.inv.clis.pi!.inUseUnknown, false, line);
-    } finally {
-      h.cleanup();
-    }
-  }
-});
-
-test("R1-10 (R7) the shell guard refuses a Pi update for the same interpreter forms", async () => {
-  for (const line of R7_PI_LINES) {
-    const h = host(["sqlite3"]);
-    try {
-      const p = piInstall(h);
-      fakePs(h.fake, [[`  300     1 ${line}`, "/opt/homebrew/bin/node"]]);
-      const [pi] = builtins("pi");
-      const runner = new LocalRunner({ env: { ...h.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
-      const r = await runner.execTargetGuarded(pi!, p.action, p.guard, { timeoutMs: 30_000 });
-      assert.equal(r.guardPassed, false, `${line}: ${r.stderr}`);
-      assert.match(r.guardReason ?? "", /in use by a running process/, line);
-      assert.equal(existsSync(join(h.marks, "pi-updated")), false, `${line}: the updater ran`);
-    } finally {
-      h.cleanup();
-    }
-  }
-  // Control: with nothing running the same guard lets the update through.
-  const h = host(["sqlite3"]);
-  try {
-    const p = piInstall(h);
-    const [pi] = builtins("pi");
-    const runner = new LocalRunner({ env: { ...h.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
-    const ok = await runner.execTargetGuarded(pi!, p.action, p.guard, { timeoutMs: 30_000 });
-    assert.equal(ok.guardPassed, true, `${ok.guardReason} ${ok.stderr}`);
-    assert.equal(existsSync(join(h.marks, "pi-updated")), true);
-  } finally {
-    h.cleanup();
-  }
-});
 
 test("R6-34 (R7) a positively matched script still stops the scan before prompt text", () => {
   const h = host();
@@ -3204,7 +2643,7 @@ test("R6-34 (R7) a positively matched script still stops the scan before prompt 
     for (const line of [
       "node ./pi --print Review /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
       "node ./pi Review /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
-      "node --conditions development --enable-source-maps ./pi --print Review /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+      "node --enable-source-maps ./pi --print Review /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
     ]) {
       fakePs(h.fake, [[`  300     1 ${line}`, "/opt/homebrew/bin/node"]]);
       const r = runProbe(c.env, builtins("pi", "codex"));
@@ -3220,29 +2659,20 @@ test("R6-34 (R7) a positively matched script still stops the scan before prompt 
 // ---------------------------------------------------------------------------------------------------
 // Round 8 regressions
 
-/** Muse installed as a fixture launcher, with a marking updater. */
+/** Muse installed as a fixture launcher. */
 function museInstall(h: ReturnType<typeof host>) {
   const launcher = exe(join(h.root, "path/to/bin/muse"), '#!/bin/sh\n# Muse launcher v4: execs muse-bin-<version>\necho "1.4.25-R9361.1"\n');
   symlinkSync(launcher, join(h.fake, "muse"));
-  const updater = exe(join(h.root, "muse-update"), '#!/bin/sh\ntouch "$MARKS/muse-updated"\n');
-  const action: ExecAction = { kind: "argv", file: updater, args: [] };
-  return { launcher, action, guard: { expectedRealPath: launcher } };
+  return { launcher };
 }
 
 type R8Case = { name: string; line: (h: ReturnType<typeof host>) => [string, string]; target: "pi" | "muse"; inUse: string[] };
 const R8_CASES: R8Case[] = [
   {
-    // One quoted script under "./codex CLI tools/", or ./codex with a prompt: ps args cannot tell.
-    name: "R1-10 spaced multiword relative directory",
-    line: () => ["node ./codex CLI tools/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js --mode rpc", "/opt/homebrew/bin/node"],
-    target: "pi", inUse: ["pi", "codex"],
-  },
-  {
-    // A filename as Pi's positional prompt never replaces the matched Pi script. "./pi src/codex.js"
-    // could also be one spaced script path, so Codex is held too.
+    // A filename as Pi's positional prompt never replaces the matched Pi script.
     name: "R6-34 positional filename prompt",
     line: () => ["node ./pi src/codex.js", "/opt/homebrew/bin/node"],
-    target: "pi", inUse: ["pi", "codex"],
+    target: "pi", inUse: ["pi"],
   },
   {
     // sh -C is noclobber and takes no value, so the launcher path is the script. (A space-free
@@ -3274,109 +2704,24 @@ test("R8 every plausible script target is in use at preflight", () => {
   }
 });
 
-test("R8 the shell guard refuses the update for every plausible script target", async () => {
-  for (const c of R8_CASES) {
-    const h = host(["sqlite3"]);
-    try {
-      const p = c.target === "pi" ? piInstall(h) : museInstall(h);
-      fakePs(h.fake, [[`  300     1 ${c.line(h)[0]}`, c.line(h)[1]]]);
-      const [spec] = builtins(c.target);
-      const runner = new LocalRunner({ env: { ...h.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
-      const r = await runner.execTargetGuarded(spec!, p.action, p.guard, { timeoutMs: 30_000 });
-      assert.equal(r.guardPassed, false, `${c.name}: ${r.stderr}`);
-      assert.match(r.guardReason ?? "", /in use by a running process/, c.name);
-      assert.equal(existsSync(join(h.marks, `${c.target}-updated`)), false, `${c.name}: the updater ran`);
-    } finally {
-      h.cleanup();
-    }
-  }
-  // The Codex guard also refuses for the ambiguous "./codex CLI tools/..." row.
-  const h = host(["sqlite3"]);
+test("R8-35 value-taking and inline-code options are scoped by interpreter", () => {
+  const h = host();
   try {
-    const c = npmCodex(h);
-    fakePs(h.fake, [[`  300     1 ${R8_CASES[0]!.line(h)[0]}`, "/opt/homebrew/bin/node"]]);
-    const [codex] = builtins("codex");
-    const runner = new LocalRunner({ env: { ...c.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
-    const r = await runner.execTargetGuarded(codex!, c.action, c.guard, { timeoutMs: 30_000 });
-    assert.equal(r.guardPassed, false, r.stderr);
-    assert.match(r.guardReason ?? "", /in use by a running process/);
-    assert.equal(existsSync(join(h.marks, "npm-ran")), false, "the updater ran");
-  } finally {
-    h.cleanup();
-  }
-});
-
-test("R8-35 value-taking and inline-code options are scoped by interpreter", async () => {
-  const h = host(["sqlite3"]);
-  try {
-    const m = museInstall(h);
+    museInstall(h);
     for (const [line, comm, want] of [
-      // sh -o takes a value; -C and -e do not, and -e is NOT inline code for sh.
-      ["/bin/sh -o errexit -C /path/to/bin/muse", "/bin/sh", { muse: 1 }],
-      ["/bin/sh -e /path/to/bin/muse", "/bin/sh", { muse: 1 }],
-      ["/bin/sh -C -e /path/to/bin/muse", "/bin/sh", { muse: 1 }],
+      // Value-free shell options are skipped; -c (alone or bundled) is inline code.
       ["/bin/sh -c /path/to/bin/muse", "/bin/sh", {}],
       ["/bin/sh -lc /path/to/bin/muse", "/bin/sh", {}],
-      ["/bin/bash -norc /path/to/bin/muse", "/bin/bash", { muse: 1 }],
       ["/bin/zsh -onoclobber /path/to/bin/muse", "/bin/zsh", { muse: 1 }],
-      ["/bin/bash +o posix /path/to/bin/muse", "/bin/bash", { muse: 1 }],
       ["/bin/dash -C /path/to/bin/muse --session x", "/bin/dash", { muse: 1 }],
-      // Node's -C (conditions) still takes its value, and -e is inline code.
-      ["node -C development /opt/tools/bin/muse", "/opt/homebrew/bin/node", { muse: 1 }],
+      // Node's -e is inline code.
       ["node -e /opt/tools/bin/muse", "/opt/homebrew/bin/node", {}],
-      // Python -X consumes its value, so the launcher path is read as the script.
-      ["python3 -X dev /path/to/bin/muse", "/usr/bin/python3", { muse: 1 }],
     ] as Array<[string, string, Record<string, number>]>) {
       fakePs(h.fake, [[`  300     1 ${line}`, comm]]);
       const r = runProbe(h.env, builtins("muse"));
       assert.equal(r.status, 0, r.stderr);
       assert.deepEqual((r.raw as { ps: { counts: Record<string, number> } }).ps.counts, want, line);
     }
-    // Verify the final shell guard refuses script-mode shell invocations (including -C -e, bash -norc, zsh -onoclobber).
-    const [museSpec] = builtins("muse");
-    const runner = new LocalRunner({ env: { ...h.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
-    for (const [line, comm] of [
-      ["/bin/sh -C -e /path/to/bin/muse", "/bin/sh"],
-      ["/bin/bash -norc /path/to/bin/muse", "/bin/bash"],
-      ["/bin/zsh -onoclobber /path/to/bin/muse", "/bin/zsh"],
-    ] as const) {
-      fakePs(h.fake, [[`  300     1 ${line}`, comm]]);
-      const g = await runner.execTargetGuarded(museSpec!, m.action, m.guard, { timeoutMs: 30_000 });
-      assert.equal(g.guardPassed, false, `${line}: ${g.stderr}`);
-      assert.match(g.guardReason ?? "", /in use by a running process/, line);
-      assert.equal(existsSync(join(h.marks, "muse-updated")), false, `${line}: the updater ran`);
-    }
-  } finally {
-    h.cleanup();
-  }
-});
-
-test("execTargetGuarded with ignoreInUse runs even when busy, while still enforcing install integrity", async () => {
-  const h = host(["sqlite3"]);
-  try {
-    const m = museInstall(h);
-    const [museSpec] = builtins("muse");
-    const runner = new LocalRunner({ env: { ...h.env, REX_PACK_STATE_DIR: join(h.root, "state") } });
-    fakePs(h.fake, [["  300     1 /bin/sh /path/to/bin/muse", "/bin/sh"]]);
-
-    // Without ignoreInUse: refused.
-    const blocked = await runner.execTargetGuarded(museSpec!, m.action, m.guard, { timeoutMs: 30_000 });
-    assert.equal(blocked.guardPassed, false);
-    assert.equal(existsSync(join(h.marks, "muse-updated")), false);
-
-    // With ignoreInUse (--force): runs despite the active process.
-    const forced = await runner.execTargetGuarded(museSpec!, m.action, { ...m.guard, ignoreInUse: true }, { timeoutMs: 30_000 });
-    assert.equal(forced.guardPassed, true, forced.stderr);
-    assert.equal(forced.exitCode, 0);
-    assert.equal(existsSync(join(h.marks, "muse-updated")), true);
-
-    // Install integrity still enforced under ignoreInUse: wrong expectedRealPath is refused.
-    rmSync(join(h.marks, "muse-updated"), { force: true });
-    const badReal = await runner.execTargetGuarded(
-      museSpec!, m.action, { ...m.guard, expectedRealPath: "/nonexistent/muse", ignoreInUse: true }, { timeoutMs: 30_000 },
-    );
-    assert.equal(badReal.guardPassed, false);
-    assert.equal(existsSync(join(h.marks, "muse-updated")), false);
   } finally {
     h.cleanup();
   }

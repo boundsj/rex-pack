@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { displayWidth } from "../src/ui/format.ts";
+import { createLiveDisplay, type LiveDisplayStream } from "../src/update/live.ts";
 import {
-  applyUpdateEvent, createLiveDisplay, liveStateFromPlan, renderLiveFrame, renderPlan, renderSettledLine, renderSummary,
-  resolveRenderOptions, type LiveDisplayStream, type RenderOptions,
+  applyUpdateEvent, liveStateFromPlan, renderLiveFrame, renderPlan, renderSettledLine, renderSummary,
+  resolveRenderOptions, type RenderOptions,
 } from "../src/update/render.ts";
 import { summarizeReport, type ExecutedUpdateReport, type UpdateEvent } from "../src/update/runner.ts";
 import type { HostReport, TargetPlan, TargetResult, UpdatePlan } from "../src/update/types.ts";
