@@ -69,7 +69,13 @@ const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
   {
     name: "a registered tool missing from TOOL_NAMES",
     expect: /error sync\/mcp-skill-tools src\/mcp\/tools\.ts: TOOL_NAMES and registered tools differ: .*\[help\]/,
-    change: (root) => edit(root, "src/mcp/tools.ts", '"prune", "help",', '"prune",'),
+    change: (root) =>
+      edit(
+        root,
+        "src/mcp/tools.ts",
+        "TOOLS.map((tool) => tool.name)",
+        'TOOLS.map((tool) => tool.name).filter((n) => n !== "help")',
+      ),
   },
   {
     name: "a stale allowlist entry",

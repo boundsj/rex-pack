@@ -26,7 +26,7 @@ import { firstRootDir, type McpDeps } from "../src/mcp/context.ts";
 import { maskArgs, maskArgText, projectPane, sanitizeText } from "../src/mcp/format.ts";
 import { checkWorker, stateEntry } from "../src/ops.ts";
 import { resolveCommand, resolveWorker } from "../src/workers.ts";
-import { withProgressHeartbeat } from "../src/mcp/progress.ts";
+import { withProgressHeartbeat } from "../src/mcp/tools.ts";
 import { createRexPackMcpServer, INSTRUCTIONS, SKILL_URI } from "../src/mcp/server.ts";
 import { TOOL_NAMES } from "../src/mcp/tools.ts";
 import { buildVerifyBlockArgs, classifyVerifyBlockResult, cliRex, verifyBlock, type OpenPane } from "../src/rex.ts";

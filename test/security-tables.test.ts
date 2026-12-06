@@ -1,10 +1,19 @@
-// Exhaustive input/output tables for the pure redaction and terminal-formatting primitives.
+// Exhaustive input/output tables for the pure redaction, HTTP MCP auth, and terminal-formatting primitives.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import {
+  bearerMatches,
+  formatHttpUrl,
+  hostAndOriginAllowed,
+  hostHeaderName,
+  isLoopbackHost,
+  normalizeHttpPath,
+  tokenDigest,
+} from "../src/mcp/auth.ts";
 import { PROVIDER_IDS, type ProviderId } from "../src/protocol/common.ts";
 import { OVERDUE_RESET_CAP_MS, parseResetTime, validateResetWindow } from "../src/providers/reset-time.ts";
 import {
@@ -521,4 +530,116 @@ test("trust: every provider has a saved-trust and project-hook policy that match
     row.hook(project);
     assert.equal(hasProjectHooks(provider, project, home), provider !== "opencode", `${provider} with hooks`);
   }
+});
+
+table("isLoopbackHost: localhost, ::1, and all of 127.0.0.0/8, and nothing else", isLoopbackHost, [
+  ["localhost", true],
+  ["LOCALHOST", true],
+  [" localhost ", true],
+  ["::1", true],
+  ["[::1]", true],
+  ["127.0.0.1", true],
+  ["127.255.255.255", true],
+  ["127.0.0.256", false],
+  ["127.1", false],
+  ["0127.0.0.1", false],
+  ["128.0.0.1", false],
+  ["0.0.0.0", false],
+  ["::", false],
+  ["::ffff:127.0.0.1", false],
+  ["localhost.example.com", false],
+  ["example.ts.net", false],
+  ["100.64.0.1", false],
+  ["", false],
+]);
+
+const pathOrError = (path: string) => {
+  try {
+    return normalizeHttpPath(path);
+  } catch {
+    return "refused";
+  }
+};
+table("normalizeHttpPath: leading slash, no trailing slash, no whitespace, control, ? or #", pathOrError, [
+  ["/mcp", "/mcp"],
+  ["/mcp/", "/mcp"],
+  ["/mcp///", "/mcp"],
+  ["/", "/"],
+  ["//", "/"],
+  ["/a/b", "/a/b"],
+  ["mcp", "refused"],
+  ["", "refused"],
+  ["/m cp", "refused"],
+  ["/mcp\t", "refused"],
+  ["/mcp\n", "refused"],
+  ["/mcp\u0000", "refused"],
+  ["/mcp\u007f", "refused"],
+  ["/mcp\u00a0", "refused"],
+  ["/mcp?x=1", "refused"],
+  ["/mcp#x", "refused"],
+]);
+
+table("hostHeaderName: well-formed Host headers only, brackets and port removed", hostHeaderName, [
+  ["127.0.0.1:7429", "127.0.0.1"],
+  ["LocalHost", "localhost"],
+  ["[::1]:7429", "::1"],
+  ["example.ts.net", "example.ts.net"],
+  ["host:65535", "host"],
+  ["host:65536", null],
+  ["host:", null],
+  ["::1", null],
+  ["a b", null],
+  ["evil.example/x", null],
+  ["user@host", null],
+  ["", null],
+  [undefined, null],
+  [null, null],
+]);
+
+const allowed = ([host, origin, auth]: readonly [string | null | undefined, string | null | undefined, boolean]) =>
+  hostAndOriginAllowed({ host, origin }, auth);
+table("hostAndOriginAllowed: loopback-only without a token; with one, Origin is loopback or the Host", allowed, [
+  [["127.0.0.1:7429", undefined, false], true],
+  [["localhost:7429", "http://localhost:3000", false], true],
+  [["[::1]:7429", "http://127.0.0.1", false], true],
+  [["evil.example", undefined, false], false],
+  [["127.0.0.1:7429", "http://evil.example", false], false],
+  [["127.0.0.1:7429", "null", false], false],
+  [["127.0.0.1:7429", "not a url", false], false],
+  [["127.0.0.1:7429", "file:///etc/passwd", false], false],
+  [["node.ts.net", undefined, true], true],
+  [["node.ts.net", "https://node.ts.net", true], true],
+  [["node.ts.net", "https://NODE.ts.net:8443", true], true],
+  [["node.ts.net", "http://localhost:5173", true], true],
+  [["node.ts.net", "https://evil.example", true], false],
+  [["node.ts.net", "https://node.ts.net.evil.example", true], false],
+  [[undefined, undefined, true], false],
+  [["", undefined, true], false],
+  [[null, undefined, true], false],
+  [["127.0.0.1:7429", null, true], false],
+  [["127.0.0.1:7429", null, false], false],
+]);
+
+test("bearerMatches: only `Bearer <token>` for the expected digest; duplicates never match", () => {
+  const expected = tokenDigest("tok-123");
+  const rows: Array<[string | null | undefined, boolean]> = [
+    ["Bearer tok-123", true],
+    ["bearer tok-123", true],
+    ["Bearer \ttok-123 ", true],
+    ["  Bearer tok-123", true],
+    ["Bearer tok-1234", false],
+    ["Bearer tok-12", false],
+    ["Basic tok-123", false],
+    ["Bearertok-123", false],
+    ["tok-123", false],
+    ["Bearer ", false],
+    ["", false],
+    [undefined, false],
+    [null, false],
+  ];
+  for (const [header, expectedMatch] of rows)
+    assert.equal(bearerMatches(header, expected), expectedMatch, String(header));
+  assert.equal(formatHttpUrl({ host: "::1", port: 7429, path: "/mcp" }), "http://[::1]:7429/mcp");
+  assert.equal(formatHttpUrl({ host: "[::1]", port: 1, path: "/" }), "http://[::1]:1/");
+  assert.equal(formatHttpUrl({ host: "127.0.0.1", port: 7429, path: "/mcp" }), "http://127.0.0.1:7429/mcp");
 });

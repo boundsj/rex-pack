@@ -15,7 +15,7 @@
       "src/jobfiles.ts",
       "src/jobs.ts",
       "src/lifecycle.ts",
-      "src/mcp/cli.ts",
+      "src/mcp/**",
       "src/ops.ts",
       "src/playbooks.ts",
       "src/prune.ts",
