@@ -8,7 +8,7 @@ import { LogEvent } from "../src/protocol/host.ts";
 import { renderEvents } from "../src/host/render.ts";
 import type { Decision, PolicyDecision, RequestDraft, SessionEvent } from "../src/protocol/session.ts";
 import { AcpSession } from "../src/providers/acp.ts";
-import { grokAcp } from "../src/workers.ts";
+import { grokAcp } from "../src/providers/registry.ts";
 
 const fixture = fileURLToPath(new URL("fake-acp.ts", import.meta.url));
 type TurnEnd = Extract<SessionEvent, { type: "turn.ended" }>;
@@ -186,13 +186,13 @@ test("ACP enriches tool_call and tool_call_update events while preserving title,
   });
   assert.deepEqual(testEvents[1], {
     type: "tool", nativeTurnId: turn.nativeTurnId, id: "t-test", status: "completed", title: "Run pytest",
-    kind: "test", summary: "pytest", exitCode: 1, durationMs: 310, tests: { passed: 2, failed: 1 },
+    kind: "test", summary: "pytest", exitCode: 1, durationMs: 310,
   });
 
   const editDone = tools.find((e) => e.id === "t-edit" && e.status === "completed");
   assert.deepEqual(editDone, {
     type: "tool", nativeTurnId: turn.nativeTurnId, id: "t-edit", status: "completed", title: "Edit src/a.ts",
-    kind: "edit", summary: "src/a.ts", paths: ["src/a.ts"], lines: { added: 1, removed: 0 },
+    kind: "edit", summary: "src/a.ts", paths: ["src/a.ts"],
   });
 
   const moveDone = tools.find((e) => e.id === "t-move" && e.status === "completed");

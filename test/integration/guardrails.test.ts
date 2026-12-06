@@ -73,8 +73,26 @@ const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
   },
   {
     name: "a stale allowlist entry",
-    expect: /error stale-allowlist comments\/no-historical-tags src\/providers\/codex-requests\.ts: no longer violates/,
-    change: (root) => edit(root, "src/providers/codex-requests.ts", " (plan §2.4)", ""),
+    expect: /error stale-allowlist comments\/no-historical-tags src\/usage\/render\.ts: no longer violates/,
+    change: (root) => edit(root, "src/usage/render.ts", " (plan-revisions P9)", ""),
+  },
+  {
+    name: "a hardcoded provider list outside the registry",
+    expect: /error sync\/provider-exhaustiveness src\/zz-providers\.ts: 1 hardcoded provider lists/,
+    change: (root) =>
+      writeFileSync(join(root, "src/zz-providers.ts"), 'export const ids = ["claude", "codex", "muse"];\n'),
+  },
+  {
+    name: "HostSpec.provider drifting from PROVIDER_IDS",
+    expect:
+      /error sync\/provider-exhaustiveness src\/protocol\/host\.ts: HostSpec\.provider must be z\.enum\(PROVIDER_IDS\)/,
+    change: (root) => edit(root, "src/protocol/host.ts", "z.enum(PROVIDER_IDS)", 'z.enum(["claude", "codex"])'),
+  },
+  {
+    name: "a provider registry that is not exhaustive",
+    expect:
+      /error sync\/provider-exhaustiveness src\/providers\/registry\.ts: PROVIDERS must satisfy Record<ProviderId, ProviderDescriptor>/,
+    change: (root) => edit(root, "src/providers/registry.ts", "satisfies Record<ProviderId, ProviderDescriptor>", ""),
   },
 ];
 

@@ -1,6 +1,12 @@
 // Exhaustive input/output tables for the pure redaction and terminal-formatting primitives.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { PROVIDER_IDS, type ProviderId } from "../src/protocol/common.ts";
+import { OVERDUE_RESET_CAP_MS, parseResetTime, validateResetWindow } from "../src/providers/reset-time.ts";
 import {
   isCredentialName,
   maskArgs,
@@ -11,6 +17,7 @@ import {
   sanitizeConfigText,
   sanitizeText,
 } from "../src/secrets.ts";
+import { hasProjectHooks, recordsFolderTrust } from "../src/trust.ts";
 import {
   detectRenderOptions,
   displayWidth,
@@ -366,3 +373,152 @@ table(
     [["x", 0, true], ""],
   ],
 );
+
+const NOW = Date.parse("2026-12-01T20:00:00.000Z");
+const TUESDAY_NOON = Date.parse("2026-12-01T12:00:00.000Z");
+const BEFORE_SPRING = Date.parse("2027-03-10T00:00:00.000Z");
+const BEFORE_FALL = Date.parse("2026-10-30T00:00:00.000Z");
+
+table(
+  "parseResetTime reads zones, DST, weekdays, and relative times, and never guesses",
+  ([text, now, zone]: readonly [string, number, string?]) => parseResetTime(text, now, zone),
+  [
+    [["2026-12-01T21:30:00Z", NOW], "2026-12-01T21:30:00.000Z"],
+    [["2026-12-01T21:30Z", NOW], "2026-12-01T21:31:00.000Z"],
+    [["2026-12-01 21:30:00+0130", NOW], "2026-12-01T20:00:00.000Z"],
+    [["2026-12-01T10:00:00+15:00", NOW], null],
+    [["2026-02-30T10:00:00Z", NOW], null],
+    [["resets at 2026-12-01 21:30", NOW, "UTC"], null],
+    [["try again in 30s", NOW], "2026-12-01T20:00:30.000Z"],
+    [["Retry in 1 day, 3 hours", NOW], "2026-12-02T23:01:00.000Z"],
+    [["You have used your 5 hour limit", NOW], null],
+    [["Try again at 3:37 PM", NOW, "America/Los_Angeles"], "2026-12-01T23:38:00.000Z"],
+    [["Try again at 3:37 PM", NOW, "UTC"], "2026-12-02T15:38:00.000Z"],
+    [["resets 3:37 PM (America/New_York)", NOW, "UTC"], "2026-12-01T20:38:00.000Z"],
+    [["resets Dec 5, 3:00 PM GMT+2", NOW], "2026-12-05T13:01:00.000Z"],
+    [["resets Mar 10, 9:00 AM PT", BEFORE_SPRING], "2027-03-10T17:01:00.000Z"],
+    [["resets Mar 15, 9:00 AM PT", BEFORE_SPRING], "2027-03-15T16:01:00.000Z"],
+    [["resets Oct 31, 9:00 AM ET", BEFORE_FALL], "2026-10-31T13:01:00.000Z"],
+    [["resets Nov 2, 9:00 AM ET", BEFORE_FALL], "2026-11-02T14:01:00.000Z"],
+    [["resets Friday 9:00 AM (Asia/Tokyo)", TUESDAY_NOON], "2026-12-04T00:01:00.000Z"],
+    [["resets Tuesday at 11:00 AM UTC", TUESDAY_NOON], "2026-12-08T11:01:00.000Z"],
+    [["resets tomorrow at 3pm UTC", TUESDAY_NOON], "2026-12-02T15:01:00.000Z"],
+    [["resets 12/04 at 3pm UTC", TUESDAY_NOON], null],
+    [["resets Friday or Monday at 3pm UTC", TUESDAY_NOON], null],
+    [["resets 3:37 PM IST", NOW, "UTC"], null],
+    [["resets 3:37 PM", NOW, "Not/AZone"], null],
+  ],
+);
+
+table(
+  "validateResetWindow accepts future resets and at most 24 hours overdue",
+  ([iso, now]: readonly [string, number]) => validateResetWindow(iso, now),
+  [
+    [[new Date(NOW + 90_000).toISOString(), NOW], { ok: true, resetAtMs: NOW + 90_000, delayMs: 90_000 }],
+    [
+      [new Date(NOW - OVERDUE_RESET_CAP_MS).toISOString(), NOW],
+      { ok: true, resetAtMs: NOW - OVERDUE_RESET_CAP_MS, delayMs: 0 },
+    ],
+    [[new Date(NOW - OVERDUE_RESET_CAP_MS - 1).toISOString(), NOW], { ok: false, reason: "overdue" }],
+    [["2026-12-01T21:30:00", NOW], { ok: false, reason: "invalid" }],
+    [["resets 2026-12-01T21:30:00Z", NOW], { ok: false, reason: "invalid" }],
+    [[new Date(NOW).toISOString(), Number.NaN], { ok: false, reason: "invalid" }],
+  ],
+);
+
+type TrustRow = {
+  save(home: string, folder: string): void;
+  hook(dir: string): void;
+  trusted: string[];
+  parentTrusted: string[];
+};
+const toml = (section: string, line: string) => (home: string, folder: string) =>
+  writeFileSync(
+    join(home, section === "folders" ? "trusted_folders.toml" : "config.toml"),
+    `[${section}.${JSON.stringify(folder)}]\n${line}\n`,
+  );
+const json = (file: string, entry: unknown) => (home: string, folder: string) =>
+  writeFileSync(join(home, file), JSON.stringify({ projects: { [folder]: entry } }));
+const touch =
+  (...parts: string[]) =>
+  (dir: string) => {
+    mkdirSync(join(dir, ...parts.slice(0, -1)), { recursive: true });
+    writeFileSync(join(dir, ...parts), parts.at(-1)!.endsWith(".json") ? JSON.stringify({ hooks: { Stop: [] } }) : "");
+  };
+const ALL = ["main", "sub", "inside", "beside"];
+
+// Saved trust for the main checkout, and which folders each CLI then treats as trusted.
+const TRUST: Record<ProviderId, TrustRow> = {
+  codex: {
+    save: toml("projects", 'trust_level = "trusted"'),
+    hook: touch(".codex", "hooks.json"),
+    trusted: ALL,
+    parentTrusted: ALL,
+  },
+  claude: {
+    save: json(".claude.json", { hasTrustDialogAccepted: true }),
+    hook: touch(".claude", "settings.json"),
+    trusted: ALL,
+    parentTrusted: ALL,
+  },
+  grok: { save: toml("folders", "trusted = true"), hook: touch(".grok", "hooks"), trusted: ALL, parentTrusted: ALL },
+  // OpenCode records no trust; a Codex-style config in its home must not count.
+  opencode: {
+    save: toml("projects", 'trust_level = "trusted"'),
+    hook: touch(".opencode", "plugins"),
+    trusted: [],
+    parentTrusted: [],
+  },
+  muse: {
+    save: json("trust.json", { decision: "trusted" }),
+    hook: touch(".muse", "hooks.json"),
+    trusted: ["main", "sub"],
+    parentTrusted: ALL,
+  },
+};
+
+test("trust: every provider has a saved-trust and project-hook policy that matches its CLI", (t) => {
+  const xdg = process.env.XDG_CONFIG_HOME;
+  delete process.env.XDG_CONFIG_HOME;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-trust-table-")));
+  t.after(() => {
+    if (xdg !== undefined) process.env.XDG_CONFIG_HOME = xdg;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const main = join(root, "proj");
+  const git = (...args: string[]) => execFileSync("git", ["-C", main, ...args], { stdio: "ignore" });
+  mkdirSync(join(main, "sub"), { recursive: true });
+  git("init", "-q", "-b", "main");
+  writeFileSync(join(main, "sub", "a.ts"), "");
+  git("add", ".");
+  git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init");
+  const dirs: Record<string, string> = {
+    main,
+    sub: join(main, "sub"),
+    inside: join(main, ".worktrees", "a"),
+    beside: join(root, "b"),
+  };
+  git("worktree", "add", "-q", dirs.inside!, "-b", "a");
+  git("worktree", "add", "-q", dirs.beside!, "-b", "b");
+  assert.deepEqual(Object.keys(TRUST).sort(), [...PROVIDER_IDS].sort());
+  for (const provider of PROVIDER_IDS) {
+    const row = TRUST[provider];
+    const home = join(root, `home-${provider}`);
+    mkdirSync(home);
+    for (const [name, dir] of Object.entries(dirs)) {
+      assert.equal(recordsFolderTrust(provider, home, dir, home), false, `${provider} ${name} before saving`);
+    }
+    row.save(home, main);
+    for (const [name, dir] of Object.entries(dirs)) {
+      const plain = recordsFolderTrust(provider, home, dir, home);
+      const parent = recordsFolderTrust(provider, home, dir, home, { inParentFolder: true });
+      assert.equal(plain, row.trusted.includes(name), `${provider} ${name}`);
+      assert.equal(parent, row.parentTrusted.includes(name), `${provider} ${name} in parent folder`);
+    }
+    const project = join(root, `hooks-${provider}`);
+    mkdirSync(project);
+    assert.equal(hasProjectHooks(provider, project, home), false, `${provider} without hooks`);
+    row.hook(project);
+    assert.equal(hasProjectHooks(provider, project, home), provider !== "opencode", `${provider} with hooks`);
+  }
+});

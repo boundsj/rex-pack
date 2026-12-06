@@ -37,6 +37,10 @@ export const SPINNER_ASCII = ["|", "/", "-", "\\"] as const;
 
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 export const UNSAFE_CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+/** C0/C1 controls only. */
+export const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+/** Controls, line separators, and bidi overrides: never allowed in a path or tool name. */
+export const UNSAFE_NAME_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
 const AMBIGUOUS_UNICODE_SPACE_RE = /[\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/g;
 const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
 export const ANSI_SGR_TOKEN_RE = /(\x1b\[[0-9;]*m)/g;
@@ -370,4 +374,16 @@ export function renderBox(lines: ReadonlyArray<string>, opts: BoxOptions): strin
     .flatMap((line) => fitLine(line, innerWidth))
     .map((row) => `${b(v)} ${row}${" ".repeat(Math.max(0, innerWidth - displayWidth(row)))} ${b(v)}`);
   return [top, ...body, b(bl + h.repeat(boxWidth - 2) + br)].join("\n");
+}
+
+/** A path relative to workdir, else to home as ~, else unchanged; sibling folders never match. */
+export function shortenPath(path: string, workdir?: string, home?: string): string {
+  const trim = (dir: string) => (dir === "/" ? "/" : dir.replace(/\/+$/, ""));
+  const wd = workdir ? trim(workdir) : "";
+  if ((wd.length > 1 || wd === "/") && path === wd) return ".";
+  if (wd.length > 1 && path.startsWith(`${wd}/`)) return path.slice(wd.length + 1) || ".";
+  const hm = home ? trim(home) : "";
+  if (hm.length > 1 && path === hm) return "~";
+  if (hm.length > 1 && path.startsWith(`${hm}/`)) return `~${path.slice(hm.length)}`;
+  return path;
 }

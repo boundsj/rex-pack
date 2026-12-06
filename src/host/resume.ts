@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { Job } from "../store.ts";
 import type { LogEvent } from "../protocol/host.ts";
 import { hostLockKey, takeLockSync, writeFileAtomic, type StopIntent } from "./hoststate.ts";
-import { validateResetWindow } from "./reset-time.ts";
+import { validateResetWindow } from "../protocol/common.ts";
 import { chainForRootTurn, deterministicContinuationId, supportsAutoRetry } from "./retry.ts";
 
 /** At most this many automatic resumes per job in any AUTO_RESUME_WINDOW_MS. Manual resumes don't count. */

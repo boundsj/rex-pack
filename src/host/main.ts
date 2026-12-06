@@ -1,8 +1,6 @@
 import { readFileSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { isAbsolute } from "node:path";
-import { isClaudeCredentialVariable } from "../providers/claude-auth.ts";
-import { providers } from "../providers/index.ts";
+import { PROVIDERS, type ProviderDescriptor } from "../providers/registry.ts";
 import { fakeProvider } from "./fake.ts";
 import { runHost } from "./host.ts";
 import { validateState } from "./hoststate.ts";
@@ -27,8 +25,8 @@ async function main(args: string[]): Promise<void> {
   // Resolve the fake script before scrubbing the environment.
   const fakeFile = fakeArg ?? process.env.REX_PACK_FAKE_PROVIDER;
   const fake = fakeFile ? realpathSync(fakeFile) : undefined;
-  // Codex workspace-write also grants temporary roots by default.
-  validateState(spec, !fake && spec.provider === "codex" ? ["/tmp", tmpdir()] : []);
+  const provider: ProviderDescriptor = PROVIDERS[spec.provider];
+  validateState(spec, fake ? [] : provider.extraForbiddenStateRoots());
   const fakeTimeout = fake && process.env.REX_PACK_FAKE_OPEN_TIMEOUT_MS
     ? Number(process.env.REX_PACK_FAKE_OPEN_TIMEOUT_MS)
     : undefined;
@@ -63,19 +61,18 @@ async function main(args: string[]): Promise<void> {
     throw new Error("invalid fake quiet probe threshold");
   }
   for (const key of Object.keys(process.env)) {
-    if (key.startsWith("REX_PACK_") || (spec.provider === "claude" && isClaudeCredentialVariable(key))) {
+    if (key.startsWith("REX_PACK_") || provider.scrubHostEnv(key)) {
       delete process.env[key];
     }
   }
-  const provider = providers[spec.provider];
-  const { configVariable } = provider;
-  if (configVariable) {
-    if (spec.configDirEnv === null) delete process.env[configVariable];
-    else process.env[configVariable] = spec.configDirEnv;
+  const { configDirEnv } = provider;
+  if (configDirEnv) {
+    if (spec.configDirEnv === null) delete process.env[configDirEnv];
+    else process.env[configDirEnv] = spec.configDirEnv;
   }
   if (!fake) spec.cliDecisions &&= provider.cliDecisions;
   const factory = fake ? (launchSpec: HostSpec, hooks: SessionHooks) =>
-    fakeProvider(fake, launchSpec, hooks) : provider.create;
+    fakeProvider(fake, launchSpec, hooks) : provider.createSession;
   await runHost(spec, factory, {
     ...(fakeTimeout === undefined ? {} : { openTimeoutMs: fakeTimeout }),
     ...(fakeSteerDeadline === undefined ? {} : { steerDeadlineMs: fakeSteerDeadline }),

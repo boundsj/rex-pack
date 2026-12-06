@@ -63,13 +63,13 @@ function realOrNull(path: string): string | null {
   }
 }
 
-/** `path` resolved, with symlinks followed as far as it exists (its folder's real path when it doesn't). */
+/** `path` resolved, following symlinks through its deepest existing ancestor. */
 export function canonicalPath(path: string): string {
   const absolute = resolve(path);
   const real = realOrNull(absolute);
   if (real !== null) return real;
-  const parent = realOrNull(dirname(absolute));
-  return parent === null ? absolute : join(parent, basename(absolute));
+  const parent = dirname(absolute);
+  return parent === absolute ? absolute : join(canonicalPath(parent), basename(absolute));
 }
 
 /** `~` and `~/x` only; `~user` is left as is. */

@@ -34,8 +34,10 @@ export interface FakeClaudeScript {
   authStatus?: Record<string, unknown>;
   /** The `get_settings` control reply. */
   settings?: { effective: Record<string, unknown>; sources: unknown[] };
-  /** Reported in the initialize reply. */
+  /** Reported in the initialize reply, and on each result frame when set. */
   fastModeState?: "on" | "off" | "cooldown";
+  /** The account reported in the initialize reply. Default: a firstParty max plan. */
+  account?: Record<string, unknown>;
   version?: string;
 }
 
@@ -151,7 +153,7 @@ function cli(dir: string): void {
           output_style: "default",
           available_output_styles: ["default"],
           models: [{ value: model, displayName: model, description: "fake", supportsFastMode: true }],
-          account: { subscriptionType: "max", apiProvider: "firstParty" },
+          account: script.account ?? { subscriptionType: "max", apiProvider: "firstParty" },
           fast_mode_state: script.fastModeState ?? "off",
         });
         break;
@@ -246,6 +248,7 @@ function cli(dir: string): void {
       num_turns: 1,
       total_cost_usd: 0,
       usage: { input_tokens: 0, output_tokens: 0 },
+      ...(script.fastModeState ? { fast_mode_state: script.fastModeState } : {}),
       uuid: crypto.randomUUID(),
     });
   };

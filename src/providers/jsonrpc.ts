@@ -48,17 +48,25 @@ export class JsonRpc {
   private nextId = 0;
   private partial = "";
   private stoppedError: Error | undefined;
-  private readonly pending = new Map<RpcId, {
-    resolve: (result: unknown) => void;
-    reject: (error: Error) => void;
-    timer?: NodeJS.Timeout;
-  }>();
+  private readonly pending = new Map<
+    RpcId,
+    {
+      resolve: (result: unknown) => void;
+      reject: (error: Error) => void;
+      timer?: NodeJS.Timeout;
+    }
+  >();
   private readonly incoming = new Map<RpcId, AbortController>();
 
-  constructor(readable: Readable, writable: Writable, handlers: Handlers, options?: {
-    versioned: boolean;
-    label: string;
-  }) {
+  constructor(
+    readable: Readable,
+    writable: Writable,
+    handlers: Handlers,
+    options?: {
+      versioned: boolean;
+      label: string;
+    },
+  ) {
     this.writable = writable;
     this.handlers = handlers;
     this.versioned = options?.versioned ?? false;
@@ -77,10 +85,13 @@ export class JsonRpc {
     if (this.stoppedError) return Promise.reject(this.stoppedError);
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
-      const timer = timeoutMs === null ? undefined : setTimeout(() => {
-        this.pending.delete(id);
-        reject(new RpcTimeoutError(`${this.label} request timed out (${method})`));
-      }, timeoutMs);
+      const timer =
+        timeoutMs === null
+          ? undefined
+          : setTimeout(() => {
+              this.pending.delete(id);
+              reject(new RpcTimeoutError(`${this.label} request timed out (${method})`));
+            }, timeoutMs);
       this.pending.set(id, { resolve, reject, ...(timer ? { timer } : {}) });
       this.write({ id, method, params });
     });
@@ -125,7 +136,7 @@ export class JsonRpc {
 
   private write(frame: Record<string, unknown>): void {
     if (this.stoppedError) return;
-    this.writable.write(JSON.stringify(this.versioned ? { jsonrpc: "2.0", ...frame } : frame) + "\n");
+    this.writable.write(`${JSON.stringify(this.versioned ? { jsonrpc: "2.0", ...frame } : frame)}\n`);
   }
 
   private read(chunk: string): void {
@@ -185,11 +196,13 @@ export class JsonRpc {
     }
     void Promise.resolve(result).then(
       (reply) => this.reply(id, controller, { result: reply ?? null }),
-      (error: unknown) => this.reply(id, controller, {
-        error: error instanceof RpcError
-          ? { code: error.code, message: error.message }
-          : { code: -32603, message: `Could not handle ${this.label} request` },
-      }),
+      (error: unknown) =>
+        this.reply(id, controller, {
+          error:
+            error instanceof RpcError
+              ? { code: error.code, message: error.message }
+              : { code: -32603, message: `Could not handle ${this.label} request` },
+        }),
     );
   }
 

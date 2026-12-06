@@ -1,9 +1,11 @@
 // Shared types, strict zod schemas, and pure helpers for `rex-pack usage` (zero I/O).
 
 import { z } from "zod";
+import { PROVIDER_IDS } from "../protocol/common.ts";
 export { safeLabel, sanitizeConfigText } from "../secrets.ts";
 
-export const USAGE_PROVIDERS = ["claude", "codex", "agy", "grok", "opencode", "pi", "muse"] as const;
+const [claude, codex, grok, opencode, muse] = PROVIDER_IDS;
+export const USAGE_PROVIDERS = [claude, codex, "agy", grok, opencode, "pi", muse] as const;
 export type UsageProvider = (typeof USAGE_PROVIDERS)[number];
 
 export function isUsageProvider(name: string): name is UsageProvider {

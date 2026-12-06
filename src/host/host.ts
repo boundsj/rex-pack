@@ -25,7 +25,7 @@ import {
   waitingLine,
   type HeaderInfo,
 } from "./render.ts";
-import { OVERDUE_RESET_CAP_MS, validateResetWindow } from "./reset-time.ts";
+import { OVERDUE_RESET_CAP_MS, validateResetWindow } from "../protocol/common.ts";
 import {
   BACKOFF_BUDGET_MS, BACKOFF_SCHEDULE_MS, deterministicContinuationId, isRetryableTransient, nextBackoffDelay, QUIET_PROBE_MS,
   supportsAutoRetry, TRANSIENT_NUDGE, USAGE_LIMIT_NUDGE,

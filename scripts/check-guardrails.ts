@@ -9,7 +9,7 @@ import ts from "typescript";
 
 const ROOT = resolve(process.env.REX_PACK_GUARDRAILS_ROOT ?? fileURLToPath(new URL("..", import.meta.url)));
 const REGISTRY = "src/providers/registry.ts";
-const PROVIDERS = ["claude", "codex", "grok", "opencode", "muse"];
+const PROVIDER_IDS_HOME = "src/protocol/common.ts";
 const HISTORICAL_TAG =
   /\b(Round\s*\d+|R\d+-\d+|P\d+-\d+|P\d+-LIVE|D\d{2}|B\d+|S\d+\/R\d+|plan\s+T\d|plan\s+§|plan-revisions)\b/;
 const BANNER = /^\s*(\/\/+|\/\*+|\*)\s*[-=─═]{3,}/;
@@ -24,39 +24,33 @@ const COMMENT_RATIO_LIMIT = 0.08;
 const paths = (list: string) => list.split(/\s+/).filter(Boolean);
 const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {
   "arch/layer-dag": paths(`
-    src/host/main.ts src/host/resume.ts src/jobs.ts src/ops.ts src/providers/acp-tools.ts src/providers/acp.ts
-    src/providers/claude-pane.ts src/providers/claude.ts src/providers/codex.ts src/providers/index.ts
-    src/providers/muse.ts
+    src/host/resume.ts src/jobs.ts src/ops.ts
   `),
   "arch/no-test-code-in-src": paths(`
     src/host/fake.ts src/host/host.ts src/host/main.ts src/transports/host.ts
   `),
   "budget/file-loc": paths(`
-    src/cli.ts src/host/host.ts src/host/hoststate.ts src/host/render.ts src/host/tool-summary.ts src/jobs.ts
-    src/mcp/service.ts src/ops.ts src/providers/claude.ts src/providers/codex.ts src/providers/muse.ts src/prune.ts
-    src/transports/host.ts src/update/fleet.ts src/update/probe.ts src/update/render.ts src/update/runner.ts
-    src/update/types.ts
+    src/cli.ts src/host/host.ts src/host/hoststate.ts src/host/render.ts src/jobs.ts src/mcp/service.ts src/ops.ts
+    src/prune.ts src/transports/host.ts src/update/fleet.ts src/update/probe.ts src/update/render.ts
+    src/update/runner.ts src/update/types.ts
   `),
   "budget/function-loc": paths(`
     src/cli.ts src/host/fake.ts src/host/host.ts src/host/render.ts src/host/resume.ts src/jobs.ts src/mcp/http.ts
-    src/mcp/service.ts src/mcp/tools.ts src/providers/acp-tools.ts src/providers/claude.ts src/providers/codex.ts
-    src/prune.ts src/rex.ts src/transports/host.ts src/update/fleet.ts src/update/probe.ts src/update/render.ts
-    src/update/runner.ts src/usage/claude.ts src/workers.ts
+    src/mcp/service.ts src/mcp/tools.ts src/prune.ts src/rex.ts src/transports/host.ts src/update/fleet.ts
+    src/update/probe.ts src/update/render.ts src/update/runner.ts src/usage/claude.ts src/workers.ts
   `),
   "budget/no-transport-branching": paths(`
     src/jobs.ts src/ops.ts
   `),
   "comments/density-and-tags": paths(`
     src/cli.ts src/config.ts src/driver.ts src/frontmatter.ts src/host/control.ts src/host/eventlog.ts
-    src/host/fake.ts src/host/host.ts src/host/hoststate.ts src/host/resume.ts src/host/retry.ts
-    src/host/tool-summary.ts src/jobfiles.ts src/jobs.ts src/mcp/context.ts src/mcp/format.ts src/mcp/http.ts
-    src/mcp/index.ts src/mcp/progress.ts src/mcp/server.ts src/mcp/service.ts src/mcp/tools.ts src/ops.ts
-    src/playbooks.ts src/providers/claude-pane.ts src/providers/claude.ts src/providers/codex.ts
-    src/providers/index.ts src/prune.ts src/rex.ts src/store.ts src/transport.ts src/transports/host.ts
-    src/transports/pane.ts src/trust.ts src/update/fleet.ts src/update/probe.ts src/update/render.ts
-    src/update/runner.ts src/update/targets.ts src/update/types.ts src/usage/accounts.ts src/usage/claude.ts
-    src/usage/cli-sources.ts src/usage/codex.ts src/usage/render.ts src/usage/types.ts src/workers.ts
-    src/worktrees.ts
+    src/host/fake.ts src/host/host.ts src/host/hoststate.ts src/host/resume.ts src/host/retry.ts src/jobfiles.ts
+    src/jobs.ts src/mcp/context.ts src/mcp/format.ts src/mcp/http.ts src/mcp/index.ts src/mcp/progress.ts
+    src/mcp/server.ts src/mcp/service.ts src/mcp/tools.ts src/ops.ts src/playbooks.ts src/prune.ts src/rex.ts
+    src/store.ts src/transport.ts src/transports/host.ts src/transports/pane.ts src/update/fleet.ts
+    src/update/probe.ts src/update/render.ts src/update/runner.ts src/update/targets.ts src/update/types.ts
+    src/usage/accounts.ts src/usage/claude.ts src/usage/cli-sources.ts src/usage/codex.ts src/usage/render.ts
+    src/usage/types.ts src/workers.ts src/worktrees.ts
   `),
   "comments/no-banners": paths(`
     src/host/host.ts src/host/render.ts src/host/resume.ts src/mcp/context.ts src/mcp/service.ts src/ops.ts
@@ -68,16 +62,12 @@ const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {
     test/update-targets.test.ts test/usage-claude.test.ts
   `),
   "comments/no-historical-tags": paths(`
-    src/host/host.ts src/host/tool-summary.ts src/jobs.ts src/providers/codex-requests.ts src/providers/index.ts
-    src/usage/render.ts test/claude.test.ts test/cli.test.ts test/host.test.ts test/jobs.test.ts test/mcp.test.ts
-    test/update-cli.test.ts test/update-fleet.test.ts test/update-probe.test.ts test/update-render.test.ts
-    test/update-runner.test.ts test/update-targets.test.ts
+    src/host/host.ts src/jobs.ts src/usage/render.ts test/claude.test.ts test/cli.test.ts test/host.test.ts
+    test/jobs.test.ts test/mcp.test.ts test/update-cli.test.ts test/update-fleet.test.ts test/update-probe.test.ts
+    test/update-render.test.ts test/update-runner.test.ts test/update-targets.test.ts
   `),
   "sec/mcp-http-no-cwd": paths(`
     src/mcp/context.ts
-  `),
-  "sync/provider-exhaustiveness": paths(`
-    src/protocol/host.ts src/update/types.ts src/usage/types.ts
   `),
 };
 
@@ -594,21 +584,41 @@ function checkClaudeWorkerScrub(get: (rel: string) => Source | undefined): void 
 }
 
 function checkProviderEnums(srcFiles: Source[]): void {
-  const allowed = new Set(["src/providers/registry.ts", "src/update/adapters.ts"]);
+  const get = (rel: string) => srcFiles.find((s) => s.rel === rel);
+  const common = get(PROVIDER_IDS_HOME);
+  const declared = common && findDecl(common.sf, "PROVIDER_IDS");
+  const ids = declared ? stringsIn(declared) : [];
+  if (!ids.length) report("sync/provider-exhaustiveness", PROVIDER_IDS_HOME, "PROVIDER_IDS is not declared here");
+  const allowed = new Set([PROVIDER_IDS_HOME, REGISTRY, "src/update/adapters.ts"]);
   for (const src of srcFiles) {
     if (allowed.has(src.rel)) continue;
     let hits = 0;
     visit(src.sf, (n) => {
       if (!ts.isArrayLiteralExpression(n)) return;
-      const names = n.elements.filter((e) => ts.isStringLiteral(e) && PROVIDERS.includes(e.text));
+      const names = n.elements.filter((e) => ts.isStringLiteral(e) && ids.includes(e.text));
       if (names.length >= 3) hits++;
     });
     if (hits) report("sync/provider-exhaustiveness", src.rel, `${hits} hardcoded provider lists`);
   }
-  const protocol = srcFiles.find((s) => s.rel === "src/protocol/host.ts" || s.rel === "src/host/protocol.ts");
+  const protocol = get("src/protocol/host.ts");
   const spec = protocol && findDecl(protocol.sf, "HostSpec");
-  if (spec && !/provider:\s*z\.enum\(PROVIDER_IDS\)/.test(spec.getText())) {
-    report("sync/provider-exhaustiveness", protocol.rel, "HostSpec.provider must be z.enum(PROVIDER_IDS)");
+  if (!spec || !/provider:\s*z\.enum\(PROVIDER_IDS\)/.test(spec.getText())) {
+    report("sync/provider-exhaustiveness", "src/protocol/host.ts", "HostSpec.provider must be z.enum(PROVIDER_IDS)");
+  }
+  const exhaustive: Array<[string, string, RegExp]> = [
+    [
+      REGISTRY,
+      "PROVIDERS must satisfy Record<ProviderId, ProviderDescriptor>",
+      /\bsatisfies Record<ProviderId, ProviderDescriptor>/,
+    ],
+    [
+      "src/trust.ts",
+      "trust policies must be a Record<ProviderId, TrustPolicy>",
+      /: Record<ProviderId, TrustPolicy> = \{/,
+    ],
+  ];
+  for (const [rel, message, pattern] of exhaustive) {
+    if (!pattern.test(get(rel)?.text ?? "")) report("sync/provider-exhaustiveness", rel, message);
   }
 }
 

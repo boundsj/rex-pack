@@ -1,6 +1,6 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
-import { Approvals } from "./common.ts";
+import { Approvals, PROVIDER_IDS } from "./common.ts";
 import {
   CallerDecision,
   Failure,
@@ -43,7 +43,7 @@ export const HostSpec = z.strictObject({
   hostDir: absolutePath,
   jobDir: absolutePath,
   workdir: absolutePath,
-  provider: z.enum(["codex", "claude", "grok", "opencode", "muse"]),
+  provider: z.enum(PROVIDER_IDS),
   command: absolutePath,
   model: z.string().nullable(),
   effort: z.string().nullable(),

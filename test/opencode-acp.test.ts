@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Decision, PolicyDecision, RequestDraft, SessionEvent } from "../src/protocol/session.ts";
 import type { HostSpec } from "../src/protocol/host.ts";
-import { providers } from "../src/providers/index.ts";
+import { PROVIDERS } from "../src/providers/registry.ts";
 
 const fixture = fileURLToPath(new URL("fake-acp.ts", import.meta.url));
 const OPENCODE_MODEL = "deepseek/deepseek-v4-pro";
@@ -54,7 +54,7 @@ function setup(t: TestContext, mode: string,
     configHome: root, configDirEnv: null, cliDecisions: false,
     retry: { usageLimits: true, afterInterruption: true },
   };
-  const hooks: ConstructorParameters<typeof providers.opencode.create>[1] = {
+  const hooks: Parameters<typeof PROVIDERS.opencode.createSession>[1] = {
     emit(event) {
       events.push(event);
       if (event.type === "turn.ended") endTurn(event);
@@ -65,9 +65,9 @@ function setup(t: TestContext, mode: string,
     },
     policyDecision(event) { policy.push(event); },
   };
-  const provider = providers.opencode;
+  const provider = PROVIDERS.opencode;
   assert.ok(provider, "the opencode structured provider is registered");
-  const session = provider.create(spec, hooks);
+  const session = provider.createSession(spec, hooks);
   t.after(async () => {
     await session.close();
     rmSync(root, { recursive: true, force: true });
@@ -214,7 +214,7 @@ test("OpenCode ACP suppresses project config unless --trust-hooks was explicit",
   mkdirSync(jobDir);
   const report = join(jobDir, "result.md");
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const hooks: ConstructorParameters<typeof providers.opencode.create>[1] = {
+  const hooks: Parameters<typeof PROVIDERS.opencode.createSession>[1] = {
     emit() {},
     async request() { return { kind: "deny" }; },
     policyDecision() {},
@@ -237,7 +237,7 @@ test("OpenCode ACP suppresses project config unless --trust-hooks was explicit",
       trust, configHome: root, configDirEnv: null, cliDecisions: false,
       retry: { usageLimits: true, afterInterruption: true },
     };
-    const session = providers.opencode.create(spec, hooks);
+    const session = PROVIDERS.opencode.createSession(spec, hooks);
     try {
       await session.open();
     } finally {
