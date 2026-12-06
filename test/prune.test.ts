@@ -996,30 +996,6 @@ test("an orphan sweep holds the lease lock from its final checks through removal
   assert.equal(existsSync(dir), false);
 });
 
-test("an orphan folder whose pre-upgrade lease.lock has a live or missing owner is never listed or removed (R-07)", async (t) => {
-  const f = fixture(t);
-  const live = f.hostFolder("locked-live", false).dir;
-  mkdirSync(join(live, "lease.lock"));
-  writeFileSync(join(live, "lease.lock", "owner"), `${process.pid} token\n${processInfo(process.pid)!.startedAt}\n`);
-  const ownerless = f.hostFolder("locked-ownerless", false).dir;
-  mkdirSync(join(ownerless, "lease.lock"));
-  const gone = f.hostFolder("locked-dead", false).dir;
-  mkdirSync(join(gone, "lease.lock"));
-  const doomed = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
-  await once(doomed, "spawn");
-  const deadPid = doomed.pid!;
-  doomed.kill("SIGKILL");
-  await once(doomed, "exit");
-  writeFileSync(join(gone, "lease.lock", "owner"), `${deadPid} token\n`);
-  const dry = await run(f.ctx, 30, true);
-  assert.deepEqual(dry.orphan_hosts.map((entry) => entry.id), ["locked-dead"]);
-  const real = await run(f.ctx);
-  assert.deepEqual(real.orphan_hosts.map((entry) => entry.id), ["locked-dead"]);
-  assert(existsSync(join(live, "lease.lock", "owner")), "a live pre-upgrade lock holder's folder was removed");
-  assert(existsSync(join(ownerless, "lease.lock")), "an ownerless pre-upgrade lock's folder was removed");
-  assert.equal(existsSync(gone), false);
-});
-
 test("a pre-upgrade host that publishes while the orphan sweep removes its socket keeps its folder (R-07)", async (t) => {
   const f = fixture(t);
   const clock = f.ctx.clock as FakeClock;

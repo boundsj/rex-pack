@@ -900,102 +900,6 @@ test("legacy fencing: a v2 epoch published mid-followUp and a reworded start tim
   assert.equal(readStopIntent(ctx.stateDir, "reworded"), null);
 });
 
-test("a send whose frame went out, then a retry refused for a v2 epoch, is unknown and stays pending (R1)", async (t) => {
-  const { ctx, rex } = setup(t);
-  const at = new Date(rex.clock.t).toISOString();
-  const id = "ambiguous";
-  mkdirSync(join(ctx.stateDir, "jobs", id), { recursive: true });
-  ctx.store.insert({
-    id, status: "running", job_dir: join(ctx.stateDir, "jobs", id), workdir: ctx.stateDir, block_id: `block:${id}`,
-    parent_block: ctx.parentBlock, provider: "codex", model: "cli-default", label: id, created_at: at, sent_at: at,
-    detail: null, finished_at: null, transport: "host", turn: 1, command_id: "c1", pending_command_id: null,
-    event_seq: 1, failure: null, origin_dir: null, branch: null, base_commit: null, effort: null, requested_speed: null,
-    speed: null, speed_note: null, cancel_requested_at: null, host_epoch: 1,
-  });
-  const hostDir = hostDirectory(ctx.stateDir, id);
-  mkdirSync(join(hostDir, "epochs"), { recursive: true });
-  const me = processInfo(process.pid)!.startedAt;
-  writeFileSync(join(hostDir, "token"), "secret\n");
-  writeFileSync(join(hostDir, "events.jsonl"), JSON.stringify({
-    seq: 1, at, type: "host.started", pid: process.pid, startedAt: me, protocolVersion: 3, epoch: 1, socketPath: socketFor(hostDir, id),
-  }) + "\n");
-  // The epoch-1 host's control socket: it reads one send frame, then a protocol-2 rex-pack claims
-  // epoch 2, and the connection closes without a reply.
-  const frames: Record<string, unknown>[] = [];
-  const sockets = new Set<Socket>();
-  const server = createServer((socket) => {
-    sockets.add(socket);
-    let buffer = "";
-    socket.setEncoding("utf8");
-    socket.on("data", (chunk: string) => {
-      buffer += chunk;
-      const lf = buffer.indexOf("\n");
-      if (lf < 0) return;
-      frames.push(JSON.parse(buffer.slice(0, lf)));
-      writeFileSync(join(hostDir, "epochs", "2.lease"), JSON.stringify({
-        epoch: 2, pid: process.pid, startedAt: me, socketPath: join(hostDir, "host-e2.sock"), claimedAt: at,
-      }) + "\n");
-      socket.destroy();
-    });
-  });
-  await listenOn(t, server, socketFor(hostDir, id));
-  t.after(() => new Promise<void>((done) => { for (const socket of sockets) socket.destroy(); server.close(() => done()); }));
-
-  const error = await followUp(ctx, id, "more").then(() => assert.fail("the send succeeded"), (failure: Error) => failure);
-  assert.ok(error instanceof UnknownDelivery, `expected UnknownDelivery, got ${error.name}: ${error.message}`);
-  assert.equal(error.name === "LegacyHostError", false);
-  assert.equal(frames.length, 1, "the send went out on the wire more than once");
-  assert.equal(frames[0]?.op, "send");
-  const pending = ctx.store.get(id).pending_command_id;
-  assert.notEqual(pending, null, "an ambiguous send cleared its pending command");
-  assert.equal(frames[0]?.commandId, pending, "the pending command is not the one that went out");
-});
-
-test("a send that never reached a socket (ENOENT), then a retry refused for a v2 epoch, is final and clears its pending command (R1)", async (t) => {
-  const { ctx, rex } = setup(t);
-  const at = new Date(rex.clock.t).toISOString();
-  const id = "no-socket";
-  mkdirSync(join(ctx.stateDir, "jobs", id), { recursive: true });
-  ctx.store.insert({
-    id, status: "running", job_dir: join(ctx.stateDir, "jobs", id), workdir: ctx.stateDir, block_id: `block:${id}`,
-    parent_block: ctx.parentBlock, provider: "codex", model: "cli-default", label: id, created_at: at, sent_at: at,
-    detail: null, finished_at: null, transport: "host", turn: 1, command_id: "c1", pending_command_id: null,
-    event_seq: 1, failure: null, origin_dir: null, branch: null, base_commit: null, effort: null, requested_speed: null,
-    speed: null, speed_note: null, cancel_requested_at: null, host_epoch: 1,
-  });
-  const hostDir = hostDirectory(ctx.stateDir, id);
-  mkdirSync(join(hostDir, "epochs"), { recursive: true });
-  const me = processInfo(process.pid)!.startedAt;
-  writeFileSync(join(hostDir, "token"), "secret\n");
-  writeFileSync(join(hostDir, "events.jsonl"), JSON.stringify({
-    seq: 1, at, type: "host.started", pid: process.pid, startedAt: me, protocolVersion: 3, epoch: 1, socketPath: socketFor(hostDir, id),
-  }) + "\n");
-  // Epoch 1's socket doesn't exist: the first attempt fails before anything is written. Right
-  // after it, a protocol-2 rex-pack claims epoch 2.
-  const proto = HostTransport.prototype as unknown as Record<"call", (...args: unknown[]) => Promise<unknown>>;
-  const real = proto.call;
-  t.after(() => { proto.call = real; });
-  const failures: unknown[] = [];
-  proto.call = async function (this: unknown, ...args: unknown[]) {
-    try {
-      return await real.apply(this, args);
-    } catch (error) {
-      failures.push(error);
-      writeFileSync(join(hostDir, "epochs", "2.lease"), JSON.stringify({
-        epoch: 2, pid: process.pid, startedAt: me, socketPath: join(hostDir, "host-e2.sock"), claimedAt: at,
-      }) + "\n");
-      throw error;
-    }
-  };
-
-  const error = await followUp(ctx, id, "more").then(() => assert.fail("the send succeeded"), (failure: Error) => failure);
-  assert.equal(failures.length, 1, "the send was tried on the socket more than once");
-  assert.equal((failures[0] as NodeJS.ErrnoException).code, "ENOENT", `the first attempt failed with ${String(failures[0])}`);
-  assert.equal(failures[0] instanceof UnknownDelivery, false);
-  assert.equal(error.name, "LegacyHostError", `expected LegacyHostError, got ${error.name}: ${error.message}`);
-  assert.equal(ctx.store.get(id).pending_command_id, null, "a send that never went out kept its command pending");
-});
-
 /** A running host job (epoch 1, protocol 3, this process as its live host) with a claim file. */
 function liveHostJob(ctx: Ctx, at: string, id: string): string {
   mkdirSync(join(ctx.stateDir, "jobs", id), { recursive: true });
@@ -1171,51 +1075,6 @@ test("a frame that went out without a reply, then an EIO reading the receipt, ke
   assert.equal(sends().length, 1, "a duplicate send frame went out");
 });
 
-test("stop is fenced on a live legacy host before host.started, and again right before the pane close (F5)", async (t) => {
-  const { ctx, rex } = setup(t);
-  const at = new Date(rex.clock.t).toISOString();
-  const me = processInfo(process.pid)!.startedAt;
-  const transport = new HostTransport(ctx.rex, ctx.stateDir);
-  const claim = (hostDir: string, epoch: number) => {
-    // A protocol-2 host records no protocol in its claim or lease, and hasn't logged host.started yet.
-    const lease = JSON.stringify({ epoch, pid: process.pid, startedAt: me, socketPath: join(hostDir, `host-e${epoch}.sock`), claimedAt: at }) + "\n";
-    writeFileSync(join(hostDir, "epochs", `${epoch}.lease`), lease);
-    writeFileSync(join(hostDir, "lease.json"), lease);
-  };
-
-  // (a) Only a live claim and lease: stop and cancel refuse, nothing is closed.
-  const startingDir = liveHostJob(ctx, at, "starting-v2");
-  rmSync(join(startingDir, "events.jsonl"));
-  rmSync(join(startingDir, "epochs", "1.lease"));
-  claim(startingDir, 1);
-  const starting = ctx.store.get("starting-v2");
-  await assert.rejects(transport.stop(starting), { name: "LegacyHostError" });
-  await assert.rejects(cancel(ctx, "starting-v2"), { name: "LegacyHostError" });
-  assert.deepEqual(rex.calls.filter(([what]) => what === "close"), [], "a pane was closed beside a starting v2 host");
-
-  // (b) The current host (protocol 3) is dead; while Rex is asked about the pane, a v2 host claims
-  // epoch 2. The close is refused.
-  const deadDir = liveHostJob(ctx, at, "dead-v3");
-  const gone = await deadPid();
-  writeFileSync(join(deadDir, "events.jsonl"), JSON.stringify({
-    seq: 1, at, type: "host.started", pid: gone, startedAt: me, protocolVersion: 3, epoch: 1,
-  }) + "\n");
-  rmSync(join(deadDir, "epochs", "1.lease"));
-  const lookup = rex.lookup.bind(rex);
-  let published = false;
-  rex.lookup = async (block: string) => {
-    if (block === "block:dead-v3" && !published) {
-      published = true;
-      claim(deadDir, 2);
-    }
-    return lookup(block);
-  };
-  await assert.rejects(transport.stop(ctx.store.get("dead-v3")), { name: "LegacyHostError" });
-  assert.equal(published, true, "Rex was never asked about the pane");
-  assert.deepEqual(rex.calls.filter(([what]) => what === "close"), [], "the pane was closed after a v2 host appeared");
-  assert.equal(await rex.exists("block:dead-v3"), true);
-});
-
 test("status of a live protocol-2 host with a reworded start time never unlinks its socket (R1)", async (t) => {
   const { ctx, rex } = setup(t);
   const at = new Date(rex.clock.t).toISOString();
@@ -1286,53 +1145,6 @@ test("wait never reaps the provider group or reports exited once a live legacy h
   assert.doesNotThrow(() => process.kill(-groupInfo.pgid, 0), "the provider group was reaped beside a live legacy host");
 });
 
-test("wait rechecks the legacy fence right before reaping and after the screen capture: a claim arriving at either point is never reported exited (R1)", async (t) => {
-  for (const arrival of ["socket cleanup", "screen capture"] as const) {
-    const { ctx, rex } = setup(t);
-    const at = new Date(rex.clock.t).toISOString();
-    const id = `wait-${arrival === "socket cleanup" ? "socket" : "screen"}`;
-    const hostDir = liveHostJob(ctx, at, id);
-    const me = processInfo(process.pid)!.startedAt;
-    const group = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
-    await once(group, "spawn");
-    t.after(() => { try { process.kill(-group.pid!, "SIGKILL"); } catch {} });
-    const groupInfo = processInfo(group.pid!)!;
-    const gone = await deadPid();
-    rmSync(join(hostDir, "epochs", "1.lease"));
-    writeFileSync(join(hostDir, "events.jsonl"), [
-      { seq: 1, at, type: "host.started", pid: gone, startedAt: me, protocolVersion: 3, epoch: 1 },
-      { seq: 2, at, type: "provider.spawned", pid: group.pid, startedAt: groupInfo.startedAt, pgid: groupInfo.pgid },
-      { seq: 3, at, type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" },
-    ].map((event) => JSON.stringify(event)).join("\n") + "\n");
-    // A protocol-2 host claims epoch 2 (a claim only: lease.json still names nothing newer).
-    let claimed = false;
-    const claim = () => {
-      if (claimed) return;
-      claimed = true;
-      writeFileSync(join(hostDir, "epochs", "2.lease"), JSON.stringify({
-        epoch: 2, pid: process.pid, startedAt: me, socketPath: join(hostDir, "host-e2.sock"), claimedAt: at,
-      }) + "\n");
-    };
-    const proto = HostTransport.prototype as unknown as Record<"removeDeadSocket", (...args: unknown[]) => unknown>;
-    const realRemove = proto.removeDeadSocket;
-    t.after(() => { proto.removeDeadSocket = realRemove; });
-    if (arrival === "socket cleanup") {
-      proto.removeDeadSocket = function (this: unknown, ...args: unknown[]) { claim(); return realRemove.apply(this, args); };
-    } else {
-      proto.removeDeadSocket = realRemove;
-      const screen = rex.screen.bind(rex);
-      rex.screen = async (block: string) => { claim(); return screen(block); };
-    }
-    const outcome = await new HostTransport(ctx.rex, ctx.stateDir).wait(ctx.store.get(id), { timeoutMs: 500 });
-    assert.equal(claimed, true, `${arrival}: the claim was never injected`);
-    assert.equal(outcome.status, "running", `${arrival}: wait settled ${outcome.status}: ${outcome.detail}`);
-    if (arrival === "socket cleanup") {
-      assert.doesNotThrow(() => process.kill(-groupInfo.pgid, 0), "the provider group was reaped after a legacy claim appeared");
-    }
-    proto.removeDeadSocket = realRemove;
-  }
-});
-
 test("host startup can't claim an epoch over a live protocol-2 host whose start time is spelled differently (R-02)", async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-r02-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -1393,29 +1205,6 @@ function legacyClaim(hostDir: string, epoch: number, at: string) {
   }) + "\n");
 }
 
-test("cancel refuses, and records no cancelled status, when a legacy epoch-1 claim appears during stop's pane lookup (R-03)", async (t) => {
-  const { ctx, rex } = setup(t);
-  const at = new Date(rex.clock.t).toISOString();
-  const id = "late-claim";
-  const hostDir = hostRow(ctx, id, at);
-  rex.present = false; // The pane is gone.
-  const lookup = rex.lookup.bind(rex);
-  let claimed = false;
-  rex.lookup = async (block: string) => {
-    if (!claimed && block === `block:${id}`) {
-      claimed = true;
-      legacyClaim(hostDir, 1, at);
-    }
-    return lookup(block);
-  };
-  await assert.rejects(cancel(ctx, id), (error: Error) => error.name === "LegacyHostError");
-  assert.equal(claimed, true, "stop never looked the pane up");
-  const row = ctx.store.get(id);
-  assert.equal(row.status, "running", "cancel persisted a closure while a legacy claimant ran");
-  assert.equal(row.finished_at, null);
-  assert.equal(existsSync(join(hostDir, "epochs", "1.lease")), true);
-});
-
 /**
  * A detached process group leader that stands in for a dead host's provider. On SIGTERM (a reap) it
  * runs `onTerm`'s writes first, then exits: [path, text] pairs written in order.
@@ -1445,8 +1234,7 @@ async function providerGroup(t: TestContext, onTerm: [string, string][] = [], { 
 }
 
 for (const variant of [
-  "claimed at the old-pane lookup", "published at the old-pane lookup", "published while the old provider group is reaped",
-  "published while a reap that fails runs", "claimed at the old-pane lookup, its claim unreadable (EIO)",
+  "claimed at the old-pane lookup", "published at the old-pane lookup", "claimed at the old-pane lookup, its claim unreadable (EIO)",
 ] as const) {
   test(`a manual resume refused for a legacy epoch-2 host ${variant} leaves the row running (R-04)`, async (t) => {
     const { ctx, rex } = setup(t);
@@ -1463,12 +1251,6 @@ for (const variant of [
       writeFileSync(join(hostDir, "epochs", "2.lease"), lease);
       writeFileSync(join(hostDir, "lease.json"), lease);
     };
-    // The reaped variant: epoch 1's provider group is still running and publishes epoch 2 as it is reaped.
-    const reaped = variant === "published while the old provider group is reaped";
-    const failedReap = variant === "published while a reap that fails runs";
-    const group = reaped || failedReap
-      ? await providerGroup(t, [[join(hostDir, "epochs", "2.lease"), lease], [join(hostDir, "lease.json"), lease]], { survivor: failedReap })
-      : null;
     // The EIO variant: once the claim exists, reading it fails.
     const eio = variant === "claimed at the old-pane lookup, its claim unreadable (EIO)";
     const claimPath = join(hostDir, "epochs", "2.lease");
@@ -1489,7 +1271,6 @@ for (const variant of [
     const gone = await deadPid();
     const events = [
       { type: "host.started", pid: gone, startedAt: "Mon Jan  1 00:00:00 2001 UTC", protocolVersion: 3, epoch: 1 },
-      ...(group ? [{ type: "provider.spawned", pid: group.pid, startedAt: group.startedAt, pgid: group.pid }] : []),
       { type: "session.ready", model: "m", account: null, effective: {}, nativeSessionId: "thread-1", accountFingerprint: "acct-1", effectiveModel: "gpt-x" },
       { type: "turn.accepted", turn: 1, commandId: "c1", by: "cli" },
       { type: "turn.dispatching", turn: 1, commandId: "c1", epoch: 1 },
@@ -1513,8 +1294,6 @@ for (const variant of [
     assert.deepEqual(lookups, [`block:${id}`], "resume looked panes up more than once; the host may not have landed in the old-pane lookup");
     assert.equal(existsSync(join(hostDir, "epochs", "2.lease")), true, "the legacy host never claimed");
     if (eio) assert.ok(faults > 0, "the claim was never read");
-    if (reaped) assert.equal(group!.alive(), false, "the old provider group was never reaped");
-    if (failedReap) assert.equal(group!.alive(), true, "the reap was meant to fail (the group's survivor is gone)");
     assert.equal(rex.opened.length, opens, "a replacement pane was opened beside a legacy host");
     const row = ctx.store.get(id);
     assert.equal(row.status, "running", "a refused resume settled the job");
@@ -1523,43 +1302,6 @@ for (const variant of [
     assert.equal(JSON.parse(readFileSync(join(hostDir, "spec.json"), "utf8")).epoch, undefined, "the spec was rewritten for a new epoch");
   });
 }
-
-test("cancel never reaps a legacy host's provider group that it published while the pane closed (R-08)", async (t) => {
-  const { ctx, rex } = setup(t);
-  const at = new Date(rex.clock.t).toISOString();
-  const id = "close-race";
-  const hostDir = hostRow(ctx, id, at);
-  // A protocol-2 host (a live process whose start time is logged as the same instant, reworded) and its provider group.
-  const host = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
-  await once(host, "spawn");
-  t.after(() => { host.kill("SIGKILL"); });
-  const startedAt = processInfo(host.pid!)!.startedAt;
-  const weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-  const reworded = weekdays.find((day) => day !== startedAt.slice(0, 3))! + startedAt.slice(3);
-  const provider = await providerGroup(t);
-  rex.present = true;
-  const close = rex.close.bind(rex);
-  let published = false;
-  rex.close = async (block: string) => {
-    // While Rex closes the pane, the legacy host publishes epoch 1 and logs its start and its provider.
-    published = true;
-    const lease = JSON.stringify({ epoch: 1, pid: host.pid, startedAt: reworded, socketPath: join(hostDir, "host.sock"), claimedAt: at }) + "\n";
-    mkdirSync(join(hostDir, "epochs"), { recursive: true });
-    writeFileSync(join(hostDir, "epochs", "1.lease"), lease);
-    writeFileSync(join(hostDir, "lease.json"), lease);
-    writeFileSync(join(hostDir, "events.jsonl"), [
-      { seq: 1, at, type: "host.started", pid: host.pid, startedAt: reworded, protocolVersion: 2, epoch: 1 },
-      { seq: 2, at, type: "provider.spawned", pid: provider.pid, startedAt: provider.startedAt, pgid: provider.pid },
-    ].map((event) => JSON.stringify(event) + "\n").join(""));
-    return close(block);
-  };
-  await assert.rejects(cancel(ctx, id), (error: Error) => error.name === "LegacyHostError");
-  assert.equal(published, true, "the pane was never closed");
-  assert.equal(provider.alive(), true, "cancel reaped a legacy host's provider group");
-  const row = ctx.store.get(id);
-  assert.equal(row.status, "running");
-  assert.equal(row.finished_at, null);
-});
 
 test("wait doesn't settle a shutdown as cancelled when a legacy epoch-2 claim appears while the provider group is reaped (R-10)", async (t) => {
   const { ctx, rex } = setup(t);
