@@ -1,5 +1,5 @@
 // scripts/check-guardrails.ts against scratch copies of the repo: the clean copy passes, and each
-// injected violation (or a fixed one left on the allowlist) fails with the right rule and file.
+// injected violation fails with the right rule and file.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { appendFileSync, cpSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
@@ -77,15 +77,9 @@ const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
       ),
   },
   {
-    name: "a stale allowlist entry",
-    expect: /error stale-allowlist comments\/no-historical-tags test\/pack\.test\.ts: no longer violates/,
-    change: (root) =>
-      edit(
-        root,
-        "scripts/check-guardrails.ts",
-        "const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {};",
-        'const LEGACY_ALLOWLIST: Record<string, readonly string[]> = { "comments/no-historical-tags": ["test/pack.test.ts"] };',
-      ),
+    name: "a raw Trojan Source bidi override",
+    expect: /error sec\/no-raw-bidi src\/zz-bidi\.ts: 1 raw invisible\/bidi characters \(U\+202E\)/,
+    change: (root) => writeFileSync(join(root, "src/zz-bidi.ts"), `export const admin = "user\u202E";\n`),
   },
   {
     name: "a hardcoded provider list outside the registry",

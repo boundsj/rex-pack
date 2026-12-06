@@ -45,6 +45,7 @@ function common(error: unknown, label: string): Failure | undefined {
   if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
     return fail("not_installed", `${label} is not installed`, "ENOENT");
   }
+  return undefined;
 }
 
 export function missingClaudeSdk(root: string): Failure {

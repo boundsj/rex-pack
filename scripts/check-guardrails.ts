@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Static architecture, budget, security, sync, and comment guardrails for rex-pack.
-// Run: node --experimental-strip-types scripts/check-guardrails.ts [--print-allowlist]
+// Run: node --experimental-strip-types scripts/check-guardrails.ts (every finding is an error).
 // REX_PACK_GUARDRAILS_ROOT points it at another checkout (the negative tests use a scratch copy).
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -19,9 +19,8 @@ const FILE_LOC_OVERRIDES: Record<string, number> = { "src/providers/claude.ts": 
 const FUNCTION_LOC_LIMIT = 100;
 const COMMENT_RATIO_LIMIT = 0.08;
 
-// Exact (rule, file) pairs that violated a rule when the guardrails landed. Entries may only be
-// removed: a listed pair that no longer violates is reported as stale, and any unlisted pair fails.
-const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {};
+const RAW_BIDI = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u061C\uFFFD]/gu;
+const ZWJ_ALLOWED = new Set(["test/security-tables.test.ts"]);
 
 type Violation = { rule: string; file: string; message: string };
 type Source = { rel: string; sf: ts.SourceFile; text: string; lines: number };
@@ -587,35 +586,44 @@ function checkProviderEnums(srcFiles: Source[]): void {
   }
 }
 
+function walkText(dir: string, out: string[] = []): string[] {
+  if (!existsSync(dir)) return out;
+  for (const name of readdirSync(dir).sort()) {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) walkText(path, out);
+    else out.push(path);
+  }
+  return out;
+}
+
+function checkRawBidi(): void {
+  for (const path of ["src", "scripts", "test"].flatMap((d) => walkText(join(ROOT, d)))) {
+    const buf = readFileSync(path);
+    if (buf.includes(0)) continue;
+    const rel = relative(ROOT, path);
+    const hits = [...buf.toString("utf8").matchAll(RAW_BIDI)]
+      .map((m) => m[0].codePointAt(0) ?? 0)
+      .filter((cp) => !(cp === 0x200d && ZWJ_ALLOWED.has(rel)));
+    if (hits.length) {
+      const codes = [...new Set(hits)].map((cp) => `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`);
+      report(
+        "sec/no-raw-bidi",
+        rel,
+        `${hits.length} raw invisible/bidi characters (${codes.join(", ")}); use \\u escapes`,
+      );
+    }
+  }
+}
+
 function settle(): number {
   const actual = new Map<string, Violation[]>();
   for (const v of violations) actual.set(`${v.rule} ${v.file}`, [...(actual.get(`${v.rule} ${v.file}`) ?? []), v]);
-  if (process.argv.includes("--print-allowlist")) {
-    const byRule: Record<string, string[]> = {};
-    for (const key of [...actual.keys()].sort()) {
-      const [rule, file] = key.split(" ") as [string, string];
-      byRule[rule] = [...(byRule[rule] ?? []), file];
-    }
-    console.log(JSON.stringify(byRule, null, 2));
-    return 0;
-  }
-  const allowed = new Set(
-    Object.entries(LEGACY_ALLOWLIST).flatMap(([rule, files]) => files.map((f) => `${rule} ${f}`)),
-  );
-  let failures = 0;
-  for (const [key, list] of actual) {
-    if (allowed.has(key)) continue;
-    failures++;
+  for (const list of actual.values()) {
     for (const v of list.slice(0, 5)) console.error(`error ${v.rule} ${v.file}: ${v.message}`);
   }
-  for (const key of allowed) {
-    if (actual.has(key)) continue;
-    failures++;
-    console.error(`error stale-allowlist ${key}: no longer violates; remove it from LEGACY_ALLOWLIST`);
-  }
-  const summary = `${violations.length} findings, ${allowed.size} allowlisted (rule, file) pairs, ${failures} errors`;
-  console[failures ? "error" : "log"](`guardrails: ${summary}`);
-  return failures ? 1 : 0;
+  const summary = `${violations.length} findings, ${actual.size} errors`;
+  console[actual.size ? "error" : "log"](`guardrails: ${summary}`);
+  return actual.size ? 1 : 0;
 }
 
 const srcFiles = walkFiles(join(ROOT, "src")).map(load);
@@ -635,4 +643,5 @@ await checkSdkRedaction();
 await checkMcpSkillSync((rel) => bySrc.get(rel), testFiles);
 checkClaudeWorkerScrub((rel) => bySrc.get(rel));
 checkProviderEnums(srcFiles);
+checkRawBidi();
 process.exitCode = settle();

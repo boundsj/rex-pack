@@ -280,6 +280,11 @@ rex-pack job is using (pass `--force` to update agent CLIs even if they appear i
 with `--yes` it is skipped unless you also pass `--force-rex-restart`. Exit codes: **0** ok,
 **1** something failed or a host was unreachable, **2** bad flags.
 
+## 🤝 Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture, extension recipes, guardrails, and how to
+run the checks.
+
 ## Credits
 
 rex-pack's orchestration model borrows from [T3 Code](https://github.com/pingdotgg/t3code), and its
