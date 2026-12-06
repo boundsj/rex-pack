@@ -73,8 +73,8 @@ const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
   },
   {
     name: "a stale allowlist entry",
-    expect: /error stale-allowlist comments\/no-historical-tags src\/usage\/render\.ts: no longer violates/,
-    change: (root) => edit(root, "src/usage/render.ts", " (plan-revisions P9)", ""),
+    expect: /error stale-allowlist comments\/no-historical-tags test\/update-render\.test\.ts: no longer violates/,
+    change: (root) => edit(root, "test/update-render.test.ts", "// Round 1 review regressions\n", ""),
   },
   {
     name: "a hardcoded provider list outside the registry",

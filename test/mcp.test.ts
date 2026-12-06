@@ -33,7 +33,7 @@ import { buildVerifyBlockArgs, classifyVerifyBlockResult, cliRex, verifyBlock, t
 import { Store, type Job } from "../src/store.ts";
 import { HostTransport } from "../src/transports/host.ts";
 import { redactSecrets } from "../src/update/types.ts";
-import { UsageSelectionError } from "../src/usage/accounts.ts";
+import { UsageSelectionError } from "../src/usage/collect.ts";
 import type { UsageReport } from "../src/usage/types.ts";
 import { FakeClock, FakeRex } from "./fake-rex.ts";
 import { fakeHostArgs } from "./helpers/fake-host.ts";
