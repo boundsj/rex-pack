@@ -3,8 +3,8 @@ import type { Decision, RequestDraft } from "../protocol/session.ts";
 import type { EventLog } from "./eventlog.ts";
 import { STOPPED } from "./retry.ts";
 
-export type Source = "cli" | "pane" | "policy" | "provider" | "turn_end" | "stop" | "death";
-export const CANCEL: Decision = { kind: "cancel" };
+type Source = "cli" | "pane" | "policy" | "provider" | "turn_end" | "stop" | "death";
+const CANCEL: Decision = { kind: "cancel" };
 
 interface Entry {
   draft: RequestDraft;
@@ -15,7 +15,7 @@ interface Entry {
 }
 
 /** What the request broker needs from its host. */
-export interface RequestHost {
+interface RequestHost {
   readonly log: EventLog;
   readonly stopping: boolean;
   readonly exited: boolean;

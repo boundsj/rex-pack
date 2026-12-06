@@ -22,7 +22,7 @@ const tryResolve = (name: string, config: Config): ReturnType<typeof resolveWork
 };
 
 /** Saved workers grouped into the accounts whose usage is read, one probe per account. */
-export function usageAccounts(config: Config, opts: { env?: NodeJS.ProcessEnv; cwd?: string | undefined } = {}) {
+function usageAccounts(config: Config, opts: { env?: NodeJS.ProcessEnv; cwd?: string | undefined } = {}) {
   const env = opts.env ?? process.env;
   const cwd = opts.cwd ?? process.cwd();
   const dirs = searchPath(env.PATH ?? "").filter(Boolean);
@@ -52,7 +52,7 @@ export function usageAccounts(config: Config, opts: { env?: NodeJS.ProcessEnv; c
 }
 
 /** The accounts for the requested names. Saved workers win over built-in aliases. */
-export function filterUsageAccounts(accounts: T.UsageAccount[], config: Config, names: string[]): T.UsageAccount[] {
+function filterUsageAccounts(accounts: T.UsageAccount[], config: Config, names: string[]): T.UsageAccount[] {
   const holding = (name: string | undefined) => accounts.find((a) => a.workers.some((w) => w.name === name));
   const picked = new Set<T.UsageAccount>();
   for (const requested of names) {

@@ -17,8 +17,6 @@ import { HostTransport } from "./transports/host.ts";
 import { PaneTransport } from "./transports/pane.ts";
 import type { Worker } from "./workers.ts";
 
-export type { LaunchOutcome, LaunchSpec, TurnOutcome } from "./lifecycle.ts";
-
 export type PruneInspection =
   | { keep: string; status: JobStatus }
   | {
@@ -62,7 +60,7 @@ export interface Transport {
   inspectForPrune(ctx: Ctx, job: Job, at: number): PruneInspection;
 }
 
-export const TRANSPORTS = {
+const TRANSPORTS = {
   pane: (ctx: Ctx) => PaneTransport.for(ctx),
   host: (ctx: Ctx) => new HostTransport(ctx.rex, ctx.stateDir, ctx.hostOptions),
 } satisfies Record<Job["transport"], (ctx: Ctx) => Transport>;

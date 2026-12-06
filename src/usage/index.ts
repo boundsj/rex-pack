@@ -7,17 +7,16 @@ import { type CollectUsageOptions, collectUsage, UsageSelectionError } from "./c
 import { type SourceRegistry, USAGE_PROVIDERS, type UsageReport, unsupportedSource } from "./types.ts";
 
 export { chartOptions, renderUsageChart } from "./render.ts";
-export { UsageSelectionError };
 
 /** A provider without a source reports "<name> doesn't report usage." without spawning anything. */
 const builtIn = { claude: claudeUsage, codex: codexUsage, agy: agyUsage, grok: grokUsage, muse: museUsage };
-export const USAGE_SOURCES: Readonly<Partial<SourceRegistry>> = builtIn;
-export const defaultSources = Object.fromEntries(
+const USAGE_SOURCES: Readonly<Partial<SourceRegistry>> = builtIn;
+const defaultSources = Object.fromEntries(
   USAGE_PROVIDERS.map((provider) => [provider, USAGE_SOURCES[provider] ?? unsupportedSource(provider)]),
 ) as SourceRegistry;
 
 export const [DEFAULT_USAGE_TIMEOUT_MS, MIN_USAGE_TIMEOUT_MS, MAX_USAGE_TIMEOUT_MS] = [20_000, 100, 600_000];
-export type UsageOptions = { [K in keyof CollectUsageOptions]?: CollectUsageOptions[K] | undefined };
+type UsageOptions = { [K in keyof CollectUsageOptions]?: CollectUsageOptions[K] | undefined };
 export function usage(config: Config, opts: UsageOptions = {}): Promise<UsageReport> {
   const { timeoutMs = DEFAULT_USAGE_TIMEOUT_MS, sources = defaultSources, ...rest } = opts;
   return collectUsage(config, { ...rest, timeoutMs, sources });
@@ -49,7 +48,7 @@ export function usageTimeoutMs(timeout: string | number | undefined): number | u
   return ms;
 }
 
-export type UsageOpOptions = Pick<UsageOptions, "timeoutMs" | "cwd" | "env" | "signal"> & {
+type UsageOpOptions = Pick<UsageOptions, "timeoutMs" | "cwd" | "env" | "signal"> & {
   workers?: string[] | undefined;
   timeout?: string | undefined;
   usage?: typeof usage | undefined;

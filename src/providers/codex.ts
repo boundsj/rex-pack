@@ -22,7 +22,7 @@ const routing = z.object({ chatgptAccountId: z.unknown().optional() }).nullish()
 const accountSchema = z.object({ account, requiresOpenaiAuth: z.boolean(), workspaceRouting: routing });
 
 /** A private, stable digest of the signed-in account and workspace. Null when Codex reports too little. */
-export function codexAccountFingerprint(read: z.infer<typeof accountSchema>): string | null {
+function codexAccountFingerprint(read: z.infer<typeof accountSchema>): string | null {
   const routed = read.workspaceRouting?.chatgptAccountId;
   const chatgptAccountId = typeof routed === "string" && routed !== "" ? routed : null;
   const email = read.account?.email || null;
@@ -89,7 +89,7 @@ const CAPABILITIES = { approvals: true, questions: true, interrupt: true };
 const said = (what: string) => `Codex reports the turn ${what}`;
 const withFailure = (failure: Failure | undefined) => (failure ? { failure } : {});
 
-export class CodexSession implements Session.ProviderSession {
+class CodexSession implements Session.ProviderSession {
   private readonly spec: HostSpec;
   private readonly hooks: Session.SessionHooks;
   private proc: RpcProcess | undefined;

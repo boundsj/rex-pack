@@ -22,9 +22,9 @@ export interface AcpAgent {
 
 type Trust = { trust?: Partial<HostSpec["trust"]> };
 type SessionSpec = Pick<HostSpec, "command" | "workdir" | "jobDir" | "model" | "effort"> & Trust;
-export type ToolEventPayload = Omit<Extract<SessionEvent, { type: "tool" }>, "type" | "nativeTurnId">;
+type ToolEventPayload = Omit<Extract<SessionEvent, { type: "tool" }>, "type" | "nativeTurnId">;
 type Fields<K extends string, T> = { [key in K]?: T | undefined };
-export type AcpToolInput = { toolCallId: string } & Fields<"title" | "kind" | "status", string | null> &
+type AcpToolInput = { toolCallId: string } & Fields<"title" | "kind" | "status", string | null> &
   Fields<"locations" | "rawInput" | "rawOutput" | "content" | "progress", unknown>;
 
 const id = z.string().min(1);
@@ -102,7 +102,7 @@ function toolProgress(value: unknown): ToolProgress | undefined {
 }
 
 /** Maps an ACP tool call to a tool event, filling a sparse update's gaps from the previous payload. */
-export function mapAcpToolCall(input: AcpToolInput, previous?: Partial<ToolEventPayload>): ToolEventPayload {
+function mapAcpToolCall(input: AcpToolInput, previous?: Partial<ToolEventPayload>): ToolEventPayload {
   const status = input.status === "completed" || input.status === "failed" ? input.status : "started";
   const sparse = !input.kind;
   const prior = previous?.kind === "test" || previous?.kind === "run" ? "execute" : ACP_KIND[previous?.kind ?? "other"];

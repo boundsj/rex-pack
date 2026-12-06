@@ -6,19 +6,12 @@ import { redactSecrets } from "../secrets.ts";
 export { redactSecrets };
 
 /** Control characters plus Trojan Source bidi overrides and isolates, written as ASCII escapes. */
-export const UNSAFE_TEXT_RE = /[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu;
+const UNSAFE_TEXT_RE = /[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu;
 export const replaceUnsafeText = (text: string): string => text.replace(UNSAFE_TEXT_RE, "?");
 
 export const REX_SERVER_TARGET = "rex-server" as const;
-export const TARGET_STATUSES = [
-  "planned",
-  "skipped",
-  "failed",
-  "updated",
-  "already_latest",
-  "restart_pending",
-] as const;
-export const INSTALL_METHODS = [
+const TARGET_STATUSES = ["planned", "skipped", "failed", "updated", "already_latest", "restart_pending"] as const;
+const INSTALL_METHODS = [
   "native",
   "mise",
   "npm",
@@ -30,7 +23,7 @@ export const INSTALL_METHODS = [
   "custom_wrapper",
   "unknown",
 ] as const;
-export const SKIP_REASONS = [
+const SKIP_REASONS = [
   "not_installed",
   "in_use",
   "custom_wrapper",
@@ -43,7 +36,7 @@ export const SKIP_REASONS = [
   "user_declined",
   "host_unreachable",
 ] as const;
-export const REX_SERVICE_MANAGERS = ["launchd", "systemd-user", "rex-app", "none", "unknown"] as const;
+const REX_SERVICE_MANAGERS = ["launchd", "systemd-user", "rex-app", "none", "unknown"] as const;
 const OS_VALUES = ["darwin", "linux", "freebsd", "unknown"] as const;
 const ARCH_VALUES = ["arm64", "amd64", "unknown"] as const;
 
@@ -180,7 +173,7 @@ const warnings = z.array(z.string()).optional();
 const HostStatusSchema = z.enum(["ok", "unreachable", "probe_failed"]);
 export type HostStatus = z.infer<typeof HostStatusSchema>;
 
-export const PublicTargetPlanSchema = z.object({
+const PublicTargetPlanSchema = z.object({
   targetId: z.string(),
   kind: z.enum(["cli", "rex-server"]),
   label: z.string(),
@@ -211,13 +204,13 @@ const runFields = {
   warnings,
   cleanupWarnings: warnings,
 };
-export const PublicHostPlanSchema = z.object({
+const PublicHostPlanSchema = z.object({
   ...hostFields,
   selector: text,
   targets: z.array(PublicTargetPlanSchema),
 });
-export const UpdatePlanSchema = z.object({ ...runFields, createdAt: z.string(), hosts: z.array(PublicHostPlanSchema) });
-export const TargetResultSchema = z.object({
+const UpdatePlanSchema = z.object({ ...runFields, createdAt: z.string(), hosts: z.array(PublicHostPlanSchema) });
+const TargetResultSchema = z.object({
   targetId: z.string(),
   label: z.string(),
   status: z.enum(TARGET_STATUSES),
@@ -232,8 +225,8 @@ export const TargetResultSchema = z.object({
   durationMs: z.number().nullable(),
   logPath: text,
 });
-export const HostReportSchema = z.object({ ...hostFields, results: z.array(TargetResultSchema) });
-export const UpdateReportSchema = z.object({
+const HostReportSchema = z.object({ ...hostFields, results: z.array(TargetResultSchema) });
+const UpdateReportSchema = z.object({
   ...runFields,
   startedAt: z.string(),
   finishedAt: z.string(),
@@ -241,10 +234,10 @@ export const UpdateReportSchema = z.object({
   hosts: z.array(HostReportSchema),
 });
 
-export type PublicTargetPlan = z.infer<typeof PublicTargetPlanSchema>;
-export type PublicHostPlan = z.infer<typeof PublicHostPlanSchema>;
-export type PublicUpdatePlan = z.infer<typeof UpdatePlanSchema>;
-export type PublicUpdateReport = z.infer<typeof UpdateReportSchema>;
+type PublicTargetPlan = z.infer<typeof PublicTargetPlanSchema>;
+type PublicHostPlan = z.infer<typeof PublicHostPlanSchema>;
+type PublicUpdatePlan = z.infer<typeof UpdatePlanSchema>;
+type PublicUpdateReport = z.infer<typeof UpdateReportSchema>;
 export type TargetPlan = PublicTargetPlan & { action: ExecAction | null; mergedTargetIds?: string[] };
 export type HostPlan = Omit<PublicHostPlan, "targets"> & { targets: TargetPlan[] };
 export type UpdatePlan = Omit<PublicUpdatePlan, "hosts"> & { hosts: HostPlan[] };
@@ -318,7 +311,7 @@ const hostExtras = (h: {
   cleanupWarnings: redList(h.cleanupWarnings),
 });
 
-export function toPublicTargetPlan(plan: TargetPlan): PublicTargetPlan {
+function toPublicTargetPlan(plan: TargetPlan): PublicTargetPlan {
   const command = plan.action ? formatDisplayCommand(plan.action) : red(plan.displayCommand);
   return PublicTargetPlanSchema.parse({
     ...plan,
@@ -330,7 +323,7 @@ export function toPublicTargetPlan(plan: TargetPlan): PublicTargetPlan {
   });
 }
 
-export function toPublicHostPlan(host: HostPlan): PublicHostPlan {
+function toPublicHostPlan(host: HostPlan): PublicHostPlan {
   return PublicHostPlanSchema.parse({
     ...host,
     ...hostExtras(host),

@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { nonTerminal } from "../jobs.ts";
+import { nonTerminal } from "../lifecycle.ts";
 import { Store } from "../store.ts";
 import { isShimPath, resolveNonShimCommand, runSupervised } from "../sys/process.ts";
 import { parseVersion } from "./adapters.ts";
@@ -44,13 +44,12 @@ import {
   type TargetSpec,
 } from "./types.ts";
 
-export type { RestartOptions, RexRestartResult, RexStatusInfo };
-export interface ActiveRexSessions {
+interface ActiveRexSessions {
   count: number | null;
   unknown: boolean;
   sessionIds: string[];
 }
-export interface ReadVersionOptions {
+interface ReadVersionOptions {
   miseTool?: string | null;
   binaryPath?: string | null;
   stableLinkPath?: string | null;
@@ -68,11 +67,11 @@ export interface HostRunner {
   unresolvedCleanupWarnings?(): string[];
 }
 
-export type JobCheck = { state: string; pairs: Array<[provider: string, worker: string, count: number]> };
+type JobCheck = { state: string; pairs: Array<[provider: string, worker: string, count: number]> };
 export type Command = { file: string; args: string[]; env: Record<string, string | null>; cwd: string | null };
 const KEG_PATH = /\/Cellar\/[^/]+\/[^/]+\//;
 
-export async function runCommand(
+async function runCommand(
   file: string,
   args: string[],
   opts: ExecOpts & { env: NodeJS.ProcessEnv; cwd: string; cap?: number },
@@ -149,7 +148,7 @@ export function localRexExec(opts: { bin?: string; env?: NodeJS.ProcessEnv } = {
   };
 }
 
-export function localActiveJobs(dbPath: string): JobCheck {
+function localActiveJobs(dbPath: string): JobCheck {
   if (!existsSync(dbPath)) return { state: "absent", pairs: [] };
   try {
     const store = Store.readOnly(dbPath);
@@ -221,7 +220,7 @@ function failedInventory(targets: TargetSpec[], hostLabel: string, error: string
   };
 }
 
-export function inventoryFromProbe(
+function inventoryFromProbe(
   raw: unknown,
   targets: TargetSpec[],
   hostLabel: string,
@@ -410,7 +409,7 @@ export abstract class BaseRunner implements HostRunner {
   }
 }
 
-export interface LocalRunnerOptions {
+interface LocalRunnerOptions {
   hostLabel?: string;
   env?: NodeJS.ProcessEnv;
   rex?: RexExec;

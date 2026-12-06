@@ -4,7 +4,7 @@ import type { SessionEvent } from "../protocol/session.ts";
 import { type GroupIdentity, processInfo, reapGroup } from "../sys/process.ts";
 import { JsonRpc, type RpcId, RpcTransportError } from "./jsonrpc.ts";
 
-export interface RpcProcessOptions {
+interface RpcProcessOptions {
   label: string;
   command: string;
   args: readonly string[];

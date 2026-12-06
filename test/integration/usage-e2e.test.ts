@@ -22,7 +22,7 @@ import { fakeClaudeCli } from "../helpers/fake-claude-cli.ts";
 import { DIST_CLI, tempDir } from "../helpers/mcp-harness.ts";
 
 const FIXTURES = fileURLToPath(new URL("../fixtures/usage/", import.meta.url));
-const FAKE_CODEX = fileURLToPath(new URL("../fake-codex.ts", import.meta.url));
+const FAKE_CODEX = fileURLToPath(new URL("../helpers/fake-codex.ts", import.meta.url));
 const SECRET = "sk-ant-e2e-SECRET1234567890abcdef";
 const EMAIL = "person@example.test";
 const ACCOUNT_ID = "11111111-2222-3333-4444-555555555555";

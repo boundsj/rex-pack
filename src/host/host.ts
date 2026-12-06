@@ -28,7 +28,7 @@ type ActiveTurn = retry.ActiveTurn;
 type Ended = retry.Ended;
 type Exited = Extract<SessionEvent, { type: "exited" }>;
 type Factory = (spec: proto.HostSpec, hooks: SessionHooks) => ProviderSession;
-export interface HostOptions extends retry.RetryOptions {
+interface HostOptions extends retry.RetryOptions {
   openTimeoutMs?: number;
   steerDeadlineMs?: number;
 }

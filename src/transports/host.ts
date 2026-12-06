@@ -56,15 +56,7 @@ import {
 } from "./host-process.ts";
 import { pruneInspection } from "./host-prune.ts";
 
-export {
-  chainState,
-  deadHostReason,
-  providerExitUnconfirmed,
-  type ResumePlan,
-  SEND_BUDGET_MS,
-  sentNothing,
-  undeliveredRequests,
-} from "./host-process.ts";
+export type { ResumePlan } from "./host-process.ts";
 
 type Takeover = Extract<ResumeDecision, { action: "resume" | "restore_wait" }>;
 const MAX = Number.MAX_SAFE_INTEGER;

@@ -18,7 +18,7 @@ export interface FleetHost {
   conflictError?: string | null;
 }
 
-export interface DiscoverFleetOptions {
+interface DiscoverFleetOptions {
   localOnly?: boolean;
   hosts?: string[];
   timeoutMs?: number;
@@ -26,7 +26,7 @@ export interface DiscoverFleetOptions {
   localLabel?: string;
 }
 
-export interface FleetDiscovery {
+interface FleetDiscovery {
   hosts: FleetHost[];
   warnings: string[];
   discoveryError?: string | null;
@@ -76,7 +76,7 @@ function urlKey(raw: string, keepUser: boolean): string {
   return keepUser ? `${at[1]}@${at[2]!.toLowerCase()}` : at[2]!.toLowerCase();
 }
 
-export const normalizeEndpoint = (raw: string): string => urlKey(raw, false);
+const normalizeEndpoint = (raw: string): string => urlKey(raw, false);
 const routingKey = (raw: string): string => urlKey(raw, true);
 const endpointHostname = (raw: string): string | null =>
   URL.canParse(raw.trim()) ? new URL(raw.trim()).hostname.toLowerCase().replace(/^\[|\]$/g, "") || null : null;

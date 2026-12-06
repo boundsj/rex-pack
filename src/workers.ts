@@ -8,10 +8,10 @@ import { isExecutableFile, resolveCommand, searchPath } from "./sys/process.ts";
 
 export const CLAUDE_WORKER = fileURLToPath(new URL("../libexec/claude-worker", import.meta.url));
 /** Pi extension that reports Pi's state to Rex (Pi has no built-in Rex status). */
-export const PI_REX_STATUS = fileURLToPath(new URL("../extensions/pi-rex-status.ts", import.meta.url));
+const PI_REX_STATUS = fileURLToPath(new URL("../extensions/pi-rex-status.ts", import.meta.url));
 export type Kind = "claude" | "codex" | "grok" | "gemini" | "muse";
 
-export interface Adapter {
+interface Adapter {
   name: string;
   label: string;
   /** Driver kind for known startup dialogs; omitted for a generic agent that reports Rex status itself. */
@@ -134,8 +134,8 @@ const aliases: Record<string, string> = { "claude-code": "claude", neon: "agy", 
 /** The model a worker runs when none is picked: whatever its CLI is set up to use. */
 export const CLI_DEFAULT = "cli-default";
 
-export type RetryPolicy = { usageLimits: boolean; afterInterruption: boolean };
-export type RetryOverrides = Partial<RetryPolicy>;
+type RetryPolicy = { usageLimits: boolean; afterInterruption: boolean };
+type RetryOverrides = Partial<RetryPolicy>;
 
 export interface Worker {
   name: string;

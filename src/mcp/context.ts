@@ -54,7 +54,7 @@ export interface CallerContext {
   http?: HttpCallerApi;
 }
 
-export interface HttpCallerApi {
+interface HttpCallerApi {
   dirDescription: string;
   activeSession: () => RexSessionInfo | null;
   resolveSessionTarget: (sessionArg: string) => Promise<RexSessionInfo>;
@@ -63,7 +63,7 @@ export interface HttpCallerApi {
   openPruneCtx: (dryRun: boolean) => OpenedCtx | null;
 }
 
-export class ConfigReadError extends Error {
+class ConfigReadError extends Error {
   constructor(path: string) {
     super(
       `invalid rex-pack config: ${path} could not be read or parsed; run \`rex-pack config\` in a terminal to see why`,
@@ -73,7 +73,7 @@ export class ConfigReadError extends Error {
 }
 
 /** SAFETY: Node's JSON errors quote the rejected input, which may hold a credential redaction can't spot. */
-export function safeConfigLoader(read: () => Config): () => Config {
+function safeConfigLoader(read: () => Config): () => Config {
   return () => {
     try {
       return read();
@@ -102,7 +102,7 @@ function localPath(uri: string): string | null {
 const LenientRoots = z.looseObject({ roots: z.array(z.unknown()) });
 
 /** PROTOCOL: not listRoots(), whose schema rejects the whole list over one odd entry. Never throws. */
-export async function firstRootDir(server: McpServer, timeoutMs = 2_000, signal?: AbortSignal): Promise<string | null> {
+async function firstRootDir(server: McpServer, timeoutMs = 2_000, signal?: AbortSignal): Promise<string | null> {
   if (!server.server.getClientCapabilities()?.roots || signal?.aborted) return null;
   let roots: unknown[];
   try {

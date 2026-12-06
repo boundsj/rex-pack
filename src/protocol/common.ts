@@ -14,7 +14,7 @@ export const PROVIDER_LABELS: Record<ProviderId, string> = {
 export const Approvals = z.enum(["auto", "ask"]);
 export type Approvals = z.infer<typeof Approvals>;
 
-export const FailureClass = z.enum([
+const FailureClass = z.enum([
   "sign_in",
   "not_installed",
   "usage_limit",
@@ -23,7 +23,6 @@ export const FailureClass = z.enum([
   "provider",
   "transport",
 ]);
-export type FailureClass = z.infer<typeof FailureClass>;
 
 export const Failure = z.strictObject({
   class: FailureClass,
@@ -45,7 +44,7 @@ export const OVERDUE_RESET_CAP_MS = 24 * 60 * 60 * 1_000;
 export const ISO_ZONED =
   /\b(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})(?![\w:])/i;
 
-export type ResetWindowResult =
+type ResetWindowResult =
   | { ok: true; resetAtMs: number; delayMs: number }
   | { ok: false; reason: "invalid" | "overdue" };
 

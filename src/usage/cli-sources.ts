@@ -152,6 +152,3 @@ export const grokUsage: T.UsageSource = async (account, ctx) => {
   const json = run.code === 0 && parseJson(run.stdout) !== undefined;
   return fail(json ? "grok's usage format isn't verified yet." : COULDNT_READ);
 };
-
-export const piUsage = T.unsupportedSource("pi");
-export const opencodeUsage = T.unsupportedSource("opencode");

@@ -1,6 +1,6 @@
 import { ISO_ZONED } from "../protocol/common.ts";
 
-export { OVERDUE_RESET_CAP_MS, type ResetWindowResult, validateResetWindow } from "../protocol/common.ts";
+export { OVERDUE_RESET_CAP_MS, validateResetWindow } from "../protocol/common.ts";
 
 // Added whenever the parsed text drops seconds, so we never wake a few seconds early.
 const SECONDS_MARGIN_MS = 60_000;

@@ -107,12 +107,12 @@ export const CLI_ADAPTERS = {
   },
 } as const satisfies Record<string, CliTargetAdapter>;
 
-export type BuiltinCliTarget = keyof typeof CLI_ADAPTERS;
-export const BUILTIN_CLI_TARGETS = Object.keys(CLI_ADAPTERS) as BuiltinCliTarget[];
+type BuiltinCliTarget = keyof typeof CLI_ADAPTERS;
+const BUILTIN_CLI_TARGETS = Object.keys(CLI_ADAPTERS) as BuiltinCliTarget[];
 const adapterOf = (cli: string): CliTargetAdapter | undefined =>
   (CLI_ADAPTERS as Record<string, CliTargetAdapter>)[cli];
-export const isBuiltinCliTarget = (v: string): v is BuiltinCliTarget => adapterOf(v) !== undefined;
-export const TARGET_ALIASES: Readonly<Record<string, string>> = Object.fromEntries([
+const isBuiltinCliTarget = (v: string): v is BuiltinCliTarget => adapterOf(v) !== undefined;
+const TARGET_ALIASES: Readonly<Record<string, string>> = Object.fromEntries([
   ...BUILTIN_CLI_TARGETS.flatMap((id) => (adapterOf(id)?.aliases ?? []).map((a) => [a, id])),
   ["rex", REX_SERVER_TARGET],
 ]);

@@ -3,13 +3,16 @@
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { LOCK_REGISTRY_FILE, lockKey, readLockClaim, takeLockSync, type LockTarget } from "../src/sys/locks.ts";
+import { LOCK_REGISTRY_FILE, type LockTarget, lockKey, readLockClaim, takeLockSync } from "../../src/sys/locks.ts";
 
 function registry(target: LockTarget): { db: DatabaseSync; name: string } {
   const key = lockKey(target);
   // Taking and releasing the lock once makes sure the file and table exist.
   if (readLockClaim(key) === null) takeLockSync(key)();
-  return { db: new DatabaseSync(join(realpathSync(key.registry), LOCK_REGISTRY_FILE), { timeout: 5000 }), name: key.name };
+  return {
+    db: new DatabaseSync(join(realpathSync(key.registry), LOCK_REGISTRY_FILE), { timeout: 5000 }),
+    name: key.name,
+  };
 }
 
 /** Move the key's current claim's acquisition time `ageMs` into the past. */
@@ -24,7 +27,10 @@ export function backdateClaim(target: LockTarget, ageMs: number): void {
 }
 
 /** Write a claim as another holder would have left it. Replaces any current claim for the key. */
-export function seedClaim(target: LockTarget, claim: { pid: number; startedAt?: string | null; ageMs: number }): bigint {
+export function seedClaim(
+  target: LockTarget,
+  claim: { pid: number; startedAt?: string | null; ageMs: number },
+): bigint {
   const { db, name } = registry(target);
   try {
     db.prepare("DELETE FROM claims WHERE lock_key = ?").run(name);

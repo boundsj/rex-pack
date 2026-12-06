@@ -15,7 +15,6 @@ import { claudePaneCommand } from "./claude-pane.ts";
 import { createCodexSession } from "./codex.ts";
 import { MuseSession } from "./muse.ts";
 
-export { PROVIDER_IDS, type ProviderId };
 export type AuthStatus = "signed_in" | "signed_out" | "unverified";
 type PaneCommand = { command: string; args: string[] };
 

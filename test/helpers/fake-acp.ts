@@ -8,10 +8,12 @@ const report = process.argv[3];
 const provider = process.argv[4] ?? "grok";
 const jobDir = process.argv[5];
 const opencode = provider === "opencode";
-const fixture = JSON.parse(readFileSync(
-  new URL(opencode ? "fixtures/opencode-acp.json" : "fixtures/grok-acp.json", import.meta.url),
-  "utf8",
-));
+const fixture = JSON.parse(
+  readFileSync(
+    new URL(opencode ? "../fixtures/opencode-acp.json" : "../fixtures/grok-acp.json", import.meta.url),
+    "utf8",
+  ),
+);
 const initializeResult = structuredClone(fixture.initialize);
 if (opencode && mode === "opencode-no-add-dir") {
   delete initializeResult.agentCapabilities.sessionCapabilities.additionalDirectories;
@@ -26,7 +28,7 @@ let step = 0;
 let cancelling = false;
 
 function send(frame: object): void {
-  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
 }
 
 function finish(stopReason = "end_turn"): void {
@@ -42,22 +44,29 @@ function chunk(text: string, session = sessionId): void {
 }
 
 function permission(requestId: number, path?: string, command?: string, bare = false): void {
-  send({ id: requestId, method: "session/request_permission", params: {
-    sessionId,
-    // Some agents send only the call ID and leave the details to earlier updates.
-    toolCall: bare ? { toolCallId: "call-1" } : {
-      toolCallId: "call-1", title: path ? "Write report" : "Run date",
-      kind: path ? "edit" : "execute",
-      rawInput: path ? { variant: "Write", file_path: path } : { variant: "Bash", command: command ?? "date" },
-      ...(path ? { locations: [{ path }] } : {}),
+  send({
+    id: requestId,
+    method: "session/request_permission",
+    params: {
+      sessionId,
+      // Some agents send only the call ID and leave the details to earlier updates.
+      toolCall: bare
+        ? { toolCallId: "call-1" }
+        : {
+            toolCallId: "call-1",
+            title: path ? "Write report" : "Run date",
+            kind: path ? "edit" : "execute",
+            rawInput: path ? { variant: "Write", file_path: path } : { variant: "Bash", command: command ?? "date" },
+            ...(path ? { locations: [{ path }] } : {}),
+          },
+      options: [
+        { kind: "allow_always", optionId: "standing-yes" },
+        { kind: "reject_always", optionId: "standing-no" },
+        { kind: "allow_once", optionId: "one-yes" },
+        { kind: "reject_once", optionId: "one-no" },
+      ],
     },
-    options: [
-      { kind: "allow_always", optionId: "standing-yes" },
-      { kind: "reject_always", optionId: "standing-no" },
-      { kind: "allow_once", optionId: "one-yes" },
-      { kind: "reject_once", optionId: "one-no" },
-    ],
-  } });
+  });
 }
 
 function opencodeUpdate(update: object): void {
@@ -65,17 +74,21 @@ function opencodeUpdate(update: object): void {
 }
 
 function opencodePermission(requestId: number, toolCall: object): void {
-  send({ id: requestId, method: "session/request_permission", params: {
-    sessionId,
-    toolCall,
-    // OpenCode 2.4.3 sends one-shot and standing choices; Rex may only use the one-shot pair.
-    options: [
-      { kind: "allow_always", optionId: "always" },
-      { kind: "reject_always", optionId: "reject-always" },
-      { kind: "allow_once", optionId: "once" },
-      { kind: "reject_once", optionId: "reject" },
-    ],
-  } });
+  send({
+    id: requestId,
+    method: "session/request_permission",
+    params: {
+      sessionId,
+      toolCall,
+      // OpenCode 2.4.3 sends one-shot and standing choices; Rex may only use the one-shot pair.
+      options: [
+        { kind: "allow_always", optionId: "always" },
+        { kind: "reject_always", optionId: "reject-always" },
+        { kind: "allow_once", optionId: "once" },
+        { kind: "reject_once", optionId: "reject" },
+      ],
+    },
+  });
 }
 
 function opencodeEdit(callId: string, path: string, status: string, rawInput: object = {}): void {
@@ -117,7 +130,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.equal(stage, "session/new");
       if (opencode) {
         assert.deepEqual(params, {
-          cwd: process.cwd(), mcpServers: [],
+          cwd: process.cwd(),
+          mcpServers: [],
           ...(mode === "opencode-no-add-dir" ? {} : { additionalDirectories: [jobDir] }),
         });
         stage = "ready";
@@ -125,7 +139,8 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ id, result: fixture.session });
       } else {
         assert.deepEqual(params, {
-          cwd: process.cwd(), mcpServers: [],
+          cwd: process.cwd(),
+          mcpServers: [],
         });
         stage = "ready";
         send({ method: "_x.ai/session/setup", params: { phase: "fixture" } });
@@ -139,19 +154,27 @@ for await (const line of createInterface({ input: process.stdin })) {
         break;
       }
       if (opencode) {
-        assert.deepEqual(params, step === 0
-          ? { sessionId, configId: "model", value: opencodeModel }
-          : { sessionId, configId: "effort", value: opencodeEffort });
+        assert.deepEqual(
+          params,
+          step === 0
+            ? { sessionId, configId: "model", value: opencodeModel }
+            : { sessionId, configId: "effort", value: opencodeEffort },
+        );
         step++;
-        fixture.session.configOptions.find((option: { id: string }) => option.id === params.configId).currentValue = params.value;
+        fixture.session.configOptions.find((option: { id: string }) => option.id === params.configId).currentValue =
+          params.value;
         send({ id, result: { configOptions: fixture.session.configOptions } });
         break;
       }
-      assert.deepEqual(params, step === 0
-        ? { sessionId, configId: "model", value: "grok-4.6" }
-        : { sessionId, configId: "reasoning_effort", value: "low" });
+      assert.deepEqual(
+        params,
+        step === 0
+          ? { sessionId, configId: "model", value: "grok-4.6" }
+          : { sessionId, configId: "reasoning_effort", value: "low" },
+      );
       step++;
-      fixture.session.configOptions.find((option: { id: string }) => option.id === params.configId).currentValue = params.value;
+      fixture.session.configOptions.find((option: { id: string }) => option.id === params.configId).currentValue =
+        params.value;
       send({ id, result: { configOptions: fixture.session.configOptions } });
       break;
     }
@@ -162,7 +185,6 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.equal(type, "text");
       promptId = id;
       if (opencode) {
-        const other = join(process.cwd(), "other.md");
         if (mode === "opencode-auth") {
           send({ id, error: { code: -32000, message: "Authentication required" } });
         } else if (mode === "opencode-invalid-key") {
@@ -172,19 +194,32 @@ for await (const line of createInterface({ input: process.stdin })) {
         } else if (mode === "opencode-permissions" && text === "permissions") {
           opencodeEdit("call-report", report, "pending");
           opencodePermission(101, {
-            toolCallId: "call-report", name: "write", title: "write", kind: "edit",
+            toolCallId: "call-report",
+            name: "write",
+            title: "write",
+            kind: "edit",
             locations: [{ path: report }],
             rawInput: { path: report, content: "report body\n" },
             content: [{ type: "diff", path: report, diff: "@@ -1 +1 @@\n-a\n+b\n" }],
           });
         } else if (mode === "opencode-content-paths" && text === "content-paths") {
           opencodeUpdate({
-            sessionUpdate: "tool_call", toolCallId: "call-content-only", name: "write", title: "write",
-            kind: "edit", status: "pending", locations: [], rawInput: {},
+            sessionUpdate: "tool_call",
+            toolCallId: "call-content-only",
+            name: "write",
+            title: "write",
+            kind: "edit",
+            status: "pending",
+            locations: [],
+            rawInput: {},
           });
           opencodePermission(401, {
-            toolCallId: "call-content-only", name: "write", title: "write", kind: "edit",
-            locations: [], rawInput: { path: report, content: "no\n" },
+            toolCallId: "call-content-only",
+            name: "write",
+            title: "write",
+            kind: "edit",
+            locations: [],
+            rawInput: { path: report, content: "no\n" },
             content: [{ type: "diff", path: report, diff: "@@ -1 +1 @@\n-a\n+b\n" }],
           });
         } else if (mode.startsWith("opencode-report-") && text === "negative") {
@@ -202,8 +237,12 @@ for await (const line of createInterface({ input: process.stdin })) {
           if (mode === "opencode-report-audit-failure") mkdirSync(join(jobDir, "approvals.log"));
           opencodeEdit("call-negative", target, "pending");
           opencodePermission(301, {
-            toolCallId: "call-negative", name: "write", title: "write", kind: "edit",
-            locations: [{ path: target }], rawInput: { path: target, content: "no\n" },
+            toolCallId: "call-negative",
+            name: "write",
+            title: "write",
+            kind: "edit",
+            locations: [{ path: target }],
+            rawInput: { path: target, content: "no\n" },
           });
         } else {
           assert.fail(`Unexpected OpenCode prompt (${mode}): ${text}`);
@@ -232,35 +271,61 @@ for await (const line of createInterface({ input: process.stdin })) {
       } else if (text === "tools") {
         const update = (payload: object) => send({ method: "session/update", params: { sessionId, update: payload } });
         update({
-          sessionUpdate: "tool_call", toolCallId: "t-test", title: "Run pytest", kind: "execute", status: "pending",
+          sessionUpdate: "tool_call",
+          toolCallId: "t-test",
+          title: "Run pytest",
+          kind: "execute",
+          status: "pending",
           rawInput: { command: "pytest -q --token PRIVATE_MARKER" },
         });
         update({
-          sessionUpdate: "tool_call_update", toolCallId: "t-test", status: "in_progress",
+          sessionUpdate: "tool_call_update",
+          toolCallId: "t-test",
+          status: "in_progress",
           progress: { current: 1, total: 2, label: "testing" },
         });
         update({
-          sessionUpdate: "tool_call_update", toolCallId: "t-test", status: "completed",
+          sessionUpdate: "tool_call_update",
+          toolCallId: "t-test",
+          status: "completed",
           rawOutput: { exitCode: 1, durationMs: 310, stdout: "=== 1 failed, 2 passed in 0.31s ===\n" },
         });
         update({
-          sessionUpdate: "tool_call", toolCallId: "t-edit", title: "Edit src/a.ts", kind: "edit", status: "in_progress",
+          sessionUpdate: "tool_call",
+          toolCallId: "t-edit",
+          title: "Edit src/a.ts",
+          kind: "edit",
+          status: "in_progress",
           locations: [{ path: "src/a.ts" }],
         });
         update({
-          sessionUpdate: "tool_call_update", toolCallId: "t-edit", status: "completed",
+          sessionUpdate: "tool_call_update",
+          toolCallId: "t-edit",
+          status: "completed",
           content: [{ type: "diff", path: "src/a.ts", diff: "@@ -1,1 +1,2 @@\n a\n+b\n" }],
         });
         update({
-          sessionUpdate: "tool_call", toolCallId: "t-move", title: "Move file", kind: "move", status: "completed",
+          sessionUpdate: "tool_call",
+          toolCallId: "t-move",
+          title: "Move file",
+          kind: "move",
+          status: "completed",
           locations: [{ path: "/related" }, { path: "/old" }, { path: "/new" }],
         });
         update({
-          sessionUpdate: "tool_call", toolCallId: "t-fetch", title: "Fetch docs", kind: "fetch", status: "completed",
+          sessionUpdate: "tool_call",
+          toolCallId: "t-fetch",
+          title: "Fetch docs",
+          kind: "fetch",
+          status: "completed",
           rawInput: { url: "https://user:pass@example.test:8443/PRIVATE_MARKER?k=v" },
         });
         update({
-          sessionUpdate: "tool_call", toolCallId: "t-bad", title: "Malformed tool", kind: "execute", status: "completed",
+          sessionUpdate: "tool_call",
+          toolCallId: "t-bad",
+          title: "Malformed tool",
+          kind: "execute",
+          status: "completed",
           rawInput: { command: "custom-tool PRIVATE_MARKER" },
           rawOutput: { exitCode: 9007199254740992, durationMs: -5 },
           content: "not-an-array",
@@ -286,31 +351,55 @@ for await (const line of createInterface({ input: process.stdin })) {
           opencodeEdit("call-report", report, "completed", { path: report, content: "report body\n" });
           opencodeEdit("call-other", other, "pending");
           opencodePermission(102, {
-            toolCallId: "call-other", name: "write", title: "write", kind: "edit",
-            locations: [{ path: other }], rawInput: { path: other, content: "no\n" },
+            toolCallId: "call-other",
+            name: "write",
+            title: "write",
+            kind: "edit",
+            locations: [{ path: other }],
+            rawInput: { path: other, content: "no\n" },
           });
         } else if (id === 102) {
           assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "reject" } });
           opencodeUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-other", status: "failed" });
           opencodeUpdate({
-            sessionUpdate: "tool_call", toolCallId: "call-multi", name: "write", title: "write",
-            kind: "edit", status: "pending", locations: [], rawInput: {},
+            sessionUpdate: "tool_call",
+            toolCallId: "call-multi",
+            name: "write",
+            title: "write",
+            kind: "edit",
+            status: "pending",
+            locations: [],
+            rawInput: {},
           });
           opencodePermission(103, {
-            toolCallId: "call-multi", name: "write", title: "write", kind: "edit",
-            locations: [{ path: report }, { path: other }], rawInput: { path: report },
+            toolCallId: "call-multi",
+            name: "write",
+            title: "write",
+            kind: "edit",
+            locations: [{ path: report }, { path: other }],
+            rawInput: { path: report },
           });
         } else if (id === 103) {
           // More than one touched path is never an automatic report approval.
           assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "reject" } });
           opencodeUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-multi", status: "failed" });
           opencodeUpdate({
-            sessionUpdate: "tool_call", toolCallId: "call-shell", name: "bash", title: "bash",
-            kind: "execute", status: "pending", locations: [], rawInput: { command: "touch approved.txt" },
+            sessionUpdate: "tool_call",
+            toolCallId: "call-shell",
+            name: "bash",
+            title: "bash",
+            kind: "execute",
+            status: "pending",
+            locations: [],
+            rawInput: { command: "touch approved.txt" },
           });
           opencodePermission(104, {
-            toolCallId: "call-shell", name: "bash", title: "bash", kind: "execute",
-            locations: [], rawInput: { command: "touch approved.txt" },
+            toolCallId: "call-shell",
+            name: "bash",
+            title: "bash",
+            kind: "execute",
+            locations: [],
+            rawInput: { command: "touch approved.txt" },
           });
         } else if (id === 104) {
           assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "once" } });
@@ -318,11 +407,20 @@ for await (const line of createInterface({ input: process.stdin })) {
           opencodeUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-shell", status: "completed" });
           // A custom edit with the report target is not a positively identified built-in write.
           opencodeUpdate({
-            sessionUpdate: "tool_call", toolCallId: "call-unknown", name: "custom_write", title: "custom_write",
-            kind: "edit", status: "pending", locations: [], rawInput: {},
+            sessionUpdate: "tool_call",
+            toolCallId: "call-unknown",
+            name: "custom_write",
+            title: "custom_write",
+            kind: "edit",
+            status: "pending",
+            locations: [],
+            rawInput: {},
           });
           opencodePermission(105, {
-            toolCallId: "call-unknown", name: "custom_write", title: "custom_write", kind: "edit",
+            toolCallId: "call-unknown",
+            name: "custom_write",
+            title: "custom_write",
+            kind: "edit",
             locations: [{ path: report }],
             rawInput: { path: report, content: "no\n" },
             content: [{ type: "diff", path: report, diff: "@@ -1 +1 @@\n-a\n+b\n" }],
@@ -336,11 +434,20 @@ for await (const line of createInterface({ input: process.stdin })) {
           opencodeUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-unknown", status: "failed" });
           // A built-in write whose diff also touches another path is not a single-target report edit.
           opencodeUpdate({
-            sessionUpdate: "tool_call", toolCallId: "call-content-other", name: "write", title: "write",
-            kind: "edit", status: "pending", locations: [], rawInput: {},
+            sessionUpdate: "tool_call",
+            toolCallId: "call-content-other",
+            name: "write",
+            title: "write",
+            kind: "edit",
+            status: "pending",
+            locations: [],
+            rawInput: {},
           });
           opencodePermission(106, {
-            toolCallId: "call-content-other", name: "write", title: "write", kind: "edit",
+            toolCallId: "call-content-other",
+            name: "write",
+            title: "write",
+            kind: "edit",
             locations: [{ path: report }],
             rawInput: { path: report, content: "no\n" },
             content: [
@@ -362,12 +469,22 @@ for await (const line of createInterface({ input: process.stdin })) {
           opencodeUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-content-only", status: "failed" });
           // A valid diff path plus an ambiguous entry still names what it can, and still asks.
           opencodeUpdate({
-            sessionUpdate: "tool_call", toolCallId: "call-content-ambiguous", name: "write", title: "write",
-            kind: "edit", status: "pending", locations: [], rawInput: {},
+            sessionUpdate: "tool_call",
+            toolCallId: "call-content-ambiguous",
+            name: "write",
+            title: "write",
+            kind: "edit",
+            status: "pending",
+            locations: [],
+            rawInput: {},
           });
           opencodePermission(402, {
-            toolCallId: "call-content-ambiguous", name: "write", title: "write", kind: "edit",
-            locations: [{ path: report }], rawInput: { path: report, content: "no\n" },
+            toolCallId: "call-content-ambiguous",
+            name: "write",
+            title: "write",
+            kind: "edit",
+            locations: [{ path: report }],
+            rawInput: { path: report, content: "no\n" },
             content: [{ type: "diff", path: report, diff: "@@ -1 +1 @@\n-a\n+b\n" }, { type: "diff" }],
           });
         } else if (id === 402) {
@@ -388,14 +505,24 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       if (id === 99) {
         assert.deepEqual(error, { code: -32601, message: "Method not supported by rex-pack" });
-        send({ method: "session/update", params: { sessionId, update: {
-          sessionUpdate: "tool_call", toolCallId: "call-1", title: "Run date", kind: "execute", status: "pending",
-          rawInput: { command: "date" },
-        } } });
+        send({
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "call-1",
+              title: "Run date",
+              kind: "execute",
+              status: "pending",
+              rawInput: { command: "date" },
+            },
+          },
+        });
         permission(101, undefined, undefined, true);
       } else if (id === 101) {
         assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "one-yes" } });
-        permission(102, report + ".other");
+        permission(102, `${report}.other`);
       } else if (id === 102) {
         assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "one-no" } });
         permission(103, report);

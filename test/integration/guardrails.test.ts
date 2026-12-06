@@ -9,8 +9,7 @@ import { promisify } from "node:util";
 import { REPO, tempDir } from "../helpers/mcp-harness.ts";
 
 const run = promisify(execFile);
-const SCRIPT = join(REPO, "scripts", "check-guardrails.ts");
-const COPIED = ["src", "test", "skills", "libexec", "README.md", "package.json"];
+const COPIED = ["src", "test", "scripts", "skills", "libexec", "README.md", "package.json"];
 
 type Edit = (root: string) => void;
 
@@ -79,8 +78,14 @@ const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
   },
   {
     name: "a stale allowlist entry",
-    expect: /error stale-allowlist comments\/no-historical-tags test\/update-render\.test\.ts: no longer violates/,
-    change: (root) => edit(root, "test/update-render.test.ts", "// Round 1 review regressions\n", ""),
+    expect: /error stale-allowlist comments\/no-historical-tags test\/pack\.test\.ts: no longer violates/,
+    change: (root) =>
+      edit(
+        root,
+        "scripts/check-guardrails.ts",
+        "const LEGACY_ALLOWLIST: Record<string, readonly string[]> = {};",
+        'const LEGACY_ALLOWLIST: Record<string, readonly string[]> = { "comments/no-historical-tags": ["test/pack.test.ts"] };',
+      ),
   },
   {
     name: "a hardcoded provider list outside the registry",
@@ -104,9 +109,13 @@ const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
 
 async function guardrails(root: string): Promise<{ code: number; output: string }> {
   try {
-    const { stdout, stderr } = await run(process.execPath, ["--experimental-strip-types", "--no-warnings", SCRIPT], {
-      env: { ...process.env, REX_PACK_GUARDRAILS_ROOT: root },
-    });
+    const { stdout, stderr } = await run(
+      process.execPath,
+      ["--experimental-strip-types", "--no-warnings", join(root, "scripts", "check-guardrails.ts")],
+      {
+        env: { ...process.env, REX_PACK_GUARDRAILS_ROOT: root },
+      },
+    );
     return { code: 0, output: stdout + stderr };
   } catch (error) {
     const e = error as { code: number; stdout: string; stderr: string };

@@ -2,7 +2,7 @@ import * as fmt from "../ui/format.ts";
 import { LOCAL_ACCENT, LOW_LEFT, MID_LEFT, USAGE_ACCENTS, type UsageGroup, type UsageReport } from "./types.ts";
 
 const { bold, dim, displayWidth, paint, singleLine, stripTerminalEscapes, truncateWidth, wrapWidth } = fmt;
-export type ChartOptions = { width: number; color: boolean; utf8: boolean; timeZone?: string; now: number };
+type ChartOptions = { width: number; color: boolean; utf8: boolean; timeZone?: string; now: number };
 
 /** Width, color, and glyphs from the environment: plain ASCII without color off a TTY unless forced. */
 export function chartOptions(env: NodeJS.ProcessEnv, stdout: fmt.DetectStdout, flags: fmt.RenderFlags = {}) {

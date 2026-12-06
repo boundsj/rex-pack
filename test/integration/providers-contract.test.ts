@@ -43,9 +43,9 @@ import { type FakeClaudeScript, fakeClaudeCli, PLAN_AUTH_STATUS } from "../helpe
 
 const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 const CLAUDE_WORKER = here("../../libexec/claude-worker");
-const FAKE_CODEX = here("../fake-codex.ts");
-const FAKE_MUSE = here("../fake-muse.ts");
-const FAKE_ACP = here("../fake-acp.ts");
+const FAKE_CODEX = here("../helpers/fake-codex.ts");
+const FAKE_MUSE = here("../helpers/fake-muse.ts");
+const FAKE_ACP = here("../helpers/fake-acp.ts");
 
 type TurnEnd = Extract<SessionEvent, { type: "turn.ended" }>;
 type Spawned = Extract<SessionEvent, { type: "spawned" }>;

@@ -14,14 +14,11 @@ import { assertClaudeWritableSettings, checkLoadedClaudeSettings } from "./claud
 import { classifyClaudeFailure, missingClaudeSdk, ProviderFailure } from "./errors.ts";
 import { allowsClaudeReportWrite, asRecord, logReportWrite } from "./shared.ts";
 
-export { claudeAccountFingerprint } from "./claude-auth.ts";
-export { inspectClaudeTranscript } from "./claude-frames.ts";
-
 type QueryParams = { prompt: AsyncIterable<Sdk.SDKUserMessage>; options: Sdk.Options };
 type QueryCore = AsyncIterable<Sdk.SDKMessage> & Pick<Sdk.Query, "accountInfo" | "supportedModels">;
 // PROTOCOL: the pinned SDK implements getSettings and cancelAsyncMessage but omits them from Query's type.
 // cancelAsyncMessage resolves true when the queued message was dropped, false when already dequeued.
-export type ClaudeQuery = (params: QueryParams) => QueryCore &
+type ClaudeQuery = (params: QueryParams) => QueryCore &
   Pick<Sdk.Query, "interrupt" | "close"> & {
     initializationResult?(): Promise<frames.Init>;
     getSettings?(): Promise<unknown>;
@@ -30,7 +27,7 @@ export type ClaudeQuery = (params: QueryParams) => QueryCore &
 type ReadTranscript = (sessionId: string, options?: Sdk.GetSessionMessagesOptions) => Promise<Sdk.SessionMessage[]>;
 type Injected = { query?: ClaudeQuery; loadQuery?: () => Promise<ClaudeQuery>; getSessionMessages?: ReadTranscript };
 // `drainMs` bounds how long a turn waits for a result to cover input that could not be cancelled.
-export type ClaudeSessionOptions = Injected & { drainMs?: number };
+type ClaudeSessionOptions = Injected & { drainMs?: number };
 type Result = Extract<Sdk.SDKMessage, { type: "result" }>;
 type Running = ReturnType<ClaudeQuery>;
 type Ending = "completed" | "failed" | "interrupted";

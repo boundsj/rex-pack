@@ -4,14 +4,14 @@ import type { Config } from "../config.ts";
 import { safeErrorMessage } from "../ops.ts";
 import { maskArgs, sanitizeText } from "../secrets.ts";
 
-export { maskArgs, maskArgText, sanitizeText } from "../secrets.ts";
+export { sanitizeText } from "../secrets.ts";
 
 type Fields = Record<string, unknown>;
 const isRecord = (value: unknown): value is Fields =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
 /** Deep copy with every string sanitized and undefined fields dropped. Never mutates its input. */
-export function sanitize<T>(value: T): T {
+function sanitize<T>(value: T): T {
   if (typeof value === "string") return sanitizeText(value) as T;
   if (Array.isArray(value)) return value.map(sanitize) as T;
   if (!isRecord(value)) return value;
@@ -61,7 +61,7 @@ export function okResult(structured: Fields, text?: string): CallToolResult {
   return { content: [{ type: "text", text: shown }], structuredContent: safe };
 }
 
-export const errorMessage = (error: unknown): string => sanitizeText(safeErrorMessage(error));
+const errorMessage = (error: unknown): string => sanitizeText(safeErrorMessage(error));
 
 export function errResult(error: unknown): CallToolResult {
   return { isError: true, content: [{ type: "text", text: errorMessage(error) }] };

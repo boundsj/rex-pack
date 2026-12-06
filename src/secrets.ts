@@ -1,8 +1,6 @@
 import { singleLine, stripTerminalEscapes } from "./ui/format.ts";
 
-export { stripTerminalEscapes };
-
-export const MASK = "***";
+const MASK = "***";
 
 const words = (list: string) => new Set(list.split(" "));
 const CREDENTIAL_WORDS = words(

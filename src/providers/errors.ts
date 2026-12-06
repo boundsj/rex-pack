@@ -31,7 +31,7 @@ const tooLarge = (code: string | undefined, status: unknown, text = "") =>
 const NO_RETRY = "Retrying will not help; start a smaller task or a fresh";
 
 /** A usage limit with its reset time from structured data, else read from the message text. */
-export function usageLimit(message: string, code: string | null, reset?: unknown, retryable = true): Failure {
+function usageLimit(message: string, code: string | null, reset?: unknown, retryable = true): Failure {
   const date = typeof reset === "number" || typeof reset === "string" ? new Date(reset) : null;
   const resetAt = date && Number.isFinite(date.getTime()) ? date.toISOString() : parseResetTime(message);
   return { ...fail("usage_limit", message, code, retryable), ...(resetAt ? { resetAt } : {}) };
@@ -55,7 +55,7 @@ export function missingClaudeSdk(root: string): Failure {
 
 /** `text` is the result or assistant error text, used only to recognize an oversized request. */
 type Fields = Record<"code" | "text", string> & Record<"status" | "rejectedResetAt", number> & { transport: boolean };
-export type ClaudeFailureInput = Partial<Fields>;
+type ClaudeFailureInput = Partial<Fields>;
 
 const CLAUDE_SIGN_IN = /^(authentication_failed|oauth_org_not_allowed|account_on_hold|verification_required)$/;
 

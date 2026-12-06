@@ -12,7 +12,7 @@ type PaneState = Parameters<typeof render.statusOsc>[0];
 const LIVE = new Set(["starting", "working", "waiting"]);
 
 /** What the pane needs from the host that owns it. */
-export interface TerminalHost {
+interface TerminalHost {
   readonly stopping: boolean;
   readonly exited: boolean;
   readonly turnRunning: boolean;

@@ -11,7 +11,7 @@ export type HostLiveness = "alive" | "dead" | "unknown";
 const ignore = (): void => undefined;
 const errno = (error: unknown) => (error as NodeJS.ErrnoException).code;
 
-export const UTC_TAG = " UTC";
+const UTC_TAG = " UTC";
 
 /** `process.kill`, false when there is no such process (ESRCH). Other errors throw. */
 export function signalProcess(target: number, sig: NodeJS.Signals | 0): boolean {
@@ -206,11 +206,11 @@ export function spawnSupervised(command: string, args: string[], opts: SpawnOpti
 }
 
 /** Output kept per stream: the first `cap` characters, the last `cap` bytes, or stop the run past `cap` bytes. */
-export type OutputLimit = { cap: number; keep: "head" | "tail" | "stop" };
-export type RunOptions = SpawnOptions & { timeoutMs: number; signal?: AbortSignal | undefined; output: OutputLimit };
+type OutputLimit = { cap: number; keep: "head" | "tail" | "stop" };
+type RunOptions = SpawnOptions & { timeoutMs: number; signal?: AbortSignal | undefined; output: OutputLimit };
 type Flag = "timedOut" | "aborted" | "overflowed";
 type RunOutput = Record<"stdout" | "stderr", string>;
-export type SupervisedRun = Record<Flag, boolean> & RunOutput & { code: number | null; spawnError: unknown };
+type SupervisedRun = Record<Flag, boolean> & RunOutput & { code: number | null; spawnError: unknown };
 
 function collector({ cap, keep }: OutputLimit) {
   const chunks: Buffer[] = [];
