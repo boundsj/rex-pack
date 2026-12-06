@@ -26,7 +26,7 @@
       "src/transport.ts",
       "src/transports/**",
       "src/trust.ts",
-      "src/update/cli.ts",
+      "src/update/**",
       "src/usage/**",
       "src/workers.ts",
       "src/worktrees.ts",
@@ -70,7 +70,7 @@
   },
   "overrides": [
     {
-      "includes": ["src/secrets.ts", "src/ui/format.ts", "src/update/cli.ts"],
+      "includes": ["src/secrets.ts", "src/ui/format.ts"],
       "linter": { "rules": { "suspicious": { "noControlCharactersInRegex": "off" } } }
     }
   ]

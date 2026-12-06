@@ -8,10 +8,9 @@ import {
   type ExecutedUpdateReport, type FleetHost, type HostRunner, type RexRestartConfirmRequest, type RunnerDeps,
   type UpdateEvent, type UpdatePlan,
 } from "../src/update/index.ts";
-import type {
-  ActiveRexSessions, GuardedExecResult, ReadVersionOptions, RestartOptions, RexRestartResult, TargetGuard,
-} from "../src/update/probe.ts";
-import { inventoryFromProbe, RexRemoteRunner, LocalRunner } from "../src/update/probe.ts";
+import type { ActiveRexSessions, ReadVersionOptions, RestartOptions, RexRestartResult } from "../src/update/runners.ts";
+import { inventoryFromProbe, LocalRunner } from "../src/update/runners.ts";
+import { RexRemoteRunner } from "../src/update/remote.ts";
 import { defaultCreateRunner } from "../src/update/runner.ts";
 import type {
   CliProbeInfo, ExecAction, ExecResult, HostInventory, RexExec, RexServerProbeInfo, TargetSpec,
@@ -69,6 +68,7 @@ function cli(overrides: Partial<CliProbeInfo> = {}, name = "claude"): CliProbeIn
     installed: true,
     resolvedPath: `/home/u/.local/bin/${name}`,
     realPath: `/home/u/.local/bin/${name}`,
+    resolvedExecutable: null,
     versionRaw: "1.0.0",
     isMiseShim: false,
     miseTool: null,
@@ -76,9 +76,9 @@ function cli(overrides: Partial<CliProbeInfo> = {}, name = "claude"): CliProbeIn
     currentNpmGlobalPrefix: null,
     npmPackage: null,
     npmPrefixWritable: false,
+    npmBinaryPath: null,
     brewFormula: null,
-    piSelfUpdateOverride: null,
-    isMuseLauncher: false,
+    extras: {},
     inUse: false,
     inUseReason: null,
     inUseUnknown: false,
@@ -103,7 +103,9 @@ function rexServer(overrides: Partial<RexServerProbeInfo> = {}): RexServerProbeI
     isSystemPackage: false,
     binaryWritable: true,
     binaryMatchesRunning: true,
+    stableLinkPath: null,
     serviceManager: "systemd-user",
+    serviceVerified: false,
     activeSessions: 0,
     sessionStateUnknown: false,
     ...overrides,
@@ -135,8 +137,6 @@ interface FakeHostOptions {
   abortDuring?: { target: string; controller: AbortController; reason: unknown };
   /** Host ID the inventory reports. Default: the host's real ID. */
   inventoryHostId?: string | null;
-  /** When set, the runner implements execTargetGuarded with this on-host verdict. */
-  guard?: (target: TargetSpec, guard: TargetGuard) => { passed: boolean; reason: string | null };
   /** When set, the runner implements unresolvedCleanupWarnings() with these. */
   unresolvedCleanup?: string[];
   /** cleanupWarning attached to each exec result, per target ID. */
@@ -162,8 +162,6 @@ class FakeRunner implements HostRunner {
   preflightCalls: string[] = [];
   preflightSignals: Array<AbortSignal | undefined> = [];
   readCalls: ReadVersionOptions[] = [];
-  guardCalls: Array<{ target: string; guard: TargetGuard; action: ExecAction }> = [];
-  execTargetGuarded?: HostRunner["execTargetGuarded"];
   unresolvedCleanupWarnings?: () => string[];
   readonly name: string;
   readonly opts: FakeHostOptions;
@@ -175,18 +173,6 @@ class FakeRunner implements HostRunner {
     if (opts.unresolvedCleanup) {
       const warnings = opts.unresolvedCleanup;
       this.unresolvedCleanupWarnings = () => [...warnings];
-    }
-    if (opts.guard) {
-      const verdictFor = opts.guard;
-      this.execTargetGuarded = async (target, action, guard, execOpts): Promise<GuardedExecResult> => {
-        this.guardCalls.push({ target: target.id, guard, action });
-        const verdict = verdictFor(target, guard);
-        if (!verdict.passed) {
-          return { ...fail(`not updated: ${verdict.reason}`, 87), guardPassed: false, guardReason: verdict.reason };
-        }
-        const r = await this.execAction(action, execOpts);
-        return { ...r, guardPassed: true, guardReason: null };
-      };
     }
   }
 
@@ -722,15 +708,15 @@ test("#1: runners are pinned to the verified host ID and a remote host without o
     hostId: HOST_IDS.alpha!, endpoint: null, reachable: true, unreachableReason: null,
   }, fakeRex(), { timeoutMs: 9_000 });
   assert.ok(remote instanceof RexRemoteRunner);
-  const fields = remote as unknown as { expectedHostId: string | null; probeTimeoutMs: number };
+  const fields = remote as unknown as { expectedHostId: string | null; opts: { probeTimeoutMs?: number } };
   assert.equal(fields.expectedHostId, HOST_IDS.alpha);
-  assert.equal(fields.probeTimeoutMs, 9_000);
+  assert.equal(fields.opts.probeTimeoutMs, 9_000);
   const local = defaultCreateRunner({
     id: "local", label: "me", aliases: [], isLocal: true, selector: null, hostId: LOCAL_ID, endpoint: null,
     reachable: true, unreachableReason: null,
   }, fakeRex(), { timeoutMs: 9_000 });
   assert.ok(local instanceof LocalRunner);
-  assert.equal((local as unknown as { probeTimeoutMs: number }).probeTimeoutMs, 9_000);
+  assert.equal((local as unknown as { opts: { probeTimeoutMs?: number } }).opts.probeTimeoutMs, 9_000);
 
   // A hand-built plan whose remote host has no verified ID: planned targets fail, nothing is created or run.
   const unpinned = harness({ alpha: { clis: { claude: CLAUDE } } });
@@ -763,51 +749,6 @@ test("#7 #17: restart gets serviceVerified and Homebrew verification reads the s
   assert.equal(h.runners.get("beta")!.restartCalls[0]!.serviceVerified, false, "unverified service is never stopped");
   assert.equal(result(report, "alpha", "rex-server").status, "updated");
 });
-
-test("#13: the guarded exec runs the update in the same on-host check, with the fresh guard values", async () => {
-  const fresh = cli({ realPath: "/home/u/.local/share/claude/versions/1.0.0", resolvedExecutable: "/home/u/.local/bin/claude" });
-  const h = harness({
-    alpha: {
-      clis: { claude: fresh, codex: CODEX },
-      guard: (target) => (target.id === "codex"
-        ? { passed: false, reason: "it is in use by a running process" }
-        : { passed: true, reason: null }),
-    },
-  });
-  const { report } = await planAndRun(h, { hosts: ["alpha"], only: ["claude,codex"] }, { yes: true });
-  const runner = h.runners.get("alpha")!;
-  assert.equal(runner.guardCalls.length, 2);
-  const claudeGuard = runner.guardCalls.find((c) => c.target === "claude")!;
-  assert.deepEqual(claudeGuard.guard, {
-    expectedRealPath: "/home/u/.local/share/claude/versions/1.0.0",
-    expectedExecutable: "/home/u/.local/bin/claude",
-    expectedNpmPrefix: null,
-  });
-  assert.equal(result(report, "alpha", "claude").status, "updated");
-  const codex = result(report, "alpha", "codex");
-  assert.equal(codex.status, "skipped");
-  assert.equal(codex.reason, "in_use");
-  assert.equal(codex.note, "not updated: it is in use by a running process");
-  assert.deepEqual(runner.execCalls.map(targetOfAction), ["claude"], "a refused guard never runs the updater");
-  assert.equal(report.exitCode, 0);
-});
-
-for (const [reason, expected] of [
-  ["it is no longer installed", "not_installed"],
-  ["it now resolves to a different installation", "unknown_install_method"],
-  ["its npm prefix changed", "unknown_install_method"],
-  ["Pi has a custom update command (or its settings could not be read)", "custom_update_override"],
-] as const) {
-  test(`#13: a guard refusal (${reason}) is a clean skip`, async () => {
-    const h = harness({ alpha: { clis: { claude: CLAUDE }, guard: () => ({ passed: false, reason }) } });
-    const { report } = await planAndRun(h, { hosts: ["alpha"], only: ["claude"] }, { yes: true });
-    const r = result(report, "alpha", "claude");
-    assert.equal(r.status, "skipped");
-    assert.equal(r.reason, expected);
-    assert.equal(r.note, `not updated: ${reason}`);
-    assert.equal(h.runners.get("alpha")!.execCalls.length, 0);
-  });
-}
 
 test("#13: the recheck compares structured actions, not their redacted display strings", async () => {
   const h = harness({ alpha: { clis: { claude: CLAUDE } } });
@@ -1052,7 +993,7 @@ test("R1-28: a busy host keeps a pending Homebrew restart visible", async () => 
 test("R2-31: targets that resolve to the same installation and method are updated once, with every name kept", async () => {
   const shared = cli({ resolvedPath: "/opt/team/bin/codex", realPath: "/opt/team/bin/codex", versionRaw: "codex-cli 0.1.0" }, "codex");
   const config = { workers: { team: { use: "codex", command: "/opt/team/bin/codex" } } };
-  const h = harness({ alpha: { clis: { codex: shared, team: shared }, guard: () => ({ passed: true, reason: null }) } }, { config });
+  const h = harness({ alpha: { clis: { codex: shared, team: shared } } }, { config });
   const { plan, report } = await planAndRun(h, { hosts: ["alpha"], only: ["codex,team"] }, { yes: true });
   const targets = plan.hosts[0]!.targets.filter((t) => t.kind === "cli");
   assert.equal(targets.length, 1, JSON.stringify(targets.map((t) => t.targetId)));
@@ -1060,8 +1001,7 @@ test("R2-31: targets that resolve to the same installation and method are update
   assert.ok(targets[0]!.aliases.includes("team"), "the folded target keeps the worker name");
   const runner = h.runners.get("alpha")!;
   assert.equal(runner.execCalls.length, 1, "one installer run for one installation");
-  assert.equal(runner.guardCalls.length, 1);
-  assert.ok(runner.guardCalls[0]!.target === "codex");
+  assert.deepEqual(runner.preflightCalls, ["codex"]);
   assert.equal(result(report, "alpha", "codex").status, "updated");
 
   // When one of them is in use, the shared installation is not updated through the other.
@@ -1111,9 +1051,11 @@ test("R4 R1-25: specs carry worker names fixed against every configured target, 
   const h = harness({
     alpha: {
       clis: { codex: CODEX },
-      guard: (target) => {
-        seen.set(target.id, (target as TargetSpec & { workerNames?: readonly string[] }).workerNames);
-        return { passed: true, reason: null };
+      preflight: {
+        codex: (target) => {
+          seen.set(target.id, (target as TargetSpec & { workerNames?: readonly string[] }).workerNames);
+          return CODEX;
+        },
       },
     },
   }, { config: { workers: { codex: { use: "pi" } } } as never });
@@ -1126,21 +1068,20 @@ test("R4 R1-25: specs carry worker names fixed against every configured target, 
 // ---------------------------------------------------------------------------------------------------
 // Round 5 regressions
 
-test("R5-33 a waiting job for any CLI folded into a shared installation keeps it skipped in preflight and the guard", async () => {
+test("R5-33 a waiting job for any CLI folded into a shared installation keeps it skipped in preflight", async () => {
   const shared = cli({ resolvedPath: "/opt/shared/bin/agent", realPath: "/opt/shared/bin/agent", versionRaw: "1.0.0" });
   // A job for Codex (by provider only, or by worker name only) while Claude survives the fold.
-  const busyFor = (target: TargetSpec, pair: [string | null, string | null, number]): boolean => {
+  const busyFor = (target: TargetSpec, pair: [string, string, number]): boolean => {
     const raw = { v: 1, os: "linux", arch: "amd64", clis: { [target.id]: { installed: true } }, ps: { ok: true, counts: {} }, rex: null };
-    return inventoryFromProbe(raw, [target], "alpha", { jobs: { state: "ok", names: {}, pairs: [pair] } }).clis[target.id]!.inUse;
+    return inventoryFromProbe(raw, [target], "alpha", { jobs: { state: "ok", pairs: [pair] } }).clis[target.id]!.inUse;
   };
-  for (const pair of [["codex", null, 1], [null, "codex", 1]] as Array<[string | null, string | null, number]>) {
+  for (const pair of [["codex", "", 1], ["", "codex", 1]] as Array<[string, string, number]>) {
     const seen: TargetSpec[] = [];
     // Preflight: the waiting Codex job is already there.
     const pre = harness({
       alpha: {
         clis: { claude: shared, codex: shared },
         preflight: { claude: (t) => { seen.push(t); return { ...shared, inUse: busyFor(t, pair) }; } },
-        guard: () => ({ passed: true, reason: null }),
       },
     });
     const p = await planAndRun(pre, { hosts: ["alpha"], only: ["claude,codex"] }, { yes: true });
@@ -1153,18 +1094,6 @@ test("R5-33 a waiting job for any CLI folded into a shared installation keeps it
     assert.equal(r.status, "skipped", JSON.stringify(pair));
     assert.equal(r.reason, "in_use");
     assert.equal(pre.runners.get("alpha")!.execCalls.length, 0, "the updater never ran");
-
-    // Final guard: the job starts waiting after preflight.
-    const late = harness({
-      alpha: {
-        clis: { claude: shared, codex: shared },
-        guard: (t) => (busyFor(t, pair) ? { passed: false, reason: "it is in use by an active rex-pack job" } : { passed: true, reason: null }),
-      },
-    });
-    const g = await planAndRun(late, { hosts: ["alpha"], only: ["claude,codex"] }, { yes: true });
-    assert.equal(late.runners.get("alpha")!.guardCalls.length, 1);
-    assert.equal(late.runners.get("alpha")!.execCalls.length, 0, `the guard refused ${JSON.stringify(pair)}`);
-    assert.notEqual(result(g.report, "alpha", "claude").status, "updated");
   }
 });
 
@@ -1175,14 +1104,13 @@ test("R5-33 (R6) folded member IDs are kept apart from worker aliases: a `pi` wo
   const shared = cli({ resolvedPath: "/opt/shared/bin/agent", realPath: "/opt/shared/bin/agent", versionRaw: "1.0.0" });
   // `codex` is a worker alias of Claude AND the folded target's ID; Codex owns the `pi` worker.
   const config = { workers: { codex: { use: "claude" }, pi: { use: "codex" } } } as never;
-  const busyFor = (target: TargetSpec, jobs: { names: Record<string, number>; pairs?: Array<[string | null, string | null, number]> }): boolean => {
+  const busyFor = (target: TargetSpec, jobs: { pairs: Array<[string, string, number]> }): boolean => {
     const raw = { v: 1, os: "linux", arch: "amd64", clis: { [target.id]: { installed: true } }, ps: { ok: true, counts: {} }, rex: null };
     return inventoryFromProbe(raw, [target], "alpha", { jobs: { state: "ok", ...jobs } }).clis[target.id]!.inUse;
   };
   const cases = [
-    { names: { pi: 1 }, pairs: [["codex", "pi", 1]] as Array<[string | null, string | null, number]> },
-    { names: { codex: 1 }, pairs: [["codex", null, 1]] as Array<[string | null, string | null, number]> },
-    { names: { codex: 1 } }, // legacy provider-only row, no pair data
+    { pairs: [["codex", "pi", 1]] as Array<[string, string, number]> },
+    { pairs: [["codex", "", 1]] as Array<[string, string, number]> },
   ];
   for (const jobs of cases) {
     const label = JSON.stringify(jobs);
@@ -1191,7 +1119,6 @@ test("R5-33 (R6) folded member IDs are kept apart from worker aliases: a `pi` wo
       alpha: {
         clis: { claude: shared, codex: shared },
         preflight: { claude: (t) => { seen.push(t); return { ...shared, inUse: busyFor(t, jobs) }; } },
-        guard: () => ({ passed: true, reason: null }),
       },
     }, { config });
     const p = await planAndRun(pre, { hosts: ["alpha"], only: ["claude,codex"] }, { yes: true });
@@ -1208,18 +1135,5 @@ test("R5-33 (R6) folded member IDs are kept apart from worker aliases: a `pi` wo
     assert.equal(pre.runners.get("alpha")!.execCalls.length, 0, `preflight refused ${label}`);
     // Public JSON never carries the internal member IDs.
     assert.equal("mergedTargetIds" in toPublicTargetPlan(targets[0]!), false);
-
-    const late = harness({
-      alpha: {
-        clis: { claude: shared, codex: shared },
-        guard: (t) => (busyFor(t, jobs) ? { passed: false, reason: "it is in use by an active rex-pack job" } : { passed: true, reason: null }),
-      },
-    }, { config });
-    const g = await planAndRun(late, { hosts: ["alpha"], only: ["claude,codex"] }, { yes: true });
-    assert.equal(late.runners.get("alpha")!.guardCalls.length, 1);
-    assert.equal(late.runners.get("alpha")!.execCalls.length, 0, `the guard refused ${label}`);
-    const r = result(g.report, "alpha", "claude");
-    assert.equal(r.status, "skipped", label);
-    assert.equal(r.reason, "in_use", label);
   }
 });
