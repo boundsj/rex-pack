@@ -1106,3 +1106,58 @@ test("muse: a steer after the turn ended is refused with SteerRefused", opts, as
   await h.session.interrupt();
   assert.equal((await until(() => h.ended(turn), "turn.ended after interrupt")).status, "interrupted");
 });
+
+// Issue #37: a user config.toml with sandbox_workspace_write.network_access = true must not leak into the
+// thread. The override names only that dotted key, and a reply that still reports network access fails closed.
+const networkOff = { "sandbox_workspace_write.network_access": false };
+const resumeSpec = { resume: { nativeSessionId: "fixture-thread", sourceTurn: 1 } };
+const wireFrames = (h: Harness) =>
+  readFileSync(join(h.dirs.root, "wire.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
+
+for (const [method, spec] of [
+  ["thread/start", {}],
+  ["thread/resume", resumeSpec],
+] as const) {
+  test(`codex: ${method} turns off inherited network access with a dotted config override`, opts, async (t) => {
+    const scenario: Scenario = { name: "immediate", prompts: ["fixture"], codex: { inheritNetworkAccess: true }, spec };
+    const h = harness(t, "codex", scenario);
+    const ready = await h.session.open();
+    assert.deepEqual(ready.effective.sandbox, {
+      type: "workspaceWrite",
+      writableRoots: [],
+      networkAccess: false,
+      excludeSlashTmp: false,
+      excludeTmpdirEnvVar: false,
+    });
+    const {
+      ends: [end],
+    } = await run(h, scenario);
+    assert.equal(end?.status, "completed", JSON.stringify(end));
+    const frames = wireFrames(h);
+    const thread = frames.find((frame) => frame.method === method);
+    assert.equal(thread?.params?.sandbox, "workspace-write");
+    assert.deepEqual(thread?.params?.config, networkOff);
+    const turn = frames.find((frame) => frame.method === "turn/start");
+    assert.deepEqual(turn?.params?.sandboxPolicy, {
+      type: "workspaceWrite",
+      writableRoots: [h.dirs.jobDir],
+      networkAccess: false,
+      excludeSlashTmp: false,
+      excludeTmpdirEnvVar: false,
+    });
+  });
+
+  test(`codex: ${method} still fails closed when Codex ignores the network override`, opts, async (t) => {
+    const sandbox = { type: "workspaceWrite", writableRoots: [], networkAccess: true };
+    const codex = { inheritNetworkAccess: true, thread: { sandbox } };
+    const h = harness(t, "codex", { name: "immediate", prompts: [], codex, spec });
+    await assert.rejects(h.session.open(), { class: "provider", message: /workspace-write sandboxing/ });
+    const frames = wireFrames(h);
+    assert.deepEqual(frames.find((frame) => frame.method === method)?.params?.config, networkOff);
+    const started = frames.some((frame) => frame.method === "turn/start");
+    assert.equal(started, false, "no turn was sent");
+  });
+}
