@@ -184,7 +184,8 @@ class CodexSession implements Session.ProviderSession {
     const target = resume ? { threadId: resume.nativeSessionId } : {};
     const model = this.spec.model === null ? {} : { model: this.spec.model };
     const tier = this.requestedSpeed !== null ? { serviceTier: this.requestedSpeed } : {};
-    const policy = { approvalPolicy: "on-request", approvalsReviewer, sandbox: "workspace-write" };
+    const config = { "sandbox_workspace_write.network_access": false };
+    const policy = { approvalPolicy: "on-request", approvalsReviewer, sandbox: "workspace-write", config };
     const params = { ...target, cwd: this.spec.workdir, ...model, ...policy, ...tier };
     const started = await this.call(z.unknown(), method, params);
     const thread = checked(threadSchema, started, method, LABEL);

@@ -47,6 +47,15 @@ function nativeTurn(turn: Record<string, unknown>) {
   };
 }
 
+// With `inheritNetworkAccess`, the fake acts as if the user's config.toml set
+// sandbox_workspace_write.network_access = true: the thread keeps network access unless the request
+// overrides that exact dotted key with false. Explicit `thread` fields in the spec still win.
+function threadSandbox(params: { config?: Record<string, unknown> }) {
+  const sandbox = fixture["thread/start"].sandbox;
+  if (!spec.inheritNetworkAccess) return sandbox;
+  return { ...sandbox, networkAccess: params.config?.["sandbox_workspace_write.network_access"] !== false };
+}
+
 const lines = createInterface({ input: process.stdin });
 for await (const line of lines) {
   const frame = JSON.parse(line);
@@ -69,7 +78,15 @@ for await (const line of lines) {
       break;
     case "thread/start":
       write(
-        { id, result: { ...fixture[method], approvalsReviewer: params.approvalsReviewer, ...spec.thread } },
+        {
+          id,
+          result: {
+            ...fixture[method],
+            approvalsReviewer: params.approvalsReviewer,
+            sandbox: threadSandbox(params),
+            ...spec.thread,
+          },
+        },
         ...(spec.startupSettings ?? []).map((settings: unknown) => notify("thread/settings/updated", settings)),
       );
       break;
@@ -84,6 +101,7 @@ for await (const line of lines) {
           result: {
             ...fixture["thread/start"],
             approvalsReviewer: params.approvalsReviewer,
+            sandbox: threadSandbox(params),
             ...spec.thread,
             thread: { id: spec.resumeThreadId ?? params.threadId, turns: (spec.resumeTurns ?? []).map(nativeTurn) },
             turnsBackwardsCursor: spec.resumeCursor ?? null,
