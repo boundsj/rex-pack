@@ -36,6 +36,7 @@ import {
   wrapWidthLossless,
   wrapWidthWithFirstLine,
 } from "../src/ui/format.ts";
+import { resolveWorker } from "../src/workers.ts";
 
 const ESC = "\x1b";
 
@@ -44,6 +45,33 @@ function table<I, O>(name: string, fn: (input: I) => O, rows: ReadonlyArray<read
     for (const [input, expected] of rows) assert.deepEqual(fn(input), expected, JSON.stringify(input));
   });
 }
+
+const codexPane = ({ approvals, args }: { approvals: "auto" | "ask"; args: string[] }) => {
+  const w = resolveWorker("codex", { workers: { codex: { approvals, args } } });
+  return [w.transport, ...w.args("/job")];
+};
+const paneBase = ["pane", "-s", "workspace-write"];
+const autoReviewer = ["-c", 'approvals_reviewer="auto_review"'];
+const networkOverride = ["-c", "sandbox_workspace_write.network_access=false"];
+table("codex pane approvals keep workspace-write and on-request, and honor explicit settings", codexPane, [
+  [
+    { approvals: "auto", args: networkOverride },
+    [...paneBase, "-a", "on-request", ...autoReviewer, "--add-dir", "/job", ...networkOverride],
+  ],
+  [
+    { approvals: "ask", args: networkOverride },
+    [...paneBase, "-a", "on-request", "--add-dir", "/job", ...networkOverride],
+  ],
+  [{ approvals: "auto", args: ["-a", "never"] }, [...paneBase, "--add-dir", "/job", "-a", "never"]],
+  [
+    { approvals: "auto", args: ["-c", 'approvals_reviewer="user"'] },
+    [...paneBase, "-a", "on-request", "--add-dir", "/job", "-c", 'approvals_reviewer="user"'],
+  ],
+  [
+    { approvals: "auto", args: ["--approve-for-me"] },
+    [...paneBase, "-a", "on-request", "--add-dir", "/job", "--approve-for-me"],
+  ],
+]);
 
 table("isCredentialName judges flag and variable names by their last word", isCredentialName, [
   ["--token", true],
