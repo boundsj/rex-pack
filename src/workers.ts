@@ -47,7 +47,9 @@ function codexApprovalArgs(approvals: Approvals, args: string[]): string[] {
     hasFlag(args, "--ask-for-approval") || args.some((arg) => /^-a/.test(arg)) || configSet(args, "approval_policy");
   const reviewerSet = hasFlag(args, "--approve-for-me") || configSet(args, "approvals_reviewer");
   if (policySet) return [];
-  return approvals === "auto" && !reviewerSet ? ["-a", "on-request", "--approve-for-me"] : ["-a", "on-request"];
+  // Codex 0.174.0 rejects --approve-for-me with --sandbox.
+  const reviewer = approvals === "auto" && !reviewerSet ? ["-c", 'approvals_reviewer="auto_review"'] : [];
+  return ["-a", "on-request", ...reviewer];
 }
 
 const autoUnless =
