@@ -35,8 +35,8 @@ only if it runs (a version-manager shim for another Node version won't), and `re
 symlinked skill folder so the fallback lands in the repo's `dist/`.
 
 `workers` lists built-in and saved workers, whether each CLI is installed, and its model.
-`neon` and `gemini` mean `agy`. Use `$RP workers --check` to check Claude, Codex, Grok, and Muse
-sign-in without sending a prompt; OpenCode reports `unverified` because ACP auth does not prove
+`neon` and `gemini` mean `agy`. Use `$RP workers --check` to check Claude, Codex, agy, Grok, and
+Muse sign-in without sending a prompt; OpenCode reports `unverified` because ACP auth does not prove
 provider credentials.
 
 Before a big parallel run, check headroom with `$RP usage --json` (it reads only what each CLI
@@ -90,7 +90,10 @@ what could not be read, never guess.
   request. ChatGPT displays the menu indicator on the Mac running the worker.
 - Grok and Pi never ask before acting, so they refuse `approvals: ask` and act with the
   user's full permissions. OpenCode follows its own permission rules, not rex-pack's gate, so it
-  also refuses `approvals: ask`. Muse asks only about actions its sandbox and rules don't cover.
+  also refuses `approvals: ask`. `agy` over ACP also refuses `approvals: ask` because agy's own
+  allow rules and `toolPermission` settings take precedence over ACP's `default` mode; use
+  `rex-pack config set agy.transport pane` for ask-first. Muse asks only about actions its sandbox
+  and rules don't cover.
 
 ## Other agents and variants
 
@@ -112,7 +115,7 @@ $RP config set inkling.command ~/.local/bin/pi-inkling   # executable script; en
 $RP config set inkling.usage local                       # `$RP usage` reports "local model: no limits"
 ```
 
-Write that wrapper only with the user's OK, copying what their alias does. Claude, Codex, Grok,
+Write that wrapper only with the user's OK, copying what their alias does. Claude, Codex, agy, Grok,
 OpenCode, and Muse use structured transports by default. The pane transport uses Rex status from
 supported CLIs and the bundled Pi extension. For any other agent, tell the user it isn't supported.
 Pi workers have no approval prompts and act with the user's full permissions.
@@ -315,8 +318,7 @@ exit 11, instead of waiting); "don't restart it if it crashes" means
 | Worker | Usage-limit wait and backoff | Interruption |
 |---|---|---|
 | Claude, Codex | yes | auto-resume, `resume`, `recover` |
-| agy (pane) | no | survives Rex outages; an unexpected pane exit is reported clearly (`screen.txt` when captured). rex-pack can't resume it; the user can run `agy --resume <id>` (rex-pack records no agy conversation ID) |
-| Grok (ACP), OpenCode (ACP), Muse (MSP), Pi | no | held for inspection |
+| agy (ACP), Grok (ACP), OpenCode (ACP), Muse (MSP), Pi | no | held for inspection (in pane mode, `agy` reports unexpected exits with `screen.txt` and can be resumed manually with `agy --resume <id>`) |
 
 ## Rules
 

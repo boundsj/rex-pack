@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { linkSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -8,14 +9,11 @@ const report = process.argv[3];
 const provider = process.argv[4] ?? "grok";
 const jobDir = process.argv[5];
 const opencode = provider === "opencode";
-const fixture = JSON.parse(
-  readFileSync(
-    new URL(opencode ? "../fixtures/opencode-acp.json" : "../fixtures/grok-acp.json", import.meta.url),
-    "utf8",
-  ),
-);
+const agy = provider === "agy";
+const fixtureName = agy ? "agy-acp.json" : opencode ? "opencode-acp.json" : "grok-acp.json";
+const fixture = JSON.parse(readFileSync(new URL(`../fixtures/${fixtureName}`, import.meta.url), "utf8"));
 const initializeResult = structuredClone(fixture.initialize);
-if (opencode && mode === "opencode-no-add-dir") {
+if ((opencode && mode === "opencode-no-add-dir") || (agy && mode === "agy-no-add-dir")) {
   delete initializeResult.agentCapabilities.sessionCapabilities.additionalDirectories;
 }
 const sessionId = fixture.session.sessionId;
@@ -26,6 +24,53 @@ let promptId: number;
 let previousId: number;
 let step = 0;
 let cancelling = false;
+
+const AGY_THREE_EFFORTS = new Set(["gemini-4-carbon", "claude-opus-5-5", "claude-sonnet-5-5"]);
+const AGY_NO_EFFORT = new Set(["gemini-pro-orchestrator-neon", "gemini-pro-orchestrator"]);
+
+function agyConfigOption(id: string) {
+  return fixture.session.configOptions.find((option: { id: string }) => option.id === id);
+}
+
+function agyApplyModelEfforts(model: string): void {
+  const idx = fixture.session.configOptions.findIndex((option: { id: string }) => option.id === "thought_level");
+  if (AGY_NO_EFFORT.has(model)) {
+    if (idx >= 0) fixture.session.configOptions.splice(idx, 1);
+    return;
+  }
+  const values = AGY_THREE_EFFORTS.has(model) ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"];
+  const options = values.map((value) => ({ value, name: value }));
+  const current = idx >= 0 ? fixture.session.configOptions[idx].currentValue : "high";
+  const next = {
+    id: "thought_level",
+    name: "Thinking Level",
+    category: "thought_level",
+    type: "select",
+    currentValue: values.includes(current) ? current : "high",
+    options,
+  };
+  if (idx >= 0) fixture.session.configOptions[idx] = next;
+  else fixture.session.configOptions.splice(1, 0, next);
+}
+
+function agyPermission(requestId: string, toolCall: object): void {
+  send({
+    id: requestId,
+    method: "session/request_permission",
+    params: {
+      sessionId,
+      toolCall,
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    },
+  });
+}
+
+function agyToolUpdate(toolCall: object): void {
+  send({ method: "session/update", params: { sessionId, update: toolCall } });
+}
 
 function send(frame: object): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
@@ -113,22 +158,54 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.equal(stage, "initialize");
       assert.deepEqual(params.clientCapabilities, {});
       assert.equal(params.protocolVersion, 1);
-      stage = opencode ? "session/new" : "authenticate";
-      send({ id, result: opencode ? initializeResult : fixture.initialize });
+      stage = opencode || agy ? "session/new" : "authenticate";
+      send({ id, result: opencode || agy ? initializeResult : fixture.initialize });
       break;
     case "authenticate":
-      // OpenCode advertises opencode-login, but a successful authenticate call does not prove
-      // provider credentials. Rex must leave it out of the cached-auth path.
+      // OpenCode and agy do not use a cached authenticate call before session/new.
       if (opencode) assert.fail("OpenCode must not be authenticated as a cached method");
+      if (agy) assert.fail("agy must not call authenticate");
       assert.equal(stage, "authenticate");
       assert.deepEqual(params, { methodId: "cached_token" });
       stage = "session/new";
       if (mode === "signed-out") send({ id, error: { code: -32000, message: "Authentication required" } });
       else send({ id, result: {} });
       break;
+    case "session/list":
+      assert.equal(agy, true);
+      assert.notEqual(realpathSync(process.cwd()), realpathSync(tmpdir()), "auth probe must not run in shared tmpdir");
+      assert.deepEqual(readdirSync(process.cwd()), [], "auth probe must run in an empty directory");
+      if (mode === "agy-signed-out") send({ id, error: { code: -32000, message: "Authentication required" } });
+      else if (mode === "agy-auth-error") send({ id, error: { code: -32601, message: "Method not found" } });
+      else if (mode === "agy-auth-invalid") send({ id, result: {} });
+      else if (mode === "agy-auth-null") send({ id, result: null });
+      else send({ id, result: { sessions: [] } });
+      break;
     case "session/new":
       assert.equal(stage, "session/new");
-      if (opencode) {
+      if (agy) {
+        assert.notEqual(mode, "agy-no-add-dir", "session/new must not run without additionalDirectories");
+        assert.ok(!mode.startsWith("agy-auth"), "auth probe must not call session/new");
+        if (mode === "agy-signed-out") {
+          send({ id, error: { code: -32000, message: "Authentication required" } });
+          break;
+        }
+        assert.deepEqual(params, {
+          cwd: process.cwd(),
+          mcpServers: [],
+          additionalDirectories: [jobDir],
+        });
+        if (mode === "agy-no-auto-mode") {
+          const modeOpt = agyConfigOption("mode");
+          modeOpt.options = modeOpt.options.filter((entry: { value: string }) => entry.value !== "auto");
+        }
+        if (mode === "agy-start-carbon") {
+          agyConfigOption("model").currentValue = "gemini-4-carbon";
+          agyApplyModelEfforts("gemini-4-carbon");
+        }
+        stage = "ready";
+        send({ id, result: fixture.session });
+      } else if (opencode) {
         assert.deepEqual(params, {
           cwd: process.cwd(),
           mcpServers: [],
@@ -149,6 +226,22 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "session/set_config_option": {
       assert.equal(stage, "ready");
+      if (agy) {
+        assert.equal(params.sessionId, sessionId);
+        const option = agyConfigOption(params.configId);
+        assert.ok(option, `Unknown agy configId ${params.configId}`);
+        if (params.configId === "mode" && mode === "agy-mode-refused") {
+          option.currentValue = "default";
+        } else if (params.configId === "mode" && mode === "agy-mode-resets-effort") {
+          option.currentValue = params.value;
+          agyConfigOption("thought_level").currentValue = "low";
+        } else {
+          option.currentValue = params.value;
+          if (params.configId === "model") agyApplyModelEfforts(params.value);
+        }
+        send({ id, result: { configOptions: fixture.session.configOptions } });
+        break;
+      }
       if (opencode && mode === "opencode-config-auth") {
         send({ id, error: { code: -32000, message: "Authentication required" } });
         break;
@@ -184,6 +277,68 @@ for await (const line of createInterface({ input: process.stdin })) {
       const [{ type, text }] = params.prompt;
       assert.equal(type, "text");
       promptId = id;
+      if (agy) {
+        if (mode === "agy-exit") process.exit(19);
+        if (text === "cancel") {
+          agyPermission("201", {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-cancel",
+            name: "run_command",
+            title: "Run sleep",
+            kind: "execute",
+            status: "pending",
+            rawInput: { CommandLine: "sleep 30" },
+          });
+        } else if (mode === "agy-permissions" && text === "permissions") {
+          const write = {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-report",
+            name: "write_file",
+            title: "File ../job/result.md",
+            kind: "edit",
+            status: "pending",
+            locations: [{ path: report }],
+            rawInput: { Path: report, Content: "report body\n", Overwrite: true },
+            content: [{ type: "diff", path: report, newText: "report body\n" }],
+          };
+          agyToolUpdate(write);
+          agyPermission("1", write);
+        } else if (mode.startsWith("agy-report-") && text === "negative") {
+          const other = join(process.cwd(), "other.md");
+          const target = mode === "agy-report-noncanonical" ? `${jobDir}/../job/result.md` : report;
+          if (mode === "agy-report-symlink") {
+            writeFileSync(join(jobDir, "decoy.md"), "decoy\n");
+            symlinkSync(join(jobDir, "decoy.md"), target);
+          }
+          if (mode === "agy-report-hardlink") {
+            writeFileSync(report, "already written\n");
+            linkSync(report, join(jobDir, "report-hardlink.md"));
+          }
+          if (mode === "agy-report-audit-failure") mkdirSync(join(jobDir, "approvals.log"));
+          const rawPath = mode === "agy-report-input-mismatch" ? other : target;
+          const diff =
+            mode === "agy-report-diff-mismatch" ? { content: [{ type: "diff", path: other, newText: "no\n" }] } : {};
+          const neg = {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-negative",
+            name: "write_file",
+            title: "File result.md",
+            kind: "edit",
+            status: "pending",
+            locations: [{ path: target }],
+            rawInput: { Path: rawPath, Content: "no\n", Overwrite: true },
+            ...diff,
+          };
+          agyToolUpdate(neg);
+          agyPermission("301", neg);
+        } else if (text === "ok") {
+          chunk("agy ok");
+          finish();
+        } else {
+          assert.fail(`Unexpected agy prompt (${mode}): ${text}`);
+        }
+        break;
+      }
       if (opencode) {
         if (mode === "opencode-auth") {
           send({ id, error: { code: -32000, message: "Authentication required" } });
@@ -342,6 +497,99 @@ for await (const line of createInterface({ input: process.stdin })) {
       cancelling = true;
       break;
     case undefined:
+      if (agy) {
+        const other = join(process.cwd(), "other.md");
+        if (id === "1") {
+          assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "allow" } });
+          writeFileSync(report, "report body\n");
+          agyToolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-report", status: "completed" });
+          const edit = {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-edit",
+            name: "edit_file",
+            title: "File ../job/result.md",
+            kind: "edit",
+            status: "pending",
+            locations: [{ path: report }],
+            rawInput: { Path: report, Target: "report body", Replacement: "report edited" },
+            content: [{ type: "diff", path: report, newText: "report edited\n" }],
+          };
+          agyToolUpdate(edit);
+          agyPermission("2", edit);
+        } else if (id === "2") {
+          assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "allow" } });
+          writeFileSync(report, "report edited\n");
+          agyToolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-edit", status: "completed" });
+          agyPermission("3", {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-other",
+            name: "write_file",
+            title: "File other.md",
+            kind: "edit",
+            status: "pending",
+            locations: [{ path: other }],
+            rawInput: { Path: other, Content: "no\n", Overwrite: true },
+          });
+        } else if (id === "3") {
+          assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "deny" } });
+          agyToolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-other", status: "failed" });
+          agyPermission("4", {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-shell",
+            name: "run_command",
+            title: "Run date",
+            kind: "execute",
+            status: "pending",
+            rawInput: { CommandLine: "date" },
+          });
+        } else if (id === "4") {
+          assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "allow" } });
+          agyToolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-shell", status: "completed" });
+          agyPermission("5", {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-custom",
+            name: "custom_write",
+            title: "custom_write",
+            kind: "edit",
+            status: "pending",
+            locations: [{ path: report }],
+            rawInput: { Path: report, Content: "no\n" },
+          });
+        } else if (id === "5") {
+          if (result?.outcome?.optionId !== "allow") {
+            assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "deny" } });
+          }
+          agyToolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-custom", status: "failed" });
+          agyPermission("6", {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-multi",
+            name: "write_file",
+            title: "File result.md",
+            kind: "edit",
+            status: "pending",
+            locations: [{ path: report }, { path: other }],
+            rawInput: { Path: report, Content: "no\n" },
+          });
+        } else if (id === "6") {
+          if (result?.outcome?.optionId !== "allow") {
+            assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "deny" } });
+          }
+          agyToolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-multi", status: "failed" });
+          chunk("agy permissions done");
+          finish();
+        } else if (id === "301") {
+          assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "deny" } });
+          agyToolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-negative", status: "failed" });
+          finish();
+        } else if (id === "201") {
+          assert.equal(cancelling, true);
+          assert.deepEqual(result, { outcome: { outcome: "cancelled" } });
+          finish("cancelled");
+        } else {
+          assert.fail(`Unexpected agy response id ${id}`);
+        }
+        break;
+      }
       if (opencode) {
         const other = join(process.cwd(), "other.md");
         if (id === 101) {

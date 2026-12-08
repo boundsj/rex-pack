@@ -1,19 +1,22 @@
 // Contract tests: every provider in the registry, driven through PROVIDERS[id].createSession() against its
 // real fake as a child process. Also direct tests for the JsonRpc framing and the RpcProcess lifecycle.
 import assert from "node:assert/strict";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { type TestContext, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -31,6 +34,7 @@ import {
 import { JsonRpc, RpcError, RpcTimeoutError, RpcTransportError } from "../../src/providers/jsonrpc.ts";
 import {
   type AuthStatus,
+  agyAcp,
   grokAcp,
   opencodeAcp,
   PROVIDERS,
@@ -38,7 +42,11 @@ import {
   providerFor,
 } from "../../src/providers/registry.ts";
 import { RpcProcess } from "../../src/providers/rpc-process.ts";
+import type { OpenPane, Rex } from "../../src/rex.ts";
+import { Job } from "../../src/store.ts";
 import { processInfo } from "../../src/sys/process.ts";
+import { HostTransport } from "../../src/transports/host.ts";
+import { resolveWorker } from "../../src/workers.ts";
 import { type FakeClaudeScript, fakeClaudeCli, PLAN_AUTH_STATUS } from "../helpers/fake-claude-cli.ts";
 
 const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
@@ -273,8 +281,8 @@ function museInstall(_t: TestContext, d: Dirs, scenario: Scenario): Installed {
   };
 }
 
-function acpInstall(provider: "grok" | "opencode") {
-  const expected = (provider === "grok" ? grokAcp : opencodeAcp).args.join(" ");
+function acpInstall(provider: "agy" | "grok" | "opencode") {
+  const expected = (provider === "agy" ? agyAcp : provider === "grok" ? grokAcp : opencodeAcp).args.join(" ");
   return (_t: TestContext, d: Dirs, scenario: Scenario): Installed => {
     const args = [process.execPath, FAKE_ACP, scenario.name, d.report, provider, d.jobDir].map(quote).join(" ");
     const lines = [`[ "$*" = ${quote(expected)} ] || exit 64`, `exec ${args}`];
@@ -326,6 +334,14 @@ const FAKES: Record<ProviderId, ProviderFake> = {
     blocking: { name: "default", prompts: ["fixture"] },
     crash: { name: "exit", prompts: ["fixture"] },
     auth: { scenario: { name: "auth", prompts: [] }, expect: "unverified" },
+  },
+  agy: {
+    install: acpInstall("agy"),
+    turn: { name: "agy-permissions", prompts: ["permissions"] },
+    approval: { name: "agy-permissions", prompts: ["permissions"] },
+    blocking: { name: "agy-permissions", prompts: ["cancel"], decide: hold, waitForRequest: true },
+    crash: { name: "agy-exit", prompts: ["ok"] },
+    auth: { scenario: { name: "agy-auth", prompts: [] }, expect: "signed_in" },
   },
   grok: {
     install: acpInstall("grok"),
@@ -1231,3 +1247,380 @@ for (const [method, spec] of [
     assert.equal(started, false, "no turn was sent");
   });
 }
+
+test(
+  "agy: suffixed models split into base model and thought_level, and unsuffixed IDs pass through",
+  opts,
+  async (t) => {
+    const cases = [
+      {
+        name: "agy-start-carbon",
+        model: "gemini-4-neon-xhigh",
+        effort: null,
+        wantModel: "gemini-4-neon",
+        wantEffort: "xhigh",
+      },
+      {
+        name: "agy-config",
+        model: "claude-opus-5-5-high",
+        effort: null,
+        wantModel: "claude-opus-5-5",
+        wantEffort: "high",
+      },
+      {
+        name: "agy-config",
+        model: "gemini-4-neon-xhigh",
+        effort: "xhigh",
+        wantModel: "gemini-4-neon",
+        wantEffort: "xhigh",
+      },
+      { name: "agy-config", model: "gemini-4-carbon", effort: null, wantModel: "gemini-4-carbon", wantEffort: "high" },
+      { name: "agy-config", model: "gemini-4-carbon", effort: "low", wantModel: "gemini-4-carbon", wantEffort: "low" },
+      { name: "agy-config", model: "claude-opus-5-5", effort: null, wantModel: "claude-opus-5-5", wantEffort: "high" },
+      {
+        name: "agy-config",
+        model: "gemini-pro-orchestrator-neon",
+        effort: null,
+        wantModel: "gemini-pro-orchestrator-neon",
+        wantEffort: null,
+      },
+    ] as const;
+    for (const c of cases) {
+      const h = harness(t, "agy", { name: c.name, prompts: ["ok"], spec: { model: c.model, effort: c.effort } });
+      const ready = await h.session.open();
+      assert.equal(ready.model, c.wantModel, `${c.model} model`);
+      assert.equal(ready.effective.reasoningEffort, c.wantEffort, `${c.model} effort`);
+      assert.equal(ready.effective.mode, "auto");
+      await h.session.close();
+    }
+  },
+);
+
+test(
+  "agy: conflicting model suffix and -e effort, unsupported effort, or unknown model fail as model_unavailable",
+  opts,
+  async (t) => {
+    const cases = [
+      { model: "gemini-4-neon-xhigh", effort: "low", match: /conflicts with requested effort low/ },
+      { model: "gemini-4-carbon-xhigh", effort: null, match: /does not offer reasoning_effort xhigh/ },
+      { model: "gemini-4-neon-bogus", effort: null, match: /does not offer model gemini-4-neon-bogus/ },
+    ] as const;
+    for (const c of cases) {
+      const h = harness(t, "agy", { name: "agy-config", prompts: [], spec: { model: c.model, effort: c.effort } });
+      await assert.rejects(h.session.open(), (error: unknown) => {
+        const failure = error as { class?: string; message?: string };
+        assert.equal(failure.class, "model_unavailable");
+        assert.match(failure.message ?? "", c.match);
+        return true;
+      });
+    }
+  },
+);
+
+test(
+  "agy: mode selects auto, refuses ask over ACP, and fails closed if mode is unapplied or resets effort",
+  opts,
+  async (t) => {
+    const auto = harness(t, "agy", { name: "agy-config", prompts: ["ok"], approvals: "auto" });
+    assert.equal((await auto.session.open()).effective.mode, "auto");
+
+    const ask = harness(t, "agy", { name: "agy-config", prompts: [], approvals: "ask" });
+    await assert.rejects(ask.session.open(), { class: "provider", message: /approvals ask.*pane/ });
+
+    for (const name of ["agy-mode-refused", "agy-no-auto-mode"] as const) {
+      const refused = harness(t, "agy", { name, prompts: [], approvals: "auto" });
+      await assert.rejects(refused.session.open(), { class: "provider", message: /mode auto/ });
+    }
+
+    const reset = harness(t, "agy", {
+      name: "agy-mode-resets-effort",
+      prompts: [],
+      spec: { model: "gemini-4-neon", effort: "xhigh" },
+    });
+    await assert.rejects(reset.session.open(), {
+      class: "model_unavailable",
+      message: /did not keep reasoning_effort xhigh/,
+    });
+  },
+);
+
+test("agy: missing additionalDirectories capability fails session open with an update/pane hint", opts, async (t) => {
+  const h = harness(t, "agy", { name: "agy-no-add-dir", prompts: [] });
+  await assert.rejects(h.session.open(), {
+    class: "provider",
+    message: /additionalDirectories.*update agy.*agy\.transport pane/,
+  });
+});
+
+test(
+  "agy: canonical write_file and edit_file are auto-approved; non-canonical, mismatched, audit-failed, custom, and links ask",
+  opts,
+  async (t) => {
+    const h = harness(t, "agy", { name: "agy-permissions", prompts: ["permissions"] });
+    await h.session.open();
+    const {
+      ends: [end],
+    } = await run(h, { name: "agy-permissions", prompts: ["permissions"] });
+    assert.equal(end?.status, "completed", JSON.stringify(end));
+    assert.equal(readFileSync(h.dirs.report, "utf8"), "report edited\n");
+    assert.deepEqual(
+      h.policy.map(({ outcome, nativeId }) => ({ outcome, nativeId })),
+      [
+        { outcome: "approve", nativeId: '"1"' },
+        { outcome: "approve", nativeId: '"2"' },
+      ],
+    );
+    assert.deepEqual(
+      h.drafts.map(({ nativeId, kind, command }) => ({ nativeId, kind, command })),
+      [
+        { nativeId: '"3"', kind: "file_change", command: undefined },
+        { nativeId: '"4"', kind: "command", command: "date" },
+        { nativeId: '"5"', kind: "file_change", command: undefined },
+        { nativeId: '"6"', kind: "file_change", command: undefined },
+      ],
+    );
+    const log = readFileSync(join(h.dirs.jobDir, "approvals.log"), "utf8").trim().split("\n");
+    assert.equal(log.length, 2);
+
+    for (const mode of [
+      "agy-report-symlink",
+      "agy-report-hardlink",
+      "agy-report-noncanonical",
+      "agy-report-input-mismatch",
+      "agy-report-diff-mismatch",
+      "agy-report-audit-failure",
+    ] as const) {
+      const neg = harness(t, "agy", { name: mode, prompts: ["negative"], decide: byKind });
+      await neg.session.open();
+      const {
+        ends: [negEnd],
+      } = await run(neg, { name: mode, prompts: ["negative"] });
+      assert.equal(negEnd?.status, "completed", JSON.stringify(negEnd));
+      assert.deepEqual(neg.policy, [], mode);
+      assert.deepEqual(
+        neg.drafts.map(({ nativeId, kind }) => ({ nativeId, kind })),
+        [{ nativeId: '"301"', kind: "file_change" }],
+        mode,
+      );
+    }
+  },
+);
+
+test(
+  "agy: workspace hooks, plugins, custom agents, MCP configs, and redirects fail closed before spawn unless explicitHooks is set",
+  opts,
+  async (t) => {
+    const blockedFiles = [
+      [".agents", "hooks.json"],
+      [".agent", "mcp_config.json"],
+      ["_agents", "plugins", "demo", "plugin.json"],
+      ["_agent", "plugins.json"],
+      [".agents", "agents", "auditor.md"],
+      [".agents", "agents.json"],
+      [".agents", "settings.json"],
+      [".gemini", "config.json"],
+    ];
+    for (const parts of blockedFiles) {
+      const h = harness(t, "agy", { name: "agy-config", prompts: [] });
+      const dir = join(h.dirs.workdir, ...parts.slice(0, -1));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(h.dirs.workdir, ...parts), "{}\n");
+      await assert.rejects(h.session.open(), { class: "provider", code: "project_hooks_untrusted" });
+      assert.equal(
+        h.events.some((e) => e.type === "spawned"),
+        false,
+        `${parts.join("/")} must refuse before spawning agy`,
+      );
+    }
+
+    // Rules, skills, and workflows are prompt data, not auto-executed code.
+    const allowed = harness(t, "agy", { name: "agy-config", prompts: ["ok"] });
+    writeFileSync(join(allowed.dirs.workdir, "GEMINI.md"), "# rules\n");
+    writeFileSync(join(allowed.dirs.workdir, "AGENTS.md"), "# rules\n");
+    mkdirSync(join(allowed.dirs.workdir, ".agents", "skills", "demo"), { recursive: true });
+    writeFileSync(join(allowed.dirs.workdir, ".agents", "skills", "demo", "SKILL.md"), "---\nname: demo\n---\n");
+    mkdirSync(join(allowed.dirs.workdir, ".agents", "workflows"), { recursive: true });
+    writeFileSync(join(allowed.dirs.workdir, ".agents", "workflows", "demo.md"), "# workflow\n");
+    assert.equal((await allowed.session.open()).model, "gemini-4-neon");
+
+    // With explicitHooks: true (--trust-hooks), project hooks are allowed to launch.
+    const trusted = harness(t, "agy", {
+      name: "agy-config",
+      prompts: ["ok"],
+      spec: { trust: { folder: true, hooks: true, explicitHooks: true, reason: "trusted" } },
+    });
+    mkdirSync(join(trusted.dirs.workdir, ".agents"), { recursive: true });
+    writeFileSync(join(trusted.dirs.workdir, ".agents", "hooks.json"), "{}\n");
+    assert.equal((await trusted.session.open()).model, "gemini-4-neon");
+  },
+);
+
+test(
+  "agy: checkAuth validates session/list shape in an empty private dir and open fails sign_in with hint",
+  opts,
+  async (t) => {
+    const signedOut = FAKES.agy.install(t, dirs(t, "agy"), { name: "agy-signed-out", prompts: [] });
+    assert.equal(await PROVIDERS.agy.checkAuth(signedOut.spec.command, 10_000), "signed_out");
+
+    for (const mode of ["agy-auth-error", "agy-auth-invalid", "agy-auth-null"] as const) {
+      const invalid = FAKES.agy.install(t, dirs(t, "agy"), { name: mode, prompts: [] });
+      assert.equal(await PROVIDERS.agy.checkAuth(invalid.spec.command, 10_000), "unverified", mode);
+    }
+
+    const h = harness(t, "agy", { name: "agy-signed-out", prompts: [] });
+    await assert.rejects(h.session.open(), (error: unknown) => {
+      const failure = error as { class?: string; message?: string };
+      assert.equal(failure.class, "sign_in");
+      assert.match(failure.message ?? "", /Run `agy` to sign in\./);
+      return true;
+    });
+  },
+);
+
+test("agy: worker defaults to structured ACP (refusing ask), while pane transport supports ask without effort", () => {
+  const acp = resolveWorker("agy", {}, "gemini-4-neon-xhigh", "xhigh");
+  assert.equal(acp.transport, "structured");
+  assert.equal(acp.model, "gemini-4-neon-xhigh");
+  assert.equal(acp.effort, "xhigh");
+  assert.throws(
+    () => resolveWorker("agy", {}, undefined, undefined, "ask"),
+    /does not provide ask-first approvals over ACP; use `rex-pack config set agy\.transport pane` for ask-first/,
+  );
+
+  const pane = resolveWorker("agy", { workers: { agy: { transport: "pane" } } }, "gemini-4-neon-xhigh");
+  assert.equal(pane.transport, "pane");
+  assert.deepEqual(pane.args("/tmp/job").slice(0, 4), ["--model", "gemini-4-neon-xhigh", "--mode", "auto"]);
+  const paneAsk = resolveWorker("agy", { workers: { agy: { transport: "pane" } } }, undefined, undefined, "ask");
+  assert.equal(paneAsk.transport, "pane");
+  assert.equal(paneAsk.approvals, "ask");
+  assert.deepEqual(paneAsk.args("/tmp/job"), ["--add-dir", "/tmp/job"]);
+  assert.throws(
+    () => resolveWorker("agy", { workers: { agy: { transport: "pane" } } }, undefined, "high"),
+    /selects effort/,
+  );
+});
+
+test(
+  "agy: structured launch pins argv to `agy acp`, blocks .agents/hooks.json without --trust-hooks, and allows it with --trust-hooks",
+  opts,
+  async (t) => {
+    const repoRoot = here("../..");
+    const artifactsDir = join(repoRoot, ".agent-artifacts");
+    const artifactsExisted = existsSync(artifactsDir);
+    mkdirSync(artifactsDir, { recursive: true });
+    const state = realpathSync(mkdtempSync(join(artifactsDir, "agy-launch-")));
+    const workRoot = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-agy-launch-")));
+    const workdir = join(workRoot, "work");
+    const binDir = join(workRoot, "bin");
+    const id = `agy-${randomUUID().slice(0, 8)}`;
+    const jobDir = join(state, "jobs", id);
+    const report = join(jobDir, "result.md");
+    const argvLog = join(workRoot, "argv.txt");
+    mkdirSync(join(workdir, ".agents"), { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(jobDir, { recursive: true });
+    writeFileSync(join(workdir, ".agents", "hooks.json"), "{}\n");
+
+    const agyBin = script(join(binDir, "agy"), [
+      `printf '%s\\n' "$0" "$@" > ${quote(argvLog)}`,
+      '[ "$#" -eq 1 ] && [ "$1" = "acp" ] || exit 64',
+      `exec ${[process.execPath, FAKE_ACP, "agy-config", report, "agy", jobDir].map(quote).join(" ")}`,
+    ]);
+
+    const panes = new Map<string, { child: ChildProcessWithoutNullStreams; listed: boolean }>();
+    let openedCount = 0;
+    const rex: Rex = {
+      async open(o: OpenPane) {
+        openedCount++;
+        const block = `pane-${openedCount}`;
+        const child = spawn(o.command, o.args, { cwd: o.dir, env: { PATH: process.env.PATH ?? "" } });
+        panes.set(block, { child, listed: true });
+        return block;
+      },
+      status: async () => null,
+      alive: async (block) => {
+        const child = panes.get(block)?.child;
+        return !!child && child.exitCode === null && child.signalCode === null;
+      },
+      screen: async () => "",
+      type: async () => undefined,
+      key: async () => undefined,
+      close: async (block) => {
+        const pane = panes.get(block);
+        if (!pane) return;
+        pane.listed = false;
+        if (pane.child.exitCode === null && pane.child.signalCode === null) pane.child.kill("SIGHUP");
+      },
+      exists: async (block) => panes.get(block)?.listed ?? false,
+      lookup: async (block) => (panes.get(block)?.listed ? "open" : "gone"),
+      changed: async () => undefined,
+    };
+    const transport = new HostTransport(rex, state);
+    const job = Job.parse({
+      id,
+      job_dir: jobDir,
+      workdir,
+      label: id,
+      provider: "agy",
+      parent_block: "parent",
+      block_id: null,
+      model: "cli-default",
+      status: "launching",
+      detail: null,
+      created_at: new Date().toISOString(),
+      sent_at: null,
+      finished_at: null,
+      transport: "host",
+    });
+    t.after(async () => {
+      await transport.stop(job).catch(() => undefined);
+      for (const { child } of panes.values()) {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }
+      rmSync(state, { recursive: true, force: true });
+      rmSync(workRoot, { recursive: true, force: true });
+      if (!artifactsExisted) {
+        try {
+          rmdirSync(artifactsDir);
+        } catch {
+          // Another test or process may have created an entry concurrently.
+        }
+      }
+    });
+
+    const worker = resolveWorker("agy", { workers: { agy: { command: agyBin } } });
+    assert.equal(worker.transport, "structured");
+
+    const blocked = await transport.launch(job, {
+      worker,
+      trust: true,
+      trustHooks: false,
+      timeoutMs: 10_000,
+      anchor: "parent",
+      split: "right",
+      opened: (block) => {
+        job.block_id = block;
+      },
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.status, "blocked");
+    assert.match(blocked.detail, /--trust-hooks/);
+    assert.equal(openedCount, 0, "blocked launch must not open a pane");
+
+    const allowed = await transport.launch(job, {
+      worker,
+      trust: true,
+      trustHooks: true,
+      timeoutMs: 10_000,
+      anchor: "parent",
+      split: "right",
+      opened: (block) => {
+        job.block_id = block;
+      },
+    });
+    assert.equal(allowed.ok, true, JSON.stringify(allowed));
+    const lines = readFileSync(argvLog, "utf8").trim().split("\n");
+    assert.deepEqual([basename(lines[0] ?? ""), ...lines.slice(1)], ["agy", "acp"]);
+    assert.equal(await transport.stop(job), "closed");
+  },
+);

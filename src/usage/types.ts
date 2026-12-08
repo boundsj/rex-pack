@@ -13,7 +13,7 @@ export const USAGE_ACCENTS = {
   opencode: "38;5;75",
   pi: "38;5;178",
   muse: "38;5;213",
-} satisfies Record<ProviderId | "agy" | "pi", string>;
+} satisfies Record<ProviderId | "pi", string>;
 export const LOCAL_ACCENT = "38;5;108";
 export type UsageProvider = keyof typeof USAGE_ACCENTS;
 export const USAGE_PROVIDERS = Object.keys(USAGE_ACCENTS) as [UsageProvider, ...UsageProvider[]];

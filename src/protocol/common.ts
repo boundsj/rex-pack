@@ -1,10 +1,11 @@
 import { z } from "zod";
 
-export const PROVIDER_IDS = ["claude", "codex", "grok", "opencode", "muse"] as const;
+export const PROVIDER_IDS = ["claude", "codex", "agy", "grok", "opencode", "muse"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 export const PROVIDER_LABELS: Record<ProviderId, string> = {
   claude: "Claude",
   codex: "Codex",
+  agy: "Antigravity",
   grok: "Grok",
   opencode: "OpenCode",
   muse: "Muse",
