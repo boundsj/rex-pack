@@ -162,12 +162,16 @@ export const TurnConfirmationEvidence = z.enum([
 ]);
 export type TurnConfirmationEvidence = z.infer<typeof TurnConfirmationEvidence>;
 
+export const ApprovalPersist = z.enum(["session", "always"]);
+export type ApprovalPersist = z.infer<typeof ApprovalPersist>;
+
 export const RequestDraft = z.strictObject({
   nativeTurnId: z.string().nullable(),
   nativeId: z.string(),
   method: z.string(),
   kind: z.enum(["command", "file_change", "permission", "question", "elicitation"]),
   scope: z.enum(["call", "turn"]).exactOptional(),
+  persist: z.array(ApprovalPersist).min(1).exactOptional(),
   blocking: z.boolean(),
   title: z.string(),
   command: z.string().exactOptional(),
@@ -189,7 +193,7 @@ export type RequestDraft = z.infer<typeof RequestDraft>;
 
 // Cancel is for host settlement. The socket accepts only caller decisions.
 export const CallerDecision = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("approve") }),
+  z.strictObject({ kind: z.literal("approve"), persist: ApprovalPersist.exactOptional() }),
   z.strictObject({ kind: z.literal("deny"), message: z.string().exactOptional() }),
   z.strictObject({ kind: z.literal("answer"), answers: z.record(z.string(), z.string()) }),
 ]);

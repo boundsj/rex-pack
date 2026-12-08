@@ -11,6 +11,7 @@ import type {
 import { z } from "zod";
 import { Approvals, validArgsValue } from "../config.ts";
 import * as ops from "../ops.ts";
+import { ApprovalPersist } from "../protocol/session.ts";
 import { DEFAULT_PRUNE_AGE, emptyReport } from "../prune.ts";
 import type { RexSessionInfo } from "../rex.ts";
 import type { Job } from "../store.ts";
@@ -293,9 +294,15 @@ const TOOLS: readonly ToolDef[] = [
   defineTool({
     name: "approve",
     title: "Approve a request",
-    description: "Approve a structured worker's pending request once.",
-    input: () => strict({ job: text, request: text, seq: Seq }),
-    run: respond(() => ({ kind: "approve" })),
+    description: "Approve a structured worker's pending request once, or persist for session/always when offered.",
+    input: () =>
+      strict({
+        job: text,
+        request: text,
+        seq: Seq,
+        persist: ApprovalPersist.optional().describe("Grant scope when the request offers it: session or always"),
+      }),
+    run: respond((v) => ({ kind: "approve", ...optional("persist", v.persist) })),
   }),
   defineTool({
     name: "deny",

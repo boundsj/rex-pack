@@ -1109,6 +1109,64 @@ test("PTY: a question with a secret answer, then an approval with y; the secret 
   assert.ok(!readFileSync(join(f.jobDir, "screen.txt"), "utf8").includes(secret));
 });
 
+test("PTY: advertised persist scopes accept s/a in the pane and reject them when unadvertised", async (t) => {
+  if (!HAS_PTY) return t.skip("Python 3 PTY unavailable");
+  const sessionReq: FakeRequest = {
+    nativeId: "cua-1",
+    method: "mcpServer/elicitation/request",
+    kind: "permission",
+    persist: ["session", "always"],
+    blocking: true,
+    title: 'Allow Computer Use to use "Calculator"?',
+    reason: "com.apple.calculator · click",
+  };
+  const alwaysReq: FakeRequest = {
+    nativeId: "cua-2",
+    method: "mcpServer/elicitation/request",
+    kind: "permission",
+    persist: ["session", "always"],
+    blocking: true,
+    title: 'Allow Computer Use to use "Safari"?',
+    reason: "com.apple.Safari · click",
+  };
+  const oneShot: FakeRequest = {
+    nativeId: "cmd-1",
+    method: "fake/command",
+    kind: "command",
+    blocking: true,
+    title: "Run command",
+    command: "pwd",
+  };
+  const f = hostJob(
+    t,
+    { turns: [{ requests: [sessionReq, alwaysReq, oneShot], report: "{decisions}" }] },
+    { terminal: true, cols: 100, env: { LC_ALL: "en_US.UTF-8" } },
+  );
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  await until(() => (f.screen().includes("s this session") ? true : undefined));
+  assert.ok(f.screen().includes("a always"));
+  assert.ok(!f.screen().includes("For this tool call only."));
+  await f.rex.type("pane-1", "s\r");
+  await until(() => (f.screen().includes("Safari") ? true : undefined));
+  await f.rex.type("pane-1", "a\r");
+  await until(() => (f.screen().includes("y to approve") ? true : undefined));
+  await f.rex.type("pane-1", "s\r");
+  await until(() => (f.screen().includes("Use y or n for the displayed request.") ? true : undefined));
+  await f.rex.type("pane-1", "y\r");
+  assert.equal((await f.wait(row)).status, "done");
+  assert.equal(f.report(1), "approve:session,approve:always,approve");
+  const resolved = ofType(f.events(), "request.resolved");
+  assert.deepEqual(
+    resolved.map((event) => [event.by, event.outcome, event.persist ?? null]),
+    [
+      ["pane", "approve", "session"],
+      ["pane", "approve", "always"],
+      ["pane", "approve", null],
+    ],
+  );
+});
+
 test("PTY: Ctrl-C interrupts the running turn and the pane takes the next one", async (t) => {
   if (!HAS_PTY) return t.skip("Python 3 PTY unavailable");
   const f = hostJob(

@@ -31,7 +31,10 @@ interface RequestHost {
 function answerMatches(request: proto.PendingRequest, decision: Decision): boolean {
   if (decision.kind === "cancel" || decision.kind === "deny") return true;
   if (request.kind === "elicitation") return false;
-  if (decision.kind === "approve") return request.kind !== "question";
+  if (decision.kind === "approve") {
+    if (request.kind === "question") return false;
+    return decision.persist === undefined || (request.persist?.includes(decision.persist) ?? false);
+  }
   const ids = new Set((request.questions ?? []).map((question) => question.id));
   const keys = Object.keys(decision.answers);
   return request.kind === "question" && keys.length > 0 && keys.every((id) => ids.has(id));
@@ -138,7 +141,9 @@ export class Requests {
       this.resolved.set(request.id, by);
       host.forget(request.id);
       const outcome = withdrawn ? "withdrawn" : decision.kind;
-      host.show(host.log.append({ type: "request.resolved", id: request.id, outcome, by }));
+      const persist =
+        !withdrawn && decision.kind === "approve" && decision.persist ? { persist: decision.persist } : {};
+      host.show(host.log.append({ type: "request.resolved", id: request.id, outcome, by, ...persist }));
     }
     entry.resolve(decision);
     // PROTOCOL: once the provider's callback has run, a person's decision is logged as delivered, so a

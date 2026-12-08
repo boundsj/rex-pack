@@ -304,6 +304,12 @@ test("approve, deny, and answer refuse with the pane fallback, which resolves re
   const command = await pending("command");
   assert.equal(command.command, "ls");
   await refused(["approve", job.id, command.id]);
+  const badPersist = await w.cli(["approve", job.id, command.id, "--persist", "forever"]);
+  assert.equal(badPersist.code, 2, badPersist.stdout);
+  assert.match(badPersist.stderr, /--persist must be session or always/);
+  const wrongPersist = await w.cli(["deny", job.id, command.id, "--persist", "session"]);
+  assert.equal(wrongPersist.code, 2, wrongPersist.stdout);
+  assert.match(wrongPersist.stderr, /invalid options for deny/);
   inPane("y");
   assert.equal((await w.wait(job.id)).json[0].status, "no_result");
 

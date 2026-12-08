@@ -200,9 +200,13 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
       let writeReport: (() => Promise<void>) | undefined;
       if (step?.report !== undefined) {
         const report = step.report;
-        const summary = decisions.map((decision) => decision.kind).join(",");
+        const describeDecision = (decision: Decision) =>
+          decision.kind === "approve" && decision.persist ? `approve:${decision.persist}` : decision.kind;
+        const summary = decisions.map(describeDecision).join(",");
         const answersSummary = decisions
-          .map((decision) => (decision.kind === "answer" ? JSON.stringify(decision.answers) : decision.kind))
+          .map((decision) =>
+            decision.kind === "answer" ? JSON.stringify(decision.answers) : describeDecision(decision),
+          )
           .join(",");
         writeReport = async () => {
           // Distinguish the acceptance timestamp from even an immediate fake report.

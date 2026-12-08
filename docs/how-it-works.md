@@ -127,9 +127,10 @@ runs in its agent's own automatic mode, which still has a safety check:
 | Pi | runs without asking | refused |
 
 When an agent's own reviewer escalates something, it comes to you as a request in the worker's
-pane. Type `y` to approve or `n` to decline. rex-pack never sends "always allow" or "for this
-session" grants, and never switches a worker into a bypass mode. The only thing rex-pack approves
-by itself is a worker writing its own `result.md`.
+pane. Type `y` to approve once or `n` to decline (or `s` for this session / `a` always when the
+request explicitly offers persistent grants, such as Codex Computer Use). rex-pack never grants
+persistence unprompted and never switches a worker into a bypass mode. The only thing rex-pack
+approves by itself is a worker writing its own `result.md`.
 
 Grok (1.0.92, in its ACP mode) and Pi never ask before acting. They act with your full user
 permissions. OpenCode follows its own permission rules instead of rex-pack's gate, so it may ask

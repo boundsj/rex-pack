@@ -2,6 +2,7 @@ import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { Approvals, PROVIDER_IDS } from "./common.ts";
 import {
+  ApprovalPersist,
   CallerDecision,
   Failure,
   PolicyDecision,
@@ -184,6 +185,7 @@ export const LogEvent = z.discriminatedUnion("type", [
     id: requestId,
     outcome: z.enum(["approve", "deny", "answer", "cancel", "withdrawn"]),
     by: z.enum(["cli", "pane", "policy", "provider", "turn_end", "stop", "death"]),
+    persist: ApprovalPersist.exactOptional(),
     native: PolicyDecision.omit({ outcome: true }).exactOptional(),
   }),
   ev("turn.ended", {

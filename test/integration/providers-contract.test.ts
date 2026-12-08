@@ -1032,6 +1032,76 @@ test(
   },
 );
 
+test(
+  "codex: computer-use elicitation forwards advertised persist scopes and replies with _meta.persist",
+  opts,
+  async (t) => {
+    const withPersist = (id: number, persist: unknown, extra: Record<string, unknown> = {}) => ({
+      id,
+      ...elicitation,
+      params: {
+        ...elicitation.params,
+        _meta: { ...elicitation.params._meta, ...(persist === undefined ? {} : { persist }), ...extra },
+      },
+    });
+    const requests = [
+      withPersist(50, ["session", "always"]),
+      withPersist(51, ["session", "always"]),
+      withPersist(52, ["session", "always"]),
+      withPersist(53, undefined, { allowPersistentApproval: true }),
+      withPersist(54, undefined),
+    ];
+    const decisions: Record<string, Decision> = {
+      "50": { kind: "approve", persist: "session" },
+      "51": { kind: "approve", persist: "always" },
+      "52": { kind: "approve" },
+      "53": { kind: "deny" },
+      "54": { kind: "approve" },
+    };
+    const scenario: Scenario = {
+      name: "requests",
+      prompts: ["fixture"],
+      settle: false,
+      decide: (draft) => decisions[draft.nativeId] ?? { kind: "deny" },
+      codex: { requests },
+    };
+    const h = harness(t, "codex", scenario);
+    await h.session.open();
+    await run(h, scenario);
+    const wire = () =>
+      readFileSync(join(h.dirs.root, "wire.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              id?: number;
+              method?: string;
+              result?: { action?: string; content?: unknown; _meta?: unknown };
+            },
+        );
+    const replies = await until(() => {
+      const frames = wire().filter((frame) => !frame.method && frame.result?.action);
+      return frames.length === 5 ? new Map(frames.map((frame) => [frame.id, frame.result])) : undefined;
+    }, "all five elicitation replies");
+    assert.deepEqual(
+      h.drafts.map(({ nativeId, scope, persist }) => ({ nativeId, scope, persist })),
+      [
+        { nativeId: "50", scope: undefined, persist: ["session", "always"] },
+        { nativeId: "51", scope: undefined, persist: ["session", "always"] },
+        { nativeId: "52", scope: undefined, persist: ["session", "always"] },
+        { nativeId: "53", scope: undefined, persist: ["always"] },
+        { nativeId: "54", scope: "call", persist: undefined },
+      ],
+    );
+    assert.deepEqual(replies.get(50), { action: "accept", content: {}, _meta: { persist: "session" } });
+    assert.deepEqual(replies.get(51), { action: "accept", content: {}, _meta: { persist: "always" } });
+    assert.deepEqual(replies.get(52), { action: "accept", content: {}, _meta: null });
+    assert.deepEqual(replies.get(53), { action: "decline", content: null, _meta: null });
+    assert.deepEqual(replies.get(54), { action: "accept", content: {}, _meta: null });
+  },
+);
+
 test("codex: a requested service tier is verified on open and reported on turn end", opts, async (t) => {
   const scenario: Scenario = {
     name: "immediate",

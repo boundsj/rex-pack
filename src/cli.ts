@@ -8,6 +8,7 @@ import { Approvals, loadConfig } from "./config.ts";
 import { runInstallCli } from "./install-cli.ts";
 import { type McpCliDeps, runMcp } from "./mcp/cli.ts";
 import * as ops from "./ops.ts";
+import { ApprovalPersist } from "./protocol/session.ts";
 import { DEFAULT_PRUNE_AGE } from "./prune.ts";
 import { cliRex } from "./rex.ts";
 import { Store } from "./store.ts";
@@ -28,7 +29,8 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
   rex-pack run  -w WORKER [-d DIR] ... [--approvals auto|ask] [--keep]
                                              Launch, wait, print the result, and close the settled pane
   rex-pack status JOB [--events]             Job record and live status, or the structured transcript
-  rex-pack approve JOB REQ [--seq N]         Approve the displayed request once
+  rex-pack approve JOB REQ [--seq N] [--persist session|always]
+                                             Approve the displayed request (once, or session/always when offered)
   rex-pack deny JOB REQ [--seq N] [--message TEXT]
   rex-pack answer JOB REQ [--seq N] (TEXT | --json '{"qid":"text"}')
   rex-pack result JOB [--keep]               The worker's complete report (Markdown). Closes a finished
@@ -217,20 +219,26 @@ const run = command(
 );
 
 function decision(name: "approve" | "deny" | "answer"): Command {
-  const spec = { options: { seq: S, message: S, json: S }, positionals: true, needsRexBlock: true };
+  const spec = { options: { seq: S, message: S, json: S, persist: S }, positionals: true, needsRexBlock: true };
   return command(spec, async (io, { values, positionals: [id, req, ...words] }) => {
     if (!id || !req) throw new Error(`${name} needs JOB and REQ`);
-    const { json, message } = values;
-    if ((name !== "answer" && (words.length || json !== undefined)) || (name !== "deny" && message !== undefined)) {
+    const { json, message, persist: rawPersist } = values;
+    if (
+      (name !== "answer" && (words.length || json !== undefined)) ||
+      (name !== "deny" && message !== undefined) ||
+      (name !== "approve" && rawPersist !== undefined)
+    ) {
       throw new Error(`invalid options for ${name}`);
     }
+    const persist = rawPersist === undefined ? undefined : ApprovalPersist.safeParse(rawPersist);
+    if (persist && !persist.success) throw new Error("--persist must be session or always");
     const text = words.length ? { text: words.join(" ") } : {};
     const input: ops.DecisionInput =
       name === "deny"
         ? { kind: "deny", ...(message !== undefined ? { message } : {}) }
         : name === "answer"
           ? { kind: "answer", ...text, ...(json !== undefined ? { answers: () => parseAnswers(json) } : {}) }
-          : { kind: "approve" };
+          : { kind: "approve", ...(persist ? { persist: persist.data } : {}) };
     const seq = values.seq === undefined ? undefined : Number(values.seq);
     return io.print(await ops.respondRequest(io.ctx(), id, req, input, seq));
   });

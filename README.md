@@ -162,7 +162,8 @@ More detail: [how it works](docs/how-it-works.md) and
 - **Auto by default, never bypass.** Workers run in their agent's own automatic mode: Claude's
   auto mode, Codex's automatic reviewer inside its sandbox, Muse's reviewer, agy's auto mode. You
   aren't asked to approve routine steps. Anything the agent's reviewer escalates comes to you in
-  the worker's pane: type `y` or `n`. rex-pack never grants "always allow".
+  the worker's pane: type `y` or `n` (or `s` for this session / `a` always when a request offers
+  persistent grants, such as Codex Computer Use). rex-pack never grants persistence unprompted.
 - **Want to approve everything yourself?** `rex-pack config set WORKER.approvals ask`, or
   `--approvals ask` for one job.
 - **Some agents can't take ask-first.** Grok and Pi act with your full user permissions, and

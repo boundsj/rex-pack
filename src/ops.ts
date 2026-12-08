@@ -16,7 +16,7 @@ import {
   wait,
 } from "./jobs.ts";
 import { type Ctx, durationMs, type LaunchOptions, type ObservedJob, type ResumeResult } from "./lifecycle.ts";
-import type { Decision } from "./protocol/session.ts";
+import type { ApprovalPersist, Decision } from "./protocol/session.ts";
 import { pruneHint } from "./prune.ts";
 import { MalformedReplyError, safeMessageOf } from "./rex.ts";
 import type { Job } from "./store.ts";
@@ -317,7 +317,7 @@ export function readResult(ctx: Ctx, id: string, opts: { keep?: boolean } = {}):
 }
 
 export type DecisionInput =
-  | { kind: "approve" }
+  | { kind: "approve"; persist?: ApprovalPersist }
   | { kind: "deny"; message?: string }
   | {
       kind: "answer";
@@ -337,7 +337,10 @@ export async function respondRequest(
   const { job, request, respond } = requestFor(ctx, id, requestId);
   const seq = seqInput === undefined ? request.seq : seqInput;
   if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("--seq needs a positive integer");
-  let decision: Decision = { kind: "approve" };
+  let decision: Decision = {
+    kind: "approve",
+    ...(input.kind === "approve" && input.persist !== undefined ? { persist: input.persist } : {}),
+  };
   let note: string | undefined;
   if (input.kind === "deny") {
     const message = input.message;

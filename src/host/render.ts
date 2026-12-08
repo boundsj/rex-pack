@@ -1,6 +1,6 @@
 import { type Approvals, PROVIDER_LABELS } from "../protocol/common.ts";
 import type { LogEvent, PendingRequest } from "../protocol/host.ts";
-import type { Failure, ToolKind, ToolProgress } from "../protocol/session.ts";
+import type { ApprovalPersist, Failure, ToolKind, ToolProgress } from "../protocol/session.ts";
 import * as fmt from "../ui/format.ts";
 
 type RenderOptions = fmt.RenderOptions;
@@ -16,7 +16,7 @@ function requestLines(r: PendingRequest, enc: (s: string) => string, pre: string
   if (r.cwd) lines.push(cwd + enc(r.cwd));
   if (r.paths?.length) lines.push(...r.paths.map(enc));
   if (r.reason) lines.push(reason + enc(r.reason));
-  if (r.scope === "call") lines.push("For this tool call only.");
+  if (r.scope === "call" && !r.persist?.length) lines.push("For this tool call only.");
   if (r.scope === "turn") lines.push("For the rest of this turn.");
   if (questions) for (const q of r.questions ?? []) lines.push(...questionLines(q));
   return lines;
@@ -61,7 +61,7 @@ const EVENT_TEXT: { [K in LogEvent["type"]]: (e: Extract<LogEvent, { type: K }>)
   tool: (e) => `[${e.status}] ${e.title}`,
   model: (e) => `Serving model: ${e.model}`,
   "request.opened": (e) => renderRequest(e.request).trimEnd(),
-  "request.resolved": (e) => `${e.id} ${e.outcome} (${e.by})`,
+  "request.resolved": (e) => `${e.id} ${e.outcome}${e.persist ? ` (${e.persist})` : ""} (${e.by})`,
   "request.delivered": (e) => `${e.id} delivered to the provider`,
 };
 
@@ -133,7 +133,7 @@ type CommitItem =
   | { kind: "turn"; turn: number; at: string }
   | { kind: "narration"; text: string }
   | { kind: "action"; action: FinishedAction; leadingBlank?: true }
-  | { kind: "resolved"; id: string; outcome: string; by: string; leadingBlank?: true }
+  | { kind: "resolved"; id: string; outcome: string; by: string; persist?: ApprovalPersist; leadingBlank?: true }
   | { kind: "finish"; outcome: FinishOutcome }
   | { kind: "notice"; text: string; leadingBlank?: true };
 
@@ -265,7 +265,8 @@ function reduceResolved(state: ViewState, event: Extract<LogEvent, { type: "requ
     if (state.turn !== null) phase = "working";
     else if (phase === "blocked") phase = state.headerPrinted ? "ready" : "starting";
   }
-  const item = afterBlank(state, { kind: "resolved", id: event.id, outcome: event.outcome, by: event.by });
+  const persist = event.persist ? { persist: event.persist } : {};
+  const item = afterBlank(state, { kind: "resolved", id: event.id, outcome: event.outcome, by: event.by, ...persist });
   return { state: { ...state, pendingRequests, phase, afterNarration: false }, commit: [item] };
 }
 
@@ -435,8 +436,19 @@ export function renderRequestCard(request: PendingRequest, opts: CardOptions): s
   const body = [encodeGrantText(request.title), ...requestLines(request, encodeGrantText, icons, inline)];
   if (inline) {
     const keys = utf8 ? "⌨\uFE0F  " : "";
-    const approve = isQuestion ? "" : utf8 ? "y to approve  ·  " : "y to approve | ";
-    body.push("", `${keys}${approve}n [reason] to decline`);
+    const sep = utf8 ? "  ·  " : " | ";
+    const persist = request.persist ?? [];
+    const actions = isQuestion
+      ? ["n [reason] to decline"]
+      : persist.length
+        ? [
+            "y once",
+            ...(persist.includes("session") ? ["s this session"] : []),
+            ...(persist.includes("always") ? ["a always"] : []),
+            "n [reason] to decline",
+          ]
+        : ["y to approve", "n [reason] to decline"];
+    body.push("", `${keys}${actions.join(sep)}`);
   }
   const box = renderBox(body, { ...boxBase(opts), title, borderColor: "yellow", wrap: true, preserveSpaces: true });
   return `\n${box}\n\n`;
@@ -514,7 +526,8 @@ export function renderCommit(item: CommitItem, opts: RenderOptions): string {
       return `${lead}${renderAction(item.action, opts)}\n`;
     case "resolved": {
       const icon = opts.utf8 ? (item.outcome === "approve" || item.outcome === "answer" ? "✓ " : "✕ ") : "";
-      const line = `${width >= 24 ? "   " : ""}${icon}${singleLine(item.id)} ${singleLine(item.outcome)} (${singleLine(item.by)})`;
+      const scope = item.persist ? ` (${item.persist})` : "";
+      const line = `${width >= 24 ? "   " : ""}${icon}${singleLine(item.id)} ${singleLine(item.outcome)}${scope} (${singleLine(item.by)})`;
       return `${lead}${dim(truncateWidth(line, width, opts.utf8), opts.color)}\n`;
     }
     case "finish":

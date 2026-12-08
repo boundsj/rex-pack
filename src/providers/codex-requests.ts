@@ -1,6 +1,6 @@
 // Codex app-server requests: what to ask a person and how to answer. Matching and policy logging stay in codex.ts.
 import { z } from "zod";
-import type { Decision, RequestDraft } from "../protocol/session.ts";
+import type { ApprovalPersist, Decision, RequestDraft } from "../protocol/session.ts";
 
 const text = z.string();
 const optionalText = text.nullish();
@@ -11,8 +11,16 @@ const questionSchema = z.object({ id, question: text, isSecret: z.boolean(), opt
 const scopeFields = z.object({ network: object.nullish(), fileSystem: object.nullish() });
 const formShape = { type: z.literal("object"), properties: z.strictObject({}) };
 const emptyForm = z.strictObject({ ...formShape, required: z.tuple([]).nullish(), $schema: optionalText });
+const persistField = z.union([text, z.array(text)]).nullish();
 const appKind = { codex_approval_kind: z.literal("mcp_tool_call"), connector_id: z.literal("computer-use") };
-const appMeta = z.object({ ...appKind, tool_name: id, tool_params: z.object({ app: id }), subtitle: optionalText });
+const appMeta = z.object({
+  ...appKind,
+  tool_name: id,
+  tool_params: z.object({ app: id }),
+  subtitle: optionalText,
+  persist: persistField,
+  allowPersistentApproval: z.boolean().nullish(),
+});
 const appServer = z.enum(["cua_repl", "node_repl", "computer-use"]);
 const computerUseApproval = z.object({
   serverName: appServer,
@@ -45,6 +53,19 @@ const ask = (details: Loose, reply: (decision: Decision) => unknown): RequestPla
   return { type: "ask", details: Object.fromEntries(kept) as RequestDetails, reply };
 };
 
+const PERSIST_ORDER: readonly ApprovalPersist[] = ["session", "always"];
+function advertisedPersist(meta: z.infer<typeof appMeta>): ApprovalPersist[] {
+  const raw = typeof meta.persist === "string" ? [meta.persist] : (meta.persist ?? []);
+  const offered = new Set<ApprovalPersist>();
+  for (const value of raw) {
+    const lower = value.toLowerCase();
+    if (lower === "session") offered.add("session");
+    else if (lower === "always") offered.add("always");
+  }
+  if (meta.allowPersistentApproval) offered.add("always");
+  return PERSIST_ORDER.filter((scope) => offered.has(scope));
+}
+
 /** Throws on a malformed payload, whether or not the request belongs to the active turn. */
 export function planRequest(
   method: ApprovalMethod,
@@ -56,9 +77,15 @@ export function planRequest(
     const reply = { action: "decline", content: null, _meta: null };
     if (!app.success) return declined("Codex MCP elicitation declined by policy", reply);
     const { tool_params, tool_name, subtitle } = app.data._meta;
+    const persist = advertisedPersist(app.data._meta);
     const reason = [tool_params.app, tool_name, subtitle].filter(Boolean).join(" · ");
-    const details = { kind: "permission", scope: "call", title: app.data.message, reason } as const;
-    return ask(details, (d) => ({ action: verdict(d), content: d.kind === "approve" ? {} : null, _meta: null }));
+    const scope = persist.length ? { persist } : ({ scope: "call" } as const);
+    const details = { kind: "permission", ...scope, title: app.data.message, reason } as const;
+    return ask(details, (d) => ({
+      action: verdict(d),
+      content: d.kind === "approve" ? {} : null,
+      _meta: d.kind === "approve" && d.persist ? { persist: d.persist } : null,
+    }));
   }
   const given = optionalText.parse(params.reason);
   const reason = (...extra: unknown[]) => [given, ...extra].filter(Boolean).join("\n") || null;

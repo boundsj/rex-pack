@@ -331,9 +331,22 @@ export class Terminal {
     if (bound) {
       const message = trimmed.slice(1).trim();
       if (/^y$/i.test(trimmed)) host.decide(bound.id, bound.seq, { kind: "approve" }, "pane");
-      else if (/^n(?:\s|$)/i.test(trimmed)) {
+      else if (/^s$/i.test(trimmed) && bound.persist?.includes("session")) {
+        host.decide(bound.id, bound.seq, { kind: "approve", persist: "session" }, "pane");
+      } else if (/^a$/i.test(trimmed) && bound.persist?.includes("always")) {
+        host.decide(bound.id, bound.seq, { kind: "approve", persist: "always" }, "pane");
+      } else if (/^n(?:\s|$)/i.test(trimmed)) {
         host.decide(bound.id, bound.seq, { kind: "deny", ...(message ? { message } : {}) }, "pane");
-      } else this.pane.commit("Use y or n for the displayed request. Ctrl-C interrupts.\n");
+      } else {
+        const keys = [
+          "y",
+          ...(bound.persist?.includes("session") ? ["s"] : []),
+          ...(bound.persist?.includes("always") ? ["a"] : []),
+          "n",
+        ];
+        const hint = `${keys.slice(0, -1).join(", ")} or ${keys.at(-1)}`;
+        this.pane.commit(`Use ${hint} for the displayed request. Ctrl-C interrupts.\n`);
+      }
     } else if (host.turnRunning) this.pane.commit("A turn is running. Ctrl-C interrupts.\n");
     else if (/^[yn]$/i.test(trimmed)) this.pane.commit("No request is displayed.\n");
     else if (trimmed) host.submit(line);

@@ -86,8 +86,9 @@ credential, so jobs never bill an API account by surprise.
 **Codex** runs as `codex app-server`, and rex-pack speaks its JSON-RPC protocol: threads, turns,
 approval requests, and errors such as usage limits with their reset time.
 For native Computer Use, the worker pane shows the target app and requested action. Press
-`y` to allow that call or `n` to decline it. Keep the ChatGPT desktop app running to see
-its menu indicator on that Mac.
+`y` to allow that call once, `s` for this session or `a` always when Codex offers persistent
+grants, or `n` to decline. Keep the ChatGPT desktop app running to see its menu indicator on
+that Mac.
 
 ## The pane path
 
