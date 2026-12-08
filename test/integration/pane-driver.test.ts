@@ -160,7 +160,7 @@ function rig(t: TestContext) {
     return { job, bin, events };
   };
   const launch = async (j: ReturnType<typeof newJob>, opts: { trust?: boolean; via?: PaneTransport } = {}) => {
-    const config = j.job.provider === "claude" ? { workers: { claude: { transport: "pane" as const } } } : {};
+    const config = { workers: { [j.job.provider]: { transport: "pane" as const } } };
     const outcome = await (opts.via ?? transport).launch(j.job, {
       worker: resolveWorker(j.job.provider, config),
       anchor: parent.blockId,

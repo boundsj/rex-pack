@@ -16,7 +16,7 @@ when it has neither.**
 | `muse` | MSP, muse's own protocol | `muse serve` |
 | `grok` | ACP | `grok agent stdio` |
 | `opencode` | ACP | `opencode acp` |
-| `agy` | Pane (the app, driven through Rex) | `agy` |
+| `agy` | ACP | `agy acp` |
 | `pi` | Pane, with a Rex status extension | `pi` |
 
 ## ACP
@@ -56,8 +56,30 @@ External/global config and globally enabled built-in formatters (which can still
 such as `node_modules/.bin/prettier`) continue to apply, matching the "work you would run yourself"
 posture.
 
-agy also has an ACP mode (`agy acp`). rex-pack still drives agy through its app for now. The ACP
-client is generic, so moving agy over later is mostly configuration.
+**Antigravity (`agy`) uses ACP**, through `agy acp`, as its default transport (the pane app stays
+available with `rex-pack config set agy.transport pane`). Unsuffixed model IDs (`gemini-4-carbon`,
+`claude-opus-5-5`, `gemini-pro-orchestrator-neon`) pass through to ACP's `model` option; existing
+suffixed IDs such as `gemini-4-neon-xhigh` split into the base model (`gemini-4-neon`) plus
+`thought_level` (`xhigh`). Passing `-e` now works over ACP; if a model suffix disagrees with an
+explicit `-e` or saved effort, rex-pack fails with `model_unavailable` before any prompt rather
+than guessing. `approvals: auto` maps onto ACP's `mode: auto`, verified from
+`session/set_config_option` (re-checking any requested model and effort afterwards; business and
+enterprise accounts without `auto` mode fail closed). `approvals: ask` is refused over ACP because
+agy's own allow rules and `toolPermission` settings (`always-proceed`, `proceed-in-sandbox`) take
+precedence over ACP's `default` mode; use `rex-pack config set agy.transport pane` for ask-first.
+Escalations arrive on `session/request_permission`, where only built-in `write_file`/`edit_file`
+calls targeting the canonical report path are auto-approved. The job folder is shared via
+`additionalDirectories` (session open fails if `agy acp` does not advertise it, directing you to
+update `agy` or use the pane transport), and `workers --check` verifies sign-in over ACP with a
+read-only `session/list` call from a fresh private empty temporary directory. Because `agy acp` has
+no CLI flag to disable workspace hooks, plugins, custom agents, MCP servers, or customization
+redirects (`.agents/`, `.agent/`, `_agents/`, `_agent/` containing `hooks.json`, `mcp_config.json`,
+`plugins/`, `plugins.json`, `agents/`, `agents.json`, or `settings.json`, plus `.gemini/config.json`,
+walking up to `.git`), rex-pack fails closed and requires `--trust-hooks` whenever any of those
+entries exist or `.git` discovery cannot be validated; saved folder trust is read from
+`~/.gemini/antigravity-cli/settings.json` (`trustedWorkspaces`). agy's terminal sandbox can write
+to project folders, temp folders, and common build caches, so rex-pack forbids host state under
+`/tmp` and `tmpdir()`, and `REX_PACK_STATE_DIR` must not be placed under a build cache.
 
 ## Muse uses MSP, not ACP
 
@@ -74,7 +96,7 @@ MSP is muse's native protocol, the way app-server is Codex's. It covers everythi
 - `turn/start`, `turn/completed`, `turn/interrupt`, and approval requests with the real command;
 - `turn/steer`, which can add input to a running turn (rex-pack doesn't use this yet).
 
-So muse uses MSP. ACP stays for agents such as grok and OpenCode that expose it as their
+So muse uses MSP. ACP stays for agents such as agy, grok, and OpenCode that expose it as their
 programmable mode.
 
 ## Claude and Codex
@@ -91,8 +113,8 @@ its menu indicator on that Mac.
 
 ## The pane path
 
-agy and Pi run their normal apps in a Rex pane. rex-pack types the brief with `rex send` and reads
+Pi runs its normal app in a Rex pane. rex-pack types the brief with `rex send` and reads
 the agent's Rex program status to know when the turn is over and whether it's waiting on you. It
 works, but it knows less: an error is whatever the screen says, and a blocked worker means you look
-at its pane. Any structured worker that has a pane form can be put on this path with
-`rex-pack config set WORKER.transport pane`.
+at its pane. Any structured worker that has a pane form (including `agy`) can be put on this path
+with `rex-pack config set WORKER.transport pane`.

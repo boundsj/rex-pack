@@ -23,8 +23,8 @@ interface Adapter {
   validateSpeed?: (speed: string) => void;
   speedArgs?: (speed: string) => string[];
   approvalArgs?: (approvals: Approvals, args: string[]) => string[];
-  /** Set when the agent cannot honor `approvals: ask`. */
-  neverAsks?: boolean;
+  /** Set when the agent cannot honor `approvals: ask` (true = never; "structured" = pane only). */
+  neverAsks?: boolean | "structured";
   structuredOnly?: boolean;
   jobDirArgs?: (jobDir: string) => string[];
   args: string[];
@@ -92,8 +92,10 @@ const specs: Record<string, Spec> = {
   agy: {
     label: "Antigravity (Google Neon and other Gemini models)",
     kind: "gemini",
+    structured: "agy",
     modelFlag: "--model",
     approvalArgs: autoUnless("--mode"),
+    neverAsks: "structured",
     jobDirArgs: addDir,
     approveWritesInJobDir: true,
   },
@@ -175,8 +177,13 @@ function checkSettings(w: Worker, name: string, requested: string, modelFlag?: s
     new Error(
       `rex-pack doesn't know how ${base.label} selects ${what}; remove the ${what} setting or pass its native flag in args`,
     );
-  if (w.approvals === "ask" && base.neverAsks) {
+  if (w.approvals === "ask" && base.neverAsks === true) {
     throw new Error(`worker "${name}" does not provide ask-first approvals, so approvals ask is unavailable`);
+  }
+  if (w.approvals === "ask" && base.neverAsks === "structured" && w.transport === "structured") {
+    throw new Error(
+      `worker "${name}" does not provide ask-first approvals over ACP; use \`rex-pack config set ${key}.transport pane\` for ask-first`,
+    );
   }
   if (!base.structured && requested === "structured") {
     throw new Error(`worker "${name}" has no structured transport; set ${key}.transport to pane`);

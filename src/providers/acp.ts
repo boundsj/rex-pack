@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
+import type { Approvals } from "../protocol/common.ts";
 import type { HostSpec } from "../protocol/host.ts";
 import type { Capabilities, Failure, ProviderSession, SessionEvent, SessionHooks } from "../protocol/session.ts";
 import { sanitizeToolOptionalFields, type ToolKind, type ToolProgress, transportFailure } from "../protocol/session.ts";
@@ -13,15 +14,19 @@ import * as summary from "./tool-summary.ts";
 export interface AcpAgent {
   args: readonly string[];
   cachedAuthMethod?: string;
+  authProbe?: { method: string; params: Record<string, unknown>; valid: (result: unknown) => boolean };
   signInHint?: string; // Appended to the sign-in failure's message.
-  addJobDirectory?: boolean;
+  addJobDirectory?: true | { required: string };
+  splitModelEffort?: boolean;
+  approvalModes?: Partial<Record<Approvals, string>>;
   disableProjectConfig?: boolean; // Suppress OpenCode project config (plugins, MCP servers) unless hooks are trusted.
+  hasProjectCode?: (workdir: string) => boolean; // Fail closed when project code cannot be suppressed at launch.
   reportWriteTarget?: (input: Record<string, unknown>) => unknown;
   reportWriteTools?: readonly string[]; // Built-in operation names whose single-file edit may be the report write.
 }
 
 type Trust = { trust?: Partial<HostSpec["trust"]> };
-type SessionSpec = Pick<HostSpec, "command" | "workdir" | "jobDir" | "model" | "effort"> & Trust;
+type SessionSpec = Pick<HostSpec, "command" | "workdir" | "jobDir" | "model" | "effort" | "approvals"> & Trust;
 type ToolEventPayload = Omit<Extract<SessionEvent, { type: "tool" }>, "type" | "nativeTurnId">;
 type Fields<K extends string, T> = { [key in K]?: T | undefined };
 type AcpToolInput = { toolCallId: string } & Fields<"title" | "kind" | "status", string | null> &
@@ -56,8 +61,11 @@ const STOP_MESSAGES: Record<string, string> = {
   max_turn_requests: "ACP agent reached its request limit for the turn",
 };
 const ACP_KIND: Partial<Record<ToolKind, string>> = { read: "read", edit: "edit", search: "search", web: "fetch" };
-const MODEL = { category: "model", configId: "model" };
-const EFFORT = { category: "thought_level", configId: "reasoning_effort" };
+const MODEL = { category: "model", configId: "model", failureClass: "model_unavailable" as const };
+const EFFORT = { category: "thought_level", configId: "reasoning_effort", failureClass: "model_unavailable" as const };
+const MODE = { category: "mode", configId: "mode", failureClass: "provider" as const };
+type ConfigTarget = { category: string; configId: string; failureClass: Failure["class"] };
+const EFFORT_SUFFIXES = new Set(["low", "medium", "high", "xhigh", "max"]);
 
 /** What a call's updates said, so a permission request that sends only the ID can be shown. */
 type Calls = Map<string, { call: ToolCall; payload: ToolEventPayload }>;
@@ -65,10 +73,42 @@ type ActiveTurn = { id: string; cancel: AbortController; finished: Promise<void>
 
 const int = (value: unknown) => (Number.isSafeInteger(value) ? (value as number) : undefined);
 const records = (value: unknown) => (Array.isArray(value) ? value.map(asRecord) : []);
-const noModel = (message: string): Failure => ({ class: "model_unavailable", message, code: null, retryable: false });
-const find = (config: SelectOption[], { category, configId }: typeof MODEL) =>
+const configFailure = (kind: Failure["class"], message: string): Failure => ({
+  class: kind,
+  message,
+  code: null,
+  retryable: false,
+});
+const find = (config: SelectOption[], { category, configId }: ConfigTarget) =>
   config.find((option) => option.category === category || option.id === configId);
 const selectOptions = (value: unknown[]) => value.flatMap((entry) => pick.safeParse(entry).data ?? []);
+const optionValues = (option: SelectOption | undefined) =>
+  option?.options.flatMap((entry) => ("options" in entry ? entry.options : [entry])).map((entry) => entry.value) ?? [];
+const commandText = (raw: Record<string, unknown> | undefined) =>
+  typeof raw?.command === "string" ? raw.command : typeof raw?.CommandLine === "string" ? raw.CommandLine : undefined;
+
+function resolveModelAndEffort(
+  config: SelectOption[],
+  model: string | null,
+  effort: string | null,
+  split: boolean,
+): { model: string | null; effort: string | null } {
+  if (!split || model === null) return { model, effort };
+  const models = optionValues(find(config, MODEL));
+  if (models.includes(model)) return { model, effort };
+  const dash = model.lastIndexOf("-");
+  if (dash <= 0) return { model, effort };
+  const [base, suffix] = [model.slice(0, dash), model.slice(dash + 1)];
+  const efforts = new Set([...optionValues(find(config, EFFORT)), ...EFFORT_SUFFIXES]);
+  if (!models.includes(base) || !efforts.has(suffix)) return { model, effort };
+  if (effort !== null && effort !== suffix) {
+    throw configFailure(
+      "model_unavailable",
+      `Model ${model} specifies effort ${suffix}, which conflicts with requested effort ${effort}; pass ${base} with -e ${effort} instead`,
+    );
+  }
+  return { model: base, effort: suffix };
+}
 
 type Described = { kind: ToolKind; summary?: string | undefined; paths?: string[] };
 function describeTool(acpKind: string, input: AcpToolInput, previous?: Partial<ToolEventPayload>): Described {
@@ -87,7 +127,10 @@ function describeTool(acpKind: string, input: AcpToolInput, previous?: Partial<T
     fetch: () => ({ kind: "web", summary: summary.redactedUrlOrigin(raw?.url) }),
     think: () => ({ kind: "other", summary: "Thinking" }),
     switch_mode: () => ({ kind: "other", summary: "Switching mode" }),
-    execute: () => (typeof raw?.command === "string" ? summary.summarizeSafeCommand(raw.command) : { kind: fallback }),
+    execute: () => {
+      const cmd = commandText(raw);
+      return cmd !== undefined ? summary.summarizeSafeCommand(cmd) : { kind: fallback };
+    },
   };
   return kinds[acpKind]?.() ?? { kind: "other" };
 }
@@ -174,8 +217,14 @@ export class AcpSession implements ProviderSession {
   }
 
   async checkAuth(timeoutMs = 4_000): Promise<"signed_in" | "signed_out" | "unverified"> {
+    const deadline = Date.now() + timeoutMs;
     try {
-      return (await this.connect(timeoutMs)).authenticated ? "signed_in" : "unverified";
+      const { rpc, authenticated } = await this.connect(timeoutMs);
+      if (authenticated) return "signed_in";
+      const probe = this.agent.authProbe;
+      if (!probe) return "unverified";
+      const result = await rpc.call(probe.method, probe.params, Math.max(1, deadline - Date.now()));
+      return probe.valid(result) ? "signed_in" : "unverified";
     } catch (error) {
       return this.classify(error).class === "sign_in" ? "signed_out" : "unverified";
     } finally {
@@ -185,20 +234,62 @@ export class AcpSession implements ProviderSession {
 
   async open() {
     try {
+      if (
+        this.agent.hasProjectCode &&
+        !this.spec.trust?.explicitHooks &&
+        this.agent.hasProjectCode(this.spec.workdir)
+      ) {
+        throw {
+          class: "provider" as const,
+          message: "Project hooks, plugins, or MCP config require --trust-hooks.",
+          code: "project_hooks_untrusted",
+          retryable: false,
+        };
+      }
       const { rpc, init } = await this.connect();
       const dirs = init.agentCapabilities?.sessionCapabilities?.additionalDirectories;
+      if (typeof this.agent.addJobDirectory === "object" && dirs == null) {
+        throw configFailure("provider", this.agent.addJobDirectory.required);
+      }
       const extra = this.agent.addJobDirectory && dirs != null ? { additionalDirectories: [this.spec.jobDir] } : {};
       const params = { cwd: this.spec.workdir, mcpServers: [], ...extra };
       const ready = checked(newSession, await rpc.call("session/new", params), "session/new", "ACP");
       let config = selectOptions(ready.configOptions);
       this.capabilities.modelList = find(config, MODEL) ? "authoritative" : "none";
-      const { model, effort } = this.spec;
+      const { model, effort } = resolveModelAndEffort(
+        config,
+        this.spec.model,
+        this.spec.effort,
+        !!this.agent.splitModelEffort,
+      );
       if (model !== null) config = await this.select(rpc, ready.sessionId, config, MODEL, model);
       if (effort !== null) config = await this.select(rpc, ready.sessionId, config, EFFORT, effort);
+      const targetMode = this.agent.approvalModes ? this.agent.approvalModes[this.spec.approvals] : null;
+      if (targetMode === undefined) {
+        throw configFailure(
+          "provider",
+          `ACP does not support approvals ${this.spec.approvals}; use the pane transport for ask-first`,
+        );
+      }
+      if (targetMode !== null) {
+        config = await this.select(rpc, ready.sessionId, config, MODE, targetMode);
+        if (model !== null && find(config, MODEL)?.currentValue !== model) {
+          throw configFailure(MODEL.failureClass, `ACP did not keep ${MODEL.configId} ${model}`);
+        }
+        if (effort !== null && find(config, EFFORT)?.currentValue !== effort) {
+          throw configFailure(EFFORT.failureClass, `ACP did not keep ${EFFORT.configId} ${effort}`);
+        }
+      }
       this.sessionId = ready.sessionId;
       const current = find(config, MODEL)?.currentValue ?? ready.models?.currentModelId ?? null;
       const reasoningEffort = find(config, EFFORT)?.currentValue ?? null;
-      const effective = { protocolVersion: 1, cwd: this.spec.workdir, reasoningEffort };
+      const mode = targetMode !== null ? (find(config, MODE)?.currentValue ?? null) : undefined;
+      const effective = {
+        protocolVersion: 1,
+        cwd: this.spec.workdir,
+        reasoningEffort,
+        ...(mode !== undefined ? { mode } : {}),
+      };
       return { model: current, account: null, nativeSessionId: ready.sessionId, effective };
     } catch (error) {
       this.proc?.closeAfterFault();
@@ -206,21 +297,21 @@ export class AcpSession implements ProviderSession {
     }
   }
 
-  private async select(rpc: JsonRpc, sessionId: string, config: SelectOption[], which: typeof MODEL, value: string) {
+  private async select(rpc: JsonRpc, sessionId: string, config: SelectOption[], which: ConfigTarget, value: string) {
     const option = find(config, which);
-    const choices = option?.options.flatMap((entry) => ("options" in entry ? entry.options : [entry])) ?? [];
-    if (!option || !choices.some((entry) => entry.value === value)) {
-      const list = choices.length ? ` (available: ${choices.map((entry) => entry.value).join(", ")})` : "";
-      throw noModel(`ACP does not offer ${which.configId} ${value}${list}`);
+    const choices = optionValues(option);
+    if (!option || !choices.includes(value)) {
+      const list = choices.length ? ` (available: ${choices.join(", ")})` : "";
+      throw configFailure(which.failureClass, `ACP does not offer ${which.configId} ${value}${list}`);
     }
     const params = { sessionId, configId: option.id, value };
     const response = await rpc.call("session/set_config_option", params).catch((error: unknown) => {
-      throw this.classify(error, "model_unavailable");
+      throw this.classify(error, which.failureClass);
     });
     const { configOptions: raw } = checked(z.object({ configOptions }), response, "session/set_config_option", "ACP");
     const next = selectOptions(raw);
     const chosen = next.find((entry) => entry.id === option.id)?.currentValue;
-    if (chosen !== value) throw noModel(`ACP did not select ${which.configId} ${value}`);
+    if (chosen !== value) throw configFailure(which.failureClass, `ACP did not select ${which.configId} ${value}`);
     return next;
   }
 
@@ -370,7 +461,8 @@ export class AcpSession implements ProviderSession {
     const promptPaths = [...new Set([...paths, ...contentChangePaths(toolCall.content).paths])];
     const kind = toolCall.kind === "execute" ? "command" : toolCall.kind === "edit" ? "file_change" : "permission";
     const title = toolCall.title ?? toolCall.toolCallId;
-    const commandInfo = typeof input.command === "string" ? { command: input.command, cwd: this.spec.workdir } : {};
+    const cmd = commandText(input);
+    const commandInfo = cmd !== undefined ? { command: cmd, cwd: this.spec.workdir } : {};
     const pathInfo = promptPaths.length ? { paths: promptPaths } : {};
     const draft = { ...ids, blocking: true, scope: "call", kind, title, ...commandInfo, ...pathInfo } as const;
     const decision = await this.hooks.request(draft, withdrawn);

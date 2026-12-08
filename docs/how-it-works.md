@@ -52,7 +52,7 @@ and muse do it natively. rex-pack ships a small extension that adds it to Pi.
 **Structured.** For agents with a programmable mode, rex-pack starts a small *host* process in the
 worker's pane. The host runs the agent in that mode and talks to it over a protocol: start a turn,
 stream events, answer approval requests, end the turn. The pane shows a live transcript of what
-the worker is doing. Claude, Codex, muse, grok, and OpenCode work this way.
+the worker is doing. Claude, Codex, muse, agy, grok, and OpenCode work this way.
 
 What you get:
 
@@ -68,8 +68,8 @@ every folder the worker can write to, so a worker can't rewrite its own history.
 
 **Pane.** For agents with no structured mode, rex-pack runs the agent's normal app in the pane. It
 gets past the folder-trust prompt when you pass `--trust`, types the brief with `rex send`, and
-follows the agent's Rex status until the turn is over. agy and Pi work this way today. Any
-structured worker that has a pane form can be switched to it with
+follows the agent's Rex status until the turn is over. Pi works this way today. Any
+structured worker that has a pane form (including agy) can be switched to it with
 `rex-pack config set WORKER.transport pane`.
 
 ## Durability and recovery
@@ -105,9 +105,10 @@ Structured workers (protocol 2) are built so a crash never loses a turn or sends
   `~/.local/state/rex-pack/stops/` before they touch the pane. Every dispatch, wakeup, and resume
   checks it first, so a stopped job stays stopped.
 
-Claude and Codex get all of this. agy (pane mode) survives Rex outages and reports an unexpected
-exit clearly, with `screen.txt` when captured, but rex-pack can't resume it (run `agy --resume <id>`
-yourself). Grok, OpenCode, muse, and Pi are held for inspection when interrupted.
+Claude and Codex get all of this. agy (ACP), Grok, OpenCode, muse, and Pi are held for inspection
+when interrupted. In pane mode (`agy.transport = pane`), agy survives Rex outages and reports an
+unexpected exit clearly, with `screen.txt` when captured, but rex-pack can't resume it (run
+`agy --resume <id>` yourself).
 
 ## Approvals
 
@@ -121,7 +122,7 @@ runs in its agent's own automatic mode, which still has a safety check:
 | Claude | auto permission mode (Claude's classifier) | asks before tools |
 | Codex | sandbox (workspace writes, no network) plus Codex's automatic reviewer | asks when the sandbox would block |
 | muse | `onRequest` mode with muse's own reviewer, plus its sandbox | `promptUnmatched`: asks about anything its rules don't cover |
-| agy | `--mode auto` | agy's default mode |
+| agy | ACP `mode: auto` (pane: `--mode auto`) | refused over ACP (pane: agy's default mode via `agy.transport pane`) |
 | grok | runs without asking (see below) | refused |
 | OpenCode | its own permission rules (may ask) | refused |
 | Pi | runs without asking | refused |
@@ -133,8 +134,10 @@ by itself is a worker writing its own `result.md`.
 
 Grok (1.0.92, in its ACP mode) and Pi never ask before acting. They act with your full user
 permissions. OpenCode follows its own permission rules instead of rex-pack's gate, so it may ask
-on its own terms but cannot be forced into ask-first. rex-pack refuses `approvals: ask` for all
-three rather than pretending there's a gate.
+on its own terms but cannot be forced into ask-first. Over ACP, `agy`'s own allow rules and
+`toolPermission` settings take precedence over ACP's `default` mode, so ask-first cannot be
+enforced there either. rex-pack refuses `approvals: ask` for all four rather than pretending
+there's a gate (for `agy`, set `rex-pack config set agy.transport pane` for ask-first).
 
 To ask a person first: `rex-pack config set WORKER.approvals ask`, or `--approvals ask` on one
 launch.

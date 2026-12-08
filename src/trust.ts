@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { z } from "zod";
 import type { ProviderId } from "./protocol/common.ts";
+import { hasAgyProjectConfig } from "./providers/shared.ts";
 import { inside } from "./sys/fs.ts";
 import { type GitRoots, gitRepoRoot } from "./sys/process.ts";
 
@@ -100,6 +101,21 @@ const POLICIES: Record<ProviderId, TrustPolicy> = {
       return keys.some((key) => saved[key]?.hasTrustDialogAccepted === true);
     },
     hooks: (workdir) => hasClaudeHooks(join(workdir, ".claude")),
+  },
+  // Antigravity stores trusted folders in ~/.gemini/antigravity-cli/settings.json (trustedWorkspaces).
+  agy: {
+    keys: (workdir, roots, inParent) => [
+      ...(roots ? upTo(workdir, roots.checkout) : [workdir]),
+      ...(inParent && roots?.main ? [roots.main] : []),
+    ],
+    saved: (keys, configHome) => {
+      const list = jsonFile(join(configHome, "settings.json"))?.trustedWorkspaces;
+      if (!Array.isArray(list)) return false;
+      const clean = (path: string) => (path.length > 1 ? path.replace(/\/+$/, "") : path);
+      const trusted = new Set(list.filter((entry): entry is string => typeof entry === "string").map(clean));
+      return keys.some((key) => trusted.has(key));
+    },
+    hooks: (workdir) => hasAgyProjectConfig(workdir),
   },
   // Grok reads only the main repository's root (the folder itself outside a repository).
   grok: {

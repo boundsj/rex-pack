@@ -59,7 +59,7 @@ them kept apart? Add "each in its own worktree" to your request.
 | `muse` | Muse | MSP, muse's own protocol |
 | `grok` | Grok Build | ACP |
 | `opencode` | OpenCode | ACP (`opencode acp`) |
-| `agy` (or `neon`) | Antigravity: Google Neon and other Gemini models | its app, in a pane |
+| `agy` (or `neon`) | Antigravity: Google Neon and other Gemini models | ACP (`agy acp`) |
 | `pi` | Pi, with any model it's set up for, local ones included | its app, in a pane |
 
 **OpenCode** runs structured-only through `opencode acp`. Pick one of its `provider/model` IDs
@@ -142,13 +142,14 @@ watch.
 
 - **Claude, Codex, and Muse** have their own protocols, and rex-pack uses them: the Claude Agent
   SDK, Codex app-server, and MSP.
-- **Grok and OpenCode** use [ACP](https://agentclientprotocol.com), the Agent Client Protocol: an
-  open standard for tools to drive coding agents. One ACP client in rex-pack works for any agent
+- **Grok, OpenCode, and agy** use [ACP](https://agentclientprotocol.com), the Agent Client Protocol:
+  an open standard for tools to drive coding agents. One ACP client in rex-pack works for any agent
   that speaks it, but ACP covers only what agents have in common. That's why Muse, which offers
   both, uses its own MSP: through ACP, Muse's reasoning effort can't be set. OpenCode is driven
-  only through ACP (`opencode acp`); rex-pack has no OpenCode pane mode.
-- **agy and Pi** don't have a mode rex-pack uses yet, so rex-pack types into their app in a pane
-  and follows their Rex status.
+  only through ACP (`opencode acp`); rex-pack has no OpenCode pane mode. `agy` defaults to `agy acp`
+  and keeps its pane mode available via `rex-pack config set agy.transport pane`.
+- **Pi** doesn't have a mode rex-pack uses yet, so rex-pack types into its app in a pane and follows
+  its Rex status.
 
 More detail: [how it works](docs/how-it-works.md) and
 [which protocol each agent uses, and why](docs/protocols.md).
@@ -165,9 +166,11 @@ More detail: [how it works](docs/how-it-works.md) and
   the worker's pane: type `y` or `n`. rex-pack never grants "always allow".
 - **Want to approve everything yourself?** `rex-pack config set WORKER.approvals ask`, or
   `--approvals ask` for one job.
-- **Some agents can't take ask-first.** Grok and Pi act with your full user permissions, and
-  OpenCode follows its own broad permission rules. Give them only work you'd run yourself;
-  rex-pack refuses `approvals: ask` for all three rather than pretend.
+- **Some agents can't take ask-first.** Grok and Pi act with your full user permissions, OpenCode
+  follows its own broad permission rules, and `agy` over ACP lets agy's own allow rules and
+  `toolPermission` settings take precedence over ACP's `default` mode. Give Grok, Pi, and OpenCode
+  only work you'd run yourself; rex-pack refuses `approvals: ask` for all four rather than pretend
+  (for `agy`, use `rex-pack config set agy.transport pane` for ask-first).
 - **Workers share your checkout, politely.** Each brief tells the worker other agents may be in
   the same folder, to change only its task's files, and to leave git alone. Your agent reviews and
   integrates. Ask for worktrees when tasks overlap.

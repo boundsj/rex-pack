@@ -1,7 +1,7 @@
 // Exhaustive input/output tables for the pure redaction, HTTP MCP auth, and terminal-formatting primitives.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -498,7 +498,18 @@ const TRUST: Record<ProviderId, TrustRow> = {
     trusted: ALL,
     parentTrusted: ALL,
   },
-  grok: { save: toml("folders", "trusted = true"), hook: touch(".grok", "hooks"), trusted: ALL, parentTrusted: ALL },
+  agy: {
+    save: (home, folder) => writeFileSync(join(home, "settings.json"), JSON.stringify({ trustedWorkspaces: [folder] })),
+    hook: touch(".agents", "hooks.json"),
+    trusted: ["main", "sub"],
+    parentTrusted: ALL,
+  },
+  grok: {
+    save: toml("folders", "trusted = true"),
+    hook: touch(".grok", "hooks"),
+    trusted: ALL,
+    parentTrusted: ALL,
+  },
   // OpenCode records no trust; a Codex-style config in its home must not count.
   opencode: {
     save: toml("projects", 'trust_level = "trusted"'),
@@ -548,7 +559,9 @@ test("trust: every provider has a saved-trust and project-hook policy that match
     row.save(home, main);
     for (const [name, dir] of Object.entries(dirs)) {
       const plain = recordsFolderTrust(provider, home, dir, home);
-      const parent = recordsFolderTrust(provider, home, dir, home, { inParentFolder: true });
+      const parent = recordsFolderTrust(provider, home, dir, home, {
+        inParentFolder: true,
+      });
       assert.equal(plain, row.trusted.includes(name), `${provider} ${name}`);
       assert.equal(parent, row.parentTrusted.includes(name), `${provider} ${name} in parent folder`);
     }
@@ -558,6 +571,116 @@ test("trust: every provider has a saved-trust and project-hook policy that match
     row.hook(project);
     assert.equal(hasProjectHooks(provider, project, home), provider !== "opencode", `${provider} with hooks`);
   }
+});
+
+test("trust: agy project hooks cover all customization folders and code configs up to .git only", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-agy-hooks-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "home");
+  mkdirSync(home);
+  const repo = join(root, "above", "repo");
+  const sub = join(repo, "sub");
+  const wt = join(root, "wt");
+  mkdirSync(sub, { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
+  git("init", "-q", "-b", "main");
+  writeFileSync(join(repo, "a.ts"), "");
+  git("add", ".");
+  git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init");
+  git("worktree", "add", "-q", wt, "-b", "wt");
+
+  // Above .git never triggers inside the repo, and parent dirs outside git never trigger either.
+  mkdirSync(join(root, "above", ".agents"), { recursive: true });
+  writeFileSync(join(root, "above", ".agents", "hooks.json"), "{}\n");
+  const nogit = join(root, "above", "nogit", "child");
+  mkdirSync(nogit, { recursive: true });
+  assert.equal(hasProjectHooks("agy", sub, home), false, "stops at .git");
+  assert.equal(hasProjectHooks("agy", nogit, home), false, "does not climb outside git");
+
+  // Non-code files (rules, skills, workflows) do not count as hooks.
+  writeFileSync(join(repo, "GEMINI.md"), "# rules\n");
+  writeFileSync(join(repo, "AGENTS.md"), "# rules\n");
+  mkdirSync(join(repo, ".agents", "rules"), { recursive: true });
+  writeFileSync(join(repo, ".agents", "rules", "r.md"), "# rule\n");
+  mkdirSync(join(repo, ".agents", "skills", "s"), { recursive: true });
+  writeFileSync(join(repo, ".agents", "skills", "s", "SKILL.md"), "---\nname: s\n---\n");
+  mkdirSync(join(repo, ".agents", "workflows"), { recursive: true });
+  writeFileSync(join(repo, ".agents", "workflows", "w.md"), "# wf\n");
+  assert.equal(hasProjectHooks("agy", sub, home), false, "rules/skills/workflows are not code");
+
+  // Every customization dot-dir and code/agent/redirect entry triggers from repo root and subdirectories, not worktrees.
+  for (const dotDir of [".agents", ".agent", "_agents", "_agent"]) {
+    for (const entry of [
+      "hooks.json",
+      "mcp_config.json",
+      "plugins",
+      "plugins.json",
+      "agents",
+      "agents.json",
+      "settings.json",
+    ]) {
+      const target = join(repo, dotDir, entry);
+      mkdirSync(join(repo, dotDir), { recursive: true });
+      if (entry === "plugins" || entry === "agents") mkdirSync(target);
+      else writeFileSync(target, "{}\n");
+      assert.equal(hasProjectHooks("agy", repo, home), true, `${dotDir}/${entry} at repo`);
+      assert.equal(hasProjectHooks("agy", sub, home), true, `${dotDir}/${entry} from sub`);
+      assert.equal(hasProjectHooks("agy", wt, home), false, `${dotDir}/${entry} does not cross into worktree`);
+      rmSync(target, { recursive: true, force: true });
+    }
+  }
+
+  // Customization redirects (.gemini/config.json and .agents/settings.json) trigger in any scanned layer.
+  for (const layer of [repo, sub]) {
+    const redirect = join(layer, ".gemini", "config.json");
+    mkdirSync(join(layer, ".gemini"), { recursive: true });
+    writeFileSync(redirect, JSON.stringify({ personal_customization_dir: "people/{user}" }));
+    assert.equal(hasProjectHooks("agy", sub, home), true, `.gemini/config.json in ${layer}`);
+    if (layer === repo) {
+      assert.equal(hasProjectHooks("agy", repo, home), true, ".gemini/config.json at repo");
+      assert.equal(hasProjectHooks("agy", wt, home), false, ".gemini/config.json does not cross into worktree");
+    }
+    rmSync(redirect, { force: true });
+  }
+
+  // Malformed or unverifiable .git entries fail closed instead of silently narrowing the scan.
+  const badGitFile = join(root, "bad-git-file");
+  mkdirSync(join(badGitFile, "sub"), { recursive: true });
+  writeFileSync(join(badGitFile, ".git"), "not a gitdir pointer\n");
+  assert.equal(hasProjectHooks("agy", badGitFile, home), true, "malformed .git file at workdir");
+  assert.equal(hasProjectHooks("agy", join(badGitFile, "sub"), home), true, "malformed .git file in ancestor");
+
+  const missingGitDir = join(root, "missing-gitdir");
+  mkdirSync(missingGitDir, { recursive: true });
+  writeFileSync(join(missingGitDir, ".git"), "gitdir: ./does-not-exist\n");
+  assert.equal(hasProjectHooks("agy", missingGitDir, home), true, "dangling gitdir pointer fails closed");
+
+  const emptyDotGit = join(root, "empty-dot-git");
+  mkdirSync(join(emptyDotGit, ".git"), { recursive: true });
+  assert.equal(hasProjectHooks("agy", emptyDotGit, home), true, ".git directory without HEAD fails closed");
+
+  const headDir = join(root, "head-dir");
+  mkdirSync(join(headDir, ".git", "HEAD"), { recursive: true });
+  assert.equal(hasProjectHooks("agy", headDir, home), true, "a directory named HEAD is not a repository");
+
+  // Git follows symlinks for .git and for a gitdir: target, so valid symlink-backed checkouts pass.
+  const realGit = join(root, "real-git");
+  mkdirSync(realGit, { recursive: true });
+  writeFileSync(join(realGit, "HEAD"), "ref: refs/heads/main\n");
+  const linkedDotGit = join(root, "linked-dot-git");
+  mkdirSync(join(linkedDotGit, "sub"), { recursive: true });
+  symlinkSync(realGit, join(linkedDotGit, ".git"));
+  assert.equal(hasProjectHooks("agy", join(linkedDotGit, "sub"), home), false, "symlinked .git directory");
+  const linkTarget = join(root, "gitdir-link");
+  symlinkSync(realGit, linkTarget);
+  const pointerToLink = join(root, "pointer-to-link");
+  mkdirSync(pointerToLink, { recursive: true });
+  writeFileSync(join(pointerToLink, ".git"), `gitdir: ${linkTarget}\n`);
+  assert.equal(hasProjectHooks("agy", pointerToLink, home), false, "gitdir pointer through a symlink");
+  const danglingLink = join(root, "dangling-link");
+  mkdirSync(danglingLink, { recursive: true });
+  symlinkSync(join(root, "nowhere"), join(danglingLink, ".git"));
+  assert.equal(hasProjectHooks("agy", danglingLink, home), true, "dangling .git symlink fails closed");
 });
 
 table("isLoopbackHost: localhost, ::1, and all of 127.0.0.0/8, and nothing else", isLoopbackHost, [

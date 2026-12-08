@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PROVIDER_IDS, PROVIDER_LABELS, type ProviderId } from "../protocol/common.ts";
 import type { HostSpec } from "../protocol/host.ts";
 import type { ProviderSession, SessionHooks } from "../protocol/session.ts";
@@ -14,6 +16,7 @@ import {
 import { claudePaneCommand } from "./claude-pane.ts";
 import { createCodexSession } from "./codex.ts";
 import { MuseSession } from "./muse.ts";
+import { asRecord, hasAgyProjectConfig } from "./shared.ts";
 
 export type AuthStatus = "signed_in" | "signed_out" | "unverified";
 type PaneCommand = { command: string; args: string[] };
@@ -38,6 +41,23 @@ export interface ProviderDescriptor {
   checkAuth(command: string, timeoutMs?: number): Promise<AuthStatus>;
   createSession(spec: HostSpec, hooks: SessionHooks): ProviderSession;
 }
+
+export const agyAcp: AcpAgent = {
+  args: ["acp"],
+  authProbe: { method: "session/list", params: {}, valid: (result) => Array.isArray(asRecord(result)?.sessions) },
+  signInHint: "Run `agy` to sign in.",
+  addJobDirectory: {
+    required:
+      "agy acp does not advertise additionalDirectories; update agy or use `rex-pack config set agy.transport pane`",
+  },
+  splitModelEffort: true,
+  approvalModes: { auto: "auto" },
+  // SAFETY: agy acp runs workspace hooks, plugins, custom agents, MCP servers, and customization
+  // redirects with no CLI flag to suppress them, so fail closed unless --trust-hooks was passed.
+  hasProjectCode: hasAgyProjectConfig,
+  reportWriteTools: ["write_file", "edit_file"],
+  reportWriteTarget: (input) => (typeof input.Path === "string" ? input.Path : undefined),
+};
 
 export const grokAcp: AcpAgent = {
   args: ["agent", "stdio"],
@@ -144,6 +164,30 @@ export const PROVIDERS = {
     scrubHostEnv: keepEnv,
     checkAuth: cliAuth(["login", "status"], 5_000, signedOutWhen(/^Not logged in\.?$/im)),
     createSession: createCodexSession,
+  },
+  agy: {
+    label: PROVIDER_LABELS.agy,
+    configDirectory: ".gemini/antigravity-cli",
+    folderTrust: "saved",
+    cliDecisions: false,
+    // agy's terminal sandbox also grants the temporary folders.
+    extraForbiddenStateRoots: () => ["/tmp", tmpdir()],
+    scrubHostEnv: keepEnv,
+    async checkAuth(command, timeoutMs = 10_000) {
+      let workdir: string;
+      try {
+        workdir = mkdtempSync(join(tmpdir(), "rex-pack-agy-auth-"));
+      } catch {
+        return "unverified";
+      }
+      try {
+        const spec = { command, workdir, jobDir: workdir, model: null, effort: null, approvals: "auto" } as const;
+        return await new AcpSession(spec, silentHooks, agyAcp).checkAuth(timeoutMs);
+      } finally {
+        rmSync(workdir, { recursive: true, force: true });
+      }
+    },
+    createSession: (spec, hooks) => new AcpSession(spec, hooks, agyAcp),
   },
   grok: {
     label: PROVIDER_LABELS.grok,
