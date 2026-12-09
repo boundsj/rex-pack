@@ -67,7 +67,8 @@ function world(t: TestContext, turns: FakeClaudeTurn[] = [report("first report")
     REX_PACK_CONFIG: join(config, "config.json"),
     REX_BLOCK: parent.blockId,
   });
-  for (const key of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE|REX_SESSION|REX_PACK_PARENT)/.test(key)) delete env[key];
+  for (const key of Object.keys(env))
+    if (/^(ANTHROPIC_|CLAUDE|REX_SESSION|REX_PACK_PARENT|REX_PACK_WORKTREES_DIR$|WT_HOME$)/.test(key)) delete env[key];
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...GIT_ID, ...args]).toString();
   git(repo, "init", "-q", "-b", "main");
   writeFileSync(join(repo, "README.md"), "hello\n");

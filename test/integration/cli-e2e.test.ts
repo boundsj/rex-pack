@@ -15,7 +15,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -104,7 +104,8 @@ function world(t: TestContext, script: FakeClaudeScript = {}) {
     REX_PACK_CONFIG: config,
     REX_BLOCK: parent.blockId,
   });
-  for (const key of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE|REX_SESSION|REX_PACK_PARENT)/.test(key)) delete env[key];
+  for (const key of Object.keys(env))
+    if (/^(ANTHROPIC_|CLAUDE|REX_SESSION|REX_PACK_PARENT|REX_PACK_WORKTREES_DIR$|WT_HOME$)/.test(key)) delete env[key];
   const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...GIT_ID, ...args], { encoding: "utf8" }).trim();
   git("init", "-q", "-b", "main");
   writeFileSync(join(repo, "README.md"), "hello\n");
@@ -378,7 +379,7 @@ test("worktrees: launch --worktree, cleanup --done, unintegrated commits block c
   const dirty = await w.launch("claude", "--worktree");
   for (const job of [clean, dirty]) {
     assert.equal(job.branch, `rex-pack/${job.id}`);
-    assert.equal(job.workdir, join(w.state, "worktrees", job.id));
+    assert.equal(job.workdir, join(w.state, "worktrees", basename(w.repo), job.id));
     assert.equal(job.origin_dir, w.repo);
     assert.equal(
       execFileSync("git", ["-C", job.workdir, "branch", "--show-current"], { encoding: "utf8" }).trim(),

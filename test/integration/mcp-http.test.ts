@@ -108,7 +108,7 @@ function world(t: TestContext) {
     REX_PACK_CONFIG: join(config, "config.json"),
   });
   for (const key of Object.keys(env))
-    if (/^(ANTHROPIC_|CLAUDE|REX_SESSION|REX_BLOCK|REX_PACK_)/.test(key)) delete env[key];
+    if (/^(ANTHROPIC_|CLAUDE|REX_SESSION|REX_BLOCK|REX_PACK_|WT_HOME$)/.test(key)) delete env[key];
   Object.assign(env, { REX_PACK_STATE_DIR: state, REX_PACK_CONFIG: join(config, "config.json") });
   const worker = join(root, "pane-worker.cjs");
   writeFileSync(worker, `#!${process.execPath}\n${PANE_WORKER}`, { mode: 0o755 });

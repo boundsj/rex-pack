@@ -357,10 +357,16 @@ const GIT_LOCATION_ENV = (
   "DISCOVERY_ACROSS_FILESYSTEM"
 ).split(" ");
 
+/** `env` for a git that sees only the repository it is pointed at, in the C locale, never prompting. */
+export function cleanGitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { ...env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" };
+  for (const name of GIT_LOCATION_ENV) delete clean[`GIT_${name}`];
+  return clean;
+}
+
 /** `git -C dir rev-parse ...args` for the repository holding `dir` only, in the C locale, bounded to 5s. */
 export function gitRevParse(dir: string, args: string[]): SpawnSyncReturns<string> {
-  const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" };
-  for (const name of GIT_LOCATION_ENV) delete env[`GIT_${name}`];
+  const env = cleanGitEnv();
   const stdio: ("ignore" | "pipe")[] = ["ignore", "pipe", "pipe"];
   return spawnSync("git", ["-C", dir, "rev-parse", ...args], { encoding: "utf8", env, stdio, timeout: 5_000 });
 }
