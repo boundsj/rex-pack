@@ -39,9 +39,8 @@ const WT_FUNCTION = `wt() {
     esac
     (( rc == 0 )) || return $rc
     target=$(<"$tmp")
-    if [[ -n "$target" ]]; then
-      builtin cd -- "$target" || return 1
-    fi
+    [[ -n "$target" ]] || return 0
+    builtin cd -- "$target" || return 1
     (( \${#cmd} )) || return 0
     "\${cmd[@]}"
     return $?
