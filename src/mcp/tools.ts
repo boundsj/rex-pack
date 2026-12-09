@@ -18,6 +18,7 @@ import type { Job } from "../store.ts";
 import { usageOp } from "../usage/index.ts";
 import { type CallerContext, httpLaunched, type McpDeps, type OpenedCtx, resolveDir, withCtx } from "./context.ts";
 import { errResult, maskConfig, okResult, projectPane } from "./format.ts";
+import { runStackTool, stackInput } from "./stack-tool.ts";
 import { runWtTool, wtInput } from "./wt-tool.ts";
 
 type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
@@ -400,7 +401,7 @@ const TOOLS: readonly ToolDef[] = [
     name: "config",
     title: "Show or change config",
     description:
-      "Show the config (get), save one setting (set WORKER.FIELD to value), or remove one (unset WORKER[.FIELD]).",
+      "Show the config (get), save one setting (set WORKER.FIELD or stack.FIELD to value), or remove one (unset WORKER[.FIELD] or stack[.FIELD]).",
     input: () =>
       strict({ action: z.enum(["get", "set", "unset"]).optional(), key: str, value: str }).superRefine((v, ctx) => {
         const action = v.action ?? "get";
@@ -471,6 +472,14 @@ const TOOLS: readonly ToolDef[] = [
       "List dir's repo worktrees with PRs and jobs, create one for a branch, or remove one (cleanup) or every merged one (cleanup_merged).",
     input: (s) => wtInput(s.dirBase),
     run: (v, c) => runWtTool(v, c),
+  }),
+  defineTool({
+    name: "stack",
+    title: "Manage stacked pull requests",
+    description:
+      "Stacked PRs, one worktree per step: status (default), list, init, add, restack, submit, cleanup merged steps, or diff and open a step beside the caller.",
+    input: (s) => stackInput(s.dirBase, s.session),
+    run: (v, c) => runStackTool(v, c),
   }),
   defineTool({
     name: "prune",

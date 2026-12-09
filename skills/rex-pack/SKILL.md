@@ -15,7 +15,7 @@ limits, and send a progress notification every 15 seconds during `wait`, `run`, 
 the client asks for progress. That keeps a long call alive past a shorter request timeout only if
 the client resets its timer on progress and allows enough total time. Each tool matches the CLI command of the same name (`launch`, `wait`, `run`, `status`, `result`,
 `send`, `resume`, `recover`, `approve`, `deny`, `answer`, `cancel`, `cleanup`, `ls`, `workers`,
-`config`, `playbooks`, `usage`, `prune`, `wt`, plus a read-only `help` tool that returns this guide for clients without MCP resource support), so the guidance below applies with flags as arguments.
+`config`, `playbooks`, `usage`, `prune`, `wt`, `stack`, plus a read-only `help` tool that returns this guide for clients without MCP resource support), so the guidance below applies with flags as arguments.
 Over HTTP MCP (`rex-pack mcp --http`) the tools work without a `REX_BLOCK`: the first launch opens
 an on-demand Rex session, and replies carry its `session_id` and `session_label`. `launch`, `run`,
 `ls`, `cleanup`, and `recover` take an optional `session` (Rex session ID or label) to target an
@@ -374,6 +374,51 @@ the name), so `wt list` also shows worker worktrees.
 The MCP `wt` tool takes `action` (`list`, `create`, `cleanup`, `cleanup_merged`), `dir`, `name`,
 `from`, `force`, and `dry_run`. Its `cleanup` always needs `name`, and a refusal comes back as
 `removed: false` with `reasons`, not as an error.
+
+## Stacked PRs
+
+When the user wants a change split into dependent pull requests, you (the orchestrator, in one
+pane) own the stack with `$RP stack` (MCP: `stack`). Each step is one branch in its own worktree
+under `~/.rex-pack/worktrees/<repo>/`; workers are short-lived panes that build one step each.
+Nothing here checks out or moves the user's local base branch.
+
+1. `$RP stack init NAME` (optionally `--base BRANCH`, `--backend git|graphite|auto`) starts a
+   stack for the repo you are in and makes it active.
+2. `$RP stack add BRANCH --title TEXT --json` adds a step on top (or `--after STEP` to insert one)
+   and returns its `worktree`. Launch or run a worker with `-d <worktree>`, tell it to commit on
+   that branch, read its report, and close its pane.
+3. `$RP stack status` shows each step's dirty state, commits ahead or behind its parent,
+   `needs_restack`, pull request, and active jobs. Check it before restack and submit.
+4. `$RP stack diff STEP` opens `rexdiff` on that step against its parent beside your pane, so the
+   user can review it. Without `rexdiff` or a Rex pane it returns `mode: "fallback"`, a
+   `fallback_reason`, `git diff --stat`, and the exact `git` command; tell the user why. `--patch`
+   (MCP `patch: true`) returns the capped patch for you to read yourself.
+5. After a lower step changes, `$RP stack restack` rebases every step onto its parent, bottom to
+   top. It refuses dirty worktrees or steps with running jobs, so wait for workers first. On a
+   conflict it stops with `status: "conflict"`, the `worktree`, and `conflicting_files`: send a
+   worker (or the user) there to resolve it and `git rebase --continue`, then restack again.
+6. `$RP stack submit` restacks, pushes each branch with `--force-with-lease`, opens draft PRs with
+   chained bases (`--ready` for ready ones), and retargets bases that moved. Use `--dry-run` first
+   when the user has not seen what will be pushed.
+7. After PRs merge, `$RP stack cleanup --dry-run`, then `$RP stack cleanup`, removes merged clean
+   steps (worktree and branch), reparents the steps above, and retargets their PRs. Follow it with
+   `$RP stack restack`.
+
+`$RP stack open STEP` opens a shell pane in a step's worktree for the user; `--no-pane` returns the
+path. STEP is an id (`s2`), branch, `#PR`, or 1-based position. Without `--stack`, the stack is the
+one owning the current folder, else the active one, else the only one.
+
+`stack.backend` picks the restack and submit engine: `git` (default), `graphite` (runs `gt`, and
+refuses unless every step is tracked in Graphite and local base matches the remote), or `auto`
+(Graphite only when it is set up for these branches). Change it with
+`$RP config set stack.backend auto`; `stack.diffCommand` and `stack.diffArgs` (a JSON array with
+`{base}`, `{branch}`, `{worktree}`, `{agent}`) swap the diff viewer.
+
+The MCP `stack` tool takes `action` (`status` (default), `list`, `init`, `add`, `restack`, `submit`,
+`diff`, `cleanup`, `open`), `dir` (a folder in the repo or a step's worktree), and the CLI flags as
+snake_case fields (`no_pr`, `dry_run`, `no_restack`, `delete_empty_stack`, `no_pane`, `fetch:
+false` for `--no-fetch`). Each action rejects fields it does not take. Over HTTP MCP, `diff` and
+`open` also take `session` to open the pane in another Rex session.
 
 ## Clean up rex-pack
 

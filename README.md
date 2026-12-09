@@ -257,6 +257,10 @@ rex-pack wt feat/parser --no-cd                       # create a worktree and pr
 rex-pack wt feat/parser -- npm test                   # run a command in it (no shell integration needed)
 rex-pack wt list --json                               # every worktree, its PR, and its jobs
 rex-pack wt cleanup feat/parser                       # remove it and its branch (refuses if dirty or unmerged)
+rex-pack stack init billing && rex-pack stack add feat/schema   # stacked PRs, one worktree per step
+rex-pack stack status                                 # each step's state, PR, and whether it needs a restack
+rex-pack stack diff 2                                 # review step 2 in rexdiff beside this pane
+rex-pack stack restack && rex-pack stack submit       # rebase bottom to top, push, open draft PRs
 ```
 
 `wait` exits **0** when everything is done, **10** if a worker needs you, **11** if one failed, and
@@ -279,8 +283,8 @@ Never hardcode a `REX_BLOCK` value: it has to be the pane the agent is actually 
 
 - **What you get:** the same commands as tools, with the same names and safety rules: `launch`,
   `wait`, `run`, `status`, `result`, `send`, `resume`, `recover`, `approve`, `deny`, `answer`,
-  `cancel`, `cleanup`, `ls`, `workers`, `config`, `playbooks`, `usage`, `prune`, `wt`, plus a read-only
-  `help` tool. The skill is served both as the resource `skill://rex-pack/SKILL.md` and via `help`
+  `cancel`, `cleanup`, `ls`, `workers`, `config`, `playbooks`, `usage`, `prune`, `wt`, `stack`, plus a
+  read-only `help` tool. The skill is served both as the resource `skill://rex-pack/SKILL.md` and via `help`
   (for clients that don't read MCP resources), with a one-line pointer to them. `update` stays
   CLI-only.
 - **Nothing outside Rex (stdio).** In default stdio mode, if `REX_BLOCK` is unset or Rex doesn't

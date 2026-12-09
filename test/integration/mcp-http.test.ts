@@ -514,7 +514,7 @@ test("launchd and systemd renderers escape every value and parse back to the sam
   }
 });
 
-test("HTTP lists every tool, and only launch, run, recover, cleanup, and ls take a session", async (t) => {
+test("HTTP lists every tool, and only launch, run, recover, cleanup, ls, and stack take a session", async (t) => {
   const w = world(t);
   const server = await w.serve();
   const c = await client(server.url);
@@ -523,7 +523,7 @@ test("HTTP lists every tool, and only launch, run, recover, cleanup, and ls take
   assert.equal(tools.length, TOOL_NAMES.length);
   for (const tool of tools) assert.equal(tool.inputSchema.additionalProperties, false, `${tool.name} is strict`);
   const withSession = tools.filter((tool) => "session" in (tool.inputSchema.properties ?? {})).map((tool) => tool.name);
-  assert.deepEqual(withSession.sort(), ["cleanup", "launch", "ls", "recover", "run"]);
+  assert.deepEqual(withSession.sort(), ["cleanup", "launch", "ls", "recover", "run", "stack"]);
 });
 
 test("a named session never lists, closes, or recovers a local agent's jobs in that Rex session", async (t) => {
