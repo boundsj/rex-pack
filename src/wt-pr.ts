@@ -7,6 +7,8 @@ export interface WtPrInfo {
   is_draft: boolean;
   url: string;
   head_ref_oid: string;
+  base: string;
+  title: string;
 }
 
 export type WtPrLookupResult = { ok: true; pr: WtPrInfo | null } | { ok: false; error: string };
@@ -14,7 +16,7 @@ export type WtPrLookupResult = { ok: true; pr: WtPrInfo | null } | { ok: false; 
 const GH_TIMEOUT_MS = 10_000;
 const CONCURRENCY = 6;
 const OUTPUT = { cap: 256 * 1024, keep: "stop" as const };
-const PR_FIELDS = "state,number,url,headRefOid,headRefName,isDraft";
+const PR_FIELDS = "state,number,url,headRefOid,headRefName,isDraft,baseRefName,title";
 
 const firstLine = (text: string) => text.trim().split("\n")[0] ?? "";
 const NOT_AUTHED_RE = /not logged in|please run:?\s+gh auth login|authentication required|bad credentials|HTTP 401/i;
@@ -23,7 +25,7 @@ const NO_GITHUB = "this repository has no GitHub remote";
 const SHA_RE = /^[0-9a-f]{40,}$/i;
 const NO_PR_RE = /no pull requests? found/i;
 
-function ghEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function ghEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const child = cleanGitEnv(env);
   delete child.GH_REPO;
   child.GH_PROMPT_DISABLED = "1";
@@ -31,7 +33,8 @@ function ghEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return child;
 }
 
-function ghRun(mainRoot: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal) {
+/** One bounded `gh` call in `mainRoot` with a scrubbed, non-interactive environment. */
+export function ghRun(mainRoot: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal) {
   return runSupervised("gh", args, {
     cwd: mainRoot,
     env: ghEnv(env),
@@ -74,7 +77,7 @@ function parsePr(branch: string, stdout: string): WtPrLookupResult {
   } catch {
     return { ok: false, error: "gh returned unreadable JSON" };
   }
-  const { number, state, url, headRefOid, headRefName, isDraft } = parsed;
+  const { number, state, url, headRefOid, headRefName, isDraft, baseRefName, title } = parsed;
   if (headRefName !== branch) return { ok: false, error: `gh matched a pull request for a different branch` };
   if (
     typeof number !== "number" ||
@@ -89,6 +92,8 @@ function parsePr(branch: string, stdout: string): WtPrLookupResult {
     is_draft: isDraft === true,
     url: typeof url === "string" ? url : "",
     head_ref_oid: headRefOid,
+    base: typeof baseRefName === "string" ? baseRefName : "",
+    title: typeof title === "string" ? title : "",
   };
   return { ok: true, pr };
 }

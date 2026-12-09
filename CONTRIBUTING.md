@@ -24,8 +24,8 @@ See [docs/live-verification.md](docs/live-verification.md).
 ```text
 Layer 5  src/cli.ts                     composition root: COMMANDS table, dispatch
            │
-Layer 4  src/mcp/   src/update/   src/usage/   src/wt/   feature subsystems
-           │   (siblings never import each other, except mcp -> usage/index)
+Layer 4  src/mcp/   src/stack/   src/update/   src/usage/   src/wt/   feature subsystems
+           │   (siblings never import each other, except mcp -> usage/index, stack/index)
            │
 Layer 3  ops.ts jobs.ts lifecycle.ts resume.ts prune.ts playbooks.ts workers.ts
          trust.ts transport.ts jobfiles.ts admin.ts src/transports/
@@ -71,7 +71,7 @@ guardrail failure, not a silent gap.
 1. Add the operation to `src/ops.ts` (shared by CLI and MCP).
 2. Add one `command({...}, run)` entry to `COMMANDS` in `src/cli.ts`, and a line to the usage text.
 
-Subsystem commands live in `src/mcp/cli.ts` and `src/update/cli.ts`.
+Subsystem commands live in `src/mcp/cli.ts`, `src/stack/cli.ts`, `src/update/cli.ts`, and `src/wt/cli.ts`.
 
 ### 4. A new MCP tool
 
@@ -109,7 +109,7 @@ unused imports/variables, `noExplicitAny`, empty blocks, and switch hygiene.
 
 | Rule | What it enforces |
 |---|---|
-| `arch/layer-dag` | Imports point down the layer graph; Layer 0 does no I/O; `mcp` never imports `update`, `update` never imports `usage`/`mcp`; host runtime stays provider-agnostic |
+| `arch/layer-dag` | Imports point down the layer graph; Layer 0 does no I/O; Layer 4 siblings stay isolated (`mcp` reaches only the `usage/index.ts` and `stack/index.ts` facades); host runtime stays provider-agnostic |
 | `arch/no-cycles` | Zero import cycles in `src/` |
 | `arch/no-test-code-in-src` | No `fake.ts` files or test hooks (`REX_PACK_FAKE_*`, `--fake`, ...) in `src/` |
 | `budget/file-loc` | Each `src/` file is at most 600 lines (`src/providers/claude.ts`: 680) |

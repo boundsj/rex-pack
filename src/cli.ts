@@ -11,6 +11,7 @@ import * as ops from "./ops.ts";
 import { ApprovalPersist } from "./protocol/session.ts";
 import { DEFAULT_PRUNE_AGE } from "./prune.ts";
 import { cliRex } from "./rex.ts";
+import { runStack } from "./stack/cli.ts";
 import { Store } from "./store.ts";
 import { detectRenderOptions, red } from "./ui/format.ts";
 import { type HelpDoc, renderHelp } from "./ui/help.ts";
@@ -76,6 +77,7 @@ const HELP_DOC: HelpDoc = {
       entries: [
         cmd("wt", "NAME [--from REF] [--no-cd] [-- CMD...]", "Enter or create a git worktree (`rex-pack wt --help`)."),
         cmd("wt", "list | cleanup [NAME] | init zsh", "List, clean up, or install zsh auto-cd."),
+        cmd("stack", "init | add | status | list", "Stacked PRs, one worktree per step (`rex-pack stack --help`)."),
         cmd("usage", "[WORKER...] [--json] [--no-color]", "Remaining quota per worker (5-hour, weekly, model)."),
         cmd("update", "[--local | --hosts LIST] [--dry-run] [--yes]", "Update agent CLIs and Rex Server."),
         cmd("install-cli", "[--dir DIR] [--force] [--dry-run] [--json]", "Install a Node-pinned rex-pack launcher."),
@@ -98,7 +100,10 @@ const HELP_DOC: HelpDoc = {
       label: "Retries",
       text: "Auto-resumes interrupted claude/codex hosts (3x/5m); --no-retry-after-interruption disables.",
     },
-    { label: "More help", text: "Run `rex-pack wt --help`, `rex-pack mcp --help`, or `rex-pack install-cli --help`." },
+    {
+      label: "More help",
+      text: "Run `rex-pack wt --help`, `rex-pack stack --help`, `rex-pack mcp --help`, or `rex-pack install-cli --help`.",
+    },
   ],
 };
 
@@ -421,6 +426,9 @@ const COMMANDS: Record<string, Command> = {
   }),
   wt: command(LOCAL, (io, _, raw) =>
     runWt(raw, { stdout: io.stdout, stderr: io.stderr, cwd: io.deps.cwd, env: io.deps.env }),
+  ),
+  stack: command(LOCAL, (io, _, raw) =>
+    runStack(raw, { stdout: io.stdout, stderr: io.stderr, cwd: io.deps.cwd, env: io.deps.env }),
   ),
   mcp: command(LOCAL, (io, _, raw) => runMcp(raw, { ...io, env: io.deps.env, mcp: io.deps.mcp })),
   "install-cli": command(LOCAL, (io, _, raw) =>

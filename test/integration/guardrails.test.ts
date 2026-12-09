@@ -82,6 +82,16 @@ const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
     change: (root) => writeFileSync(join(root, "src/wt/zz.ts"), 'import "../mcp/format.ts";\n'),
   },
   {
+    name: "the stack subsystem importing its mcp sibling",
+    expect: /error arch\/layer-dag src\/stack\/zz\.ts: feature subsystem stack imports sibling src\/mcp\/format\.ts/,
+    change: (root) => writeFileSync(join(root, "src/stack/zz.ts"), 'import "../mcp/format.ts";\n'),
+  },
+  {
+    name: "mcp bypassing the stack facade",
+    expect: /error arch\/layer-dag src\/mcp\/zz\.ts: feature subsystem mcp imports sibling src\/stack\/ops\.ts/,
+    change: (root) => writeFileSync(join(root, "src/mcp/zz.ts"), 'import "../stack/ops.ts";\n'),
+  },
+  {
     name: "a raw Trojan Source bidi override",
     expect: /error sec\/no-raw-bidi src\/zz-bidi\.ts: 1 raw invisible\/bidi characters \(U\+202E\)/,
     change: (root) => writeFileSync(join(root, "src/zz-bidi.ts"), `export const admin = "user\u202E";\n`),

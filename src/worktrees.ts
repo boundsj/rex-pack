@@ -177,7 +177,8 @@ export function removeWorktree(wt: Worktree, force = false): void {
 
 const INVISIBLE_MARK_RE = /[\u061c\u200b-\u200f\u2060-\u2065\ufeff]/;
 
-function checkArgText(kind: string, value: string): void {
+/** Throws unless `value` is non-empty, does not start with "-", and has no control, bidi, or invisible marks. */
+export function checkArgText(kind: string, value: string): void {
   if (!value) throw new Error(`${kind} is empty`);
   if (value.startsWith("-")) throw new Error(`${kind} must not start with "-"`);
   if (UNSAFE_NAME_RE.test(value) || INVISIBLE_MARK_RE.test(value))
