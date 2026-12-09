@@ -1,28 +1,34 @@
 // Stack lifecycle operations shared by `rex-pack stack` and the MCP facade. Callers pass cwd and env.
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import type { Config } from "../config.ts";
-import { type Job, type JobStatus, Store } from "../store.ts";
 import { canonicalPath, inside } from "../sys/fs.ts";
 import * as wt from "../worktrees.ts";
 import { resolveStateDir, type WtEnterResult, WtError, wtEnterOp } from "../wt-ops.ts";
+import { gitBackend, type JobsRead, jobsIn, readActiveJobs } from "./backend-git.ts";
+import { cleanupStack } from "./cleanup.ts";
 import { type StackPrLookups, stackPrs } from "./gh.ts";
 import * as git from "./git.ts";
 import { mutateState, readState, type StackStore, stackStore } from "./store.ts";
 import {
+  type BackendCtx,
   type ResolvedBackend,
   type StackAddResult,
   type StackBackend,
+  type StackBackendDriver,
+  type StackCleanupResult,
   StackError,
   type StackInitResult,
   type StackListResult,
   type StackRecord,
   type StackRepoState,
+  type StackRestackOpResult,
   type StackStatus,
   type StackStatusResult,
   type StackStep,
   type StackStepStatus,
+  type StackSubmitOpResult,
   type WorktreeState,
 } from "./types.ts";
 
@@ -52,6 +58,14 @@ export type StackStatusOptions = StackBaseOptions & {
   noPr?: boolean | undefined;
   signal?: AbortSignal | undefined;
 };
+type Targeted = StackBaseOptions & {
+  stack?: string | undefined;
+  dryRun?: boolean | undefined;
+  signal?: AbortSignal | undefined;
+};
+export type StackRestackOptions = Targeted & { fetch?: boolean | undefined };
+export type StackSubmitOptions = Targeted & { ready?: boolean | undefined; restack?: boolean | undefined };
+export type StackCleanupOptions = Targeted & { deleteEmptyStack?: boolean | undefined };
 
 type Repo = {
   cwd: string;
@@ -63,7 +77,6 @@ type Repo = {
   config: Config;
 };
 
-const ACTIVE_STATUSES: readonly JobStatus[] = ["launching", "running", "blocked", "waiting"];
 const RESERVED_NAMES = new Set(["__proto__", "constructor", "prototype"]);
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const usageError = (message: string) => new StackError(message, 2);
@@ -251,6 +264,7 @@ export async function stackAddOp(opts: StackAddOptions): Promise<StackAddResult>
       worktree: result.path,
       title: opts.title ?? null,
       pr: null,
+      last_pushed_sha: git.commitOf(repo.env, repo.mainRoot, `refs/remotes/${stack.remote}/${branch}`),
       created_at: now,
     };
     stack.steps.splice(at, 0, step);
@@ -258,23 +272,6 @@ export async function stackAddOp(opts: StackAddOptions): Promise<StackAddResult>
     const made = { created: result.created, branch_existed: result.branch_existed };
     return { ...repoRef(repo), stack: stack.name, step, index: at + 1, worktree: result.path, ...made, reparented };
   });
-}
-
-type JobsRead = { jobs: Job[]; error: string | null };
-
-// INVARIANT: never creates the state folder or database; an unreadable database is reported, never "no jobs".
-function readActiveJobs(stateDir: string): JobsRead {
-  const path = join(stateDir, "jobs.sqlite");
-  let store: Store | null = null;
-  try {
-    if (!statSync(path, { throwIfNoEntry: false })) return { jobs: [], error: null };
-    store = Store.readOnly(path);
-    return { jobs: store.list().filter((job) => ACTIVE_STATUSES.includes(job.status)), error: null };
-  } catch (error) {
-    return { jobs: [], error: `cannot read ${path} (${messageOf(error)}); active rex-pack jobs are unknown` };
-  } finally {
-    store?.close();
-  }
 }
 
 function worktreeState(repo: Repo, step: StackStep): { worktree_state: WorktreeState; dirty: boolean | null } {
@@ -302,7 +299,6 @@ function stepStatus(repo: Repo, stack: StackRecord, step: StackStep, index: numb
     head && git.commitOf(env, mainRoot, remoteRef) ? git.aheadBehind(env, mainRoot, remoteRef, headRef) : null;
   const lookup = inputs.prs?.prs.get(step.branch);
   const pr = lookup && "pr" in lookup ? lookup.pr : null;
-  const root = canonicalPath(step.worktree);
   const status: StackStepStatus = {
     index,
     id: step.id,
@@ -322,9 +318,13 @@ function stepStatus(repo: Repo, stack: StackRecord, step: StackStep, index: numb
     pr_error: lookup && "error" in lookup ? lookup.error : null,
     jobs: inputs.jobs.error
       ? null
-      : inputs.jobs.jobs
-          .filter((job) => inside(root, canonicalPath(job.workdir)))
-          .map(({ id, status, label, provider, workdir }) => ({ id, status, label, provider, workdir })),
+      : jobsIn(inputs.jobs.jobs, step.worktree).map(({ id, status, label, provider, workdir }) => ({
+          id,
+          status,
+          label,
+          provider,
+          workdir,
+        })),
   };
   return status;
 }
@@ -357,4 +357,66 @@ export async function stackStatusOp(opts: StackStatusOptions): Promise<StackStat
   if (prs?.warning) warnings.push(prs.warning);
   const out = stacks.map((stack) => stackStatus(repo, state, stack, { jobs, prs }));
   return { ...repoRef(repo), active_stack: state.active_stack, stacks: out, warnings };
+}
+
+function backendCtx(repo: Repo, signal: AbortSignal | undefined): BackendCtx {
+  return {
+    env: repo.env,
+    mainRoot: repo.mainRoot,
+    stateDir: repo.store.stateDir,
+    signal,
+    persist: (stack, stepId, patch) =>
+      mutateState(repo.store, (state) => {
+        const live = Object.hasOwn(state.stacks, stack) ? state.stacks[stack] : undefined;
+        const step = live?.steps.find((s) => s.id === stepId);
+        if (!live || !step) throw new StackError(`step ${stepId} of stack "${stack}" disappeared while it was updated`);
+        Object.assign(step, patch);
+        live.updated_at = new Date().toISOString();
+      }),
+  };
+}
+
+// SAFETY: a stack that resolves to graphite is refused outright rather than quietly run with plain git.
+function driverFor(repo: Repo, stack: StackRecord): StackBackendDriver {
+  if (resolvedBackend(stack, repo.config) === "graphite")
+    throw new StackError(
+      `stack "${stack.name}" uses the graphite backend, which is not enabled yet; set it to git (\`rex-pack config set stack.backend git\`)`,
+    );
+  return gitBackend;
+}
+
+function targetStack(opts: Targeted) {
+  const repo = openRepo(opts);
+  const stack = pickStack(repo, readState(repo.store), opts.stack);
+  return { repo, stack, ctx: backendCtx(repo, opts.signal) };
+}
+
+/** Rebase each step onto its parent, bottom to top; stops at the first conflict. Never touches local base. */
+export async function stackRestackOp(opts: StackRestackOptions): Promise<StackRestackOpResult> {
+  const { repo, stack, ctx } = targetStack(opts);
+  const result = await driverFor(repo, stack).restack(ctx, stack, {
+    fetch: opts.fetch ?? true,
+    dryRun: opts.dryRun ?? false,
+  });
+  return { ...repoRef(repo), ...result };
+}
+
+/** Restack (unless told not to), push each step with an exact lease, and open or retarget its pull request. */
+export async function stackSubmitOp(opts: StackSubmitOptions): Promise<StackSubmitOpResult> {
+  const { repo, stack, ctx } = targetStack(opts);
+  const result = await driverFor(repo, stack).submit(ctx, stack, {
+    ready: opts.ready ?? false,
+    restack: opts.restack ?? true,
+    dryRun: opts.dryRun ?? false,
+  });
+  return { ...repoRef(repo), ...result };
+}
+
+/** Remove steps whose pull requests merged and hold their local head, then reparent and retarget the rest. */
+export async function stackCleanupOp(opts: StackCleanupOptions): Promise<StackCleanupResult> {
+  const { repo, stack, ctx } = targetStack(opts);
+  const save = (apply: (state: StackRepoState) => void) => mutateState(repo.store, apply);
+  const dryRun = opts.dryRun ?? false;
+  const result = await cleanupStack({ ...ctx, save }, stack, { dryRun, deleteEmptyStack: !!opts.deleteEmptyStack });
+  return { ...repoRef(repo), ...result };
 }

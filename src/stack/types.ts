@@ -23,6 +23,8 @@ export const StackStep = z.object({
   worktree: z.string().min(1),
   title: z.string().nullable(),
   pr: StackPr.nullable(),
+  /** The commit this tool last pushed to `<remote>/<branch>`; "" when it must not exist yet, null when unknown. */
+  last_pushed_sha: z.string().nullable().optional(),
   created_at: z.string(),
 });
 export type StackStep = z.infer<typeof StackStep>;
@@ -122,3 +124,98 @@ export interface StackStatus {
 }
 
 export type StackStatusResult = RepoRef & { active_stack: string | null; stacks: StackStatus[]; warnings: string[] };
+
+/** What a backend needs from its caller: the repo, where jobs live, and how to persist one step's change. */
+export interface BackendCtx {
+  env: NodeJS.ProcessEnv;
+  mainRoot: string;
+  stateDir: string;
+  signal?: AbortSignal | undefined;
+  persist(stack: string, stepId: string, patch: Partial<StackStep>): Promise<void>;
+}
+
+export type RestackAction = "rebased" | "up_to_date" | "would_rebase" | "would_skip";
+
+export interface StackRestackStep {
+  id: string;
+  branch: string;
+  action: RestackAction;
+  onto: string;
+  upstream: string | null;
+  head_before: string;
+  head_after: string | null;
+}
+
+export interface StackRestackResult {
+  stack: string;
+  backend: ResolvedBackend;
+  dry_run: boolean;
+  fetched: boolean;
+  base_ref: string;
+  status: "ok" | "conflict";
+  completed: StackRestackStep[];
+  remaining: string[];
+  conflicting_step: string | null;
+  worktree: string | null;
+  conflicting_files: string[];
+}
+
+export type PushAction = "pushed" | "up_to_date" | "would_push";
+export type PrAction = "created" | "retargeted" | "unchanged" | "would_create" | "would_retarget" | "merged" | "closed";
+
+export interface StackSubmitStep {
+  id: string;
+  branch: string;
+  parent: string;
+  head: string;
+  push: PushAction;
+  pr_action: PrAction;
+  pr: StackPr | null;
+}
+
+export interface StackSubmitResult {
+  stack: string;
+  backend: ResolvedBackend;
+  dry_run: boolean;
+  status: "ok" | "conflict";
+  restack: StackRestackResult | null;
+  steps: StackSubmitStep[];
+  warnings: string[];
+}
+
+export interface StackBackendDriver {
+  readonly name: ResolvedBackend;
+  restack(ctx: BackendCtx, stack: StackRecord, opts: { fetch: boolean; dryRun: boolean }): Promise<StackRestackResult>;
+  submit(
+    ctx: BackendCtx,
+    stack: StackRecord,
+    opts: { ready: boolean; restack: boolean; dryRun: boolean },
+  ): Promise<StackSubmitResult>;
+}
+
+export type StackCleanupRemoved = { id: string; branch: string; pr: number; worktree: string; branch_deleted: string };
+export type StackCleanupKept = { id: string; branch: string; reason: string };
+export type StackCleanupReparent = { id: string; branch: string; from: string; to: string; parent_sha: string | null };
+export type StackCleanupRetarget = {
+  id: string;
+  pr: number;
+  from: string;
+  to: string;
+  ok: boolean;
+  error: string | null;
+};
+
+export type StackCleanupResult = RepoRef & {
+  stack: string;
+  dry_run: boolean;
+  fetched: boolean;
+  removed: StackCleanupRemoved[];
+  kept: StackCleanupKept[];
+  reparented: StackCleanupReparent[];
+  retargeted: StackCleanupRetarget[];
+  stack_deleted: boolean;
+  warnings: string[];
+};
+
+export type StackRestackOpResult = RepoRef & StackRestackResult;
+export type StackSubmitOpResult = RepoRef & StackSubmitResult;
