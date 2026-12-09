@@ -269,3 +269,27 @@ test("stack open opens a shell pane in Rex, prints the path outside, and runs --
   assert.deepEqual(records(join(w.root, "shell.jsonl")).at(-1), { argv: [], cwd: w.wt2 });
   assert.deepEqual(w.splits(), [], "--shell never opens a pane");
 });
+
+test("stack diff and open fall back without starting a dormant Rex Server, and a pane notes a needed restack", async (t) => {
+  const w = await world(t);
+  w.fake.update((world) => {
+    world.up = false;
+  });
+  const diff = await w.ok(["stack", "diff", "2", "--json"], { env: w.inRex });
+  assert.deepEqual([diff.mode, diff.fallback_reason], ["fallback", "Rex is not reachable"]);
+  const open = await w.ok(["stack", "open", "2", "--json"], { env: w.inRex });
+  assert.deepEqual([open.mode, open.fallback_reason], ["path", "Rex is not reachable"]);
+  const probes = w.fake.calls().map((call) => call.args.slice(0, 3).join(" "));
+  assert.deepEqual(probes, ["api call server.status", "api call server.status"], "only the no-autostart probe ran");
+  assert.ok(w.fake.calls().every((call) => call.args.includes("--autostart=false")));
+
+  w.fake.update((world) => {
+    world.up = true;
+  });
+  writeFileSync(join(w.wt1, "one.txt"), "amended\n");
+  w.git(w.wt1, "commit", "-q", "-a", "--amend", "-m", "one amended");
+  const pane = await w.cli(["stack", "diff", "2"], { env: w.inRex });
+  assert.equal(pane.code, 0, pane.stderr);
+  assert.match(pane.stdout, /^opened diff of s2 feat\/b against feat\/a in block:/);
+  assert.match(pane.stdout, /needs a restack onto feat\/a; showing only this step's own changes/);
+});

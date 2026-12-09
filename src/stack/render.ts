@@ -260,12 +260,14 @@ const block = (text: string, indent: string) =>
 export function renderStackDiff(result: StackDiffResult, opts: StackRenderOptions): string {
   const { color } = opts;
   const what = `${result.step_id} ${bold(safe(result.branch), color)} against ${safe(result.base)}`;
-  if (result.mode === "pane")
-    return `${green("opened diff", color)} of ${what} ${dim(`in ${safe(result.block_id ?? "?")}`, color)}`;
+  const restackNote = `  ${yellow(`needs a restack onto ${safe(result.base)}; showing only this step's own changes`, color)}`;
+  if (result.mode === "pane") {
+    const opened = `${green("opened diff", color)} of ${what} ${dim(`in ${safe(result.block_id ?? "?")}`, color)}`;
+    return result.needs_restack ? `${opened}\n${restackNote}` : opened;
+  }
   const out = [`${cyan("diff", color)} of ${what} ${dim(`(since ${short(result.fork_point)})`, color)}`];
   if (result.fallback_reason) out.push(`  ${dim(`no diff pane: ${safe(result.fallback_reason)}`, color)}`);
-  if (result.needs_restack)
-    out.push(`  ${yellow(`needs a restack onto ${safe(result.base)}; showing only this step's own changes`, color)}`);
+  if (result.needs_restack) out.push(restackNote);
   out.push(...(result.stat?.trim() ? block(result.stat, "  ") : [`  ${dim("no changes", color)}`]));
   if (result.patch !== null) out.push("", ...block(result.patch, ""));
   if (result.patch_truncated) out.push(yellow("patch cut at 256 KiB; run the command below for all of it", color));

@@ -229,6 +229,8 @@ async function submit(
     ...{ stack: stack.name, backend: "git", dry_run: opts.dryRun, status: "ok", restack: null },
     ...{ steps: [], warnings: [] },
   };
+  if (!git.remoteExists(ctx.env, ctx.mainRoot, stack.remote))
+    throw new StackError(`remote "${stack.remote}" does not exist`);
   if (opts.restack) {
     result.restack = await restack(ctx, stack, { fetch: true, dryRun: opts.dryRun });
     if (result.restack.status === "conflict") return { ...result, status: "conflict" };

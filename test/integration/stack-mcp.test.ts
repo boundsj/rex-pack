@@ -273,3 +273,23 @@ test("HTTP stack resolves dir against the default folder and opens panes in a Re
   assert.match(patch.structuredContent.patch, /API_KEY/);
   assert.doesNotMatch(JSON.stringify(patch), /SECRETSECRET/, "HTTP replies are redacted too");
 });
+
+test("read-only diff and open over MCP never create the job database or the stacks folder", async (t) => {
+  const w = world(t);
+  const jobsDb = join(w.state, "jobs.sqlite");
+  const stdio = tools((await startStdioMcp(t, { env: { ...w.env, REX_BLOCK: w.parent.blockId }, cwd: w.repo })).client);
+  await stdio.refused({ action: "diff" }, /no stacks in proj/);
+  await stdio.refused({ action: "open" }, /no stacks in proj/);
+  assert.equal(existsSync(join(w.state, "stacks")), false, "a missing stack is reported without creating state");
+  assert.equal(existsSync(jobsDb), false);
+
+  await twoSteps(w, stdio);
+  assert.equal((await stdio.ok({ action: "diff", step: "2" })).mode, "pane");
+  assert.equal((await stdio.ok({ action: "open", step: "1" })).mode, "pane");
+  const server = await startHttpMcp(t, { env: w.env, cwd: w.work, defaultDir: w.work, token: TOKEN });
+  const http = tools(await server.connect());
+  assert.equal((await http.ok({ action: "diff", dir: "proj", step: "2" })).mode, "pane");
+  const named = await http.ok({ action: "open", dir: "proj", step: "1", session: "orchestrator" });
+  assert.equal(named.session_id, w.parent.sessionId);
+  assert.equal(existsSync(jobsDb), false, "opening a pane never opens the job database");
+});

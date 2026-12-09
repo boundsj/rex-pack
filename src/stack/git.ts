@@ -60,9 +60,17 @@ export function isAncestorOf(env: Env, dir: string, ancestor: string, commit: st
   return status === 0 ? "ancestor" : status === 1 ? "not_ancestor" : "unknown_ref";
 }
 
-/** Where a step's own commits start: `parent_sha` (or the merge base), never before commits `onto` holds. */
+/** Where a step's own commits start: `parent_sha` (or the merge base), never before commits `onto` holds; a parent
+ * that moved back behind `parent_sha` still needs a restack so the commits it dropped leave the step too. */
 export function stepForkPoint(env: Env, dir: string, recorded: string | null, onto: string, head: string) {
-  if (isAncestorOf(env, dir, onto, head) === "ancestor") return { start: onto, needsRestack: false };
+  if (isAncestorOf(env, dir, onto, head) === "ancestor") {
+    const rewound =
+      recorded !== null &&
+      recorded !== onto &&
+      isAncestorOf(env, dir, recorded, head) === "ancestor" &&
+      isAncestorOf(env, dir, onto, recorded) === "ancestor";
+    return rewound ? { start: recorded, needsRestack: true } : { start: onto, needsRestack: false };
+  }
   const mb = mergeBase(env, dir, onto, head);
   let start = recorded && isAncestorOf(env, dir, recorded, head) === "ancestor" ? recorded : mb;
   if (mb && start && start !== mb && isAncestorOf(env, dir, start, mb) === "ancestor") start = mb;

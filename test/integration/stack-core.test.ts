@@ -16,6 +16,7 @@ import {
 import { basename, join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { maskConfig } from "../../src/mcp/format.ts";
+import { mutateState, stackStore, withRepoLock } from "../../src/stack/store.ts";
 import { Job, type JobStatus, Store } from "../../src/store.ts";
 import { DIST_CLI } from "../helpers/mcp-harness.ts";
 
@@ -336,4 +337,32 @@ test("config set and unset stack.* validate fields and values and never touch wo
   const masked = maskConfig({ stack: { diffArgs: ["-agent", "x", "--token", "sekrit"] } });
   assert.deepEqual(masked.stack?.diffArgs?.slice(0, 3), ["-agent", "x", "--token"]);
   assert.notEqual(masked.stack?.diffArgs?.[3], "sekrit", "stack.diffArgs is masked even without workers");
+});
+
+test("a held repo lock spans the whole mutation, saves without re-locking, and makes other writers wait", async (t) => {
+  const root = realpathSync(mkdtempSync(join("/tmp", "rpstacklock-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = stackStore(join(root, "state"), "/repo/proj", "proj");
+  const order: string[] = [];
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+  const held = withRepoLock(store, undefined, async ({ state, save }) => {
+    assert.equal(state.active_stack, null);
+    save((s) => {
+      s.active_stack = "first";
+    });
+    await gate;
+    save((s) => void order.push(`held saw ${s.active_stack}`));
+    order.push("held done");
+  });
+  const waiter = mutateState(store, (s) => {
+    order.push(`waiter saw ${s.active_stack}`);
+    s.active_stack = "second";
+  });
+  const aborted = AbortSignal.timeout(300);
+  await assert.rejects(mutateState(store, () => order.push("never"), aborted));
+  assert.deepEqual(order, [], "nobody else writes while the lock is held");
+  release();
+  await Promise.all([held, waiter]);
+  assert.deepEqual(order, ["held saw first", "held done", "waiter saw first"]);
+  assert.equal(JSON.parse(readFileSync(store.file, "utf8")).active_stack, "second");
 });
