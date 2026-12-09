@@ -7,6 +7,7 @@ import { canonicalPath, inside } from "../sys/fs.ts";
 import * as wt from "../worktrees.ts";
 import { resolveStateDir, type WtEnterResult, WtError, wtEnterOp } from "../wt-ops.ts";
 import { gitBackend, type JobsRead, jobsIn, readActiveJobs } from "./backend-git.ts";
+import { detectGraphite, graphiteBackend, graphiteProblem } from "./backend-graphite.ts";
 import { cleanupStack } from "./cleanup.ts";
 import { type StackPrLookups, stackPrs } from "./gh.ts";
 import * as git from "./git.ts";
@@ -105,9 +106,16 @@ function openRepo(opts: StackBaseOptions): Repo {
 
 const repoRef = (repo: Repo) => ({ repo: repo.repoName, main_root: repo.mainRoot });
 
-/** The backend a stack runs with: its own setting, else `stack.backend` in config, else git. */
-export function resolvedBackend(stack: StackRecord, config: Config): ResolvedBackend {
-  return (stack.backend ?? config.stack?.backend ?? "git") === "graphite" ? "graphite" : "git";
+type Where = { env: NodeJS.ProcessEnv; mainRoot: string };
+
+// INVARIANT: the stack's setting, else `stack.backend` in config, else git; `auto` picks graphite only when gt is
+// on PATH, the repo is initialized for Graphite, and Graphite tracks every step's branch.
+export function resolvedBackend(stack: StackRecord, config: Config, where: Where): ResolvedBackend {
+  const wanted = stack.backend ?? config.stack?.backend ?? "git";
+  if (wanted !== "auto") return wanted;
+  const branches = stack.steps.map((step) => step.branch);
+  if (!branches.length) return "git";
+  return graphiteProblem(detectGraphite(where.env, where.mainRoot, branches)) === null ? "graphite" : "git";
 }
 
 function checkStackName(name: string): void {
@@ -130,9 +138,9 @@ function defaultBase(repo: Repo, remote: string): string {
 export async function stackInitOp(opts: StackInitOptions): Promise<StackInitResult> {
   const { name } = opts;
   checkStackName(name);
-  if (opts.backend === "graphite")
-    throw new StackError("the graphite backend is not supported yet; use --backend git or auto", 1);
   const repo = openRepo(opts);
+  const graphite = opts.backend === "graphite" ? graphiteProblem(detectGraphite(repo.env, repo.mainRoot, [])) : null;
+  if (graphite) throw new StackError(`cannot use the graphite backend: ${graphite}; use --backend git or auto`);
   const remote = opts.remote ?? "origin";
   asUsage(() => wt.checkArgText("remote", remote));
   if (!git.validRemoteName(repo.env, repo.mainRoot, remote)) throw usageError(`"${remote}" is not a valid remote name`);
@@ -159,7 +167,7 @@ export function stackListOp(opts: StackBaseOptions): StackListResult {
     name: s.name,
     base: s.base,
     remote: s.remote,
-    backend: resolvedBackend(s, repo.config),
+    backend: resolvedBackend(s, repo.config, repo),
     steps: s.steps.length,
     active: s.name === state.active_stack,
     created_at: s.created_at,
@@ -336,7 +344,7 @@ function stackStatus(repo: Repo, state: StackRepoState, stack: StackRecord, inpu
     base: stack.base,
     base_ref: git.parentRef(repo.env, repo.mainRoot, stack, stack.base),
     remote: stack.remote,
-    backend: resolvedBackend(stack, repo.config),
+    backend: resolvedBackend(stack, repo.config, repo),
     active: stack.name === state.active_stack,
     needs_restack: steps.some((step) => step.needs_restack),
     steps,
@@ -362,6 +370,7 @@ export async function stackStatusOp(opts: StackStatusOptions): Promise<StackStat
 function backendCtx(repo: Repo, signal: AbortSignal | undefined): BackendCtx {
   return {
     env: repo.env,
+    cwd: repo.cwd,
     mainRoot: repo.mainRoot,
     stateDir: repo.store.stateDir,
     signal,
@@ -376,13 +385,10 @@ function backendCtx(repo: Repo, signal: AbortSignal | undefined): BackendCtx {
   };
 }
 
-// SAFETY: a stack that resolves to graphite is refused outright rather than quietly run with plain git.
+// SAFETY: an explicit graphite stack always gets the graphite driver, whose gate fails closed when gt, the
+// repo's Graphite setup, or branch tracking is missing; it never quietly falls back to plain git.
 function driverFor(repo: Repo, stack: StackRecord): StackBackendDriver {
-  if (resolvedBackend(stack, repo.config) === "graphite")
-    throw new StackError(
-      `stack "${stack.name}" uses the graphite backend, which is not enabled yet; set it to git (\`rex-pack config set stack.backend git\`)`,
-    );
-  return gitBackend;
+  return resolvedBackend(stack, repo.config, repo) === "graphite" ? graphiteBackend : gitBackend;
 }
 
 function targetStack(opts: Targeted) {
