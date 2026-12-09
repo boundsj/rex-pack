@@ -1,6 +1,15 @@
 // Worktrees rex-pack makes for workers, removed (only its own) once their changes are in the origin checkout.
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmdirSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { canonicalPath, expandHome } from "./sys/fs.ts";
@@ -132,9 +141,18 @@ export function integration(wt: Worktree): { integrated: boolean; reason: string
   return { integrated: true, reason };
 }
 
+function pathPresent(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
 function sameAsBranch(origin: string, ref: string, status: string, file: string): boolean {
   const onDisk = join(origin, file);
-  if (status.startsWith("D")) return !existsSync(onDisk);
+  if (status.startsWith("D")) return !pathPresent(onDisk);
   if (!existsSync(onDisk)) return false;
   try {
     const expected = git(origin, "rev-parse", "--verify", "--end-of-options", `${ref}:${file}`);
@@ -317,10 +335,7 @@ export function currentHead(wtPath: string, env: NodeJS.ProcessEnv): string | nu
   return run.status === 0 && run.stdout.trim() ? run.stdout.trim() : null;
 }
 
-function worktreeUsesBranch(wt: GitWorktree, branch: string, env: NodeJS.ProcessEnv): boolean {
-  if (wt.branch === branch) return true;
-  if (wt.prunable) return false;
-  const gitDir = gitIn(env, wt.path, "rev-parse", "--path-format=absolute", "--git-dir");
+function gitDirUsesBranch(gitDir: string, branch: string): boolean {
   const markerMatches = (file: string, expected: string) => {
     try {
       return readFileSync(join(gitDir, file), "utf8").replace(/\r?\n$/, "") === expected;
@@ -337,6 +352,20 @@ function worktreeUsesBranch(wt: GitWorktree, branch: string, env: NodeJS.Process
   );
 }
 
+function branchReservedInRepo(mainRoot: string, branch: string, env: NodeJS.ProcessEnv): boolean {
+  if (listGitWorktrees(mainRoot, env).some((wt) => wt.branch === branch)) return true;
+  const commonDir = gitIn(env, mainRoot, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  if (gitDirUsesBranch(commonDir, branch)) return true;
+  const linkedRoot = join(commonDir, "worktrees");
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(linkedRoot);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return entries.some((entry) => gitDirUsesBranch(join(linkedRoot, entry), branch));
+}
+
 /** Delete `branch` only while it still points at `expectedSha`, as one compare-and-delete in git. */
 export function deleteBranchAt(
   mainRoot: string,
@@ -345,7 +374,7 @@ export function deleteBranchAt(
   env: NodeJS.ProcessEnv,
 ): "deleted" | "moved" | "missing" | "in_use" | { status: "error"; message: string } {
   try {
-    if (listGitWorktrees(mainRoot, env).some((wt) => worktreeUsesBranch(wt, branch, env))) return "in_use";
+    if (branchReservedInRepo(mainRoot, branch, env)) return "in_use";
     const ref = `refs/heads/${branch}`;
     const run = gitTry(env, mainRoot, "update-ref", "-d", ref, expectedSha);
     if (run.status !== 0) {
