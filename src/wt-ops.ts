@@ -191,13 +191,10 @@ function enterResult(repo: Repo, wt: { path: string; branch: string | null }, ma
   return result;
 }
 
-function checkCandidate(repo: Repo, path: string): void {
+function checkCandidate(repo: Repo, path: string, prunable: GitWorktree | undefined): void {
   const registered = repo.worktrees.find((wt) => wt.path === path);
-  if (registered?.prunable) {
-    git.deleteLinkedWorktree(repo.info.mainRoot, path, {}, repo.env);
-    return;
-  }
-  if (registered) throw new WtError(`${path} is already the worktree for branch "${wtName(registered)}"`, 1);
+  if (registered && registered !== prunable)
+    throw new WtError(`${path} is already the worktree for branch "${wtName(registered)}"`, 1);
   if (!existsSync(path)) return;
   let other: string | null = null;
   try {
@@ -210,10 +207,15 @@ function checkCandidate(repo: Repo, path: string): void {
   throw new WtError(`${path} already exists and is ${what}`, 1);
 }
 
-function createLinked(repo: Repo, name: string, from: string | undefined): WtEnterResult {
+function createLinked(
+  repo: Repo,
+  name: string,
+  from: string | undefined,
+  prunable: GitWorktree | undefined,
+): WtEnterResult {
   const { mainRoot, repoName } = repo.info;
   const path = join(canonicalPath(join(repo.root, repoName)), git.sanitizeDirName(name));
-  checkCandidate(repo, path);
+  checkCandidate(repo, path, prunable);
   const existed = git.branchExists(mainRoot, name, repo.env);
   if (existed && from !== undefined)
     throw new WtError(`branch "${name}" already exists; --from only applies to a new branch`, 2);
@@ -228,6 +230,7 @@ function createLinked(repo: Repo, name: string, from: string | undefined): WtEnt
     throw new WtError(messageOf(error), 2);
   }
   try {
+    if (prunable) git.deleteLinkedWorktree(mainRoot, prunable.path, {}, repo.env);
     git.addLinkedWorktree(mainRoot, path, name, existed ? null : base, repo.env);
   } catch (error) {
     throw new WtError(messageOf(error), 1);
@@ -250,15 +253,18 @@ export function wtEnterOp(opts: WtEnterOptions): WtEnterResult {
   if (main?.branch === name)
     throw new WtError(`branch "${name}" is checked out in the main worktree at ${repo.info.mainRoot}`, 2);
   const match = findLinked(repo.worktrees, name);
-  if (match?.prunable) {
-    git.deleteLinkedWorktree(repo.info.mainRoot, match.path, {}, repo.env);
-    repo.worktrees = repo.worktrees.filter((wt) => wt !== match);
-  } else if (match) {
+  if (match && !match.prunable) {
     if (opts.from !== undefined)
       throw new WtError(`worktree "${name}" already exists at ${match.path}; --from only applies when creating`, 2);
     return enterResult(repo, match, {});
   }
-  return createLinked(repo, name, opts.from);
+  if (match?.branch === null) {
+    const target = /^[\w./-]+$/.test(name) ? name : `'${name.replaceAll("'", "'\\''")}'`;
+    throw new WtError(
+      `worktree "${name}" has a detached HEAD at ${match.head ?? "an unknown commit"}. Remove it with \`rex-pack wt cleanup -f ${target}\` first.`,
+    );
+  }
+  return createLinked(repo, name, opts.from, match);
 }
 
 const toJobRef = ({ id, status, label, provider, branch, block_id, workdir }: Job): WtJobRef => {

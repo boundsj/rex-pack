@@ -117,25 +117,30 @@ export function integration(wt: Worktree): { integrated: boolean; reason: string
     return { integrated: true, reason: "worktree already gone" };
   }
   const ref = `refs/heads/${wt.branch}`;
-  const changed = git(wt.origin, "diff", "--name-only", "--no-renames", wt.base, ref, "--").split("\n").filter(Boolean);
-  const missing = changed.filter((file) => !sameAsBranch(wt.origin, ref, file));
+  const fields = git(wt.origin, "diff", "--name-status", "--no-renames", "-z", wt.base, ref, "--").split("\0").values();
+  const missing: string[] = [];
+  let count = 0;
+  for (const status of fields) {
+    if (!status) break;
+    const file = fields.next().value;
+    if (!file) throw new Error("git diff returned a status without a path");
+    count++;
+    if (!sameAsBranch(wt.origin, ref, status, file)) missing.push(file);
+  }
   if (missing.length) return { integrated: false, reason: `not yet in ${wt.origin}: ${missing.join(", ")}` };
-  const reason = changed.length ? `all ${changed.length} changed file(s) are in ${wt.origin}` : "no changes";
+  const reason = count ? `all ${count} changed file(s) are in ${wt.origin}` : "no changes";
   return { integrated: true, reason };
 }
 
-function sameAsBranch(origin: string, ref: string, file: string): boolean {
+function sameAsBranch(origin: string, ref: string, status: string, file: string): boolean {
   const onDisk = join(origin, file);
-  const want = gitShow(origin, `${ref}:${file}`);
-  if (want === null) return !existsSync(onDisk);
-  return existsSync(onDisk) && readFileSync(onDisk).equals(want);
-}
-
-function gitShow(dir: string, spec: string): Buffer | null {
+  if (status.startsWith("D")) return !existsSync(onDisk);
+  if (!existsSync(onDisk)) return false;
   try {
-    return execFileSync("git", ["-C", dir, "show", spec], { env: cleanGitEnv(), stdio: ["ignore", "pipe", "ignore"] });
+    const expected = git(origin, "rev-parse", "--verify", "--end-of-options", `${ref}:${file}`);
+    return git(origin, "hash-object", "--", onDisk) === expected;
   } catch {
-    return null;
+    return false;
   }
 }
 
@@ -312,6 +317,26 @@ export function currentHead(wtPath: string, env: NodeJS.ProcessEnv): string | nu
   return run.status === 0 && run.stdout.trim() ? run.stdout.trim() : null;
 }
 
+function worktreeUsesBranch(wt: GitWorktree, branch: string, env: NodeJS.ProcessEnv): boolean {
+  if (wt.branch === branch) return true;
+  if (wt.prunable) return false;
+  const gitDir = gitIn(env, wt.path, "rev-parse", "--path-format=absolute", "--git-dir");
+  const markerMatches = (file: string, expected: string) => {
+    try {
+      return readFileSync(join(gitDir, file), "utf8").replace(/\r?\n$/, "") === expected;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+  };
+  const ref = `refs/heads/${branch}`;
+  return (
+    markerMatches("BISECT_START", branch) ||
+    markerMatches("rebase-merge/head-name", ref) ||
+    markerMatches("rebase-apply/head-name", ref)
+  );
+}
+
 /** Delete `branch` only while it still points at `expectedSha`, as one compare-and-delete in git. */
 export function deleteBranchAt(
   mainRoot: string,
@@ -320,7 +345,7 @@ export function deleteBranchAt(
   env: NodeJS.ProcessEnv,
 ): "deleted" | "moved" | "missing" | "in_use" | { status: "error"; message: string } {
   try {
-    if (listGitWorktrees(mainRoot, env).some((wt) => wt.branch === branch)) return "in_use";
+    if (listGitWorktrees(mainRoot, env).some((wt) => worktreeUsesBranch(wt, branch, env))) return "in_use";
     const ref = `refs/heads/${branch}`;
     const run = gitTry(env, mainRoot, "update-ref", "-d", ref, expectedSha);
     if (run.status !== 0) {
