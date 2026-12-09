@@ -1,14 +1,40 @@
 // Worktrees rex-pack makes for workers, removed (only its own) once their changes are in the origin checkout.
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { canonicalPath, expandHome } from "./sys/fs.ts";
-import { cleanGitEnv } from "./sys/process.ts";
+import { cleanGitEnv, runSupervised } from "./sys/process.ts";
+import { UNSAFE_NAME_RE } from "./ui/format.ts";
 
 const PIPE_OUT: ("ignore" | "pipe")[] = ["ignore", "pipe", "pipe"];
-const gitIn = (env: NodeJS.ProcessEnv, dir: string, ...args: string[]) =>
-  execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: cleanGitEnv(env), stdio: PIPE_OUT }).trim();
+const firstLine = (text: string) =>
+  text
+    .trim()
+    .split("\n")[0]
+    ?.replace(/^(fatal|error): /, "") ?? "";
+
+/** A concise error for a failed git call: its first stderr line, not the whole command. */
+function gitFailure(args: string[], error: unknown): Error {
+  const { stderr, message } = error as { stderr?: unknown; message?: string };
+  return new Error(
+    `git ${args[0]} failed: ${firstLine(String(stderr ?? "")) || firstLine(message ?? "unknown error")}`,
+  );
+}
+
+const gitIn = (env: NodeJS.ProcessEnv, dir: string, ...args: string[]) => {
+  try {
+    return execFileSync("git", ["-C", dir, ...args], {
+      encoding: "utf8",
+      env: cleanGitEnv(env),
+      stdio: PIPE_OUT,
+    }).trim();
+  } catch (error) {
+    throw gitFailure(args, error);
+  }
+};
+const gitTry = (env: NodeJS.ProcessEnv, dir: string, ...args: string[]) =>
+  spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", env: cleanGitEnv(env), stdio: PIPE_OUT });
 const git = (dir: string, ...args: string[]) => gitIn(process.env, dir, ...args);
 
 export interface Worktree {
@@ -118,4 +144,190 @@ export function removeWorktree(wt: Worktree, force = false): void {
   } catch {
     return;
   }
+}
+
+const INVISIBLE_MARK_RE = /[\u061c\u200b-\u200f\u2060-\u2065\ufeff]/;
+
+function checkArgText(kind: string, value: string): void {
+  if (!value) throw new Error(`${kind} is empty`);
+  if (value.startsWith("-")) throw new Error(`${kind} must not start with "-"`);
+  if (UNSAFE_NAME_RE.test(value) || INVISIBLE_MARK_RE.test(value))
+    throw new Error(`${kind} contains control or bidi characters`);
+}
+
+/** `feat/foo` -> `feat--foo`: one flat folder per branch under `<root>/<repo>`. */
+export const sanitizeDirName = (name: string): string => name.replaceAll("/", "--");
+
+/** Throws unless `name` is a plain branch name git accepts as-is (no `@{-1}` style shorthands). */
+export function validateBranchName(mainRoot: string, name: string, env: NodeJS.ProcessEnv): void {
+  checkArgText("branch name", name);
+  if (name === "." || name === "..") throw new Error(`"${name}" is not a valid branch name`);
+  const run = gitTry(env, mainRoot, "check-ref-format", "--branch", name);
+  if (run.status !== 0 || run.stdout.trim() !== name) throw new Error(`"${name}" is not a valid branch name`);
+}
+
+/** The commit `ref` names, resolved in `cwd` (the caller's checkout, so relative refs mean what they expect). */
+export function resolveBaseCommit(cwd: string, ref: string, env: NodeJS.ProcessEnv): string {
+  checkArgText("ref", ref);
+  const run = gitTry(env, cwd, "rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`);
+  if (run.status !== 0 || !run.stdout.trim()) throw new Error(`"${ref}" does not name a commit in ${cwd}`);
+  return run.stdout.trim();
+}
+
+export interface CheckoutInfo {
+  mainRoot: string;
+  repoName: string;
+  topLevel: string;
+  prefix: string;
+  originDirty: boolean;
+}
+
+/** The checkout holding `cwd`: its repo's main root, its own top level, cwd's subfolder prefix, and dirtiness. */
+export function inspectCheckout(cwd: string, env: NodeJS.ProcessEnv): CheckoutInfo {
+  const { mainRoot, repoName } = repoSlug(cwd, env);
+  const topLevel = canonicalPath(gitIn(env, cwd, "rev-parse", "--show-toplevel"));
+  const prefix = gitIn(env, cwd, "rev-parse", "--show-prefix");
+  const originDirty = gitIn(env, cwd, "status", "--porcelain") !== "";
+  return { mainRoot, repoName, topLevel, prefix, originDirty };
+}
+
+export interface GitWorktree {
+  path: string;
+  head: string | null;
+  branch: string | null;
+  isMain: boolean;
+  locked: boolean;
+  lockReason: string | null;
+  prunable: boolean;
+  pruneReason: string | null;
+}
+
+const realIfExists = (path: string) => (existsSync(path) ? realpathSync(path) : path);
+
+/** Every worktree of the repo, main first, from `worktree list --porcelain -z`. */
+export function listGitWorktrees(mainRoot: string, env: NodeJS.ProcessEnv): GitWorktree[] {
+  const out: GitWorktree[] = [];
+  let cur: GitWorktree | null = null;
+  for (const field of gitIn(env, mainRoot, "worktree", "list", "--porcelain", "-z").split("\0")) {
+    const space = field.indexOf(" ");
+    const [key, value] = space < 0 ? [field, null] : [field.slice(0, space), field.slice(space + 1)];
+    if (key === "worktree" && value !== null) {
+      const flags = { locked: false, lockReason: null, prunable: false, pruneReason: null };
+      cur = { path: realIfExists(value), head: null, branch: null, isMain: out.length === 0, ...flags };
+      out.push(cur);
+    } else if (!field) cur = null;
+    else if (cur && key === "HEAD") cur.head = value;
+    else if (cur && key === "branch") cur.branch = value?.replace(/^refs\/heads\//, "") ?? null;
+    else if (cur && key === "locked") [cur.locked, cur.lockReason] = [true, value || null];
+    else if (cur && key === "prunable") [cur.prunable, cur.pruneReason] = [true, value || null];
+  }
+  return out;
+}
+
+export const branchExists = (mainRoot: string, branch: string, env: NodeJS.ProcessEnv): boolean =>
+  gitTry(env, mainRoot, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`).status === 0;
+
+export const isWorktreeDirty = (wtPath: string, env: NodeJS.ProcessEnv): boolean =>
+  gitIn(env, wtPath, "status", "--porcelain") !== "";
+
+export type AncestorState = "ancestor" | "not_ancestor" | "unknown_ref";
+
+export function isAncestor(mainRoot: string, commit: string, targetRef: string, env: NodeJS.ProcessEnv): AncestorState {
+  const status = gitTry(env, mainRoot, "merge-base", "--is-ancestor", commit, targetRef).status;
+  return status === 0 ? "ancestor" : status === 1 ? "not_ancestor" : "unknown_ref";
+}
+
+function commitOf(env: NodeJS.ProcessEnv, dir: string, ref: string): string | null {
+  const run = gitTry(env, dir, "rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`);
+  return run.status === 0 && run.stdout.trim() ? run.stdout.trim() : null;
+}
+
+/** Commits a worktree's work may have landed in: main HEAD, default branch, the branch upstream, the origin HEAD. */
+export function mergeTargets(
+  mainRoot: string,
+  branch: string | null,
+  originDir: string | null,
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const shas = [commitOf(env, mainRoot, "HEAD")];
+  const remoteHead = gitTry(env, mainRoot, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").stdout.trim();
+  if (remoteHead) shas.push(commitOf(env, mainRoot, remoteHead));
+  else shas.push(commitOf(env, mainRoot, "refs/heads/main") ?? commitOf(env, mainRoot, "refs/heads/master"));
+  if (branch) shas.push(commitOf(env, mainRoot, `${branch}@{upstream}`));
+  if (originDir && existsSync(originDir) && gitTry(env, originDir, "rev-parse", "--git-dir").status === 0)
+    shas.push(commitOf(env, originDir, "HEAD"));
+  return [...new Set(shas.filter((sha): sha is string => sha !== null))];
+}
+
+export function unmergedCommitCount(
+  mainRoot: string,
+  headSha: string,
+  mainHead: string,
+  env: NodeJS.ProcessEnv,
+): number | null {
+  const run = gitTry(env, mainRoot, "rev-list", "--count", `${mainHead}..${headSha}`);
+  const count = Number(run.stdout.trim());
+  return run.status === 0 && Number.isInteger(count) ? count : null;
+}
+
+/** `baseSha` null checks out the existing `branch`; otherwise creates `branch` at `baseSha`. */
+export function addLinkedWorktree(
+  mainRoot: string,
+  wtPath: string,
+  branch: string,
+  baseSha: string | null,
+  env: NodeJS.ProcessEnv,
+): void {
+  mkdirSync(dirname(wtPath), { recursive: true });
+  if (baseSha === null) gitIn(env, mainRoot, "worktree", "add", "-q", wtPath, branch);
+  else gitIn(env, mainRoot, "worktree", "add", "-q", "-b", branch, wtPath, baseSha);
+}
+
+export function deleteLinkedWorktree(
+  mainRoot: string,
+  wtPath: string,
+  opts: { force?: boolean; prunable?: boolean },
+  env: NodeJS.ProcessEnv,
+): void {
+  if (opts.prunable) gitIn(env, mainRoot, "worktree", "prune");
+  else gitIn(env, mainRoot, "worktree", "remove", ...(opts.force ? ["--force"] : []), wtPath);
+}
+
+export function deleteLocalBranch(mainRoot: string, branch: string, env: NodeJS.ProcessEnv): boolean {
+  return gitTry(env, mainRoot, "branch", "-D", branch).status === 0;
+}
+
+export function pruneWorktrees(mainRoot: string, env: NodeJS.ProcessEnv): void {
+  gitIn(env, mainRoot, "worktree", "prune");
+}
+
+/** Best effort: drop `<root>/<repo>` once its last worktree is gone; a non-empty or missing folder is left alone. */
+export function removeEmptyRepoDir(root: string, repoName: string): void {
+  try {
+    rmdirSync(join(root, repoName));
+  } catch {
+    return;
+  }
+}
+
+/** `git fetch origin` when the repo has one, bounded to 30s; a failed fetch is a warning, an abort throws. */
+export async function fetchOriginAsync(
+  mainRoot: string,
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<{ fetched: boolean; warning?: string }> {
+  if (gitTry(env, mainRoot, "remote", "get-url", "origin").status !== 0) return { fetched: false };
+  const args = ["-C", mainRoot, "fetch", "--quiet", "origin"];
+  const output = { cap: 64 * 1024, keep: "head" as const };
+  const run = await runSupervised("git", args, {
+    cwd: mainRoot,
+    env: cleanGitEnv(env),
+    timeoutMs: 30_000,
+    signal,
+    output,
+  });
+  if (run.aborted) throw new Error("git fetch origin was cancelled");
+  if (run.code === 0) return { fetched: true };
+  const why = run.timedOut ? "timed out after 30s" : firstLine(run.stderr) || `exited with ${run.code ?? "a signal"}`;
+  return { fetched: false, warning: `git fetch origin failed: ${why}` };
 }

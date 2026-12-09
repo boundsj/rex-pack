@@ -25,6 +25,7 @@ import { transportFor } from "./transport.ts";
 
 export * from "./admin.ts";
 export { type Ctx, defaultStateDir, durationMs, type LaunchOptions } from "./lifecycle.ts";
+export * from "./wt-ops.ts";
 
 export const cancelJob = (ctx: Ctx, id: string): Promise<Job> => cancel(ctx, id);
 export const sendJob = (ctx: Ctx, id: string, text: string): Promise<Job & { steered?: true }> =>
