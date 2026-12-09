@@ -15,7 +15,7 @@ limits, and send a progress notification every 15 seconds during `wait`, `run`, 
 the client asks for progress. That keeps a long call alive past a shorter request timeout only if
 the client resets its timer on progress and allows enough total time. Each tool matches the CLI command of the same name (`launch`, `wait`, `run`, `status`, `result`,
 `send`, `resume`, `recover`, `approve`, `deny`, `answer`, `cancel`, `cleanup`, `ls`, `workers`,
-`config`, `playbooks`, `usage`, `prune`, plus a read-only `help` tool that returns this guide for clients without MCP resource support), so the guidance below applies with flags as arguments.
+`config`, `playbooks`, `usage`, `prune`, `wt`, plus a read-only `help` tool that returns this guide for clients without MCP resource support), so the guidance below applies with flags as arguments.
 Over HTTP MCP (`rex-pack mcp --http`) the tools work without a `REX_BLOCK`: the first launch opens
 an on-demand Rex session, and replies carry its `session_id` and `session_label`. `launch`, `run`,
 `ls`, `cleanup`, and `recover` take an optional `session` (Rex session ID or label) to target an
@@ -356,6 +356,24 @@ exit 11, instead of waiting); "don't restart it if it crashes" means
   Set `parent_block` to that full block ID in the same shell call, or put the literal ID in the
   prefix. rex-pack does not need `REX_SESSION`. If the parent's sandbox denies access to the local
   Rex socket, use the parent agent's normal approval flow for the affected command.
+
+## Worktrees
+
+`$RP wt` manages git worktrees for the repo you are in, for people and workers alike. Every
+worktree lives in `~/.rex-pack/worktrees/<repo>/<name>` (`launch --worktree` uses `<job-id>` as
+the name), so `wt list` also shows worker worktrees.
+
+- `$RP wt NAME [--from REF]` enters the worktree for branch `NAME`, creating it and the branch
+  (from `REF` or `HEAD`) when missing. `feat/foo` lives in `feat--foo`. It prints the folder.
+- `$RP wt list --json` shows each worktree's branch, dirty state, pull request (through `gh`), and
+  rex-pack jobs.
+- `$RP wt cleanup NAME` removes the worktree and its branch, but refuses with uncommitted changes,
+  unmerged commits, or an active job. `--force` discards that work; use it only when the user says so.
+- `$RP wt cleanup --merged [--dry-run]` removes every clean worktree whose pull request merged.
+
+The MCP `wt` tool takes `action` (`list`, `create`, `cleanup`, `cleanup_merged`), `dir`, `name`,
+`from`, `force`, and `dry_run`. Its `cleanup` always needs `name`, and a refusal comes back as
+`removed: false` with `reasons`, not as an error.
 
 ## Clean up rex-pack
 

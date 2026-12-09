@@ -245,7 +245,7 @@ Never hardcode a `REX_BLOCK` value: it has to be the pane the agent is actually 
 
 - **What you get:** the same commands as tools, with the same names and safety rules: `launch`,
   `wait`, `run`, `status`, `result`, `send`, `resume`, `recover`, `approve`, `deny`, `answer`,
-  `cancel`, `cleanup`, `ls`, `workers`, `config`, `playbooks`, `usage`, `prune`, plus a read-only
+  `cancel`, `cleanup`, `ls`, `workers`, `config`, `playbooks`, `usage`, `prune`, `wt`, plus a read-only
   `help` tool. The skill is served both as the resource `skill://rex-pack/SKILL.md` and via `help`
   (for clients that don't read MCP resources), with a one-line pointer to them. `update` stays
   CLI-only.
