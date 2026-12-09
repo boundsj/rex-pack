@@ -684,3 +684,103 @@ test("result, result keep, and cleanup settle a finished turn no wait has seen",
   assert.equal(row.status, "done", "a finished turn is not recorded as cancelled");
   assert.equal(row.block_id, null);
 });
+
+// Answers `gh auth status` and `gh pr view BRANCH --json ...` from prs.json beside it.
+const FAKE_GH = `
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const [cmd, sub, branch] = process.argv.slice(2);
+if (cmd === "auth" && sub === "status") process.exit(0);
+if (cmd !== "pr" || sub !== "view") process.exit(2);
+const pr = JSON.parse(readFileSync(join(__dirname, "prs.json"), "utf8"))[branch];
+if (!pr) { process.stderr.write("no pull requests found for branch " + branch + "\\n"); process.exit(1); }
+process.stdout.write(JSON.stringify({ url: "https://example.com/pull/" + pr.number, isDraft: false, headRefName: branch, ...pr }));
+`;
+
+test("wt creates, lists, refuses then forces cleanup, dry-runs cleanup_merged, and refuses bad flag sets", async (t) => {
+  const w = world(t);
+  const bin = join(w.root, "gh-bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "gh"), `#!${process.execPath}\n${FAKE_GH}`, { mode: 0o755 });
+  writeFileSync(join(bin, "prs.json"), "{}");
+  const s = await w.connect({ env: { ...w.env, PATH: `${bin}:${w.env.PATH}` } });
+  const wts = join(w.state, "worktrees", "repo");
+
+  for (const args of [
+    { action: "cleanup" },
+    { action: "create" },
+    { action: "create", name: "  " },
+    { action: "create", name: "x", force: true },
+    { action: "create", name: "x", dry_run: true },
+    { force: true },
+    { action: "list", name: "x" },
+    { action: "cleanup", name: "x", from: "main" },
+    { action: "cleanup", name: "x", dry_run: true },
+    { action: "cleanup_merged", name: "x" },
+    { action: "cleanup_merged", force: true },
+    { action: "nope" },
+  ]) {
+    assert.equal((await s.call("wt", args)).isError, true, JSON.stringify(args));
+  }
+
+  const made = await s.ok("wt", { action: "create", name: "feat/x", from: "main" });
+  assert.equal(made.created, true);
+  assert.equal(made.branch, "feat/x");
+  assert.equal(made.dir_name, "feat--x");
+  assert.equal(made.path, join(wts, "feat--x"));
+  assert.equal(made.main_root, w.repo);
+  assert.equal((await s.ok("wt", { action: "create", name: "feat/x" })).created, false, "reused");
+
+  const listed = await s.ok("wt");
+  assert.equal(listed.repo, "repo");
+  const [main, linked] = listed.worktrees;
+  assert.equal(main.is_main, true);
+  assert.equal(main.path, w.repo);
+  assert.equal(linked.branch, "feat/x");
+  assert.equal(linked.path, made.path);
+  assert.equal(linked.dirty, false);
+  assert.equal(linked.pr, null);
+  assert.deepEqual(linked.jobs, []);
+
+  writeFileSync(join(made.path, "wip.txt"), "wip\n");
+  const refused = await s.ok("wt", { action: "cleanup", name: "feat/x" });
+  assert.equal(refused.removed, false);
+  assert.equal(refused.path, made.path);
+  assert.ok(
+    refused.reasons.some((r: string) => /uncommitted/.test(r)),
+    JSON.stringify(refused.reasons),
+  );
+  assert.ok(existsSync(made.path), "a refusal removes nothing");
+  const forced = await s.ok("wt", { action: "cleanup", name: "feat/x", force: true });
+  assert.equal(forced.removed, true);
+  assert.equal(forced.forced, true);
+  assert.equal(forced.branch_deleted, true);
+  assert.equal(existsSync(made.path), false);
+  const unknown = await s.call("wt", { action: "cleanup", name: "feat/x" });
+  assert.equal(unknown.isError, true, "an unknown worktree is an error");
+
+  const done = await s.ok("wt", { action: "create", name: "done" });
+  writeFileSync(join(done.path, "done.txt"), "done\n");
+  w.git(done.path, "add", ".");
+  w.git(done.path, "commit", "-q", "-m", "done");
+  const head = w.git(done.path, "rev-parse", "HEAD").trim();
+  writeFileSync(join(bin, "prs.json"), JSON.stringify({ done: { number: 7, state: "MERGED", headRefOid: head } }));
+  const dry = await s.ok("wt", { action: "cleanup_merged", dry_run: true });
+  assert.equal(dry.dry_run, true);
+  assert.deepEqual(
+    dry.removed.map((r: Json) => [r.name, r.pr]),
+    [["done", 7]],
+  );
+  assert.ok(existsSync(done.path), "dry_run removes nothing");
+  const swept = await s.ok("wt", { action: "cleanup_merged" });
+  assert.deepEqual(
+    swept.removed.map((r: Json) => r.name),
+    ["done"],
+  );
+  assert.equal(existsSync(done.path), false);
+
+  writeFileSync(join(bin, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const signedOut = await s.call("wt", { action: "cleanup_merged", dry_run: true });
+  assert.equal(signedOut.isError, true);
+  assert.match(textOf(signedOut), /needs the GitHub CLI: gh is not signed in/);
+});

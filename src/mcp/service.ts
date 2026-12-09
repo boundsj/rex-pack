@@ -13,7 +13,14 @@ export { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PATH, DEFAULT_HTTP_PORT, isLoopbackHost
 export const LAUNCHD_LABEL = "dev.bounds.rex-pack.mcp";
 export const SYSTEMD_UNIT_NAME = "rex-pack-mcp.service";
 const NEVER_ENV = new Set(["REX_BLOCK", "REX_SESSION", "REX_PACK_MCP_TOKEN", "REX_PACK_MCP_TOKEN_FILE"]);
-const PASSTHROUGH_ENV = ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "REX_PACK_CONFIG", "REX_PACK_STATE_DIR"] as const;
+const PASSTHROUGH_ENV = [
+  "XDG_CONFIG_HOME",
+  "XDG_STATE_HOME",
+  "REX_PACK_CONFIG",
+  "REX_PACK_STATE_DIR",
+  "WT_HOME",
+  "REX_PACK_WORKTREES_DIR",
+] as const;
 const SYSTEMD_SHOW = ["--user", "show", SYSTEMD_UNIT_NAME, "--property=LoadState,ActiveState,SubState,MainPID"];
 
 /** `<XDG config home or ~/.config>/rex-pack/mcp-token`, matching configPath(). */

@@ -1,6 +1,6 @@
 # Remote MCP server over Streamable HTTP
 
-`rex-pack mcp --http` serves the same 20 MCP tools over Streamable HTTP so remote MCP clients (for
+`rex-pack mcp --http` serves the same 21 MCP tools over Streamable HTTP so remote MCP clients (for
 example, an agent running on a cloud box joined to your Tailscale tailnet) can launch and watch
 workers on your Mac or Linux machine without sitting inside a pre-existing Rex pane.
 
@@ -122,6 +122,8 @@ HTTP callers do not need a pre-existing `REX_BLOCK`:
 - **No daemon-cwd auto-trust:** HTTP mode disables `inParentFolder` auto-trust and never falls back
   to `process.cwd()` or client `roots/list`. Callers pass an explicit `dir` (absolute, or relative
   to `--default-dir`), and standard `rex-pack` trust, approval, and redaction rules apply.
+- **Worktrees:** `wt` works on whatever repository `dir` resolves to, and `cleanup` with `force`
+  removes uncommitted work, which gives a caller no capability beyond what `launch` already has.
 - **Stdio unchanged:** `rex-pack mcp` (without `--http`) keeps its strict `REX_BLOCK` verification
   gate and returns an empty server outside Rex.
 

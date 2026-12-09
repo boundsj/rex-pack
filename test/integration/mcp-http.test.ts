@@ -975,3 +975,44 @@ test("defaultTokenFilePath ignores an empty XDG_CONFIG_HOME instead of returning
   assert.ok(isAbsolute(defaultTokenFilePath("")));
   assert.equal(defaultTokenFilePath("/cfg"), "/cfg/rex-pack/mcp-token");
 });
+
+test("HTTP wt resolves dir against the server's default folder, never its cwd, and creates, lists, and cleans up", async (t) => {
+  const w = world(t);
+  const bin = join(w.root, "gh-bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const elsewhere = join(w.root, "elsewhere");
+  const proj = join(w.work, "proj");
+  for (const repo of [elsewhere, proj]) {
+    mkdirSync(repo);
+    w.git(repo, "init", "-q", "-b", "main");
+    w.git(repo, "commit", "-q", "--allow-empty", "-m", "init");
+  }
+  const env = { ...w.env, PATH: `${bin}:${w.env.PATH}` };
+  const server = await w.serve({ env, cwd: elsewhere, defaultDir: w.work });
+  const c = await client(server.url);
+
+  const notRepo = await c.call("wt");
+  assert.equal(notRepo.isError, true, "the default folder is not a checkout, and the server's cwd is never used");
+  assert.match(textOf(notRepo), /is not in a standard git checkout/);
+  assert.ok(textOf(notRepo).includes(w.work), textOf(notRepo));
+  assert.equal((await c.call("wt", { action: "cleanup" })).isError, true, "cleanup always needs a name");
+
+  const made = await c.ok("wt", { action: "create", dir: "proj", name: "side" });
+  assert.equal(made.main_root, proj);
+  assert.equal(made.path, join(w.state, "worktrees", "proj", "side"));
+  const listed = await c.ok("wt", { dir: "proj" });
+  assert.deepEqual(
+    listed.worktrees.map((x: Json) => [x.branch, x.is_main]),
+    [
+      ["main", true],
+      ["side", false],
+    ],
+  );
+  assert.ok(listed.warnings.length > 0, "a signed-out gh degrades to a warning");
+  assert.match(execFileSync("git", ["-C", elsewhere, "worktree", "list"]).toString(), /^\S+\s+\S+ \[main\]\n$/);
+
+  const removed = await c.ok("wt", { action: "cleanup", dir: proj, name: "side" });
+  assert.equal(removed.removed, true);
+  assert.equal(existsSync(made.path), false);
+});

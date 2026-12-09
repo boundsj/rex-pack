@@ -148,7 +148,8 @@ launch.
 
 By default, in your current directory and branch, side by side, each on the files its task covers.
 Ask for worktrees ("each in its own worktree", or `--worktree`) and rex-pack makes one per worker in
-`~/.local/state/rex-pack/worktrees/<id>/`, on a new branch `rex-pack/<id>` from your current commit.
+`~/.rex-pack/worktrees/<repo>/<id>/`, on a new branch `rex-pack/<id>` from your current commit. That
+is the same place `rex-pack wt` keeps your own worktrees (`~/.rex-pack/worktrees/<repo>/<name>`).
 Uncommitted changes in your checkout aren't in it, and `launch` warns you if there are any.
 
 `rex-pack cleanup` closes your workers' panes and removes each worktree and branch rex-pack made,
