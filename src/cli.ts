@@ -15,6 +15,7 @@ import { Store } from "./store.ts";
 import { runUpdate, type UpdateCliDeps } from "./update/cli.ts";
 import type { LiveDisplayStream } from "./update/live.ts";
 import { chartOptions, renderUsageChart, UsageOpError, usage, usageOp, usageTimeoutMs } from "./usage/index.ts";
+import { runWt } from "./wt/cli.ts";
 
 const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
 
@@ -72,6 +73,10 @@ const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude C
                                              Install a rex-pack launcher (default ~/.local/bin) that runs
                                              this checkout with the current Node, so version-manager
                                              switches do not break it. See rex-pack install-cli --help.
+  rex-pack wt NAME [--from REF] [-- CMD...]  Enter (or create) the git worktree for branch NAME; prints its folder
+  rex-pack wt list | cleanup [NAME] | cleanup --merged | init zsh
+                                             List, remove, or sweep merged worktrees; zsh integration.
+                                             See rex-pack wt --help. Does not need REX_BLOCK.
   rex-pack config                            Show the config file and its path
   rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
                                              (retry.FIELD sets the default for every worker)
@@ -410,6 +415,9 @@ const COMMANDS: Record<string, Command> = {
     io.print(report);
     return report.errors.length ? 1 : 0;
   }),
+  wt: command(LOCAL, (io, _, raw) =>
+    runWt(raw, { stdout: io.stdout, stderr: io.stderr, cwd: io.deps.cwd, env: io.deps.env }),
+  ),
   mcp: command(LOCAL, (io, _, raw) => runMcp(raw, { ...io, env: io.deps.env, mcp: io.deps.mcp })),
   "install-cli": command(LOCAL, (io, _, raw) =>
     runInstallCli(raw, { stdout: io.stdout, stderr: io.stderr, env: io.deps.env, cwd: io.deps.cwd }),

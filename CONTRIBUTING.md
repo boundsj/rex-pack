@@ -24,7 +24,7 @@ See [docs/live-verification.md](docs/live-verification.md).
 ```text
 Layer 5  src/cli.ts                     composition root: COMMANDS table, dispatch
            │
-Layer 4  src/mcp/   src/update/   src/usage/        feature subsystems
+Layer 4  src/mcp/   src/update/   src/usage/   src/wt/   feature subsystems
            │   (siblings never import each other, except mcp -> usage/index)
            │
 Layer 3  ops.ts jobs.ts lifecycle.ts resume.ts prune.ts playbooks.ts workers.ts
