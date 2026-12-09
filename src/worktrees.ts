@@ -297,6 +297,25 @@ export function deleteLocalBranch(mainRoot: string, branch: string, env: NodeJS.
   return gitTry(env, mainRoot, "branch", "-D", branch).status === 0;
 }
 
+/** The commit checked out in `wtPath`, or null when it has none or cannot be read. */
+export function currentHead(wtPath: string, env: NodeJS.ProcessEnv): string | null {
+  const run = gitTry(env, wtPath, "rev-parse", "--verify", "--quiet", "HEAD");
+  return run.status === 0 && run.stdout.trim() ? run.stdout.trim() : null;
+}
+
+/** Delete `branch` only while it still points at `expectedSha`, as one compare-and-delete in git. */
+export function deleteBranchAt(
+  mainRoot: string,
+  branch: string,
+  expectedSha: string,
+  env: NodeJS.ProcessEnv,
+): "deleted" | "moved" | "missing" {
+  const run = gitTry(env, mainRoot, "update-ref", "-d", `refs/heads/${branch}`, expectedSha);
+  if (run.status !== 0) return branchExists(mainRoot, branch, env) ? "moved" : "missing";
+  gitTry(env, mainRoot, "config", "--remove-section", `branch.${branch}`);
+  return "deleted";
+}
+
 export function pruneWorktrees(mainRoot: string, env: NodeJS.ProcessEnv): void {
   gitIn(env, mainRoot, "worktree", "prune");
 }

@@ -73,7 +73,8 @@ export function renderWtList(result: WtListResult, opts: WtRenderOptions): strin
   const urls = result.worktrees.filter((wt) => wt.pr?.url);
   for (const wt of urls)
     out.push(dim(`  ${pad(safe(wt.name), widths[1] ?? 0)}  ${safe(wt.pr?.url ?? "")}`, opts.color));
-  for (const wt of result.worktrees.filter((w) => w.pr_error))
+  const covered = (error: string) => result.warnings.some((warning) => warning.endsWith(`: ${error}`));
+  for (const wt of result.worktrees.filter((w) => w.pr_error && !covered(w.pr_error)))
     out.push(yellow(`warning: ${safe(wt.name)}: pull request lookup failed: ${safe(wt.pr_error ?? "")}`, opts.color));
   for (const warning of result.warnings) out.push(yellow(`warning: ${safe(warning)}`, opts.color));
   return out.join("\n");
@@ -93,13 +94,17 @@ export function renderWtCleanup(result: WtCleanupResult, opts: { cdHint: boolean
   return out.filter(Boolean).join("\n");
 }
 
-/** The worktrees `wt cleanup --merged` removed (or would remove), then those kept and why. */
-export function renderWtCleanupMerged(result: WtCleanupMergedResult): string {
+/** The worktrees `wt cleanup --merged` removed (or would remove), then those kept and why; `cdHint` as above. */
+export function renderWtCleanupMerged(
+  result: WtCleanupMergedResult,
+  opts: { cdHint: boolean } = { cdHint: true },
+): string {
   const verb = result.dry_run ? "would remove" : "removed";
   const out: string[] = [];
   if (!result.removed.length) out.push(`${verb}: none`);
   for (const wt of result.removed) out.push(`${verb} ${safe(wt.name)} (PR #${wt.pr}) ${safe(wt.path)}`);
   for (const wt of result.kept) out.push(`kept ${safe(wt.name)}: ${safe(wt.reason)}`);
   for (const warning of result.warnings) out.push(`warning: ${safe(warning)}`);
+  if (result.cd_target && opts.cdHint) out.push(`your folder was removed; run: cd ${shellQuote(result.cd_target)}`);
   return out.join("\n");
 }

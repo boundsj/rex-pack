@@ -1,6 +1,6 @@
 // `rex-pack wt`: create, enter, list, and clean up git worktrees for people (no Rex pane needed).
 import { spawn } from "node:child_process";
-import { closeSync, constants, existsSync, openSync, writeSync } from "node:fs";
+import { closeSync, constants, openSync, statSync, writeSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { parseArgs } from "node:util";
 import { type WtEnterResult, WtError, wtCleanupMergedOp, wtCleanupOp, wtEnterOp, wtListOp } from "../ops.ts";
@@ -43,16 +43,28 @@ type Ctx = { io: WtCliIo; cwd: string; env: NodeJS.ProcessEnv };
 
 const DIRECTIVE_ENV = "REX_PACK_WT_DIRECTIVE_FILE";
 const usageError = (message: string) => new WtError(`${message}\n\n${WT_USAGE}`, 2);
+const usage = (io: WtCliIo) => {
+  io.stdout.write(`${WT_USAGE}\n`);
+  return 0;
+};
 const json = (io: WtCliIo, value: unknown) => {
   io.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
   return 0;
 };
 
-// INVARIANT: only writes into a file that already exists (the shell function's mktemp file) and never
+const isFile = (path: string) => {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+};
+
+// INVARIANT: only writes into a regular file that already exists (the shell function's mktemp file) and never
 // creates one, so a stale REX_PACK_WT_DIRECTIVE_FILE cannot make rex-pack drop files around the disk.
 function writeDirective(env: NodeJS.ProcessEnv, dir: string): boolean {
   const file = env[DIRECTIVE_ENV];
-  if (!file || !existsSync(file)) return false;
+  if (!file || !isFile(file)) return false;
   const fd = openSync(file, constants.O_WRONLY | constants.O_TRUNC);
   try {
     writeSync(fd, dir);
@@ -107,9 +119,10 @@ export function runInDir(cmd: string[], cwd: string, env: NodeJS.ProcessEnv, io:
 async function enter(c: Ctx, head: string[], cmd: string[] | null): Promise<number> {
   const { values, positionals } = parseArgs({
     args: head,
-    options: { from: { type: "string" }, json: { type: "boolean" } },
+    options: { from: { type: "string" }, json: { type: "boolean" }, help: { type: "boolean", short: "h" } },
     allowPositionals: true,
   });
+  if (values.help) return usage(c.io);
   const [name, ...extra] = positionals;
   if (!name || extra.length)
     throw usageError(`wt takes one worktree NAME${extra.length ? `, got ${extra.length + 1}` : ""}`);
@@ -152,8 +165,8 @@ async function cleanup(c: Ctx, args: string[]): Promise<number> {
     if (positionals.length || values.force) throw usageError("cleanup --merged takes no NAME and no --force");
     const result = await wtCleanupMergedOp({ cwd: c.cwd, env: c.env, dryRun: values["dry-run"], beforeRemove });
     if (values.json) return json(c.io, result);
-    if (result.cd_target) writeDirective(c.env, result.cd_target);
-    c.io.stdout.write(`${renderWtCleanupMerged(result)}\n`);
+    const moved = result.cd_target ? writeDirective(c.env, result.cd_target) : false;
+    c.io.stdout.write(`${renderWtCleanupMerged(result, { cdHint: !moved })}\n`);
     return 0;
   }
   if (values["dry-run"]) throw usageError("--dry-run only applies to cleanup --merged");
@@ -173,7 +186,7 @@ async function cleanup(c: Ctx, args: string[]): Promise<number> {
   return 0;
 }
 
-const RESERVED_HELP = new Set(["help", "-h", "--help"]);
+const HELP_FLAGS = new Set(["-h", "--help"]);
 const SUBCOMMANDS = new Set(["list", "ls", "cleanup", "init"]);
 
 async function dispatch(c: Ctx, raw: string[]): Promise<number> {
@@ -183,10 +196,7 @@ async function dispatch(c: Ctx, raw: string[]): Promise<number> {
   const [sub, ...rest] = head;
   if (sub === undefined) throw usageError("wt needs a worktree NAME or a subcommand");
   const isSub = SUBCOMMANDS.has(sub);
-  if (RESERVED_HELP.has(sub) || (!isSub && head.some((arg) => RESERVED_HELP.has(arg)))) {
-    c.io.stdout.write(`${WT_USAGE}\n`);
-    return 0;
-  }
+  if (sub === "help" || HELP_FLAGS.has(sub) || (isSub && rest.some((arg) => HELP_FLAGS.has(arg)))) return usage(c.io);
   if (isSub && split >= 0) throw usageError(`wt ${sub} does not run a command`);
   if (sub === "list" || sub === "ls") return list(c, rest);
   if (sub === "cleanup") return cleanup(c, rest);

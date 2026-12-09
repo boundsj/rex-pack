@@ -84,7 +84,7 @@ const WT_COMPLETION = `_wt() {
       ;;
   esac
 }
-(( $+functions[compdef] )) && compdef _wt wt`;
+if (( $+functions[compdef] )); then compdef _wt wt; fi`;
 
 /** The zsh snippet `eval "$(rex-pack wt init zsh)"` loads. */
 export function renderZshInit(): string {

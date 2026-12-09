@@ -1,5 +1,5 @@
 // Pull request lookups for worktree branches through the GitHub CLI, bounded in time and concurrency.
-import { runSupervised } from "./sys/process.ts";
+import { cleanGitEnv, runSupervised } from "./sys/process.ts";
 
 export interface WtPrInfo {
   number: number;
@@ -17,10 +17,17 @@ const OUTPUT = { cap: 256 * 1024, keep: "stop" as const };
 const PR_FIELDS = "state,number,url,headRefOid,headRefName,isDraft";
 
 const firstLine = (text: string) => text.trim().split("\n")[0] ?? "";
-const NOT_AUTHED_RE = /gh auth login|not logged in|authentication|HTTP 401/i;
+const NOT_AUTHED_RE = /not logged in|please run:?\s+gh auth login|authentication required|bad credentials|HTTP 401/i;
+const NO_GITHUB_RE = /no git remotes|known GitHub host/i;
+const NO_GITHUB = "this repository has no GitHub remote";
+const SHA_RE = /^[0-9a-f]{40,}$/i;
 const NO_PR_RE = /no pull requests? found/i;
 
-const ghEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({ ...env, GH_PROMPT_DISABLED: "1", NO_COLOR: "1" });
+const ghEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({
+  ...cleanGitEnv(env),
+  GH_PROMPT_DISABLED: "1",
+  NO_COLOR: "1",
+});
 
 function ghRun(mainRoot: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal) {
   return runSupervised("gh", args, {
@@ -67,7 +74,12 @@ function parsePr(branch: string, stdout: string): WtPrLookupResult {
   }
   const { number, state, url, headRefOid, headRefName, isDraft } = parsed;
   if (headRefName !== branch) return { ok: false, error: `gh matched a pull request for a different branch` };
-  if (typeof number !== "number" || typeof state !== "string" || typeof headRefOid !== "string")
+  if (
+    typeof number !== "number" ||
+    typeof state !== "string" ||
+    typeof headRefOid !== "string" ||
+    !SHA_RE.test(headRefOid)
+  )
     return { ok: false, error: "gh returned an incomplete pull request" };
   const pr = {
     number,
@@ -92,6 +104,7 @@ async function lookupOne(
   if (run.timedOut) return { ok: false, error: "gh pr view timed out" };
   if (run.code === 0) return parsePr(branch, run.stdout);
   if (NO_PR_RE.test(run.stderr)) return { ok: true, pr: null };
+  if (NO_GITHUB_RE.test(run.stderr)) return { ok: false, error: NO_GITHUB, fatal: NO_GITHUB };
   if (NOT_AUTHED_RE.test(run.stderr)) {
     const fatal = "gh is not signed in (run `gh auth login`)";
     return { ok: false, error: fatal, fatal };
@@ -99,7 +112,7 @@ async function lookupOne(
   return { ok: false, error: firstLine(run.stderr) || `gh pr view exited with ${run.code}` };
 }
 
-/** The pull request for each branch, looked up six at a time; a missing or signed-out gh becomes one warning. */
+/** The pull request for each branch, six at a time; a repo-wide failure becomes one warning and every branch's error. */
 export async function lookupPrs(
   mainRoot: string,
   branches: string[],
@@ -108,18 +121,17 @@ export async function lookupPrs(
 ): Promise<{ results: Map<string, WtPrLookupResult>; warning: string | null }> {
   const results = new Map<string, WtPrLookupResult>();
   const queue = [...new Set(branches)];
-  let warning: string | null = null;
+  let fatal = null as string | null;
   const worker = async () => {
-    for (let branch = queue.shift(); branch !== undefined; branch = queue.shift()) {
-      if (warning) {
-        results.set(branch, { ok: false, error: warning });
-        continue;
-      }
-      const { fatal, ...result } = await lookupOne(mainRoot, branch, env, signal);
-      if (fatal) warning ??= `pull request status unavailable: ${fatal}`;
+    for (let branch = queue.shift(); branch !== undefined && !fatal; branch = queue.shift()) {
+      const { fatal: failed, ...result } = await lookupOne(mainRoot, branch, env, signal);
+      fatal ??= failed ?? null;
       results.set(branch, result);
     }
   };
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, worker));
-  return { results, warning };
+  if (!fatal) return { results, warning: null };
+  for (const branch of new Set(branches))
+    if (!results.get(branch)?.ok) results.set(branch, { ok: false, error: fatal });
+  return { results, warning: `pull request status unavailable: ${fatal}` };
 }
