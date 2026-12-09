@@ -646,3 +646,40 @@ test("SDK input-validation errors go through the same redaction as tool errors",
     assert.doesNotMatch(JSON.stringify(r), /SECRETSECRET/, `${tool} leaked the secret`);
   }
 });
+
+test("result, result keep, and cleanup settle a finished turn no wait has seen", async (t) => {
+  const w = world(t, [report("unwaited report")]);
+  const s = await w.connect();
+  const launch = async () => (await s.ok("launch", { worker: "claude", task: "Summarize the repo.", trust: true })).job;
+  const [read, kept, cleaned] = [await launch(), await launch(), await launch()];
+  const ended = (id: string) => {
+    const path = join(w.state, "hosts", id, "events.jsonl");
+    return existsSync(path) && readFileSync(path, "utf8").includes('"type":"turn.ended"') ? true : undefined;
+  };
+  for (const job of [read, kept, cleaned]) await until(() => ended(job.id), `${job.id} turn end`);
+  /** The row as SQLite holds it: `ls` never reconciles. */
+  const rowOf = async (id: string) => (await s.ok("ls", { all: true })).jobs.find((j: Json) => j.id === id);
+  for (const job of [read, kept, cleaned]) assert.equal((await rowOf(job.id)).status, "running");
+
+  const r = await s.call("result", { job: read.id });
+  assert.notEqual(r.isError, true, textOf(r));
+  assert.match(textOf(r), /unwaited report/);
+  assert.equal(r.structuredContent.job.status, "done");
+  assert.equal(r.structuredContent.job.block_id, null);
+  assert.equal(w.rex.read().blocks[read.block_id]?.closed, true);
+  await until(() => (w.rex.exit(read.block_id) ? true : undefined), "the host to exit");
+
+  const k = await s.call("result", { job: kept.id, keep: true });
+  assert.notEqual(k.isError, true, textOf(k));
+  assert.match(textOf(k), /unwaited report/);
+  assert.equal(k.structuredContent.job.status, "done");
+  assert.equal(k.structuredContent.job.block_id, kept.block_id);
+  assert.equal(w.rex.read().blocks[kept.block_id]?.closed, false);
+
+  const c = await s.ok("cleanup", { jobs: [cleaned.id] });
+  assert.equal(c.incomplete, false, JSON.stringify(c));
+  assert.equal(w.rex.read().blocks[cleaned.block_id]?.closed, true);
+  const row = await rowOf(cleaned.id);
+  assert.equal(row.status, "done", "a finished turn is not recorded as cancelled");
+  assert.equal(row.block_id, null);
+});
