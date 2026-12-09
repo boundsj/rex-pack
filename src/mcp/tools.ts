@@ -253,7 +253,7 @@ const TOOLS: readonly ToolDef[] = [
     input: () => strict({ job: text, keep: flag }),
     run: (v, c) =>
       withCtx(c.caller, async (ctx) => {
-        const r = ops.readResult(ctx, v.job, { keep: v.keep === true });
+        const r = await ops.readResult(ctx, v.job, { keep: v.keep === true });
         if (r.text === null) return errResult(`no result yet for ${v.job} (status ${r.job.status})`);
         return okResult({ job: await r.closePane(), text: r.text }, r.text);
       }),
