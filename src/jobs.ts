@@ -36,7 +36,7 @@ import type { Job, JobStatus } from "./store.ts";
 import { LockWaitEnded } from "./sys/locks.ts";
 import { type Transport, transportFor, transportForWorker } from "./transport.ts";
 import { pinCommand, resolveCommand, resolveWorker } from "./workers.ts";
-import { createWorktree, integration, removeWorktree, type Worktree } from "./worktrees.ts";
+import { createWorktree, integration, removeWorktree, type Worktree, worktreesRoot } from "./worktrees.ts";
 
 const launchGuard = { turn: null, maxSeq: 0, statuses: ["launching"] as const };
 
@@ -53,7 +53,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   const stamp = iso(ctx).replace(/[-:]/g, "").replace(/\..*$/, "");
   const id = `${worker.name}-${stamp}-${randomBytes(3).toString("hex")}`;
   mkdirSync(join(ctx.stateDir, "jobs", id), { recursive: true, mode: 0o700 });
-  const wt = opts.worktree ? createWorktree(startDir, id, join(ctx.stateDir, "worktrees")) : null;
+  const wt = opts.worktree ? createWorktree(startDir, id, worktreesRoot()) : null;
   const job = newJob(ctx, worker, t, opts, id, wt);
   writeFileSync(briefPath(job), renderBrief(opts.task, job, t.sharedReport));
   ctx.store.insert(job);

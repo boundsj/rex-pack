@@ -184,11 +184,10 @@ export function fakeRexCli(t: TestContext, seed: Partial<World> = {}) {
     bin,
     rexBin,
     /** Environment for anything that should find this fake as `rex` on PATH. */
-    env: (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
-      ...process.env,
-      PATH: `${bin}:${process.env.PATH ?? ""}`,
-      ...extra,
-    }),
+    env: (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
+      const { WT_HOME: _wt, REX_PACK_WORKTREES_DIR: _dir, ...base } = process.env;
+      return { ...base, PATH: `${bin}:${process.env.PATH ?? ""}`, ...extra };
+    },
     read,
     update,
     calls: (): Call[] => jsonLines<Call>(join(dir, "calls.jsonl")),

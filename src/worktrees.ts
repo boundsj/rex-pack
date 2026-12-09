@@ -1,11 +1,15 @@
 // Worktrees rex-pack makes for workers, removed (only its own) once their changes are in the origin checkout.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { canonicalPath, expandHome } from "./sys/fs.ts";
+import { cleanGitEnv } from "./sys/process.ts";
 
 const PIPE_OUT: ("ignore" | "pipe")[] = ["ignore", "pipe", "pipe"];
-const git = (dir: string, ...args: string[]) =>
-  execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", stdio: PIPE_OUT }).trim();
+const gitIn = (env: NodeJS.ProcessEnv, dir: string, ...args: string[]) =>
+  execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: cleanGitEnv(env), stdio: PIPE_OUT }).trim();
+const git = (dir: string, ...args: string[]) => gitIn(process.env, dir, ...args);
 
 export interface Worktree {
   path: string;
@@ -15,17 +19,66 @@ export interface Worktree {
   originDirty?: boolean;
 }
 
-export function createWorktree(dir: string, id: string, root: string): Worktree {
+/** Where worktrees live: REX_PACK_WORKTREES_DIR, else WT_HOME, else <REX_PACK_STATE_DIR>/worktrees, else ~/.rex-pack/worktrees. */
+export function worktreesRoot(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
+  const set = (name: string) => {
+    const value = env[name]?.trim();
+    return value ? resolve(expandHome(value, home)) : null;
+  };
+  const state = set("REX_PACK_STATE_DIR");
+  return (
+    set("REX_PACK_WORKTREES_DIR") ??
+    set("WT_HOME") ??
+    (state ? join(state, "worktrees") : null) ??
+    join(home, ".rex-pack", "worktrees")
+  );
+}
+
+/** The main checkout of the repository holding `dir` and its folder name; throws unless it is a non-bare `<root>/.git` repo. */
+export function repoSlug(dir: string, env: NodeJS.ProcessEnv = process.env): { mainRoot: string; repoName: string } {
+  const commonDir = gitIn(env, dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  const bare = gitIn(env, dir, "rev-parse", "--is-bare-repository") === "true";
+  if (bare || basename(commonDir) !== ".git")
+    throw new Error(`${dir} is not in a standard (non-bare, non-submodule) checkout`);
+  const mainRoot = canonicalPath(dirname(commonDir));
+  return { mainRoot, repoName: basename(mainRoot) };
+}
+
+const wtOriginFile = (wtPath: string, env: NodeJS.ProcessEnv) =>
+  join(gitIn(env, wtPath, "rev-parse", "--path-format=absolute", "--git-dir"), "wt-origin");
+
+/** The checkout a worktree was made from, as recorded in its git folder; null when unrecorded. */
+export function readWtOrigin(wtPath: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  try {
+    return readFileSync(wtOriginFile(wtPath, env), "utf8").trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeWtOrigin(wtPath: string, origin: string, env: NodeJS.ProcessEnv = process.env): void {
+  writeFileSync(wtOriginFile(wtPath, env), `${origin}\n`);
+}
+
+export function createWorktree(dir: string, id: string, root: string, env: NodeJS.ProcessEnv = process.env): Worktree {
   let origin: string;
   try {
-    origin = git(dir, "rev-parse", "--show-toplevel");
+    origin = gitIn(env, dir, "rev-parse", "--show-toplevel");
   } catch {
     throw new Error(`--worktree needs a git checkout, and ${dir} is not in one`);
   }
-  const base = git(origin, "rev-parse", "HEAD");
-  const [branch, path] = [`rex-pack/${id}`, join(root, id)];
-  const originDirty = git(origin, "status", "--porcelain") !== "";
-  git(origin, "worktree", "add", "-q", "-b", branch, path, base);
+  let repoName: string;
+  try {
+    repoName = repoSlug(origin, env).repoName;
+  } catch {
+    repoName = basename(canonicalPath(origin));
+  }
+  mkdirSync(join(root, repoName), { recursive: true });
+  const base = gitIn(env, origin, "rev-parse", "HEAD");
+  const [branch, path] = [`rex-pack/${id}`, join(canonicalPath(root), repoName, id)];
+  const originDirty = gitIn(env, origin, "status", "--porcelain") !== "";
+  gitIn(env, origin, "worktree", "add", "-q", "-b", branch, path, base);
+  writeWtOrigin(path, canonicalPath(origin), env);
   return { path, branch, base, origin, originDirty };
 }
 
@@ -50,7 +103,7 @@ function sameAsBranch(wt: Worktree, file: string): boolean {
 
 function gitShow(dir: string, spec: string): Buffer | null {
   try {
-    return execFileSync("git", ["-C", dir, "show", spec], { stdio: ["ignore", "pipe", "ignore"] });
+    return execFileSync("git", ["-C", dir, "show", spec], { env: cleanGitEnv(), stdio: ["ignore", "pipe", "ignore"] });
   } catch {
     return null;
   }
