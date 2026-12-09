@@ -77,6 +77,11 @@ const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
       ),
   },
   {
+    name: "the wt subsystem importing its mcp sibling",
+    expect: /error arch\/layer-dag src\/wt\/zz\.ts: feature subsystem wt imports sibling src\/mcp\/format\.ts/,
+    change: (root) => writeFileSync(join(root, "src/wt/zz.ts"), 'import "../mcp/format.ts";\n'),
+  },
+  {
     name: "a raw Trojan Source bidi override",
     expect: /error sec\/no-raw-bidi src\/zz-bidi\.ts: 1 raw invisible\/bidi characters \(U\+202E\)/,
     change: (root) => writeFileSync(join(root, "src/zz-bidi.ts"), `export const admin = "user\u202E";\n`),
