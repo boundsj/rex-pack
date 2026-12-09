@@ -1,6 +1,6 @@
 # Remote MCP server over Streamable HTTP
 
-`rex-pack mcp --http` serves the same 21 MCP tools over Streamable HTTP so remote MCP clients (for
+`rex-pack mcp --http` serves the same 22 MCP tools over Streamable HTTP so remote MCP clients (for
 example, an agent running on a cloud box joined to your Tailscale tailnet) can launch and watch
 workers on your Mac or Linux machine without sitting inside a pre-existing Rex pane.
 
@@ -104,7 +104,8 @@ HTTP callers do not need a pre-existing `REX_BLOCK`:
 - **Attaching to an existing session or pane:**
   - Pass `session: "<session-id-or-label>"` on `launch`, `run`, `ls`, `cleanup`, or `recover`.
     (`ls`, `cleanup`, and `recover` with `session` only touch HTTP-launched jobs, never local
-    terminal-launched panes.)
+    terminal-launched panes.) `stack` takes `session` only for `action: "diff"` and `"open"`, to
+    open the diff viewer or shell pane in that session.
   - Or send an `X-Rex-Block: block:<uuid>` header on MCP `initialize` to attach the whole MCP
     session to an existing open Rex pane.
 
@@ -124,6 +125,12 @@ HTTP callers do not need a pre-existing `REX_BLOCK`:
   to `--default-dir`), and standard `rex-pack` trust, approval, and redaction rules apply.
 - **Worktrees:** `wt` works on whatever repository `dir` resolves to, and `cleanup` with `force`
   removes uncommitted work, which gives a caller no capability beyond what `launch` already has.
+- **Stacked PRs:** `stack` resolves `dir` the same way (absolute, or relative to `--default-dir`;
+  pass a step's worktree to target that step) and can push branches and open or retarget pull
+  requests with the host's `git` and `gh` credentials. `diff` and `open` open their pane in this MCP
+  session's on-demand Rex session (or `session`), never anchored to a synthetic `mcp:` ID, and fall
+  back to `git diff --stat` or the worktree path when Rex is not reachable. Every reply, including
+  `diff` patches, goes through the same secret redaction as other tools.
 - **Stdio unchanged:** `rex-pack mcp` (without `--http`) keeps its strict `REX_BLOCK` verification
   gate and returns an empty server outside Rex.
 
