@@ -10,6 +10,7 @@ import {
   launch,
   liveStatus,
   recover,
+  report,
   requestFor,
   result,
   resume,
@@ -278,7 +279,7 @@ export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOp
     observed = await wait(ctx, job, timeout, opts.signal);
     stage = "result";
     if (transportFor(job, ctx).sharedReport) return await collectShared(ctx, job, observed, opts, deadline, reply);
-    text = observed.status === "done" ? result(ctx, observed).text : null;
+    text = observed.status === "done" ? report(ctx, observed) : null;
     stage = "close";
     return reply(opts.keep ? observed : (await closeSettledPane(ctx, observed)).job, text);
   } catch (failure) {
@@ -304,8 +305,8 @@ interface ReadResult {
   closePane: () => Promise<Job>;
 }
 
-export function readResult(ctx: Ctx, id: string, opts: { keep?: boolean } = {}): ReadResult {
-  const r = result(ctx, id);
+export async function readResult(ctx: Ctx, id: string, opts: { keep?: boolean } = {}): Promise<ReadResult> {
+  const r = await result(ctx, id);
   const closePane = async (): Promise<Job> => {
     if (opts.keep || r.text === null) return r.job;
     return await closeSettledPane(ctx, r.job).then(

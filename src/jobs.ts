@@ -345,10 +345,17 @@ export function requestFor(ctx: Ctx, id: string, requestId: string) {
   return { job, request, respond: (decision: Decision, seq: number) => t.respond(job, requestId, decision, seq) };
 }
 
-export function result(ctx: Ctx, target: string | Job): { job: Job; text: string | null } {
-  const t = transportFor(typeof target === "string" ? ctx.store.get(target) : target, ctx);
-  const job = typeof target === "string" ? t.reconcile(ctx, ctx.store.get(target)) : target;
-  return { job, text: t.report(job) };
+/** The report for a job the caller already observed (after `wait` or a settled turn). */
+export function report(ctx: Ctx, job: Job): string | null {
+  return transportFor(job, ctx).report(job);
+}
+
+/** Catch up a turn that ended without a `wait` (on the row's own turn), then read its report. */
+export async function result(ctx: Ctx, id: string): Promise<{ job: Job; text: string | null }> {
+  const job = ctx.store.get(id);
+  const t = transportFor(job, ctx);
+  const current = await t.catchUp(ctx, job, false);
+  return { job: current, text: t.report(current) };
 }
 
 /** Close the worker pane. The job's files stay on disk. A pane Rex still lists is reported, not assumed closed. */
@@ -436,7 +443,7 @@ export async function collectPaneTurn(
     const verified: ObservedJob = { ...observed, pending_command_id: current.pending_command_id };
     let text: string | null;
     try {
-      text = verified.status === "done" ? result(ctx, verified).text : null;
+      text = verified.status === "done" ? report(ctx, verified) : null;
     } catch (readError) {
       return { superseded: false, job: verified, text: null, readError };
     }
@@ -495,6 +502,8 @@ export async function cleanupDone(ctx: Ctx, id: string): Promise<CleanupResult> 
 /** Close the pane and remove rex-pack's worktree once its commits are integrated (or with `force`). */
 export async function cleanup(ctx: Ctx, id: string, force = false): Promise<CleanupResult> {
   let job = ctx.store.get(id);
+  // A turn that ended without a `wait` keeps its settled status instead of being recorded as cancelled.
+  job = await transportFor(job, ctx).catchUp(ctx, job, false);
   let pane: CleanupResult["pane"] = "none";
   if (job.block_id || job.status === "launching") {
     const existed = job.block_id !== null && (await paneState(ctx.rex, job.block_id)) !== "gone";

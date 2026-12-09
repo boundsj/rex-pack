@@ -367,7 +367,7 @@ const COMMANDS: Record<string, Command> = {
   answer: decision("answer"),
   result: command({ ...JOBS, options: { keep: B } }, async (io, { values, positionals: [id] }) => {
     if (!id) throw new Error("result needs JOB");
-    const r = ops.readResult(io.ctx(), id, { keep: values.keep === true });
+    const r = await ops.readResult(io.ctx(), id, { keep: values.keep === true });
     if (r.text === null) {
       io.stderr.write(`rex-pack: no result yet for ${id} (status ${r.job.status})\n`);
       return 1;
