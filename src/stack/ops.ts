@@ -68,7 +68,7 @@ export type StackRestackOptions = Targeted & { fetch?: boolean | undefined };
 export type StackSubmitOptions = Targeted & { ready?: boolean | undefined; restack?: boolean | undefined };
 export type StackCleanupOptions = Targeted & { deleteEmptyStack?: boolean | undefined };
 
-type Repo = {
+export type Repo = {
   cwd: string;
   env: NodeJS.ProcessEnv;
   home: string;
@@ -90,7 +90,7 @@ function asUsage<T>(work: () => T): T {
   }
 }
 
-function openRepo(opts: StackBaseOptions): Repo {
+export function openRepo(opts: StackBaseOptions): Repo {
   const cwd = canonicalPath(opts.cwd);
   let slug: { mainRoot: string; repoName: string };
   try {
@@ -104,7 +104,7 @@ function openRepo(opts: StackBaseOptions): Repo {
   return { cwd, env: opts.env, home, ...slug, store, config: opts.config ?? {} };
 }
 
-const repoRef = (repo: Repo) => ({ repo: repo.repoName, main_root: repo.mainRoot });
+export const repoRef = (repo: Repo) => ({ repo: repo.repoName, main_root: repo.mainRoot });
 
 type Where = { env: NodeJS.ProcessEnv; mainRoot: string };
 
@@ -179,7 +179,7 @@ export function stackListOp(opts: StackBaseOptions): StackListResult {
 const stackNames = (stacks: StackRecord[]) => stacks.map((s) => s.name).join(", ");
 
 /** `name`, else the stack owning the worktree holding cwd, else the active stack, else the only one. */
-function pickStack(repo: Repo, state: StackRepoState, name: string | undefined): StackRecord {
+export function pickStack(repo: Repo, state: StackRepoState, name: string | undefined): StackRecord {
   const stacks = Object.values(state.stacks);
   const byName = (n: string | null) => (n !== null && Object.hasOwn(state.stacks, n) ? state.stacks[n] : undefined);
   if (name !== undefined) {
@@ -196,7 +196,7 @@ function pickStack(repo: Repo, state: StackRepoState, name: string | undefined):
 }
 
 /** A step by id, branch, `#PR`, 1-based position, or worktree folder name, in that order. */
-function findStep(stack: StackRecord, selector: string): number {
+export function findStep(stack: StackRecord, selector: string): number {
   const tests: Array<(step: StackStep, i: number) => boolean> = [
     (step) => step.id === selector,
     (step) => step.branch === selector,

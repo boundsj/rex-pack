@@ -1,11 +1,24 @@
 // Human-readable output for `rex-pack stack`: the stack list, init/add notes, and the bottom-to-top status tree.
-import { bold, cyan, dim, displayWidth, green, paint, red, singleLine, stripUnsafeControls } from "../ui/format.ts";
+import {
+  bold,
+  cyan,
+  dim,
+  displayWidth,
+  green,
+  paint,
+  red,
+  sanitizeMultiline,
+  singleLine,
+  stripUnsafeControls,
+} from "../ui/format.ts";
 import type {
   GtInvocation,
   StackAddResult,
   StackCleanupResult,
+  StackDiffResult,
   StackInitResult,
   StackListResult,
+  StackOpenResult,
   StackRestackResult,
   StackStatus,
   StackStatusResult,
@@ -234,5 +247,40 @@ export function renderStackCleanup(result: StackCleanupResult, opts: StackRender
     out.push(`  ${dim(`keep ${step.id} ${safe(step.branch)}: ${safe(step.reason)}`, color)}`);
   if (result.stack_deleted) out.push(`  ${would}deleted the now empty stack`);
   for (const warning of result.warnings) out.push(yellow(`warning: ${safe(warning)}`, color));
+  return out.join("\n");
+}
+
+const block = (text: string, indent: string) =>
+  sanitizeMultiline(text)
+    .trimEnd()
+    .split("\n")
+    .map((line) => `${indent}${line}`);
+
+/** The opened diff pane, or why none opened, then the step's `git diff --stat`, any patch, and the git command. */
+export function renderStackDiff(result: StackDiffResult, opts: StackRenderOptions): string {
+  const { color } = opts;
+  const what = `${result.step_id} ${bold(safe(result.branch), color)} against ${safe(result.base)}`;
+  if (result.mode === "pane")
+    return `${green("opened diff", color)} of ${what} ${dim(`in ${safe(result.block_id ?? "?")}`, color)}`;
+  const out = [`${cyan("diff", color)} of ${what} ${dim(`(since ${short(result.fork_point)})`, color)}`];
+  if (result.fallback_reason) out.push(`  ${dim(`no diff pane: ${safe(result.fallback_reason)}`, color)}`);
+  if (result.needs_restack)
+    out.push(`  ${yellow(`needs a restack onto ${safe(result.base)}; showing only this step's own changes`, color)}`);
+  out.push(...(result.stat?.trim() ? block(result.stat, "  ") : [`  ${dim("no changes", color)}`]));
+  if (result.patch !== null) out.push("", ...block(result.patch, ""));
+  if (result.patch_truncated) out.push(yellow("patch cut at 256 KiB; run the command below for all of it", color));
+  out.push(`  ${dim("run:", color)} ${safe(result.git_command)}`);
+  return out.join("\n");
+}
+
+/** The opened shell pane, or the step's worktree path and a `cd` line. */
+export function renderStackOpen(result: StackOpenResult, opts: StackRenderOptions): string {
+  const { color } = opts;
+  const what = `${result.step_id} ${bold(safe(result.branch), color)}`;
+  if (result.mode === "pane")
+    return `${green("opened shell", color)} for ${what} in ${safe(result.worktree)} ${dim(`(${safe(result.block_id ?? "?")})`, color)}`;
+  const out = [`${what}: ${safe(result.worktree)}`];
+  if (result.fallback_reason) out.push(`  ${dim(`no shell pane: ${safe(result.fallback_reason)}`, color)}`);
+  out.push(`  ${safe(result.cd_command)}`);
   return out.join("\n");
 }
