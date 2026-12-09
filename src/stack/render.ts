@@ -2,11 +2,14 @@
 import { bold, cyan, dim, displayWidth, green, paint, red, singleLine, stripUnsafeControls } from "../ui/format.ts";
 import type {
   StackAddResult,
+  StackCleanupResult,
   StackInitResult,
   StackListResult,
+  StackRestackResult,
   StackStatus,
   StackStatusResult,
   StackStepStatus,
+  StackSubmitResult,
 } from "./types.ts";
 
 export interface StackRenderOptions {
@@ -140,5 +143,89 @@ export function renderStackStatus(result: StackStatusResult, opts: StackRenderOp
       yellow(`warning: ${safe(step.branch)}: pull request lookup failed: ${safe(step.pr_error ?? "")}`, opts.color),
     );
   for (const warning of result.warnings) out.push(yellow(`warning: ${safe(warning)}`, opts.color));
+  return out.join("\n");
+}
+
+const short = (sha: string | null) => (sha ? sha.slice(0, 7) : "?");
+const words = (text: string) => text.replaceAll("_", " ");
+
+function conflictLines(result: StackRestackResult, opts: StackRenderOptions): string[] {
+  if (result.status !== "conflict") return [];
+  const out = [
+    red(`conflict: ${safe(result.conflicting_step ?? "?")} stopped in ${safe(result.worktree ?? "?")}`, opts.color),
+  ];
+  for (const file of result.conflicting_files) out.push(`    ${yellow(safe(file), opts.color)}`);
+  const rest = result.remaining.length ? ` (still to restack: ${result.remaining.map(safe).join(", ")})` : "";
+  out.push(`  resolve it there, run \`git rebase --continue\`, then \`rex-pack stack restack\` again${rest}`);
+  return out;
+}
+
+/** Each step's restack outcome, then any conflict with the worktree and files to resolve. */
+export function renderStackRestack(result: StackRestackResult, opts: StackRenderOptions): string {
+  const verb = result.dry_run ? "would restack" : result.status === "conflict" ? "restack paused" : "restacked";
+  const where = dim(`on ${safe(shortRef(result.base_ref))}${result.fetched ? " (fetched)" : ""}`, opts.color);
+  const out = [`${green(verb, opts.color)} ${bold(safe(result.stack), opts.color)} ${where}`];
+  const rows = result.completed.map((step) => {
+    const moved = step.head_after && step.head_after !== step.head_before;
+    const change = moved ? `${short(step.head_before)} -> ${short(step.head_after)}` : short(step.head_before);
+    const changed = step.action === "rebased" || step.action === "would_rebase";
+    return [
+      { text: step.id },
+      { text: safe(step.branch), paint: bold },
+      { text: words(step.action), paint: changed ? yellow : dim },
+      { text: change, paint: dim },
+    ];
+  });
+  out.push(...columns(rows, opts.color, "  "), ...conflictLines(result, opts));
+  return out.join("\n");
+}
+
+/** Each step's push and pull request outcome, with links. */
+export function renderStackSubmit(result: StackSubmitResult, opts: StackRenderOptions): string {
+  if (result.status === "conflict" && result.restack) return renderStackRestack(result.restack, opts);
+  const out = result.restack ? [renderStackRestack(result.restack, opts)] : [];
+  out.push(
+    `${green(result.dry_run ? "would submit" : "submitted", opts.color)} ${bold(safe(result.stack), opts.color)}`,
+  );
+  const rows = result.steps.map((step) => {
+    const pr = step.pr ? `#${step.pr.number}${step.pr.is_draft ? " draft" : ""} -> ${safe(step.pr.base)}` : "-";
+    return [
+      { text: step.id },
+      { text: safe(step.branch), paint: bold },
+      { text: words(step.push), paint: step.push === "up_to_date" ? dim : green },
+      { text: words(step.pr_action), paint: step.pr_action === "unchanged" ? dim : cyan },
+      { text: pr },
+    ];
+  });
+  out.push(...columns(rows, opts.color, "  "));
+  for (const step of result.steps.filter((s) => s.pr?.url))
+    out.push(dim(`    ${step.id} ${safe(step.pr?.url ?? "")}`, opts.color));
+  for (const warning of result.warnings) out.push(yellow(`warning: ${safe(warning)}`, opts.color));
+  return out.join("\n");
+}
+
+/** Removed, kept, reparented, and retargeted steps. */
+export function renderStackCleanup(result: StackCleanupResult, opts: StackRenderOptions): string {
+  const { color } = opts;
+  const would = result.dry_run ? "would " : "";
+  const out = [
+    `${green(`${result.dry_run ? "would clean up" : "cleaned up"}`, color)} ${bold(safe(result.stack), color)}`,
+  ];
+  for (const step of result.removed)
+    out.push(
+      `  ${green(`${would}remove`, color)} ${step.id} ${safe(step.branch)} ${dim(`(PR #${step.pr} merged; branch ${words(step.branch_deleted)})`, color)}`,
+    );
+  for (const step of result.reparented)
+    out.push(
+      `  ${cyan(`${would}reparent`, color)} ${step.id} ${safe(step.branch)} ${dim(`${safe(step.from)} -> ${safe(step.to)}`, color)}`,
+    );
+  for (const pr of result.retargeted)
+    out.push(
+      `  ${cyan(`${would}retarget`, color)} PR #${pr.pr} ${dim(`${safe(pr.from)} -> ${safe(pr.to)}`, color)}${pr.ok ? "" : red(" failed", color)}`,
+    );
+  for (const step of result.kept)
+    out.push(`  ${dim(`keep ${step.id} ${safe(step.branch)}: ${safe(step.reason)}`, color)}`);
+  if (result.stack_deleted) out.push(`  ${would}deleted the now empty stack`);
+  for (const warning of result.warnings) out.push(yellow(`warning: ${safe(warning)}`, color));
   return out.join("\n");
 }
