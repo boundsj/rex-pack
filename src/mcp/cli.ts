@@ -1,6 +1,8 @@
 // `rex-pack mcp` and `rex-pack mcp service`: flag parsing and human-readable output.
 import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
 import type { loadConfig } from "../config.ts";
+import { detectRenderOptions } from "../ui/format.ts";
+import { type HelpDoc, renderHelp } from "../ui/help.ts";
 import { formatHttpUrl } from "./auth.ts";
 import type { McpHttpDeps, McpHttpOptions } from "./http.ts";
 import type { InstallResult, ServiceDeps, ServiceStatus, TailscaleServeHint, UninstallResult } from "./service.ts";
@@ -11,53 +13,116 @@ export interface McpCliDeps {
 }
 
 interface McpIo {
-  stdout: { write(chunk: string): unknown };
-  stderr: { write(chunk: string): unknown };
+  stdout: { write(chunk: string): unknown; isTTY?: boolean | undefined; columns?: number | undefined };
+  stderr: { write(chunk: string): unknown; isTTY?: boolean | undefined; columns?: number | undefined };
   readConfig: typeof loadConfig;
   env?: NodeJS.ProcessEnv | undefined;
   mcp?: McpCliDeps | undefined;
 }
 
-const MCP_USAGE = `rex-pack mcp: serve rex-pack's commands as MCP tools.
+const MCP_HELP_DOC: HelpDoc = {
+  name: "rex-pack mcp",
+  tagline: "serve rex-pack's commands as MCP tools.",
+  sections: [
+    {
+      title: "Modes",
+      entries: [
+        {
+          prefix: "rex-pack",
+          command: "mcp",
+          summary: "Serve over stdio for an agent's MCP client in a Rex pane. Outside a Rex pane it serves no tools.",
+        },
+        {
+          prefix: "rex-pack",
+          command: "mcp --http",
+          args: "[--host HOST] [--port PORT] [--path PATH] [--default-dir DIR] [--token-file FILE]",
+          summary:
+            "Serve over Streamable HTTP until SIGINT/SIGTERM. Needs no REX_BLOCK (opens an on-demand Rex session).",
+        },
+        {
+          prefix: "rex-pack",
+          command: "mcp service",
+          args: "<install|uninstall|status> [...]",
+          summary:
+            "Run the HTTP server as a launchd agent (macOS) or systemd --user unit (Linux). See `mcp service --help`.",
+        },
+      ],
+    },
+    {
+      title: "HTTP Flags",
+      note: "flag > env var > default",
+      entries: [
+        {
+          prefix: "",
+          command: "--host",
+          args: "HOST",
+          summary: "Bind address (REX_PACK_MCP_HOST, default 127.0.0.1). Non-loopback needs a token.",
+        },
+        { prefix: "", command: "--port", args: "PORT", summary: "Port, 1-65535 (REX_PACK_MCP_PORT, default 7429)." },
+        {
+          prefix: "",
+          command: "--path",
+          args: "PATH",
+          summary: "Endpoint path starting with / (REX_PACK_MCP_PATH, default /mcp).",
+        },
+        {
+          prefix: "",
+          command: "--default-dir",
+          args: "DIR",
+          summary: "Base folder for relative tool paths (REX_PACK_MCP_DEFAULT_DIR, config, ~/Developer, ~).",
+        },
+        {
+          prefix: "",
+          command: "--token-file",
+          args: "FILE",
+          summary: "Bearer token file (or REX_PACK_MCP_TOKEN / REX_PACK_MCP_TOKEN_FILE).",
+        },
+      ],
+    },
+  ],
+  notes: [{ label: "Exit codes", text: "2 for bad flags or an unusable host, port, path, token, or default folder." }],
+};
 
-  rex-pack mcp
-      Serve over stdio, for an agent's MCP client in a Rex pane. Outside a Rex pane it serves no tools.
+const MCP_SERVICE_HELP_DOC: HelpDoc = {
+  name: "rex-pack mcp service",
+  tagline: "run rex-pack mcp --http as a launchd agent (macOS) or systemd --user unit (Linux).",
+  sections: [
+    {
+      title: "Commands",
+      entries: [
+        {
+          prefix: "rex-pack mcp service",
+          command: "install",
+          args: "[--host HOST] [--port PORT] [--path PATH] [--default-dir DIR] [--token-file FILE] [--generate-token] [--no-auth] [--dry-run] [--json]",
+          summary:
+            "Write the service file and start it. Defaults: 127.0.0.1, port 7429, path /mcp, token at ~/.config/rex-pack/mcp-token (0600).",
+        },
+        {
+          prefix: "rex-pack mcp service",
+          command: "uninstall",
+          args: "[--dry-run] [--json]",
+          summary: "Stop the service and remove its file. The token file is kept.",
+        },
+        {
+          prefix: "rex-pack mcp service",
+          command: "status",
+          args: "[--json]",
+          summary: "Whether the service is installed and running, where it listens, and its auth and logs.",
+        },
+      ],
+    },
+  ],
+  notes: [
+    { label: "Security", text: "The token itself is never printed. --no-auth allows loopback hosts only." },
+    { label: "Exit codes", text: "0 ok · 2 bad flags or a service error" },
+  ],
+};
 
-  rex-pack mcp --http [--host HOST] [--port PORT] [--path PATH] [--default-dir DIR] [--token-file FILE]
-      Serve over Streamable HTTP until SIGINT/SIGTERM. Needs no REX_BLOCK: the first launch opens an
-      on-demand Rex session. Each flag wins over its environment variable, which wins over the default.
-        --host HOST          Bind address (REX_PACK_MCP_HOST, default 127.0.0.1). A non-loopback
-                             host needs a bearer token.
-        --port PORT          Port, 1-65535 (REX_PACK_MCP_PORT, default 7429).
-        --path PATH          Endpoint path starting with / (REX_PACK_MCP_PATH, default /mcp).
-        --default-dir DIR    Folder that tools' relative dir resolves against (REX_PACK_MCP_DEFAULT_DIR,
-                             then config mcp.defaultDir, then ~/Developer if present, then ~).
-        --token-file FILE    File holding the bearer token. Otherwise REX_PACK_MCP_TOKEN, then
-                             REX_PACK_MCP_TOKEN_FILE. No token means loopback only, with no auth.
-
-  rex-pack mcp service <install|uninstall|status> [...]
-      Run the HTTP server as a launchd agent (macOS) or systemd --user unit (Linux).
-      See rex-pack mcp service --help.
-
-Exit 2 for bad flags or an unusable host, port, path, token, or default folder.`;
-
-const MCP_SERVICE_USAGE = `rex-pack mcp service: run rex-pack mcp --http as a launchd agent (macOS) or systemd --user unit (Linux).
-
-  rex-pack mcp service install [--host HOST] [--port PORT] [--path PATH] [--default-dir DIR]
-                               [--token-file FILE] [--generate-token] [--no-auth] [--dry-run] [--json]
-      Write the service file and start it. Defaults: 127.0.0.1, port 7429, path /mcp.
-        --token-file FILE    Token file to use (default ~/.config/rex-pack/mcp-token, created 0600
-                             with a new token when missing).
-        --generate-token     Write a new token to the token file, replacing any old one.
-        --no-auth            No token. Loopback hosts only.
-        --dry-run            Print what would be written and run; change nothing.
-  rex-pack mcp service uninstall [--dry-run] [--json]
-      Stop the service and remove its file. The token file is kept.
-  rex-pack mcp service status [--json]
-      Whether the service is installed and running, where it listens, and its auth and logs.
-
-The token itself is never printed. --json prints the full result as JSON.
-Exit 0 ok, 2 bad flags or a service error.`;
+const renderMcpHelp = (
+  doc: HelpDoc,
+  io: McpIo,
+  stream: { isTTY?: boolean | undefined; columns?: number | undefined },
+) => renderHelp(doc, detectRenderOptions(io.env ?? process.env, stream, undefined, { forceColor: true }));
 
 const bool = { type: "boolean" } as const;
 const BIND = {
@@ -121,7 +186,7 @@ export async function runMcp(args: string[], io: McpIo): Promise<number> {
   try {
     const { values } = parse(args, { help: COMMON.help, http: bool, ...BIND });
     if (values.help) {
-      io.stdout.write(`${MCP_USAGE}\n`);
+      io.stdout.write(`${renderMcpHelp(MCP_HELP_DOC, io, io.stdout)}\n`);
       return 0;
     }
     const given = Object.keys(BIND).filter((name) => values[name as keyof typeof BIND] !== undefined);
@@ -130,7 +195,7 @@ export async function runMcp(args: string[], io: McpIo): Promise<number> {
     if (values.http) opts = bindOptions(values, io.env ?? process.env);
   } catch (error) {
     if (!(error instanceof CliUsageError)) throw error;
-    io.stderr.write(`rex-pack mcp: ${error.message}\n\n${MCP_USAGE}\n`);
+    io.stderr.write(`rex-pack mcp: ${error.message}\n\n${renderMcpHelp(MCP_HELP_DOC, io, io.stderr)}\n`);
     return 2;
   }
   if (!opts) return await (await import("./index.ts")).runMcpServer();
@@ -145,13 +210,14 @@ export async function runMcp(args: string[], io: McpIo): Promise<number> {
   }
 }
 
-async function runMcpService([sub, ...args]: string[], { stdout, stderr, mcp }: McpIo): Promise<number> {
+async function runMcpService([sub, ...args]: string[], io: McpIo): Promise<number> {
+  const { stdout, stderr, mcp } = io;
   const usageError = (message: string) => {
-    stderr.write(`rex-pack mcp service: ${message}\n\n${MCP_SERVICE_USAGE}\n`);
+    stderr.write(`rex-pack mcp service: ${message}\n\n${renderMcpHelp(MCP_SERVICE_HELP_DOC, io, stderr)}\n`);
     return 2;
   };
   const help = () => {
-    stdout.write(`${MCP_SERVICE_USAGE}\n`);
+    stdout.write(`${renderMcpHelp(MCP_SERVICE_HELP_DOC, io, stdout)}\n`);
     return 0;
   };
   if (sub === "--help" || sub === "-h" || sub === "help") return help();

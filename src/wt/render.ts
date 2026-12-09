@@ -83,28 +83,41 @@ export function renderWtList(result: WtListResult, opts: WtRenderOptions): strin
 const shellQuote = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`;
 
 /** What `wt cleanup` did, or why it refused; `cdHint` adds a `cd` line when the caller's folder was removed. */
-export function renderWtCleanup(result: WtCleanupResult, opts: { cdHint: boolean } = { cdHint: true }): string {
-  const label = `${safe(result.name)} (${safe(result.path)})`;
+export function renderWtCleanup(
+  result: WtCleanupResult,
+  opts: { cdHint: boolean; color?: boolean | undefined } = { cdHint: true },
+): string {
+  const color = opts.color ?? false;
+  const label = `${bold(safe(result.name), color)} ${dim(`(${safe(result.path)})`, color)}`;
   if (!result.removed)
-    return [`refused to remove ${label}:`, ...result.reasons.map((reason) => `  - ${safe(reason)}`)].join("\n");
-  const out = [`removed ${label}${result.forced ? " (forced)" : ""}`];
-  if (result.branch) out.push(result.branch_deleted ? `deleted branch ${safe(result.branch)}` : "");
-  for (const warning of result.warnings) out.push(`warning: ${safe(warning)}`);
-  if (result.cd_target && opts.cdHint) out.push(`your folder was removed; run: cd ${shellQuote(result.cd_target)}`);
+    return [
+      `${red("refused to remove", color)} ${label}:`,
+      ...result.reasons.map((reason) => `  ${red("-", color)} ${safe(reason)}`),
+    ].join("\n");
+  const out = [`${green("removed", color)} ${label}${result.forced ? yellow(" (forced)", color) : ""}`];
+  if (result.branch) out.push(result.branch_deleted ? dim(`deleted branch ${safe(result.branch)}`, color) : "");
+  for (const warning of result.warnings) out.push(yellow(`warning: ${safe(warning)}`, color));
+  if (result.cd_target && opts.cdHint)
+    out.push(dim(`your folder was removed; run: cd ${shellQuote(result.cd_target)}`, color));
   return out.filter(Boolean).join("\n");
 }
 
 /** The worktrees `wt cleanup --merged` removed (or would remove), then those kept and why; `cdHint` as above. */
 export function renderWtCleanupMerged(
   result: WtCleanupMergedResult,
-  opts: { cdHint: boolean } = { cdHint: true },
+  opts: { cdHint: boolean; color?: boolean | undefined } = { cdHint: true },
 ): string {
+  const color = opts.color ?? false;
   const verb = result.dry_run ? "would remove" : "removed";
   const out: string[] = [];
-  if (!result.removed.length) out.push(`${verb}: none`);
-  for (const wt of result.removed) out.push(`${verb} ${safe(wt.name)} (PR #${wt.pr}) ${safe(wt.path)}`);
-  for (const wt of result.kept) out.push(`kept ${safe(wt.name)}: ${safe(wt.reason)}`);
-  for (const warning of result.warnings) out.push(`warning: ${safe(warning)}`);
-  if (result.cd_target && opts.cdHint) out.push(`your folder was removed; run: cd ${shellQuote(result.cd_target)}`);
+  if (!result.removed.length) out.push(dim(`${verb}: none`, color));
+  for (const wt of result.removed)
+    out.push(
+      `${green(verb, color)} ${bold(safe(wt.name), color)} ${cyan(`(PR #${wt.pr})`, color)} ${dim(safe(wt.path), color)}`,
+    );
+  for (const wt of result.kept) out.push(`${dim("kept", color)} ${safe(wt.name)}: ${dim(safe(wt.reason), color)}`);
+  for (const warning of result.warnings) out.push(yellow(`warning: ${safe(warning)}`, color));
+  if (result.cd_target && opts.cdHint)
+    out.push(dim(`your folder was removed; run: cd ${shellQuote(result.cd_target)}`, color));
   return out.join("\n");
 }

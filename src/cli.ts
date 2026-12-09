@@ -12,98 +12,102 @@ import { ApprovalPersist } from "./protocol/session.ts";
 import { DEFAULT_PRUNE_AGE } from "./prune.ts";
 import { cliRex } from "./rex.ts";
 import { Store } from "./store.ts";
+import { detectRenderOptions, red } from "./ui/format.ts";
+import { type HelpDoc, renderHelp } from "./ui/help.ts";
 import { runUpdate, type UpdateCliDeps } from "./update/cli.ts";
 import type { LiveDisplayStream } from "./update/live.ts";
 import { chartOptions, renderUsageChart, UsageOpError, usage, usageOp, usageTimeoutMs } from "./usage/index.ts";
 import { runWt } from "./wt/cli.ts";
 
-const USAGE = `rex-pack: delegate bounded tasks to other coding agents (Claude Code, Codex, agy, ...) in Rex panes.
+const cmd = (command: string, args: string | undefined, summary: string) => ({
+  prefix: "rex-pack",
+  command,
+  args,
+  summary,
+});
 
-  rex-pack workers [--check]                 List workers and models. --check probes sign-in without starting a turn.
-  rex-pack launch -w WORKER [-d DIR] (-t TASK | -f TASK_FILE) [-m MODEL] [-e EFFORT] [--speed SPEED] [--approvals auto|ask] [-l LABEL] [--trust] [--trust-hooks] [--worktree]
-                                             [--[no-]retry-usage-limits] [--[no-]retry-after-interruption]
-                                             Open a worker pane, send the brief, print the job (JSON).
-                                             DIR defaults to the current directory; workers may share it.
-                                             --worktree: run in a new worktree from DIR's checkout instead.
-  rex-pack wait JOB... [--timeout 540s] [--close]
-                                             Wait in parallel and optionally close settled panes
-  rex-pack run  -w WORKER [-d DIR] ... [--approvals auto|ask] [--keep]
-                                             Launch, wait, print the result, and close the settled pane
-  rex-pack status JOB [--events]             Job record and live status, or the structured transcript
-  rex-pack approve JOB REQ [--seq N] [--persist session|always]
-                                             Approve the displayed request (once, or session/always when offered)
-  rex-pack deny JOB REQ [--seq N] [--message TEXT]
-  rex-pack answer JOB REQ [--seq N] (TEXT | --json '{"qid":"text"}')
-  rex-pack result JOB [--keep]               The worker's complete report (Markdown). Closes a finished
-                                             worker's pane; --keep leaves it open for a follow-up send.
-  rex-pack send JOB TEXT                     Follow-up prompt to an idle worker, or add TEXT to a running
-                                             claude/codex/muse turn
-  rex-pack resume JOB [--timeout 540s]       Resume a claude/codex worker whose host or provider stopped
-                                             mid-turn, in a new pane on the same session, then wait like
-                                             wait. Never resumes a cancelled job or repeats input that may
-                                             have been sent; such jobs are held for inspection instead.
-  rex-pack recover                           Resume this parent's interrupted claude/codex workers (same pane
-                                             or same REX_PACK_PARENT_ID / REX_SESSION) that may resume by
-                                             themselves; print what happened to each
-  rex-pack cancel JOB                        Close the worker pane (files and any worktree are kept)
-  rex-pack cleanup [JOB...] [--force]        Close panes and remove the worktrees rex-pack made, once their
-                                             changes are in your checkout (default: this pane's jobs)
-  rex-pack cleanup [JOB...] --done           Close settled panes and keep their worktrees
-  rex-pack ls [--all]                        Jobs launched from this pane (or all)
-  rex-pack prune [--older-than 30d] [--dry-run]
-                                             Delete finished jobs older than the cutoff (job folder, host
-                                             folder, database row), then VACUUM. Keeps running, blocked, or waiting
-                                             jobs, open panes, and worktrees cleanup kept. --dry-run lists them.
-  rex-pack usage [WORKER...] [--json] [--no-color] [--ascii] [--timeout 20s]
-                                             How much each worker has left (5-hour, weekly, per model).
-                                             Reads only what each CLI reports; never starts a turn.
-  rex-pack update [--local | --hosts LIST] [--only LIST] [--dry-run] [--yes] [--force] [--force-rex-restart]
-                  [--json] [--no-color] [--ascii] [--timeout 180s]
-                                             Update the agent CLIs (claude, codex, agy, pi, grok, muse) and
-                                             Rex Server on this Mac and every reachable Rex host. Shows the
-                                             plan and asks first. --local: this machine only. --hosts and
-                                             --only take comma-separated names. --dry-run: show the plan
-                                             and commands, change nothing. --yes: no prompts; a Rex Server
-                                             with active sessions is skipped unless --force-rex-restart.
-                                             --force: update agent CLIs even if they appear in use.
-                                             --json needs --yes or --dry-run. Never uses sudo and never
-                                             installs a missing CLI. Exit 0 ok, 1 any failure or
-                                             unreachable host, 2 bad flags. Does not need REX_BLOCK.
-  rex-pack install-cli [--dir DIR] [--force] [--dry-run] [--json]
-                                             Install a rex-pack launcher (default ~/.local/bin) that runs
-                                             this checkout with the current Node, so version-manager
-                                             switches do not break it. See rex-pack install-cli --help.
-  rex-pack wt NAME [--from REF] [-- CMD...]  Enter (or create) the git worktree for branch NAME; prints its folder
-  rex-pack wt list | cleanup [NAME] | cleanup --merged | init zsh
-                                             List, remove, or sweep merged worktrees; zsh integration.
-                                             See rex-pack wt --help. Does not need REX_BLOCK.
-  rex-pack config                            Show the config file and its path
-  rex-pack config set WORKER.FIELD VALUE     Save a setting, e.g. claude.model claude-opus-5-5
-                                             (retry.FIELD sets the default for every worker)
-  rex-pack config unset WORKER[.FIELD]       Remove a setting (or a whole worker entry)
-  rex-pack playbooks                         Every saved playbook, its repo, whether it applies and wins
-                                             here, and any errors (dir: ~/.config/rex-pack/playbooks)
-  rex-pack playbook remove NAME [--global]   Delete the playbook file that wins here (--global: the global one)
-  rex-pack mcp                               Serve these commands as MCP tools over stdio (for an agent's MCP
-                                             client). Outside a Rex pane it serves no tools.
-  rex-pack mcp --http [--host HOST] [--port PORT] [--path PATH] [--default-dir DIR] [--token-file FILE]
-                                             Serve them over Streamable HTTP (default http://127.0.0.1:7429/mcp).
-                                             Works without REX_BLOCK. See rex-pack mcp --help.
-  rex-pack mcp service <install|uninstall|status>
-                                             Run the HTTP server as a launchd / systemd --user service.
+const HELP_DOC: HelpDoc = {
+  name: "rex-pack",
+  tagline: "delegate bounded tasks to coding agents (Claude Code, Codex, agy, ...) in Rex panes.",
+  sections: [
+    {
+      title: "Workers",
+      note: "run inside a Rex pane (REX_BLOCK set)",
+      entries: [
+        cmd("workers", "[--check]", "List workers and models (--check probes sign-in)."),
+        cmd(
+          "launch",
+          "-w WORKER (-t TASK | -f FILE) [flags]",
+          "Open a worker pane, print job JSON (-d, -m, -e, --worktree, --trust).",
+        ),
+        cmd("run", "-w WORKER (-t TASK | -f FILE) [--keep]", "Launch, wait, print report, close pane."),
+        cmd("wait", "JOB... [--timeout 540s] [--close]", "Wait in parallel and optionally close settled panes."),
+        cmd("status", "JOB [--events]", "Job record and live status, or the structured transcript."),
+        cmd("result", "JOB [--keep]", "Worker's complete report (Markdown). Closes pane unless --keep."),
+        cmd("send", "JOB TEXT", "Follow up with an idle worker, or steer a running claude/codex/muse turn."),
+      ],
+    },
+    {
+      title: "Approvals & Recovery",
+      entries: [
+        cmd("approve", "JOB REQ [--persist session|always]", "Approve a displayed request (--seq N)."),
+        cmd("deny", "JOB REQ [--message TEXT]", "Deny a displayed request (--seq N)."),
+        cmd("answer", "JOB REQ (TEXT | --json JSON)", "Answer a worker question (--seq N)."),
+        cmd("resume", "JOB [--timeout 540s]", "Resume an interrupted claude/codex worker on the same session."),
+        cmd("recover", undefined, "Resume this parent's interrupted claude/codex workers automatically."),
+      ],
+    },
+    {
+      title: "Cleanup & History",
+      entries: [
+        cmd("ls", "[--all]", "Jobs launched from this pane (or all panes)."),
+        cmd("cancel", "JOB", "Close the worker pane (keeps files and any worktree)."),
+        cmd(
+          "cleanup",
+          "[JOB...] [--done | --force]",
+          "Close panes and remove integrated worktrees (--done keeps them).",
+        ),
+        cmd("prune", "[--older-than 30d] [--dry-run]", "Delete finished jobs older than cutoff and VACUUM."),
+      ],
+    },
+    {
+      title: "Worktrees & Tools",
+      note: "no REX_BLOCK needed",
+      entries: [
+        cmd("wt", "NAME [--from REF] [--no-cd] [-- CMD...]", "Enter or create a git worktree (`rex-pack wt --help`)."),
+        cmd("wt", "list | cleanup [NAME] | init zsh", "List, clean up, or install zsh auto-cd."),
+        cmd("usage", "[WORKER...] [--json] [--no-color]", "Remaining quota per worker (5-hour, weekly, model)."),
+        cmd("update", "[--local | --hosts LIST] [--dry-run] [--yes]", "Update agent CLIs and Rex Server."),
+        cmd("install-cli", "[--dir DIR] [--force] [--dry-run] [--json]", "Install a Node-pinned rex-pack launcher."),
+      ],
+    },
+    {
+      title: "Config, Playbooks & MCP",
+      entries: [
+        cmd("config", "[set W.FIELD VAL | unset W[.FIELD]]", "Show or edit worker and retry defaults."),
+        cmd("playbooks", undefined, "List saved playbooks and which ones win here."),
+        cmd("playbook", "remove NAME [--global]", "Delete the winning (or global) playbook."),
+        cmd("mcp", "[--http | service <install|status>]", "Serve MCP over stdio or HTTP (`rex-pack mcp --help`)."),
+      ],
+    },
+  ],
+  notes: [
+    { label: "Exit codes", text: "wait/run: 0 done · 10 blocked · 11 failed · 12 waiting (rate limit) · 124 running" },
+    { label: "Approvals", text: "Automatic review where supported; pass --approvals ask to prompt a person." },
+    {
+      label: "Retries",
+      text: "Auto-resumes interrupted claude/codex hosts (3x/5m); --no-retry-after-interruption disables.",
+    },
+    { label: "More help", text: "Run `rex-pack wt --help`, `rex-pack mcp --help`, or `rex-pack install-cli --help`." },
+  ],
+};
 
-Workers run on their CLI's own default model unless -m or a saved default picks one.
-Workers use automatic approval review where supported. Use --approvals ask to ask a person first.
-Grok and OpenCode use ACP. Muse uses its native MSP, with approval requests shown in the worker pane.
-Fields: model, effort, speed, approvals (auto or ask), transport, use (built-in a wrapper is a variant of), command, modelFlag, args (JSON array),
-usage (local), retry.usageLimits and retry.afterInterruption (true or false; default true).
-Run inside a Rex pane (REX_BLOCK set).
-Exit codes for wait/run: 0 all done, 10 any blocked, 11 any error/no_result/exited/cancelled,
-12 any waiting (a usage limit; the worker resumes by itself at reset_at), 124 any still running.
-wait returns as soon as any job is blocked or waiting, with the others' current status.
-wait resumes a claude/codex worker it launched whose host or provider died mid-turn (at most 3 times
-in 5 minutes; --no-retry-after-interruption turns this off). held_for_inspection: true means rex-pack
-could not tell what the worker did; its pane stays open and nothing resumes it by itself.`;
+function formatUsage(
+  env: NodeJS.ProcessEnv | undefined,
+  stream: { isTTY?: boolean | undefined; columns?: number | undefined },
+): string {
+  return renderHelp(HELP_DOC, detectRenderOptions(env ?? process.env, stream, undefined, { forceColor: true }));
+}
 
 interface CliDeps {
   ctx?: () => ops.Ctx;
@@ -426,7 +430,7 @@ const COMMANDS: Record<string, Command> = {
     io.print(ops.listJobs(io.ctx(), { all: raw.includes("--all") })),
   ),
   help: command({ ...LOCAL, aliases: ["-h", "--help"] }, (io) => {
-    io.stdout.write(`${USAGE}\n`);
+    io.stdout.write(`${formatUsage(io.deps.env, io.stdout)}\n`);
     return 0;
   }),
 };
@@ -439,7 +443,10 @@ async function dispatch(argv: string[], deps: CliDeps): Promise<number> {
     ? COMMANDS[name]
     : Object.values(COMMANDS).find((c) => c.aliases?.includes(name));
   if (!entry) {
-    stderr.write(`rex-pack: unknown command ${name}\n\n${USAGE}\n`);
+    const errOpts = detectRenderOptions(deps.env ?? process.env, stderr as { isTTY?: boolean; columns?: number });
+    stderr.write(
+      `${red(`rex-pack: unknown command ${name}`, errOpts.color)}\n\n${formatUsage(deps.env, stderr as { isTTY?: boolean; columns?: number })}\n`,
+    );
     return 2;
   }
   const noCtx = (): ops.Ctx => {

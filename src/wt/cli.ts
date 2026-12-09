@@ -4,38 +4,75 @@ import { closeSync, constants, openSync, statSync, writeSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { parseArgs } from "node:util";
 import { type WtEnterResult, WtError, wtCleanupMergedOp, wtCleanupOp, wtEnterOp, wtListOp } from "../ops.ts";
-import { detectRenderOptions, singleLine } from "../ui/format.ts";
+import { detectRenderOptions, dim, green, red, singleLine } from "../ui/format.ts";
+import { type HelpDoc, renderHelp } from "../ui/help.ts";
 import { renderWtCleanup, renderWtCleanupMerged, renderWtList } from "./render.ts";
 import { renderZshInit } from "./zsh.ts";
 
-export const WT_USAGE = `rex-pack wt: git worktrees under ~/.rex-pack/worktrees/<repo>/<name>, shared with launch --worktree.
+const wtCmd = (command: string, args: string | undefined, summary: string) => ({
+  prefix: "rex-pack wt",
+  command,
+  args,
+  summary,
+});
 
-  rex-pack wt NAME [--from REF] [--no-cd] [--json] [-- CMD...]
-                         Enter the worktree for branch NAME, creating it (and the branch, from REF or
-                         HEAD) when missing. feat/foo lives in feat--foo. Changes folder with shell
-                         integration (unless --no-cd or WT_NO_CD=1), prints the folder otherwise, or
-                         runs CMD there and exits with its status.
-  rex-pack wt list [--json] [--no-color] [--ascii]
-                         Worktrees of this repo with state, pull request (via gh), and rex-pack jobs. Alias: ls.
-  rex-pack wt cleanup [-f|--force] [NAME] [--no-cd] [--json]
-                         Remove NAME (default: the current worktree) and its branch. Refuses with
-                         uncommitted changes, unmerged commits, or an active rex-pack job unless --force;
-                         never removes a locked or main worktree.
-  rex-pack wt cleanup --merged [--dry-run] [--no-cd] [--json]
-                         Remove every clean worktree whose branch's pull request merged (needs gh).
-  rex-pack wt init zsh   Print the zsh integration. Add after compinit in ~/.zshrc:
-                           eval "$(rex-pack wt init zsh)"
-                         Then \`wt NAME\` and \`rex-pack wt NAME\` change folder (saving WT_PREV_DIR),
-                         \`wt NAME CMD...\` runs CMD there, and \`wt cleanup\` / \`rex-pack wt cleanup\`
-                         returns you to WT_PREV_DIR (or the folder the worktree was made from).
+const WT_HELP_DOC: HelpDoc = {
+  name: "rex-pack wt",
+  tagline: "git worktrees under ~/.rex-pack/worktrees/<repo>/<name>, shared with launch --worktree.",
+  sections: [
+    {
+      title: "Commands",
+      entries: [
+        wtCmd(
+          "NAME",
+          "[--from REF] [--no-cd] [--json] [-- CMD...]",
+          "Enter the worktree for branch NAME, creating it (and the branch, from REF or HEAD) when missing. feat/foo lives in feat--foo. Changes folder with shell integration (unless --no-cd or WT_NO_CD=1), prints the folder otherwise, or runs CMD there.",
+        ),
+        wtCmd(
+          "list",
+          "[--json] [--no-color] [--ascii]",
+          "Worktrees of this repo with state, pull request (via gh), and rex-pack jobs. Alias: ls.",
+        ),
+        wtCmd(
+          "cleanup",
+          "[-f|--force] [NAME] [--no-cd] [--json]",
+          "Remove NAME (default: current worktree) and its branch. Refuses with uncommitted changes, unmerged commits, or an active rex-pack job unless --force; never removes a locked or main worktree.",
+        ),
+        wtCmd(
+          "cleanup",
+          "--merged [--dry-run] [--no-cd] [--json]",
+          "Remove every clean worktree whose branch's pull request merged (needs gh).",
+        ),
+        wtCmd(
+          "init",
+          "zsh",
+          'Print the zsh integration. Add after compinit in ~/.zshrc: eval "$(rex-pack wt init zsh)"',
+        ),
+      ],
+    },
+  ],
+  notes: [
+    {
+      label: "Shell",
+      text: "With zsh init, `wt NAME` and `rex-pack wt NAME` change folder (saving WT_PREV_DIR), `wt NAME CMD...` runs CMD there, and `wt cleanup` / `rex-pack wt cleanup` returns to WT_PREV_DIR (or wt-origin).",
+    },
+    {
+      label: "Reserved",
+      text: "The names list, ls, cleanup, init, and help are subcommands, so wt cannot create worktrees with them.",
+    },
+    {
+      label: "Folder",
+      text: "REX_PACK_WORKTREES_DIR, else WT_HOME, else $REX_PACK_STATE_DIR/worktrees, else ~/.rex-pack/worktrees.",
+    },
+    { label: "Exit codes", text: "0 ok · 1 refused or failed · 2 bad usage" },
+  ],
+};
 
-The names list, ls, cleanup, init, and help are subcommands, so wt cannot create worktrees with them.
-Folder: REX_PACK_WORKTREES_DIR, else WT_HOME, else $REX_PACK_STATE_DIR/worktrees, else ~/.rex-pack/worktrees.
-Exit codes: 0 ok, 1 refused or failed, 2 bad usage.`;
+export const WT_USAGE = renderHelp(WT_HELP_DOC, { color: false, utf8: false });
 
 export interface WtCliIo {
   stdout: { write(chunk: string): unknown; isTTY?: boolean | undefined; columns?: number | undefined };
-  stderr: { write(chunk: string): unknown };
+  stderr: { write(chunk: string): unknown; isTTY?: boolean | undefined; columns?: number | undefined };
   cwd?: string | undefined;
   env?: NodeJS.ProcessEnv | undefined;
   chdir?: ((dir: string) => void) | undefined;
@@ -49,9 +86,11 @@ const noCd = (values: { "no-cd"?: boolean | undefined }, env: NodeJS.ProcessEnv)
   const raw = env.WT_NO_CD?.trim().toLowerCase();
   return Boolean(raw && raw !== "0" && raw !== "false");
 };
-const usageError = (message: string) => new WtError(`${message}\n\n${WT_USAGE}`, 2);
-const usage = (io: WtCliIo) => {
-  io.stdout.write(`${WT_USAGE}\n`);
+const formatWtUsage = (c: Ctx, stream: { isTTY?: boolean | undefined; columns?: number | undefined }) =>
+  renderHelp(WT_HELP_DOC, detectRenderOptions(c.env, stream, undefined, { forceColor: true }));
+const usageError = (c: Ctx, message: string) => new WtError(`${message}\n\n${formatWtUsage(c, c.io.stderr)}`, 2);
+const usage = (c: Ctx) => {
+  c.io.stdout.write(`${formatWtUsage(c, c.io.stdout)}\n`);
   return 0;
 };
 const json = (io: WtCliIo, value: unknown) => {
@@ -81,14 +120,15 @@ function writeDirective(env: NodeJS.ProcessEnv, dir: string): boolean {
   return true;
 }
 
-function createdNote(result: WtEnterResult): string {
+function createdNote(result: WtEnterResult, color: boolean): string {
   const base = result.base ? ` at ${result.base.slice(0, 12)}` : "";
   const branch = singleLine(result.branch ?? result.name);
   const how = result.branch_existed ? `existing branch ${branch}` : `new branch ${branch}${base}`;
   const dirty = result.origin_dirty
     ? "; note: your checkout has uncommitted changes, which the new worktree does not include"
     : "";
-  return `rex-pack wt: created ${singleLine(result.path)} on ${how}${dirty}\n`;
+  const lead = color ? green("rex-pack wt: created", true) : "rex-pack wt: created";
+  return `${lead} ${singleLine(result.path)} ${dim(`on ${how}${dirty}`, color)}\n`;
 }
 
 function signalCode(signal: NodeJS.Signals | null): number {
@@ -134,14 +174,15 @@ async function enter(c: Ctx, head: string[], cmd: string[] | null): Promise<numb
     },
     allowPositionals: true,
   });
-  if (values.help) return usage(c.io);
+  if (values.help) return usage(c);
   const [name, ...extra] = positionals;
   if (!name || extra.length)
-    throw usageError(`wt takes one worktree NAME${extra.length ? `, got ${extra.length + 1}` : ""}`);
-  if (values.json && cmd) throw usageError("--json cannot be combined with -- CMD");
+    throw usageError(c, `wt takes one worktree NAME${extra.length ? `, got ${extra.length + 1}` : ""}`);
+  if (values.json && cmd) throw usageError(c, "--json cannot be combined with -- CMD");
   const result = wtEnterOp({ cwd: c.cwd, env: c.env, name, from: values.from });
   if (values.json) return json(c.io, result);
-  if (result.created) c.io.stderr.write(createdNote(result));
+  const errRender = detectRenderOptions(c.env, c.io.stderr);
+  if (result.created) c.io.stderr.write(createdNote(result, errRender.color));
   if (cmd) return runInDir(cmd, result.target_dir, c.env, c.io);
   if (noCd(values, c.env) || !writeDirective(c.env, result.target_dir)) c.io.stdout.write(`${result.target_dir}\n`);
   return 0;
@@ -175,16 +216,18 @@ async function cleanup(c: Ctx, args: string[]): Promise<number> {
     if (c.io.chdir) c.io.chdir(mainRoot);
     else process.chdir(mainRoot);
   };
+  const outColor = detectRenderOptions(c.env, c.io.stdout).color;
+  const errColor = detectRenderOptions(c.env, c.io.stderr).color;
   if (values.merged) {
-    if (positionals.length || values.force) throw usageError("cleanup --merged takes no NAME and no --force");
+    if (positionals.length || values.force) throw usageError(c, "cleanup --merged takes no NAME and no --force");
     const result = await wtCleanupMergedOp({ cwd: c.cwd, env: c.env, dryRun: values["dry-run"], beforeRemove });
     if (values.json) return json(c.io, result);
     const moved = !skipCd && result.cd_target ? writeDirective(c.env, result.cd_target) : false;
-    c.io.stdout.write(`${renderWtCleanupMerged(result, { cdHint: !moved })}\n`);
+    c.io.stdout.write(`${renderWtCleanupMerged(result, { cdHint: !moved, color: outColor })}\n`);
     return 0;
   }
-  if (values["dry-run"]) throw usageError("--dry-run only applies to cleanup --merged");
-  if (positionals.length > 1) throw usageError("cleanup takes at most one NAME");
+  if (values["dry-run"]) throw usageError(c, "--dry-run only applies to cleanup --merged");
+  if (positionals.length > 1) throw usageError(c, "cleanup takes at most one NAME");
   const [name] = positionals;
   const result = wtCleanupOp({ cwd: c.cwd, env: c.env, name, force: values.force, beforeRemove });
   if (values.json) {
@@ -192,11 +235,11 @@ async function cleanup(c: Ctx, args: string[]): Promise<number> {
     return result.removed ? 0 : 1;
   }
   if (!result.removed) {
-    c.io.stderr.write(`${renderWtCleanup(result)}\n`);
+    c.io.stderr.write(`${renderWtCleanup(result, { cdHint: false, color: errColor })}\n`);
     return 1;
   }
   const moved = !skipCd && result.cd_target ? writeDirective(c.env, result.cd_target) : false;
-  c.io.stdout.write(`${renderWtCleanup(result, { cdHint: !moved })}\n`);
+  c.io.stdout.write(`${renderWtCleanup(result, { cdHint: !moved, color: outColor })}\n`);
   return 0;
 }
 
@@ -208,14 +251,14 @@ async function dispatch(c: Ctx, raw: string[]): Promise<number> {
   const head = split < 0 ? raw : raw.slice(0, split);
   const tail = split < 0 ? [] : raw.slice(split + 1);
   const [sub, ...rest] = head;
-  if (sub === undefined) throw usageError("wt needs a worktree NAME or a subcommand");
+  if (sub === undefined) throw usageError(c, "wt needs a worktree NAME or a subcommand");
   const isSub = SUBCOMMANDS.has(sub);
-  if (sub === "help" || HELP_FLAGS.has(sub) || (isSub && rest.some((arg) => HELP_FLAGS.has(arg)))) return usage(c.io);
-  if (isSub && split >= 0) throw usageError(`wt ${sub} does not run a command`);
+  if (sub === "help" || HELP_FLAGS.has(sub) || (isSub && rest.some((arg) => HELP_FLAGS.has(arg)))) return usage(c);
+  if (isSub && split >= 0) throw usageError(c, `wt ${sub} does not run a command`);
   if (sub === "list" || sub === "ls") return list(c, rest);
   if (sub === "cleanup") return cleanup(c, rest);
   if (sub === "init") {
-    if (rest.length !== 1 || rest[0] !== "zsh") throw usageError("wt init supports only zsh: rex-pack wt init zsh");
+    if (rest.length !== 1 || rest[0] !== "zsh") throw usageError(c, "wt init supports only zsh: rex-pack wt init zsh");
     c.io.stdout.write(renderZshInit());
     return 0;
   }
@@ -232,12 +275,14 @@ export async function runWt(raw: string[], io: WtCliIo): Promise<number> {
   try {
     return await dispatch(c, raw);
   } catch (error) {
+    const errColor = detectRenderOptions(c.env, io.stderr).color;
+    const prefix = red("rex-pack wt:", errColor);
     if (error instanceof WtError) {
-      io.stderr.write(`rex-pack wt: ${error.message}\n`);
+      io.stderr.write(`${prefix} ${error.message}\n`);
       return error.exitCode;
     }
     const message = error instanceof Error ? error.message : String(error);
-    io.stderr.write(`rex-pack wt: ${message}\n`);
+    io.stderr.write(`${prefix} ${message}\n`);
     return isParseError(error) ? 2 : 1;
   }
 }
