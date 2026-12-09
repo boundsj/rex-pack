@@ -49,6 +49,8 @@ export interface CallerContext {
   parentCwd: string;
   resolveDefaultDir: (signal?: AbortSignal) => Promise<string>;
   openCtx: () => OpenedCtx;
+  /** The caller's Rex alone, never opening the job database or creating the state folder. */
+  openRex: () => Rex;
   /** The saved config; a failure is a ConfigReadError naming only the file. */
   config: () => Config;
   http?: HttpCallerApi;
@@ -59,6 +61,8 @@ interface HttpCallerApi {
   activeSession: () => RexSessionInfo | null;
   resolveSessionTarget: (sessionArg: string) => Promise<RexSessionInfo>;
   openCtxForSession: (sessionArg: string) => Promise<OpenedCtx & { target: RexSessionInfo }>;
+  /** A Rex aimed at the named session, without the job database. */
+  openRexForSession: (sessionArg: string) => Promise<{ rex: Rex; target: RexSessionInfo }>;
   /** Null when there is no state folder or job database. */
   openPruneCtx: (dryRun: boolean) => OpenedCtx | null;
 }
@@ -143,6 +147,7 @@ export function stdioCaller(server: McpServer, deps: McpDeps = {}): CallerContex
     resolveDefaultDir: async (signal) => (await firstRootDir(server, deps.rootsTimeoutMs, signal)) ?? parentCwd,
     config: readConfig,
     openCtx: () => openStoreCtx(deps, readConfig, rex, { parentBlock, parentIdentity, cwd: parentCwd }),
+    openRex: rex,
   };
 }
 
@@ -211,6 +216,7 @@ export function httpCaller(_server: McpServer, opts: HttpCallerOptions, deps: Mc
     },
     config: readConfig,
     openCtx: () => open(() => makeRex(), identity()),
+    openRex: () => makeRex(),
     http: {
       dirDescription: "relative to the server's default folder",
       activeSession: () => rexState.session,
@@ -218,6 +224,10 @@ export function httpCaller(_server: McpServer, opts: HttpCallerOptions, deps: Mc
       openCtxForSession: async (sessionArg) => {
         const target = await resolveSessionTarget(sessionArg);
         return { ...open(() => makeRex({ targetSession: target, explicitSession: true }), target.sessionId), target };
+      },
+      openRexForSession: async (sessionArg) => {
+        const target = await resolveSessionTarget(sessionArg);
+        return { rex: makeRex({ targetSession: target, explicitSession: true }), target };
       },
       openPruneCtx: (dryRun) => {
         const rex = makeRex();

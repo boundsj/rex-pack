@@ -491,3 +491,67 @@ test("cleanup --delete-empty-stack drops a stack whose every step merged", async
   const listed = await w.ok(["stack", "list", "--json"]);
   assert.deepEqual([listed.stacks, listed.active_stack], [[], null]);
 });
+
+test("the first submit refuses to overwrite a branch someone else pushed and the repo fetched", async (t) => {
+  const w = world(t);
+  await w.ok(["stack", "init", "demo"]);
+  await w.step("feat/one", "one.txt");
+  assert.equal(
+    w.steps()[0].last_pushed_sha,
+    "",
+    "a branch not on origin yet must stay absent until rex-pack pushes it",
+  );
+  w.git(w.other, "checkout", "-q", "-b", "feat/one");
+  const theirs = w.commit(w.other, "theirs.txt");
+  w.git(w.other, "push", "-q", "origin", "feat/one");
+  w.git(w.repo, "fetch", "-q", "origin");
+  await w.refuse(["stack", "submit", "--no-restack"], /push of feat\/one was refused .*nothing was overwritten/);
+  assert.equal(w.git(w.origin, "rev-parse", "refs/heads/feat/one"), theirs);
+  assert.deepEqual(w.prs(), []);
+});
+
+test("submit fails cleanly when the stack's remote is not configured", async (t) => {
+  const w = world(t);
+  await w.ok(["stack", "init", "demo", "--remote", "nope"]);
+  await w.step("feat/one", "one.txt");
+  mkdirSync(join(w.repo, "nope"));
+  w.git(join(w.repo, "nope"), "init", "-q", "--bare");
+  await w.refuse(["stack", "submit"], /remote "nope" does not exist/);
+  await w.refuse(["stack", "submit", "--no-restack"], /remote "nope" does not exist/);
+  assert.equal(w.git(join(w.repo, "nope"), "for-each-ref"), "", "nothing was pushed into a same-named folder");
+  assert.deepEqual(w.prs(), []);
+});
+
+test("a parent that drops its last commit makes the child need a restack that drops it too", async (t) => {
+  const w = world(t);
+  await w.ok(["stack", "init", "demo"]);
+  const wt1 = await w.step("feat/one", "one.txt");
+  w.commit(wt1, "dropped.txt");
+  const wt2 = await w.step("feat/two", "two.txt");
+  w.git(wt1, "reset", "-q", "--hard", "HEAD~1");
+
+  const status = await w.ok(["stack", "status", "--no-pr", "--json"]);
+  assert.deepEqual(
+    status.stacks[0].steps.map((s: Json) => [s.id, s.needs_restack]),
+    [
+      ["s1", false],
+      ["s2", true],
+    ],
+  );
+  assert.equal(status.stacks[0].needs_restack, true);
+  const diff = await w.ok(["stack", "diff", "s2", "--stat", "--json"]);
+  assert.equal(diff.needs_restack, true);
+  assert.match(diff.stat, /two\.txt/);
+  assert.doesNotMatch(diff.stat, /dropped\.txt/, "the commit step 1 dropped is not shown as step 2's change");
+
+  const restacked = await w.ok(["stack", "restack", "--no-fetch", "--json"]);
+  assert.deepEqual(
+    restacked.completed.map((s: Json) => s.action),
+    ["up_to_date", "rebased"],
+  );
+  assert.equal(w.count("feat/one..feat/two"), 1);
+  assert.ok(!existsSync(join(wt2, "dropped.txt")), "the dropped commit is not stranded in step 2");
+  assert.equal(w.steps()[1].parent_sha, w.head("feat/one"));
+  const after = await w.ok(["stack", "status", "--no-pr", "--json"]);
+  assert.equal(after.stacks[0].needs_restack, false);
+});

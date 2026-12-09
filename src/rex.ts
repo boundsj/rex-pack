@@ -210,6 +210,7 @@ export function cliRex(session: string, proc: RexProcessOptions = {}): Rex {
       return code === 0 ? "open" : code === 3 ? "gone" : "unknown";
     },
     changed: (block, ms) => nextChange(proc, session || block, block, ms),
+    reachable: () => checkRexReachable(proc),
   };
 }
 

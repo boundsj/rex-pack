@@ -11,7 +11,7 @@ import { detectGraphite, graphiteBackend, graphiteProblem } from "./backend-grap
 import { cleanupStack } from "./cleanup.ts";
 import { type StackPrLookups, stackPrs } from "./gh.ts";
 import * as git from "./git.ts";
-import { mutateState, readState, type StackStore, stackStore } from "./store.ts";
+import { mutateState, readState, type StackStore, stackStore, withRepoLock } from "./store.ts";
 import {
   type BackendCtx,
   type ResolvedBackend,
@@ -272,7 +272,7 @@ export async function stackAddOp(opts: StackAddOptions): Promise<StackAddResult>
       worktree: result.path,
       title: opts.title ?? null,
       pr: null,
-      last_pushed_sha: git.commitOf(repo.env, repo.mainRoot, `refs/remotes/${stack.remote}/${branch}`),
+      last_pushed_sha: git.commitOf(repo.env, repo.mainRoot, `refs/remotes/${stack.remote}/${branch}`) ?? "",
       created_at: now,
     };
     stack.steps.splice(at, 0, step);
@@ -302,6 +302,11 @@ function stepStatus(repo: Repo, stack: StackRecord, step: StackStep, index: numb
   const headRef = `refs/heads/${step.branch}`;
   const head = git.commitOf(env, mainRoot, headRef);
   const counts = head ? git.aheadBehind(env, mainRoot, parentRef, headRef) : null;
+  const onto = git.commitOf(env, mainRoot, parentRef);
+  const needsRestack =
+    head && onto
+      ? git.stepForkPoint(env, mainRoot, step.parent_sha, onto, head).needsRestack
+      : (counts?.behind ?? 0) > 0;
   const remoteRef = `refs/remotes/${stack.remote}/${step.branch}`;
   const pushed =
     head && git.commitOf(env, mainRoot, remoteRef) ? git.aheadBehind(env, mainRoot, remoteRef, headRef) : null;
@@ -320,7 +325,7 @@ function stepStatus(repo: Repo, stack: StackRecord, step: StackStep, index: numb
     head,
     ahead: counts?.ahead ?? null,
     behind: counts?.behind ?? null,
-    needs_restack: (counts?.behind ?? 0) > 0,
+    needs_restack: needsRestack,
     remote: pushed ? { ref: remoteRef, ...pushed } : null,
     pr: pr ? { ...pr, base_mismatch: pr.state === "OPEN" && pr.base !== "" && pr.base !== step.parent } : null,
     pr_error: lookup && "error" in lookup ? lookup.error : null,
@@ -367,21 +372,25 @@ export async function stackStatusOp(opts: StackStatusOptions): Promise<StackStat
   return { ...repoRef(repo), active_stack: state.active_stack, stacks: out, warnings };
 }
 
-function backendCtx(repo: Repo, signal: AbortSignal | undefined): BackendCtx {
+type Change = (state: StackRepoState) => void;
+type Save = (change: Change) => unknown;
+
+function backendCtx(repo: Repo, signal: AbortSignal | undefined, save: Save): BackendCtx {
   return {
     env: repo.env,
     cwd: repo.cwd,
     mainRoot: repo.mainRoot,
     stateDir: repo.store.stateDir,
     signal,
-    persist: (stack, stepId, patch) =>
-      mutateState(repo.store, (state) => {
+    persist: async (stack, stepId, patch) => {
+      await save((state) => {
         const live = Object.hasOwn(state.stacks, stack) ? state.stacks[stack] : undefined;
         const step = live?.steps.find((s) => s.id === stepId);
         if (!live || !step) throw new StackError(`step ${stepId} of stack "${stack}" disappeared while it was updated`);
         Object.assign(step, patch);
         live.updated_at = new Date().toISOString();
-      }),
+      });
+    },
   };
 }
 
@@ -391,38 +400,45 @@ function driverFor(repo: Repo, stack: StackRecord): StackBackendDriver {
   return resolvedBackend(stack, repo.config, repo) === "graphite" ? graphiteBackend : gitBackend;
 }
 
-function targetStack(opts: Targeted) {
+type Target = { repo: Repo; stack: StackRecord; ctx: BackendCtx; save: (change: Change) => Promise<void> };
+
+// INVARIANT: a missing stack is reported from a plain read, so it never creates the state folder; a real run then
+// holds the repo's lock for the whole mutation and works on the stack as re-read inside it.
+async function withTarget<T>(opts: Targeted, work: (target: Target) => Promise<T>): Promise<T> {
   const repo = openRepo(opts);
-  const stack = pickStack(repo, readState(repo.store), opts.stack);
-  return { repo, stack, ctx: backendCtx(repo, opts.signal) };
+  const picked = pickStack(repo, readState(repo.store), opts.stack);
+  if (opts.dryRun) {
+    const save = (change: Change) => mutateState(repo.store, change, opts.signal);
+    return work({ repo, stack: picked, ctx: backendCtx(repo, opts.signal, save), save });
+  }
+  return withRepoLock(repo.store, opts.signal, (held) => {
+    const stack = Object.hasOwn(held.state.stacks, picked.name) ? held.state.stacks[picked.name] : undefined;
+    if (!stack) throw new StackError(`stack "${picked.name}" disappeared before it could be changed`);
+    const save = async (change: Change) => held.save(change);
+    return work({ repo, stack, ctx: backendCtx(repo, opts.signal, held.save), save });
+  });
 }
 
 /** Rebase each step onto its parent, bottom to top; stops at the first conflict. Never touches local base. */
-export async function stackRestackOp(opts: StackRestackOptions): Promise<StackRestackOpResult> {
-  const { repo, stack, ctx } = targetStack(opts);
-  const result = await driverFor(repo, stack).restack(ctx, stack, {
-    fetch: opts.fetch ?? true,
-    dryRun: opts.dryRun ?? false,
+export function stackRestackOp(opts: StackRestackOptions): Promise<StackRestackOpResult> {
+  return withTarget(opts, async ({ repo, stack, ctx }) => {
+    const restackOpts = { fetch: opts.fetch ?? true, dryRun: opts.dryRun ?? false };
+    return { ...repoRef(repo), ...(await driverFor(repo, stack).restack(ctx, stack, restackOpts)) };
   });
-  return { ...repoRef(repo), ...result };
 }
 
 /** Restack (unless told not to), push each step with an exact lease, and open or retarget its pull request. */
-export async function stackSubmitOp(opts: StackSubmitOptions): Promise<StackSubmitOpResult> {
-  const { repo, stack, ctx } = targetStack(opts);
-  const result = await driverFor(repo, stack).submit(ctx, stack, {
-    ready: opts.ready ?? false,
-    restack: opts.restack ?? true,
-    dryRun: opts.dryRun ?? false,
+export function stackSubmitOp(opts: StackSubmitOptions): Promise<StackSubmitOpResult> {
+  return withTarget(opts, async ({ repo, stack, ctx }) => {
+    const submitOpts = { ready: opts.ready ?? false, restack: opts.restack ?? true, dryRun: opts.dryRun ?? false };
+    return { ...repoRef(repo), ...(await driverFor(repo, stack).submit(ctx, stack, submitOpts)) };
   });
-  return { ...repoRef(repo), ...result };
 }
 
 /** Remove steps whose pull requests merged and hold their local head, then reparent and retarget the rest. */
-export async function stackCleanupOp(opts: StackCleanupOptions): Promise<StackCleanupResult> {
-  const { repo, stack, ctx } = targetStack(opts);
-  const save = (apply: (state: StackRepoState) => void) => mutateState(repo.store, apply);
-  const dryRun = opts.dryRun ?? false;
-  const result = await cleanupStack({ ...ctx, save }, stack, { dryRun, deleteEmptyStack: !!opts.deleteEmptyStack });
-  return { ...repoRef(repo), ...result };
+export function stackCleanupOp(opts: StackCleanupOptions): Promise<StackCleanupResult> {
+  return withTarget(opts, async ({ repo, stack, ctx, save }) => {
+    const cleanupOpts = { dryRun: opts.dryRun ?? false, deleteEmptyStack: !!opts.deleteEmptyStack };
+    return { ...repoRef(repo), ...(await cleanupStack({ ...ctx, save }, stack, cleanupOpts)) };
+  });
 }

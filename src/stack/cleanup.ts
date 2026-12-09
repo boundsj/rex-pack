@@ -61,7 +61,9 @@ function reparent(stack: StackRecord, removed: Map<string, Removable>): StackCle
     if (removed.has(step.branch) || !removed.has(step.parent)) continue;
     let parent = step.parent;
     let parentSha = step.parent_sha;
-    for (let gone = removed.get(parent); gone; gone = removed.get(parent)) {
+    const seen = new Set<string>();
+    for (let gone = removed.get(parent); gone && !seen.has(parent); gone = removed.get(parent)) {
+      seen.add(parent);
       parentSha ??= gone.head;
       parent = gone.step.parent;
     }

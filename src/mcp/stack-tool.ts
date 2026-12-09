@@ -1,6 +1,7 @@
 // The MCP `stack` tool: one schema and handler over the same stacked-PR ops as `rex-pack stack`.
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import type { Rex } from "../rex.ts";
 import {
   StackBackend,
   type StackBaseOptions,
@@ -14,7 +15,7 @@ import {
   stackStatusOp,
   stackSubmitOp,
 } from "../stack/index.ts";
-import { type CallerContext, type McpDeps, type OpenedCtx, resolveDir } from "./context.ts";
+import { type CallerContext, type McpDeps, resolveDir } from "./context.ts";
 import { okResult } from "./format.ts";
 
 const nonBlank = z.string().refine((v) => v.trim().length > 0, { message: "must not be empty or only whitespace" });
@@ -105,28 +106,25 @@ function throwIfAborted(signal: AbortSignal) {
 }
 
 /** SAFETY: a named session is resolved by the HTTP server, so a stdio caller can never reach another session. */
-async function openRexCtx(caller: CallerContext, session: string | undefined): Promise<OpenedCtx> {
-  if (session === undefined) return caller.openCtx();
+async function openPaneRex(caller: CallerContext, session: string | undefined): Promise<Rex> {
+  if (session === undefined) return caller.openRex();
   if (!caller.http) throw new Error("the session argument is only available over HTTP");
-  return await caller.http.openCtxForSession(session);
+  return (await caller.http.openRexForSession(session)).rex;
 }
 
 /** Runs `diff` or `open` with the caller's Rex, only opening one when a pane may actually be wanted. */
+// INVARIANT: read-only, so it never opens the job database or creates anything in the state folder.
 async function withPane<T extends Record<string, unknown>>(
   call: StackCall,
   v: StackInput,
   wantsPane: boolean,
-  fn: (pane: { rex?: OpenedCtx["ctx"]["rex"]; anchor?: string }) => Promise<T>,
+  fn: (pane: { rex?: Rex; anchor?: string }) => Promise<T>,
 ): Promise<CallToolResult> {
   if (!wantsPane) return okResult({ ...(await fn({})) });
-  const { ctx, close } = await openRexCtx(call.caller, v.session);
-  try {
-    const result = await fn({ rex: ctx.rex, anchor: ctx.parentBlock });
-    const sessionId = call.caller.http ? ctx.rex.sessionId?.() : null;
-    return okResult({ ...result, ...(sessionId ? { session_id: sessionId } : {}) });
-  } finally {
-    close();
-  }
+  const rex = await openPaneRex(call.caller, v.session);
+  const result = await fn({ rex, anchor: call.caller.parentBlock });
+  const sessionId = call.caller.http ? rex.sessionId?.() : null;
+  return okResult({ ...result, ...(sessionId ? { session_id: sessionId } : {}) });
 }
 
 /** SAFETY: the folder comes only from resolveDir, never process.cwd(), so HTTP callers stay in the default folder. */

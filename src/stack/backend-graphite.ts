@@ -55,14 +55,17 @@ export function graphiteProblem(found: GraphiteDetection): string | null {
   return null;
 }
 
-function graphiteParent(env: Env, mainRoot: string, branch: string): string | null {
+type TrackedParent = { parent: string | null; corrupt: boolean };
+
+/** The `parentBranchName` Graphite records for `branch`; `corrupt` when its metadata exists but is not JSON. */
+function graphiteParent(env: Env, mainRoot: string, branch: string): TrackedParent {
   const text = git.blobText(env, mainRoot, metadataRef(branch));
-  if (!text) return null;
+  if (!text) return { parent: null, corrupt: false };
   try {
-    const parent = (JSON.parse(text) as { parentBranchName?: unknown }).parentBranchName;
-    return typeof parent === "string" && parent ? parent : null;
+    const parent = (JSON.parse(text) as { parentBranchName?: unknown } | null)?.parentBranchName;
+    return { parent: typeof parent === "string" && parent ? parent : null, corrupt: false };
   } catch {
-    return null;
+    return { parent: null, corrupt: true };
   }
 }
 
@@ -103,28 +106,37 @@ function assertCheckoutsClean(ctx: BackendCtx, stack: StackRecord): void {
   assertStepsReady(ctx, stack);
 }
 
+const LINEAGE_CAP = 200;
+
 /** Non-owned branches below the stack: the base, non-owned step parents, and their Graphite parents. */
 function downstack(ctx: BackendCtx, stack: StackRecord, owned: Set<string>): string[] {
   const { env, mainRoot } = ctx;
   const problems: string[] = [];
   const queue = [stack.base];
   for (const step of stack.steps) {
-    const tracked = graphiteParent(env, mainRoot, step.branch);
-    if (tracked !== null && tracked !== step.parent)
+    const tracked = graphiteParent(env, mainRoot, step.branch).parent;
+    if (tracked === null)
+      problems.push(`Graphite's metadata for ${step.branch} has no readable parentBranchName (run \`gt track\`)`);
+    else if (tracked !== step.parent)
       problems.push(`Graphite has ${step.branch} on ${tracked}, but the stack has it on ${step.parent}`);
     if (!owned.has(step.parent)) queue.push(step.parent);
+  }
+  const found = new Set<string>();
+  for (let branch = queue.shift(); branch !== undefined; branch = queue.shift()) {
+    if (found.has(branch) || owned.has(branch)) continue;
+    if (found.size >= LINEAGE_CAP) {
+      problems.push(`the Graphite lineage below the stack is deeper than ${LINEAGE_CAP} branches`);
+      break;
+    }
+    found.add(branch);
+    const tracked = graphiteParent(env, mainRoot, branch);
+    if (tracked.corrupt) problems.push(`Graphite's metadata for ${branch}, below the stack, is not valid JSON`);
+    if (tracked.parent) queue.push(tracked.parent);
   }
   if (problems.length)
     throw new StackError(
       `Graphite and stack "${stack.name}" disagree; nothing was changed:\n  ${problems.join("\n  ")}`,
     );
-  const found = new Set<string>();
-  for (let branch = queue.shift(); branch !== undefined && found.size < 200; branch = queue.shift()) {
-    if (found.has(branch) || owned.has(branch)) continue;
-    found.add(branch);
-    const parent = graphiteParent(env, mainRoot, branch);
-    if (parent) queue.push(parent);
-  }
   return [...found];
 }
 
@@ -192,7 +204,8 @@ const BULLET = /^[\s\u25b8\u25b6\u2022\u2192*>-]+/;
 const TOKEN = /[\w./-]+/g;
 const MUTATING =
   /\b(restack|rebas|push|submit|updat|creat|forc|delet|merg|sync|mov|reset|publish|track|checkout|clos)/i;
-const VERB = "(?:restack|rebase|push|submit|update|create)(?:s|d|ed|ing)?";
+const VERB =
+  "(?:restack(?:s|ed|ing)?|rebas(?:e|es|ed|ing)|push(?:es|ed|ing)?|submit(?:s|ted|ting)?|updat(?:e|es|ed|ing)|creat(?:e|es|ed|ing))";
 const ACTION_LINE = new RegExp(
   `^(?:would\\s+)?${VERB}\\s+(?:branch\\s+)?(\\S+?)(?:\\s+onto\\s+(\\S+?))?(?:\\s+\\([^)]*\\))?\\.?$`,
   "i",

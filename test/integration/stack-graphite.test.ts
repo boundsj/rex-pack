@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
+import { readDryRun } from "../../src/stack/backend-graphite.ts";
 import { DIST_CLI } from "../helpers/mcp-harness.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: CLI JSON output is asserted field by field.
@@ -155,14 +156,15 @@ function world(t: TestContext) {
     return run;
   };
   const graphiteInit = () => writeFileSync(join(repo, ".git", ".graphite_repo_config"), '{"trunk":"main"}');
-  const track = (branch: string, parent: string) => {
+  const metadata = (branch: string, text: string) => {
     const blob = execFileSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], {
-      input: JSON.stringify({ parentBranchName: parent }),
+      input: text,
       encoding: "utf8",
       env,
-    }).trim();
-    git(repo, "update-ref", `refs/branch-metadata/${branch}`, blob);
+    });
+    git(repo, "update-ref", `refs/branch-metadata/${branch}`, blob.trim());
   };
+  const track = (branch: string, parent: string) => metadata(branch, JSON.stringify({ parentBranchName: parent }));
   const knobs = (value: Json) => writeFileSync(join(gtBin, "gt.json"), JSON.stringify(value));
   const gtCalls = (): Array<{ args: string[]; cwd: string }> =>
     existsSync(join(gtBin, "gt.log"))
@@ -191,7 +193,8 @@ function world(t: TestContext) {
     return { wt1, wt2 };
   };
   return {
-    ...{ root, repo, env, gtBin, git, commit, cli, ok, refuse, graphiteInit, track, knobs, gtCalls, clearCalls },
+    ...{ root, repo, env, gtBin, git, commit, cli, ok, refuse, graphiteInit, track, metadata, knobs, gtCalls },
+    clearCalls,
     ...{ prs, steps, head, step, graphiteStack },
   };
 }
@@ -359,4 +362,40 @@ test("a gt that moves a non-owned branch during the real run raises an alarm wit
   const run = await w.refuse(["stack", "restack", "--no-fetch"], /gt restack moved branches outside the stack/);
   assert.match(run.stderr, new RegExp(`other: ${other} -> ${rogue}`));
   assert.equal(w.gtCalls().length, 2, "the dry run passed and the real run happened");
+});
+
+test("the gate refuses missing, unreadable, or corrupt Graphite parent metadata before gt runs", async (t) => {
+  const w = world(t);
+  const { wt1 } = await w.graphiteStack();
+  w.commit(wt1, "more.txt");
+  w.metadata("feat/two", "{}");
+  await w.refuse(["stack", "restack", "--no-fetch"], /metadata for feat\/two has no readable parentBranchName/);
+  w.metadata("feat/two", "{not json");
+  await w.refuse(["stack", "submit", "--dry-run"], /metadata for feat\/two has no readable parentBranchName/);
+  w.track("feat/two", "feat/one");
+  w.metadata("main", "{not json");
+  await w.refuse(["stack", "restack", "--no-fetch"], /metadata for main, below the stack, is not valid JSON/);
+  assert.deepEqual(w.gtCalls(), [], "gt never ran, not even its dry run");
+});
+
+test("dry-run lines in progressive and past tense are read as actions on owned branches", () => {
+  const owned = new Set(["feat/one", "feat/two"]);
+  const others = new Set(["main", "other"]);
+  const lines = [
+    "Rebasing feat/two onto feat/one",
+    "Submitting feat/one",
+    "Updating feat/two",
+    "Pushed feat/one",
+    "Restacked feat/two.",
+    "Creates feat/one",
+    "feat/two: submitted",
+  ];
+  const plan = readDryRun(lines.join("\n"), owned, others, "main");
+  assert.deepEqual(plan.problems, []);
+  assert.deepEqual([...plan.touched].sort(), ["feat/one", "feat/two"]);
+  const foreign = readDryRun("Rebasing other onto main\nSubmiting feat/one", owned, others, "main");
+  assert.deepEqual(foreign.problems, [
+    'would change other, outside the stack: "Rebasing other onto main"',
+    'unrecognized action: "Submiting feat/one"',
+  ]);
 });
