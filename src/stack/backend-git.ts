@@ -82,17 +82,12 @@ function heads(ctx: BackendCtx, stack: StackRecord, step: StackStep) {
   return { ontoRef, onto, head };
 }
 
-// INVARIANT: only the step's own commits are replayed: `parent_sha` marks where they start, and when the new
-// parent already holds commits past it (a conflict resolved by hand), the start advances to their merge base.
+/** Where the step's own commits start, so only they are replayed; null when it already sits on `onto`. */
 function rebaseUpstream(ctx: BackendCtx, step: StackStep, onto: string, head: string): string | null {
-  const { env, mainRoot } = ctx;
-  if (git.isAncestorOf(env, mainRoot, onto, head) === "ancestor") return null;
-  const mb = git.mergeBase(env, mainRoot, onto, head);
-  const recorded = step.parent_sha;
-  let upstream = recorded && git.isAncestorOf(env, mainRoot, recorded, head) === "ancestor" ? recorded : mb;
-  if (!upstream) throw new StackError(`${step.id}: ${step.branch} shares no history with ${step.parent}`);
-  if (mb && upstream !== mb && git.isAncestorOf(env, mainRoot, upstream, mb) === "ancestor") upstream = mb;
-  return upstream;
+  const fork = git.stepForkPoint(ctx.env, ctx.mainRoot, step.parent_sha, onto, head);
+  if (!fork.needsRestack) return null;
+  if (!fork.start) throw new StackError(`${step.id}: ${step.branch} shares no history with ${step.parent}`);
+  return fork.start;
 }
 
 async function fetchBase(ctx: BackendCtx, stack: StackRecord): Promise<boolean> {

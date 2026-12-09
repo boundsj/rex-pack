@@ -229,4 +229,36 @@ export type StackCleanupResult = RepoRef & {
 };
 
 export type StackRestackOpResult = RepoRef & StackRestackResult;
+
+export type StackSplit = "right" | "below";
+
+export type StackDiffResult = RepoRef & {
+  stack: string;
+  mode: "pane" | "fallback";
+  block_id: string | null;
+  step_id: string;
+  branch: string;
+  base: string;
+  worktree: string;
+  /** Where the step's own commits start: `parent_sha`, advanced past commits its parent already holds. */
+  fork_point: string;
+  viewer: { command: string; args: string[] };
+  fallback_reason: string | null;
+  stat: string | null;
+  patch: string | null;
+  patch_truncated: boolean;
+  git_command: string;
+  needs_restack: boolean;
+};
+
+export type StackOpenResult = RepoRef & {
+  stack: string;
+  mode: "pane" | "path";
+  block_id: string | null;
+  step_id: string;
+  branch: string;
+  worktree: string;
+  fallback_reason: string | null;
+  cd_command: string;
+};
 export type StackSubmitOpResult = RepoRef & StackSubmitResult;

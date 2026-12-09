@@ -366,7 +366,7 @@ async function openIn({ proc, probe }: SessionCtx, sid: string, o: OpenPane): Pr
   const info = await inspectSession(sid, probe);
   if (info.status === "gone") return null;
   if (info.status === "open" && info.focusedBlockId) {
-    const split = ["split", "-s", sid, "-b", info.focusedBlockId, "--split", "right", ...paneArgs(o)];
+    const split = ["split", "-s", sid, "-b", info.focusedBlockId, "--split", o.split ?? "right", ...paneArgs(o)];
     const r = await run(split, undefined, proc);
     if (r.code === 0) return firstBlockId(r.stdout, "split");
     // The focused pane closed in between (exit 3): fall back to a new window in the session.

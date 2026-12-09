@@ -60,6 +60,31 @@ export function isAncestorOf(env: Env, dir: string, ancestor: string, commit: st
   return status === 0 ? "ancestor" : status === 1 ? "not_ancestor" : "unknown_ref";
 }
 
+/** Where a step's own commits start: `parent_sha` (or the merge base), never before commits `onto` holds. */
+export function stepForkPoint(env: Env, dir: string, recorded: string | null, onto: string, head: string) {
+  if (isAncestorOf(env, dir, onto, head) === "ancestor") return { start: onto, needsRestack: false };
+  const mb = mergeBase(env, dir, onto, head);
+  let start = recorded && isAncestorOf(env, dir, recorded, head) === "ancestor" ? recorded : mb;
+  if (mb && start && start !== mb && isAncestorOf(env, dir, start, mb) === "ancestor") start = mb;
+  return { start, needsRestack: true };
+}
+
+/** `git diff` output in `dir` (no color, external diff, or textconv), cut at `cap` bytes; null when git fails. */
+export function diffOutput(env: Env, dir: string, args: string[], cap: number) {
+  const flags = ["--no-color", "--no-ext-diff", "--no-textconv"];
+  const result = spawnSync("git", ["-C", dir, "-c", "core.quotePath=false", "diff", ...flags, ...args], {
+    env: cleanGitEnv(env),
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: cap + 1,
+    timeout: 60_000,
+  });
+  const overflow = (result.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS";
+  if (!overflow && result.status !== 0) return null;
+  const out = result.stdout ?? Buffer.alloc(0);
+  const truncated = overflow || out.length > cap;
+  return { text: out.subarray(0, cap).toString("utf8"), truncated };
+}
+
 /** The rebase, merge, cherry-pick, or revert a worktree is in the middle of, or null. */
 export function operationInProgress(env: Env, dir: string): string | null {
   const markers = [

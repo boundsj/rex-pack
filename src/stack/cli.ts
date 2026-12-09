@@ -1,8 +1,10 @@
 // `rex-pack stack`: track a stack of dependent PR branches, one linked worktree per step (no Rex pane needed).
+import { spawnSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import { loadConfig } from "../config.ts";
 import { detectRenderOptions, red } from "../ui/format.ts";
 import { type HelpDoc, renderHelp } from "../ui/help.ts";
+import { shellOf, stackDiffOp, stackOpenOp } from "./diff.ts";
 import {
   type StackBaseOptions,
   stackAddOp,
@@ -16,13 +18,15 @@ import {
 import {
   renderStackAdd,
   renderStackCleanup,
+  renderStackDiff,
   renderStackInit,
   renderStackList,
+  renderStackOpen,
   renderStackRestack,
   renderStackStatus,
   renderStackSubmit,
 } from "./render.ts";
-import { StackBackend, StackError } from "./types.ts";
+import { StackBackend, StackError, type StackSplit } from "./types.ts";
 
 const stackCmd = (command: string, args: string | undefined, summary: string) => ({
   prefix: "rex-pack stack",
@@ -40,7 +44,7 @@ const STACK_HELP_DOC: HelpDoc = {
       entries: [
         stackCmd(
           "init",
-          "NAME [--base BRANCH] [--remote NAME] [--backend git|auto] [--json]",
+          "NAME [--base BRANCH] [--remote NAME] [--backend git|graphite|auto] [--json]",
           "Start a stack for this repo and make it active. --base defaults to <remote>/HEAD, else main or master.",
         ),
         stackCmd(
@@ -69,17 +73,28 @@ const STACK_HELP_DOC: HelpDoc = {
           "[--stack NAME] [--dry-run] [--delete-empty-stack] [--json]",
           "Remove clean steps whose PRs merged with their local head, reparent the steps above, and retarget their PRs.",
         ),
+        stackCmd(
+          "diff",
+          "[STEP] [--stack NAME] [--split right|below] [--stat] [--patch] [--no-pane] [--json]",
+          "Open the step's diff against its parent in rexdiff (stack.diffCommand) beside this Rex pane. Without rexdiff or Rex, or with --stat, --patch, or --no-pane, prints git diff --stat (and a patch) instead.",
+        ),
+        stackCmd(
+          "open",
+          "[STEP] [--stack NAME] [--split right|below] [--shell] [--no-pane] [--json]",
+          "Open a shell in the step's worktree beside this Rex pane. --shell runs $SHELL here; --no-pane (or outside Rex) prints the path.",
+        ),
       ],
     },
   ],
   notes: [
     { label: "STEP", text: "A step id (s2), branch, #PR number, 1-based position, or worktree folder name." },
+    { label: "diff, open", text: "Without STEP: the step whose worktree holds the current folder." },
     {
       label: "Stack",
       text: "Without --stack: the stack owning this worktree, else the active one, else the only one.",
     },
     { label: "State", text: "$REX_PACK_STATE_DIR/stacks (default ~/.local/state/rex-pack/stacks)." },
-    { label: "Exit codes", text: "0 ok · 1 refused or failed · 2 bad usage" },
+    { label: "Exit codes", text: "0 ok (including a diff or open fallback) · 1 refused or failed · 2 bad usage" },
   ],
 };
 
@@ -213,6 +228,49 @@ async function cleanup(c: Ctx, args: string[]): Promise<number> {
 
 const HELP_FLAGS = new Set(["-h", "--help"]);
 
+const PANE = { stack: { type: "string" }, split: { type: "string" }, "no-pane": { type: "boolean" }, ...VIEW } as const;
+
+type PaneValues = { stack?: string | undefined; split?: string | undefined };
+
+function paneTarget(c: Ctx, name: string, values: PaneValues, positionals: string[]) {
+  if (positionals.length > 1) throw usageError(c, `stack ${name} takes at most one STEP`);
+  const { split } = values;
+  if (split !== undefined && split !== "right" && split !== "below")
+    throw usageError(c, "--split must be right or below");
+  return { ...base(c), stack: values.stack, step: positionals[0], split: split as StackSplit | undefined };
+}
+
+async function diff(c: Ctx, args: string[]): Promise<number> {
+  const options = { ...PANE, stat: { type: "boolean" }, patch: { type: "boolean" } } as const;
+  const { values, positionals } = parseArgs({ args, options, allowPositionals: true });
+  const target = paneTarget(c, "diff", values, positionals);
+  const result = await stackDiffOp({ ...target, stat: values.stat, patch: values.patch, noPane: values["no-pane"] });
+  if (values.json) return json(c, result);
+  c.io.stdout.write(`${renderStackDiff(result, render(c, values))}\n`);
+  return 0;
+}
+
+async function open(c: Ctx, args: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    options: { ...PANE, shell: { type: "boolean" } },
+    allowPositionals: true,
+  });
+  if (values.shell && values.json) throw usageError(c, "--shell and --json cannot be combined");
+  const target = paneTarget(c, "open", values, positionals);
+  const result = await stackOpenOp({ ...target, noPane: values.shell || values["no-pane"] });
+  if (values.json) return json(c, result);
+  if (!values.shell) {
+    c.io.stdout.write(`${renderStackOpen(result, render(c, values))}\n`);
+    return 0;
+  }
+  const shell = shellOf(c.env);
+  c.io.stderr.write(`starting ${shell} in ${result.worktree}; exit it to come back\n`);
+  const child = spawnSync(shell, [], { cwd: result.worktree, env: c.env, stdio: "inherit" });
+  if (child.error) throw new StackError(`cannot start ${shell}: ${child.error.message}`);
+  return child.status ?? 1;
+}
+
 async function dispatch(c: Ctx, raw: string[]): Promise<number> {
   const [sub, ...rest] = raw;
   if (sub === "help" || raw.some((arg) => HELP_FLAGS.has(arg))) {
@@ -227,6 +285,8 @@ async function dispatch(c: Ctx, raw: string[]): Promise<number> {
   if (sub === "restack") return restack(c, rest);
   if (sub === "submit") return submit(c, rest);
   if (sub === "cleanup") return cleanup(c, rest);
+  if (sub === "diff") return diff(c, rest);
+  if (sub === "open") return open(c, rest);
   throw usageError(c, `unknown stack subcommand "${sub}"`);
 }
 
