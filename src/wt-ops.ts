@@ -165,10 +165,20 @@ const lingeringWarnings = (jobs: Job[], wt: GitWorktree) =>
     (job) => `job ${job.id} (${job.status}) still records ${wt.path}; see \`rex-pack cleanup ${job.id}\``,
   );
 
+function validCdTarget(dir: string | null | undefined, removedPath: string, worktrees?: GitWorktree[]): string | null {
+  const trimmed = dir?.trim();
+  if (!trimmed || !isDir(trimmed)) return null;
+  const real = canonicalPath(trimmed);
+  if (inside(removedPath, real)) return null;
+  if (worktrees && !worktrees.some((entry) => inside(entry.path, real))) return null;
+  return trimmed;
+}
+
 function cdTargetFor(repo: Repo, wt: GitWorktree, origin: string | null): string | null {
   if (!inside(wt.path, repo.cwd)) return null;
-  if (origin && isDir(origin) && !inside(wt.path, canonicalPath(origin))) return origin;
-  return repo.info.mainRoot;
+  return (
+    validCdTarget(repo.env.WT_PREV_DIR, wt.path, repo.worktrees) ?? validCdTarget(origin, wt.path) ?? repo.info.mainRoot
+  );
 }
 
 function enterResult(repo: Repo, wt: { path: string; branch: string | null }, made: Partial<WtEnterResult>) {
@@ -544,6 +554,7 @@ export async function wtCleanupMergedOp(opts: WtCleanupMergedOptions): Promise<W
   }
   if (!out.dry_run && out.removed.length) git.removeEmptyRepoDir(repo.root, repo.info.repoName);
   const target = out.cd_target;
-  if (target && (!isDir(target) || out.removed.some(({ path }) => inside(path, target)))) out.cd_target = mainRoot;
+  if (target && (!isDir(target) || out.removed.some(({ path }) => inside(path, canonicalPath(target)))))
+    out.cd_target = mainRoot;
   return out;
 }

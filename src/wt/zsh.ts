@@ -3,12 +3,17 @@
 // SAFETY: the function never evals rex-pack output. rex-pack writes a bare path into a temp file the
 // function made (and removes in `always`), and the shell only ever passes that path to `builtin cd --`.
 const WT_FUNCTION = `wt() {
-  local tmp target rc=0 json=0
+  local tmp target prev rc=0 json=0 is_cleanup=0
   local -a wt_args cmd
   tmp=$(command mktemp "\${TMPDIR:-/tmp}/rex-pack-wt.XXXXXX") || return 1
   {
     case "\${1-}" in
-      ''|list|ls|cleanup|init|help|-h|--help)
+      cleanup)
+        is_cleanup=1
+        REX_PACK_WT_DIRECTIVE_FILE="$tmp" command rex-pack wt "$@"
+        rc=$?
+        ;;
+      ''|list|ls|init|help|-h|--help)
         REX_PACK_WT_DIRECTIVE_FILE="$tmp" command rex-pack wt "$@"
         rc=$?
         ;;
@@ -22,7 +27,7 @@ const WT_FUNCTION = `wt() {
               wt_args+=("$1" "$2")
               shift 2
               ;;
-            --from=*|-h|--help) wt_args+=("$1"); shift ;;
+            --from=*|--no-cd|-h|--help) wt_args+=("$1"); shift ;;
             --json) json=1; wt_args+=("$1"); shift ;;
             --) shift; break ;;
             *) break ;;
@@ -33,6 +38,10 @@ const WT_FUNCTION = `wt() {
           command rex-pack wt "\${wt_args[@]}" -- "\${cmd[@]}"
           return $?
         fi
+        if (( \${#cmd} )) && { (( \${wt_args[(Ie)--no-cd]} )) || [[ -n "\${WT_NO_CD-}" && "\${WT_NO_CD-}" != 0 && "\${WT_NO_CD-}" != false ]]; }; then
+          command rex-pack wt "\${wt_args[@]}" -- "\${cmd[@]}"
+          return $?
+        fi
         REX_PACK_WT_DIRECTIVE_FILE="$tmp" command rex-pack wt "\${wt_args[@]}"
         rc=$?
         ;;
@@ -40,13 +49,28 @@ const WT_FUNCTION = `wt() {
     (( rc == 0 )) || return $rc
     target=$(<"$tmp")
     [[ -n "$target" ]] || return 0
+    prev="$PWD"
     builtin cd -- "$target" || return 1
+    if (( is_cleanup )); then
+      unset WT_PREV_DIR
+    elif [[ "$prev" != "$PWD" ]]; then
+      export WT_PREV_DIR="$prev"
+    fi
     (( \${#cmd} )) || return 0
     "\${cmd[@]}"
     return $?
   } always {
     command rm -f -- "$tmp"
   }
+}
+
+rex-pack() {
+  if [[ "\${1-}" == "wt" ]]; then
+    shift
+    wt "$@"
+    return $?
+  fi
+  command rex-pack "$@"
 }`;
 
 const WT_COMPLETION = `_wt() {
@@ -70,14 +94,14 @@ const WT_COMPLETION = `_wt() {
   fi
   case "$words[2]" in
     list|ls) compadd -- --json --no-color --ascii ;;
-    cleanup) compadd -- -f --force --merged --dry-run --json; compadd -a wts ;;
+    cleanup) compadd -- -f --force --merged --dry-run --no-cd --json; compadd -a wts ;;
     init) (( CURRENT == 3 )) && compadd zsh ;;
     help|-h|--help) ;;
     *)
       if [[ "$words[CURRENT-1]" == --from ]]; then
         compadd -a branches
       else
-        compadd -- --from --json --
+        compadd -- --from --no-cd --json --
         _command_names -e
       fi
       ;;

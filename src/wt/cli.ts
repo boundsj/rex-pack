@@ -10,22 +10,24 @@ import { renderZshInit } from "./zsh.ts";
 
 export const WT_USAGE = `rex-pack wt: git worktrees under ~/.rex-pack/worktrees/<repo>/<name>, shared with launch --worktree.
 
-  rex-pack wt NAME [--from REF] [--json] [-- CMD...]
+  rex-pack wt NAME [--from REF] [--no-cd] [--json] [-- CMD...]
                          Enter the worktree for branch NAME, creating it (and the branch, from REF or
-                         HEAD) when missing. feat/foo lives in feat--foo. Prints the folder (keeping your
-                         subfolder), or runs CMD there and exits with its status.
+                         HEAD) when missing. feat/foo lives in feat--foo. Changes folder with shell
+                         integration (unless --no-cd or WT_NO_CD=1), prints the folder otherwise, or
+                         runs CMD there and exits with its status.
   rex-pack wt list [--json] [--no-color] [--ascii]
                          Worktrees of this repo with state, pull request (via gh), and rex-pack jobs. Alias: ls.
-  rex-pack wt cleanup [-f|--force] [NAME] [--json]
+  rex-pack wt cleanup [-f|--force] [NAME] [--no-cd] [--json]
                          Remove NAME (default: the current worktree) and its branch. Refuses with
                          uncommitted changes, unmerged commits, or an active rex-pack job unless --force;
                          never removes a locked or main worktree.
-  rex-pack wt cleanup --merged [--dry-run] [--json]
+  rex-pack wt cleanup --merged [--dry-run] [--no-cd] [--json]
                          Remove every clean worktree whose branch's pull request merged (needs gh).
   rex-pack wt init zsh   Print the zsh integration. Add after compinit in ~/.zshrc:
                            eval "$(rex-pack wt init zsh)"
-                         Then \`wt NAME\` changes folder, \`wt NAME CMD...\` runs CMD there, and
-                         \`wt cleanup\` returns you to the folder the worktree was made from.
+                         Then \`wt NAME\` and \`rex-pack wt NAME\` change folder (saving WT_PREV_DIR),
+                         \`wt NAME CMD...\` runs CMD there, and \`wt cleanup\` / \`rex-pack wt cleanup\`
+                         returns you to WT_PREV_DIR (or the folder the worktree was made from).
 
 The names list, ls, cleanup, init, and help are subcommands, so wt cannot create worktrees with them.
 Folder: REX_PACK_WORKTREES_DIR, else WT_HOME, else $REX_PACK_STATE_DIR/worktrees, else ~/.rex-pack/worktrees.
@@ -42,6 +44,11 @@ export interface WtCliIo {
 type Ctx = { io: WtCliIo; cwd: string; env: NodeJS.ProcessEnv };
 
 const DIRECTIVE_ENV = "REX_PACK_WT_DIRECTIVE_FILE";
+const noCd = (values: { "no-cd"?: boolean | undefined }, env: NodeJS.ProcessEnv): boolean => {
+  if (values["no-cd"]) return true;
+  const raw = env.WT_NO_CD?.trim().toLowerCase();
+  return Boolean(raw && raw !== "0" && raw !== "false");
+};
 const usageError = (message: string) => new WtError(`${message}\n\n${WT_USAGE}`, 2);
 const usage = (io: WtCliIo) => {
   io.stdout.write(`${WT_USAGE}\n`);
@@ -119,7 +126,12 @@ export function runInDir(cmd: string[], cwd: string, env: NodeJS.ProcessEnv, io:
 async function enter(c: Ctx, head: string[], cmd: string[] | null): Promise<number> {
   const { values, positionals } = parseArgs({
     args: head,
-    options: { from: { type: "string" }, json: { type: "boolean" }, help: { type: "boolean", short: "h" } },
+    options: {
+      from: { type: "string" },
+      "no-cd": { type: "boolean" },
+      json: { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+    },
     allowPositionals: true,
   });
   if (values.help) return usage(c.io);
@@ -131,7 +143,7 @@ async function enter(c: Ctx, head: string[], cmd: string[] | null): Promise<numb
   if (values.json) return json(c.io, result);
   if (result.created) c.io.stderr.write(createdNote(result));
   if (cmd) return runInDir(cmd, result.target_dir, c.env, c.io);
-  if (!writeDirective(c.env, result.target_dir)) c.io.stdout.write(`${result.target_dir}\n`);
+  if (noCd(values, c.env) || !writeDirective(c.env, result.target_dir)) c.io.stdout.write(`${result.target_dir}\n`);
   return 0;
 }
 
@@ -152,11 +164,13 @@ const CLEANUP_OPTIONS = {
   force: { type: "boolean", short: "f" },
   merged: { type: "boolean" },
   "dry-run": { type: "boolean" },
+  "no-cd": { type: "boolean" },
   json: { type: "boolean" },
 } as const;
 
 async function cleanup(c: Ctx, args: string[]): Promise<number> {
   const { values, positionals } = parseArgs({ args, options: CLEANUP_OPTIONS, allowPositionals: true });
+  const skipCd = noCd(values, c.env);
   const beforeRemove = (mainRoot: string) => {
     if (c.io.chdir) c.io.chdir(mainRoot);
     else process.chdir(mainRoot);
@@ -165,7 +179,7 @@ async function cleanup(c: Ctx, args: string[]): Promise<number> {
     if (positionals.length || values.force) throw usageError("cleanup --merged takes no NAME and no --force");
     const result = await wtCleanupMergedOp({ cwd: c.cwd, env: c.env, dryRun: values["dry-run"], beforeRemove });
     if (values.json) return json(c.io, result);
-    const moved = result.cd_target ? writeDirective(c.env, result.cd_target) : false;
+    const moved = !skipCd && result.cd_target ? writeDirective(c.env, result.cd_target) : false;
     c.io.stdout.write(`${renderWtCleanupMerged(result, { cdHint: !moved })}\n`);
     return 0;
   }
@@ -181,7 +195,7 @@ async function cleanup(c: Ctx, args: string[]): Promise<number> {
     c.io.stderr.write(`${renderWtCleanup(result)}\n`);
     return 1;
   }
-  const moved = result.cd_target ? writeDirective(c.env, result.cd_target) : false;
+  const moved = !skipCd && result.cd_target ? writeDirective(c.env, result.cd_target) : false;
   c.io.stdout.write(`${renderWtCleanup(result, { cdHint: !moved })}\n`);
   return 0;
 }

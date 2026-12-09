@@ -34,7 +34,7 @@ type Pr = {
 
 const GIT_ID = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
 const SCRUBBED =
-  /^(WT_HOME$|REX_BLOCK$|REX_SESSION|REX_PACK_PARENT|REX_PACK_WT_DIRECTIVE_FILE$|GIT_|GH_REPO$|ANTHROPIC_|CLAUDE)/;
+  /^(WT_HOME$|WT_PREV_DIR$|WT_NO_CD$|REX_BLOCK$|REX_SESSION|REX_PACK_PARENT|REX_PACK_WT_DIRECTIVE_FILE$|GIT_|GH_REPO$|ANTHROPIC_|CLAUDE)/;
 
 // Answers `gh auth status` and `gh pr view BRANCH --json ...` from prs.json in its own folder; FAKE_GH_STDERR
 // makes every lookup fail with that text, and a PR's commitIn makes the lookup commit in that folder first.
@@ -934,6 +934,98 @@ wt cleanup >/dev/null; print -r -- "H:$? $PWD"
   ]);
   assert.equal(existsSync(w.wtDir("feat--zsh-test")), false);
   assert.deepEqual(readdirSync(w.tmp), [], "the directive temp files are removed");
+});
+
+test("wt cleanup prefers WT_PREV_DIR over wt-origin for the same repo and ignores foreign dirs", async (t) => {
+  const w = world(t);
+  const wtA = await w.enter("feat/a");
+  const wtB = await w.enter("feat/b");
+  const directive = join(w.tmp, "directive");
+  writeFileSync(directive, "");
+
+  const fromA = await w.cli(["wt", "cleanup"], wtB, { REX_PACK_WT_DIRECTIVE_FILE: directive, WT_PREV_DIR: wtA });
+  assert.equal(fromA.code, 0, fromA.stderr);
+  assert.equal(readFileSync(directive, "utf8"), wtA, "prefers WT_PREV_DIR over wt-origin (main)");
+
+  const foreign = mkdtempSync(join(w.tmp, "other-"));
+  writeFileSync(directive, "");
+  const fromForeign = await w.cli(["wt", "cleanup"], wtA, {
+    REX_PACK_WT_DIRECTIVE_FILE: directive,
+    WT_PREV_DIR: foreign,
+  });
+  assert.equal(fromForeign.code, 0, fromForeign.stderr);
+  assert.equal(readFileSync(directive, "utf8"), w.repo, "ignores WT_PREV_DIR outside this repo");
+});
+
+test("wt --no-cd and WT_NO_CD=1 suppress directive writes on enter and cleanup", async (t) => {
+  const w = world(t);
+  const directive = join(w.tmp, "directive");
+  writeFileSync(directive, "");
+
+  const flagEnter = await w.cli(["wt", "feat/nocd", "--no-cd"], w.repo, { REX_PACK_WT_DIRECTIVE_FILE: directive });
+  assert.equal(flagEnter.code, 0, flagEnter.stderr);
+  assert.equal(flagEnter.stdout, `${w.wtDir("feat--nocd")}\n`);
+  assert.equal(readFileSync(directive, "utf8"), "");
+
+  const envEnter = await w.cli(["wt", "feat/nocd"], w.repo, {
+    REX_PACK_WT_DIRECTIVE_FILE: directive,
+    WT_NO_CD: "1",
+  });
+  assert.equal(envEnter.code, 0, envEnter.stderr);
+  assert.equal(envEnter.stdout, `${w.wtDir("feat--nocd")}\n`);
+  assert.equal(readFileSync(directive, "utf8"), "");
+
+  const flagClean = await w.cli(["wt", "cleanup", "--no-cd"], w.wtDir("feat--nocd"), {
+    REX_PACK_WT_DIRECTIVE_FILE: directive,
+  });
+  assert.equal(flagClean.code, 0, flagClean.stderr);
+  assert.equal(readFileSync(directive, "utf8"), "");
+  assert.match(flagClean.stdout, /run: cd /);
+
+  const second = await w.enter("feat/nocd2");
+  const envClean = await w.cli(["wt", "cleanup"], second, {
+    REX_PACK_WT_DIRECTIVE_FILE: directive,
+    WT_NO_CD: "1",
+  });
+  assert.equal(envClean.code, 0, envClean.stderr);
+  assert.equal(readFileSync(directive, "utf8"), "");
+  assert.match(envClean.stdout, /run: cd /);
+});
+
+test("wt init zsh: rex-pack wt navigates, tracks WT_PREV_DIR across hops, and honors --no-cd / WT_NO_CD", {
+  skip: zsh ? false : "zsh is not on PATH",
+}, (t) => {
+  const w = world(t);
+  const wtA = w.wtDir("feat--hop-a");
+  const wtB = w.wtDir("feat--hop-b");
+  const script = `
+eval "$(rex-pack wt init zsh)"
+rex-pack wt feat/hop-a 2>/dev/null || exit 10
+print -r -- "A:$PWD|$WT_PREV_DIR"
+rex-pack wt feat/hop-b 2>/dev/null || exit 11
+print -r -- "B:$PWD|$WT_PREV_DIR"
+rex-pack wt cleanup >/dev/null || exit 12
+print -r -- "C:$PWD|\${WT_PREV_DIR-}"
+rex-pack wt feat/hop-c --no-cd >/dev/null 2>/dev/null || exit 13
+print -r -- "D:$PWD"
+WT_NO_CD=1 rex-pack wt feat/hop-c pwd >/dev/null || exit 14
+print -r -- "E:$PWD"
+rex-pack wt cleanup >/dev/null || exit 15
+print -r -- "F:$PWD"
+`;
+  const run = spawnSync("zsh", ["-fc", script], { cwd: w.repo, env: w.env, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(run.stdout.trim().split("\n"), [
+    `A:${wtA}|${w.repo}`,
+    `B:${wtB}|${wtA}`,
+    `C:${wtA}|`,
+    `D:${wtA}`,
+    `E:${wtA}`,
+    `F:${w.repo}`,
+  ]);
+  assert.equal(existsSync(wtA), false);
+  assert.equal(existsSync(wtB), false);
+  assert.equal(existsSync(w.wtDir("feat--hop-c")), true);
 });
 
 const report = (text: string) => ({ text, tool: { name: "Write", input: { file_path: "{report}", content: text } } });
