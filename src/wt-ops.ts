@@ -1,0 +1,442 @@
+// Worktree operations shared by `rex-pack wt` and the MCP `wt` tool. Callers pass cwd and env; nothing here chdirs.
+import { existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { type Job, type JobStatus, Store } from "./store.ts";
+import { canonicalPath, inside } from "./sys/fs.ts";
+import type { CheckoutInfo, GitWorktree } from "./worktrees.ts";
+import * as git from "./worktrees.ts";
+import { checkGhAvailable, lookupPrs, type WtPrInfo, type WtPrLookupResult } from "./wt-pr.ts";
+
+export type { WtPrInfo, WtPrLookupResult } from "./wt-pr.ts";
+
+/** A worktree command failure; exitCode 2 is a usage error, 1 everything else. */
+export class WtError extends Error {
+  readonly exitCode: 1 | 2;
+  constructor(message: string, exitCode: 1 | 2 = 1) {
+    super(message);
+    this.name = "WtError";
+    this.exitCode = exitCode;
+  }
+}
+
+type WtBaseOptions = { cwd: string; env: NodeJS.ProcessEnv; home?: string | undefined };
+type WtJobsOptions = WtBaseOptions & { stateDir?: string | undefined };
+type Removal = { beforeRemove?: ((mainRoot: string) => void) | undefined };
+export type WtEnterOptions = WtBaseOptions & { name: string; from?: string | undefined };
+export type WtListOptions = WtJobsOptions & { signal?: AbortSignal | undefined };
+/** `beforeRemove` gets the main root just before removal, only when `cwd` is inside the worktree being removed. */
+export type WtCleanupOptions = WtJobsOptions & Removal & { name?: string | undefined; force?: boolean | undefined };
+export type WtCleanupMergedOptions = WtListOptions & Removal & { dryRun?: boolean | undefined };
+
+export interface WtEnterResult {
+  created: boolean;
+  branch_existed: boolean;
+  name: string;
+  dir_name: string;
+  branch: string | null;
+  repo: string;
+  main_root: string;
+  path: string;
+  target_dir: string;
+  origin: string | null;
+  base: string | null;
+  origin_dirty: boolean;
+}
+
+export type WtJobRef = Pick<Job, "id" | "status" | "label" | "provider" | "branch" | "block_id" | "workdir"> & {
+  active: boolean;
+};
+
+export interface WtListEntry {
+  name: string;
+  path: string;
+  branch: string | null;
+  head: string | null;
+  is_main: boolean;
+  is_current: boolean;
+  dirty: boolean | null;
+  locked: boolean;
+  lock_reason: string | null;
+  prunable: boolean;
+  origin: string | null;
+  pr: WtPrInfo | null;
+  pr_error: string | null;
+  jobs: WtJobRef[];
+}
+
+type WtRepoRef = { repo: string; main_root: string; root: string };
+export type WtListResult = WtRepoRef & { worktrees: WtListEntry[]; warnings: string[] };
+
+type WtTarget = { name: string; branch: string | null; path: string };
+type WtAfterRemoval = { cd_target: string | null; warnings: string[] };
+export type WtCleanupResult =
+  | (WtTarget & WtAfterRemoval & { removed: true; forced: boolean; branch_deleted: boolean })
+  | (WtTarget & { removed: false; reasons: string[] });
+
+export type WtMergedRemoved = { name: string; path: string; branch: string; pr: number; branch_deleted: boolean };
+export type WtMergedKept = WtTarget & { reason: string };
+export type WtCleanupMergedResult = WtAfterRemoval & {
+  dry_run: boolean;
+  removed: WtMergedRemoved[];
+  kept: WtMergedKept[];
+};
+
+const ACTIVE_STATUSES: readonly JobStatus[] = ["launching", "running", "blocked", "waiting"];
+const isActiveJob = (job: Job) => ACTIVE_STATUSES.includes(job.status);
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const short = (sha: string) => sha.slice(0, 12);
+const wtName = (wt: GitWorktree) => wt.branch ?? basename(wt.path);
+
+/** The rex-pack state folder for `env`, without creating it. */
+export function resolveStateDir(env: NodeJS.ProcessEnv, stateDir?: string, home: string = homedir()): string {
+  if (stateDir) return stateDir;
+  return env.REX_PACK_STATE_DIR ?? join(env.XDG_STATE_HOME ?? join(home, ".local", "state"), "rex-pack");
+}
+
+type Repo = { cwd: string; env: NodeJS.ProcessEnv; info: CheckoutInfo; root: string; worktrees: GitWorktree[] };
+
+function openRepo(opts: WtBaseOptions): Repo {
+  const cwd = canonicalPath(opts.cwd);
+  let info: CheckoutInfo;
+  try {
+    info = git.inspectCheckout(cwd, opts.env);
+  } catch (error) {
+    throw new WtError(`${cwd} is not in a standard git checkout: ${messageOf(error)}`, 2);
+  }
+  const root = canonicalPath(git.worktreesRoot(opts.env, opts.home ?? homedir()));
+  return { cwd, env: opts.env, info, root, worktrees: git.listGitWorktrees(info.mainRoot, opts.env) };
+}
+
+const deepestWorktree = (wts: GitWorktree[], path: string) =>
+  [...wts].sort((a, b) => b.path.length - a.path.length).find((wt) => inside(wt.path, path));
+
+const findLinked = (wts: GitWorktree[], name: string) => {
+  const linked = wts.filter((wt) => !wt.isMain);
+  return linked.find((wt) => wt.branch === name) ?? linked.find((wt) => basename(wt.path) === name);
+};
+
+const isDir = (path: string) => statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+
+type JobsRead = { byPath: Map<string, Job[]>; error: string | null };
+
+// INVARIANT: never creates the state folder or database and never writes; each job goes to the deepest worktree
+// holding its workdir, so a worktree nested in the main checkout claims its own jobs.
+function readJobs(stateDir: string, wts: GitWorktree[]): JobsRead {
+  const byPath = new Map<string, Job[]>();
+  const db = join(stateDir, "jobs.sqlite");
+  if (!existsSync(db)) return { byPath, error: null };
+  let store: Store | null = null;
+  try {
+    store = Store.readOnly(db);
+    for (const job of store.list()) {
+      const wt = deepestWorktree(wts, canonicalPath(job.workdir));
+      if (wt) byPath.set(wt.path, [...(byPath.get(wt.path) ?? []), job]);
+    }
+    return { byPath, error: null };
+  } catch (error) {
+    return { byPath, error: `cannot read ${db}: ${messageOf(error)}` };
+  } finally {
+    store?.close();
+  }
+}
+
+const lingeringWarnings = (jobs: Job[], path: string) =>
+  jobs.map((job) => `job ${job.id} (${job.status}) still records ${path}; see \`rex-pack cleanup ${job.id}\``);
+
+function cdTargetFor(repo: Repo, wt: GitWorktree, origin: string | null): string | null {
+  if (!inside(wt.path, repo.cwd)) return null;
+  if (origin && isDir(origin) && !inside(wt.path, canonicalPath(origin))) return origin;
+  return repo.info.mainRoot;
+}
+
+function enterResult(repo: Repo, wt: { path: string; branch: string | null }, made: Partial<WtEnterResult>) {
+  const prefixed = repo.info.prefix ? resolve(wt.path, repo.info.prefix) : wt.path;
+  const result: WtEnterResult = {
+    created: false,
+    branch_existed: true,
+    name: wt.branch ?? basename(wt.path),
+    dir_name: basename(wt.path),
+    branch: wt.branch,
+    repo: repo.info.repoName,
+    main_root: repo.info.mainRoot,
+    path: wt.path,
+    target_dir: isDir(prefixed) ? prefixed : wt.path,
+    origin: git.readWtOrigin(wt.path, repo.env),
+    base: null,
+    origin_dirty: repo.info.originDirty,
+    ...made,
+  };
+  return result;
+}
+
+function checkCandidate(repo: Repo, path: string): void {
+  const registered = repo.worktrees.find((wt) => wt.path === path);
+  if (registered?.prunable) {
+    git.pruneWorktrees(repo.info.mainRoot, repo.env);
+    return;
+  }
+  if (registered) throw new WtError(`${path} is already the worktree for branch "${wtName(registered)}"`, 1);
+  if (!existsSync(path)) return;
+  let other: string | null = null;
+  try {
+    const found = git.inspectCheckout(path, repo.env);
+    if (found.topLevel === path) other = found.mainRoot;
+  } catch {
+    other = null;
+  }
+  const what = other ? `a worktree of ${other}` : `not a worktree of ${repo.info.repoName}`;
+  throw new WtError(`${path} already exists and is ${what}`, 1);
+}
+
+function createLinked(repo: Repo, name: string, from: string | undefined): WtEnterResult {
+  const { mainRoot, repoName } = repo.info;
+  const path = join(canonicalPath(join(repo.root, repoName)), git.sanitizeDirName(name));
+  checkCandidate(repo, path);
+  const existed = git.branchExists(mainRoot, name, repo.env);
+  if (existed && from !== undefined)
+    throw new WtError(`branch "${name}" already exists; --from only applies to a new branch`, 2);
+  let base: string;
+  try {
+    base = git.resolveBaseCommit(
+      existed ? mainRoot : repo.cwd,
+      existed ? `refs/heads/${name}` : (from ?? "HEAD"),
+      repo.env,
+    );
+  } catch (error) {
+    throw new WtError(messageOf(error), 2);
+  }
+  try {
+    git.addLinkedWorktree(mainRoot, path, name, existed ? null : base, repo.env);
+  } catch (error) {
+    throw new WtError(messageOf(error), 1);
+  }
+  const origin = repo.cwd;
+  git.writeWtOrigin(path, origin, repo.env);
+  return enterResult(repo, { path, branch: name }, { created: true, branch_existed: existed, origin, base });
+}
+
+/** Enter the linked worktree for `name`, creating it (and its branch, from `from` or HEAD) when missing. */
+export function wtEnterOp(opts: WtEnterOptions): WtEnterResult {
+  const repo = openRepo(opts);
+  const { name } = opts;
+  try {
+    git.validateBranchName(repo.info.mainRoot, name, repo.env);
+  } catch (error) {
+    throw new WtError(messageOf(error), 2);
+  }
+  const main = repo.worktrees.find((wt) => wt.isMain);
+  if (main?.branch === name)
+    throw new WtError(`branch "${name}" is checked out in the main worktree at ${repo.info.mainRoot}`, 2);
+  const match = findLinked(repo.worktrees, name);
+  if (match?.prunable) {
+    git.pruneWorktrees(repo.info.mainRoot, repo.env);
+    repo.worktrees = repo.worktrees.filter((wt) => wt !== match);
+  } else if (match) {
+    if (opts.from !== undefined)
+      throw new WtError(`worktree "${name}" already exists at ${match.path}; --from only applies when creating`, 2);
+    return enterResult(repo, match, {});
+  }
+  return createLinked(repo, name, opts.from);
+}
+
+const toJobRef = ({ id, status, label, provider, branch, block_id, workdir }: Job): WtJobRef => {
+  return { id, status, label, provider, branch, block_id, workdir, active: ACTIVE_STATUSES.includes(status) };
+};
+
+function dirtyOrNull(wt: GitWorktree, env: NodeJS.ProcessEnv): boolean | null {
+  if (wt.prunable || !existsSync(wt.path)) return null;
+  try {
+    return git.isWorktreeDirty(wt.path, env);
+  } catch {
+    return null;
+  }
+}
+
+async function prLookups(repo: Repo, wts: GitWorktree[], warnings: string[], signal?: AbortSignal) {
+  const branches = wts.flatMap((wt) => (!wt.isMain && wt.branch ? [wt.branch] : []));
+  if (!branches.length) return new Map<string, WtPrLookupResult>();
+  const gh = await checkGhAvailable(repo.info.mainRoot, repo.env, signal);
+  if (!gh.ok) {
+    warnings.push(`pull request status unavailable: ${gh.reason}`);
+    return new Map<string, WtPrLookupResult>();
+  }
+  const { results, warning } = await lookupPrs(repo.info.mainRoot, branches, repo.env, signal);
+  if (warning) warnings.push(warning);
+  return results;
+}
+
+/** Every worktree of the caller's repo (main first) with dirtiness, wt-origin, pull request, and rex-pack jobs. */
+export async function wtListOp(opts: WtListOptions): Promise<WtListResult> {
+  const repo = openRepo(opts);
+  const warnings: string[] = [];
+  const jobs = readJobs(resolveStateDir(repo.env, opts.stateDir, opts.home), repo.worktrees);
+  if (jobs.error) warnings.push(jobs.error);
+  const prs = await prLookups(repo, repo.worktrees, warnings, opts.signal);
+  const current = deepestWorktree(repo.worktrees, repo.cwd);
+  const worktrees = repo.worktrees.map((wt): WtListEntry => {
+    const lookup = wt.branch ? prs.get(wt.branch) : undefined;
+    const shown = (jobs.byPath.get(wt.path) ?? []).filter(
+      (job) => isActiveJob(job) || job.branch === wt.branch || job.block_id !== null,
+    );
+    return {
+      name: wtName(wt),
+      path: wt.path,
+      branch: wt.branch,
+      head: wt.head,
+      is_main: wt.isMain,
+      is_current: wt === current,
+      dirty: dirtyOrNull(wt, repo.env),
+      locked: wt.locked,
+      lock_reason: wt.lockReason,
+      prunable: wt.prunable,
+      origin: wt.isMain || wt.prunable ? null : git.readWtOrigin(wt.path, repo.env),
+      pr: lookup?.ok ? lookup.pr : null,
+      pr_error: lookup && !lookup.ok ? lookup.error : null,
+      jobs: shown.map(toJobRef),
+    };
+  });
+  return { repo: repo.info.repoName, main_root: repo.info.mainRoot, root: repo.root, worktrees, warnings };
+}
+
+function cleanupTarget(repo: Repo, name: string | undefined): GitWorktree {
+  const main = repo.worktrees.find((wt) => wt.isMain);
+  const mainRefusal = () => new WtError(`${repo.info.mainRoot} is the main worktree and is never cleaned up`, 2);
+  if (name === undefined) {
+    const current = deepestWorktree(repo.worktrees, repo.cwd);
+    if (!current || current.isMain) throw mainRefusal();
+    return current;
+  }
+  const found = findLinked(repo.worktrees, name);
+  if (found) return found;
+  if (main && (main.branch === name || basename(main.path) === name)) throw mainRefusal();
+  throw new WtError(`no worktree named "${name}" in ${repo.info.repoName}`, 1);
+}
+
+function dirtyReason(repo: Repo, wt: GitWorktree): string | null {
+  if (wt.prunable) return null;
+  try {
+    return git.isWorktreeDirty(wt.path, repo.env) ? "uncommitted changes" : null;
+  } catch (error) {
+    return `cannot check for uncommitted changes: ${messageOf(error)}`;
+  }
+}
+
+function unmergedReason(repo: Repo, wt: GitWorktree, origin: string | null): string | null {
+  if (!wt.head) return null;
+  const { mainRoot } = repo.info;
+  const targets = git.mergeTargets(mainRoot, wt.branch, origin, repo.env);
+  if (targets.some((sha) => git.isAncestor(mainRoot, wt.head ?? "", sha, repo.env) === "ancestor")) return null;
+  const count = targets[0] ? git.unmergedCommitCount(mainRoot, wt.head, targets[0], repo.env) : null;
+  const commits = count === null ? "commits" : `${count} commit${count === 1 ? "" : "s"}`;
+  return `${commits} not merged anywhere known (use --force, or \`wt cleanup --merged\` once its PR merges)`;
+}
+
+function cleanupReasons(repo: Repo, wt: GitWorktree, jobs: JobsRead, origin: string | null, force: boolean) {
+  const reasons: string[] = [];
+  if (wt.locked) reasons.push(`worktree is locked${wt.lockReason ? ` (${wt.lockReason})` : ""}; unlock it first`);
+  if (force) return reasons;
+  if (jobs.error) reasons.push(`${jobs.error}; cannot rule out active rex-pack jobs`);
+  for (const job of (jobs.byPath.get(wt.path) ?? []).filter(isActiveJob))
+    reasons.push(`active rex-pack job (${job.id}: ${job.status})`);
+  const dirty = dirtyReason(repo, wt);
+  if (dirty) reasons.push(dirty);
+  const unmerged = unmergedReason(repo, wt, origin);
+  if (unmerged) reasons.push(unmerged);
+  return reasons;
+}
+
+/** Remove one linked worktree and its branch, refusing (unless forced) when work or jobs would be lost. */
+export function wtCleanupOp(opts: WtCleanupOptions): WtCleanupResult {
+  const repo = openRepo(opts);
+  const wt = cleanupTarget(repo, opts.name);
+  const [name, branch, path, force] = [wtName(wt), wt.branch, wt.path, opts.force === true];
+  const jobs = readJobs(resolveStateDir(repo.env, opts.stateDir, opts.home), repo.worktrees);
+  const origin = wt.prunable ? null : git.readWtOrigin(path, repo.env);
+  const reasons = cleanupReasons(repo, wt, jobs, origin, force);
+  if (reasons.length) return { removed: false, name, branch, path, reasons };
+  const cdTarget = cdTargetFor(repo, wt, origin);
+  if (cdTarget) opts.beforeRemove?.(repo.info.mainRoot);
+  try {
+    git.deleteLinkedWorktree(repo.info.mainRoot, path, { force, prunable: wt.prunable }, repo.env);
+  } catch (error) {
+    throw new WtError(messageOf(error), 1);
+  }
+  const branchDeleted = branch ? git.deleteLocalBranch(repo.info.mainRoot, branch, repo.env) : false;
+  git.removeEmptyRepoDir(repo.root, repo.info.repoName);
+  const warnings = lingeringWarnings(jobs.byPath.get(path) ?? [], path);
+  if (branch && !branchDeleted) warnings.push(`could not delete branch ${branch}`);
+  const after = { branch_deleted: branchDeleted, cd_target: cdTarget, warnings };
+  return { removed: true, forced: force, name, branch, path, ...after };
+}
+
+function mergedKeepReason(repo: Repo, wt: GitWorktree, jobs: JobsRead, lookup: WtPrLookupResult | undefined) {
+  if (jobs.error) return `${jobs.error}; cannot rule out active rex-pack jobs`;
+  const active = (jobs.byPath.get(wt.path) ?? []).find(isActiveJob);
+  if (active) return `active rex-pack job (${active.id}: ${active.status})`;
+  if (wt.locked) return "worktree is locked";
+  if (!wt.branch || !wt.head) return "detached HEAD (no branch)";
+  const dirty = dirtyReason(repo, wt);
+  if (dirty) return dirty;
+  if (!lookup) return "pull request status unavailable";
+  if (!lookup.ok) return `pull request lookup failed: ${lookup.error}`;
+  const { pr } = lookup;
+  if (!pr) return "no pull request";
+  if (pr.state !== "MERGED") return `PR #${pr.number} is ${pr.state}`;
+  const state = git.isAncestor(repo.info.mainRoot, wt.head, pr.head_ref_oid, repo.env);
+  if (state === "unknown_ref") return `PR #${pr.number} head (${short(pr.head_ref_oid)}) is not available locally`;
+  if (state === "not_ancestor") return `HEAD (${short(wt.head)}) is not an ancestor of merged PR #${pr.number}`;
+  return null;
+}
+
+/** Remove every linked worktree whose clean HEAD is contained in its branch's merged pull request. */
+export async function wtCleanupMergedOp(opts: WtCleanupMergedOptions): Promise<WtCleanupMergedResult> {
+  const repo = openRepo(opts);
+  const { mainRoot } = repo.info;
+  const gh = await checkGhAvailable(mainRoot, repo.env, opts.signal);
+  if (!gh.ok) throw new WtError(`wt cleanup --merged needs the GitHub CLI: ${gh.reason}`, 1);
+  const out: WtCleanupMergedResult = {
+    dry_run: opts.dryRun ?? false,
+    removed: [],
+    kept: [],
+    cd_target: null,
+    warnings: [],
+  };
+  const fetched = await git.fetchOriginAsync(mainRoot, repo.env, opts.signal);
+  if (fetched.warning) out.warnings.push(fetched.warning);
+  const jobs = readJobs(resolveStateDir(repo.env, opts.stateDir, opts.home), repo.worktrees);
+  const linked = repo.worktrees.filter((wt) => !wt.isMain);
+  const branches = linked.flatMap((wt) => (wt.branch ? [wt.branch] : []));
+  const prs = branches.length ? await lookupPrs(mainRoot, branches, repo.env, opts.signal) : null;
+  if (prs?.warning) out.warnings.push(prs.warning);
+  for (const wt of linked) {
+    if (opts.signal?.aborted) throw new WtError("wt cleanup --merged was cancelled", 1);
+    const [name, path, branch] = [wtName(wt), wt.path, wt.branch];
+    const lookup = branch ? prs?.results.get(branch) : undefined;
+    const reason = mergedKeepReason(repo, wt, jobs, lookup);
+    const pr = lookup?.ok ? lookup.pr : null;
+    if (reason || !branch || !pr) {
+      out.kept.push({ name, path, branch, reason: reason ?? "no pull request" });
+      continue;
+    }
+    if (out.dry_run) {
+      out.removed.push({ name, path, branch, pr: pr.number, branch_deleted: false });
+      continue;
+    }
+    const origin = wt.prunable ? null : git.readWtOrigin(path, repo.env);
+    const cdTarget = cdTargetFor(repo, wt, origin);
+    if (cdTarget) opts.beforeRemove?.(mainRoot);
+    try {
+      git.deleteLinkedWorktree(mainRoot, path, { prunable: wt.prunable }, repo.env);
+    } catch (error) {
+      out.kept.push({ name, path, branch, reason: `git refused to remove it: ${messageOf(error)}` });
+      continue;
+    }
+    out.cd_target = cdTarget ?? out.cd_target;
+    const branchDeleted = git.deleteLocalBranch(mainRoot, branch, repo.env);
+    out.removed.push({ name, path, branch, pr: pr.number, branch_deleted: branchDeleted });
+    out.warnings.push(...lingeringWarnings(jobs.byPath.get(path) ?? [], path));
+  }
+  if (!out.dry_run && out.removed.length) git.removeEmptyRepoDir(repo.root, repo.info.repoName);
+  return out;
+}
