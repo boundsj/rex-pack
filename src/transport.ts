@@ -53,7 +53,8 @@ export interface Transport {
   stop(job: Job, epoch?: number): Promise<"closed" | "unconfirmed">;
   stopNote(job: Job): string;
   canClose(ctx: Ctx, job: Job, observed: ObservedJob, open: boolean): Promise<boolean>;
-  catchUp(ctx: Ctx, job: Job): Promise<Job>;
+  /** Settle a turn that ended without a `wait`; `latest` (default true) may adopt a newer turn typed in the pane. */
+  catchUp(ctx: Ctx, job: Job, latest?: boolean): Promise<Job>;
   report(job: Job): string | null;
   resume(ctx: Ctx, job: Job, run: ResumeRun): Promise<ResumeResult>;
   transcript?(job: Job): string;

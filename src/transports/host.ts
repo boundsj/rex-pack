@@ -314,14 +314,14 @@ export class HostTransport extends HostProcess {
     return this.observedEpoch(job) === epoch;
   }
 
-  async catchUp(ctx: Ctx, job: Job): Promise<Job> {
-    job = this.reconcile(ctx, job, { latest: true });
+  /** `latest: false` follows the caller's turn, so a newer turn typed in the pane isn't adopted. */
+  async catchUp(ctx: Ctx, job: Job, latest = true): Promise<Job> {
+    job = this.reconcile(ctx, job, { latest });
     if (!isActive(job.status)) return job;
     const { outcome } = await this.live(job);
     if (!outcome || !settled.includes(outcome.status)) return job;
-    const fence = outcome.epoch === undefined ? {} : { hostEpoch: outcome.epoch };
-    const guard = { turn: outcome.turn, maxSeq: outcome.seq, statuses: ["running", "blocked", "waiting"] as const };
-    return ctx.store.updateIf(job.id, { ...guard, ...fence }, fieldsOf(ctx, outcome));
+    await this.settle(ctx, job, outcome, false);
+    return ctx.store.get(job.id);
   }
 
   inspectForPrune(ctx: Ctx, job: Job, at: number) {
