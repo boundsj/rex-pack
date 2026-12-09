@@ -540,7 +540,7 @@ for await (const line of createInterface({ input: process.stdin })) {
             title: "Run date",
             kind: "execute",
             status: "pending",
-            rawInput: { CommandLine: "date" },
+            rawInput: { CommandLine: "date", Cwd: "/fixture/sub" },
           });
         } else if (id === "4") {
           assert.deepEqual(result, { outcome: { outcome: "selected", optionId: "allow" } });

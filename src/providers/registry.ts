@@ -52,6 +52,7 @@ export const agyAcp: AcpAgent = {
   },
   splitModelEffort: true,
   approvalModes: { auto: "auto" },
+  modeUnavailableHint: "agy auto mode is unavailable here; use `rex-pack config set agy.transport pane`",
   // SAFETY: agy acp runs workspace hooks, plugins, custom agents, MCP servers, and customization
   // redirects with no CLI flag to suppress them, so fail closed unless --trust-hooks was passed.
   hasProjectCode: hasAgyProjectConfig,

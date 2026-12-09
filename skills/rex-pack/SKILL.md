@@ -90,9 +90,9 @@ what could not be read, never guess.
   request. ChatGPT displays the menu indicator on the Mac running the worker.
 - Grok and Pi never ask before acting, so they refuse `approvals: ask` and act with the
   user's full permissions. OpenCode follows its own permission rules, not rex-pack's gate, so it
-  also refuses `approvals: ask`. `agy` over ACP also refuses `approvals: ask` because agy's own
-  allow rules and `toolPermission` settings take precedence over ACP's `default` mode; use
-  `rex-pack config set agy.transport pane` for ask-first. Muse asks only about actions its sandbox
+  also refuses `approvals: ask`. `agy` over ACP can't take `approvals: ask` because agy's own
+  allow rules and `toolPermission` settings take precedence over ACP's `default` mode, so ask
+  runs `agy` on its pane transport (and is refused if `agy.transport` is pinned to `structured`). Muse asks only about actions its sandbox
   and rules don't cover.
 
 ## Other agents and variants

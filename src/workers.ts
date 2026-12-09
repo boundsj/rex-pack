@@ -214,7 +214,11 @@ export function resolveWorker(name: string, config: Config, ...[model, effort, a
   const baseOwner = key !== base.name ? workerConfig(config, base.name) : undefined;
   const inherited = own.use ? undefined : baseOwner;
   const saved = own.args ?? [];
-  const requested = own.transport ?? inherited?.transport ?? (base.structured ? "structured" : "pane");
+  const pinned = own.transport ?? inherited?.transport;
+  const requested = pinned ?? (base.structured ? "structured" : "pane");
+  const chosenApprovals = approvals ?? own.approvals ?? inherited?.approvals ?? "auto";
+  // Ask-first is unavailable over this worker's structured transport; use the pane unless the transport is pinned.
+  const askNeedsPane = base.neverAsks === "structured" && chosenApprovals === "ask" && pinned === undefined;
   const retryFor = (field: keyof RetryPolicy): boolean =>
     retry?.[field] ?? own.retry?.[field] ?? baseOwner?.retry?.[field] ?? config.retry?.[field] ?? true;
   const modelFlag = own.modelFlag ?? base.modelFlag;
@@ -226,9 +230,13 @@ export function resolveWorker(name: string, config: Config, ...[model, effort, a
     model: model ?? own.model ?? inherited?.model ?? null,
     effort: effort ?? own.effort ?? inherited?.effort ?? null,
     speed: speed ?? own.speed ?? baseOwner?.speed ?? null,
-    approvals: approvals ?? own.approvals ?? inherited?.approvals ?? "auto",
-    transport: saved.length ? "pane" : requested,
-    launchDetail: argsNeedPane ? `${key}: additional args require the pane transport` : null,
+    approvals: chosenApprovals,
+    transport: saved.length || askNeedsPane ? "pane" : requested,
+    launchDetail: argsNeedPane
+      ? `${key}: additional args require the pane transport`
+      : askNeedsPane
+        ? `${key}: approvals ask requires the pane transport`
+        : null,
     retry: { usageLimits: retryFor("usageLimits"), afterInterruption: retryFor("afterInterruption") },
     args: (jobDir) => {
       // Options go before a `--` end-of-options separator in the saved args. Speed comes last so it wins.

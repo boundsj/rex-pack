@@ -137,8 +137,9 @@ Grok (1.0.92, in its ACP mode) and Pi never ask before acting. They act with you
 permissions. OpenCode follows its own permission rules instead of rex-pack's gate, so it may ask
 on its own terms but cannot be forced into ask-first. Over ACP, `agy`'s own allow rules and
 `toolPermission` settings take precedence over ACP's `default` mode, so ask-first cannot be
-enforced there either. rex-pack refuses `approvals: ask` for all four rather than pretending
-there's a gate (for `agy`, set `rex-pack config set agy.transport pane` for ask-first).
+enforced there either. rex-pack refuses `approvals: ask` for Grok, Pi, and OpenCode rather than
+pretending there's a gate; for `agy` it runs the pane transport instead, which does ask first
+(and refuses if `agy.transport` is pinned to `structured`).
 
 To ask a person first: `rex-pack config set WORKER.approvals ask`, or `--approvals ask` on one
 launch.
