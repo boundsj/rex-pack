@@ -93,10 +93,11 @@ function layerOf(rel: string): number {
     return 1;
   }
   if (/^src\/(providers|host)\//.test(rel)) return 2;
-  if (/^src\/(mcp|update|usage|wt)\//.test(rel)) return 4;
+  if (/^src\/(mcp|stack|update|usage|wt)\//.test(rel)) return 4;
   return rel === "src/cli.ts" ? 5 : 3;
 }
 
+const FACADES = new Set(["src/usage/index.ts", "src/stack/index.ts"]);
 const subsystem = (rel: string) => rel.split("/")[1]?.replace(/\.ts$/, "") ?? "";
 
 function importsOf(src: Source): { spec: string; target: string | null }[] {
@@ -134,7 +135,7 @@ function checkLayers(srcFiles: Source[], graph: Map<string, Set<string>>): void 
       const why =
         to > from
           ? `imports upward into layer ${to} (${target})`
-          : from === 4 && to === 4 && a !== b && !(a === "mcp" && target === "src/usage/index.ts")
+          : from === 4 && to === 4 && a !== b && !(a === "mcp" && FACADES.has(target))
             ? `feature subsystem ${a} imports sibling ${target}`
             : a === "host" && /^src\/(store|config|jobs)\.ts$/.test(target)
               ? `host imports ${target}`

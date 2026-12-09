@@ -21,12 +21,16 @@ function sanitize<T>(value: T): T {
 }
 
 export function maskConfig(config: Config): Config {
-  if (!config.workers) return config;
-  const masked = Object.entries(config.workers).map(([name, w]) => [
-    name,
-    w.args ? { ...w, args: maskArgs(w.args) } : w,
-  ]);
-  return { ...config, workers: Object.fromEntries(masked) };
+  const out: Config = { ...config };
+  if (config.workers) {
+    const masked = Object.entries(config.workers).map(([name, w]) => [
+      name,
+      w.args ? { ...w, args: maskArgs(w.args) } : w,
+    ]);
+    out.workers = Object.fromEntries(masked);
+  }
+  if (config.stack?.diffArgs) out.stack = { ...config.stack, diffArgs: maskArgs(config.stack.diffArgs) };
+  return out;
 }
 
 const PANE_FIELDS = ["state", "kind", "app", "effective_app", "msg", "updated_at", "alive", "unreachable"];

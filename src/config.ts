@@ -32,14 +32,23 @@ export type WorkerConfig = z.infer<typeof WorkerConfig>;
 /** HTTP MCP server settings, edited by hand only. `defaultDir` anchors a remote caller's relative `dir`. */
 const McpConfig = z.strictObject({ defaultDir: z.string().min(1).optional() });
 
+/** `rex-pack stack` defaults: the restack/submit backend and the diff viewer (argv only, never a shell). */
+const StackConfig = z.strictObject({
+  backend: z.enum(["git", "graphite", "auto"]).optional(),
+  diffCommand: z.string().min(1).optional(),
+  diffArgs: z.array(z.string()).optional(),
+});
+
 export const Config = z.strictObject({
   workers: z.record(z.string(), WorkerConfig).optional(),
   retry: RetryConfig.optional(),
   mcp: McpConfig.optional(),
+  stack: StackConfig.optional(),
 });
 export type Config = z.infer<typeof Config>;
 
 const RETRY_FIELDS = Object.keys(RetryConfig.shape);
+const STACK_FIELDS = Object.keys(StackConfig.shape);
 const FIELDS = [
   ...Object.keys(WorkerConfig.shape).filter((f) => f !== "retry"),
   ...RETRY_FIELDS.map((f) => `retry.${f}`),
@@ -69,6 +78,7 @@ export function workerConfig(config: Config, name: string): WorkerConfig | undef
 /** Apply `NAME.FIELD VALUE`, or remove it when value is undefined. `retry.FIELD` sets the global default. */
 export function setField(config: Config, key: string, value: string | undefined): Config {
   const parts = key.split(".");
+  if (parts[0] === "stack") return setStackField(config, parts.slice(1), value);
   // Only the global retry keys are reserved: any other `retry.FIELD` names a worker called "retry".
   if (parts.length === 2 && parts[0] === "retry" && RETRY_FIELDS.includes(parts[1]!)) {
     const { retry: _, ...next } = config;
@@ -106,6 +116,27 @@ export function validArgsValue(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+function setStackField(config: Config, rest: string[], value: string | undefined): Config {
+  const { stack: _, ...next } = config;
+  const fields = `stack fields: ${STACK_FIELDS.join(", ")}`;
+  if (!rest.length) {
+    if (value !== undefined) throw new Error(`set needs stack.FIELD (${fields})`);
+    return next;
+  }
+  const [field = ""] = rest;
+  if (rest.length > 1 || !STACK_FIELDS.includes(field))
+    throw new Error(`unknown stack field "${rest.join(".")}" (${fields})`);
+  const entry: Record<string, unknown> = { ...config.stack };
+  if (value === undefined) delete entry[field];
+  else if (field !== "diffArgs") entry[field] = value;
+  else if (validArgsValue(value)) entry[field] = JSON.parse(value);
+  else throw new Error("stack.diffArgs must be a JSON array of strings");
+  if (!Object.keys(entry).length) return next;
+  const parsed = StackConfig.safeParse(entry);
+  if (!parsed.success) throw new Error(`stack.${field}: ${z.prettifyError(parsed.error)}`);
+  return { ...next, stack: parsed.data };
 }
 
 function setRetryField(retry: RetryConfig | undefined, field: string, value: string | undefined) {
