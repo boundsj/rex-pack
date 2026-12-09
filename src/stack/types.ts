@@ -128,6 +128,8 @@ export type StackStatusResult = RepoRef & { active_stack: string | null; stacks:
 /** What a backend needs from its caller: the repo, where jobs live, and how to persist one step's change. */
 export interface BackendCtx {
   env: NodeJS.ProcessEnv;
+  /** The caller's working directory; the graphite backend requires its checkout to be clean. */
+  cwd: string;
   mainRoot: string;
   stateDir: string;
   signal?: AbortSignal | undefined;
@@ -158,6 +160,14 @@ export interface StackRestackResult {
   conflicting_step: string | null;
   worktree: string | null;
   conflicting_files: string[];
+  gt?: GtInvocation | undefined;
+}
+
+/** The `gt` command the graphite backend ran (or would run), where, and what its `--dry-run` printed. */
+export interface GtInvocation {
+  command: string[];
+  cwd: string;
+  dry_run_output: string[];
 }
 
 export type PushAction = "pushed" | "up_to_date" | "would_push";
@@ -181,6 +191,7 @@ export interface StackSubmitResult {
   restack: StackRestackResult | null;
   steps: StackSubmitStep[];
   warnings: string[];
+  gt?: GtInvocation | undefined;
 }
 
 export interface StackBackendDriver {

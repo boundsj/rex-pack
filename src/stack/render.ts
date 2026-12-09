@@ -1,6 +1,7 @@
 // Human-readable output for `rex-pack stack`: the stack list, init/add notes, and the bottom-to-top status tree.
 import { bold, cyan, dim, displayWidth, green, paint, red, singleLine, stripUnsafeControls } from "../ui/format.ts";
 import type {
+  GtInvocation,
   StackAddResult,
   StackCleanupResult,
   StackInitResult,
@@ -149,6 +150,12 @@ export function renderStackStatus(result: StackStatusResult, opts: StackRenderOp
 const short = (sha: string | null) => (sha ? sha.slice(0, 7) : "?");
 const words = (text: string) => text.replaceAll("_", " ");
 
+/** The `gt` command the graphite backend verified with `--dry-run`, and where it ran. */
+function gtLines(gt: GtInvocation | undefined, opts: StackRenderOptions): string[] {
+  if (!gt) return [];
+  return [`  ${dim("gt:", opts.color)} ${safe(gt.command.join(" "))} ${dim(`(in ${safe(gt.cwd)})`, opts.color)}`];
+}
+
 function conflictLines(result: StackRestackResult, opts: StackRenderOptions): string[] {
   if (result.status !== "conflict") return [];
   const out = [
@@ -176,7 +183,7 @@ export function renderStackRestack(result: StackRestackResult, opts: StackRender
       { text: change, paint: dim },
     ];
   });
-  out.push(...columns(rows, opts.color, "  "), ...conflictLines(result, opts));
+  out.push(...columns(rows, opts.color, "  "), ...gtLines(result.gt, opts), ...conflictLines(result, opts));
   return out.join("\n");
 }
 
@@ -197,7 +204,7 @@ export function renderStackSubmit(result: StackSubmitResult, opts: StackRenderOp
       { text: pr },
     ];
   });
-  out.push(...columns(rows, opts.color, "  "));
+  out.push(...columns(rows, opts.color, "  "), ...gtLines(result.gt, opts));
   for (const step of result.steps.filter((s) => s.pr?.url))
     out.push(dim(`    ${step.id} ${safe(step.pr?.url ?? "")}`, opts.color));
   for (const warning of result.warnings) out.push(yellow(`warning: ${safe(warning)}`, opts.color));

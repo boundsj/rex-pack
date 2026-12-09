@@ -296,8 +296,8 @@ test("restack pauses on a conflict, resumes after it is resolved, and refuses un
   assert.equal(w.head("feat/three"), quiet, "a refused restack changes nothing");
 
   await w.ok(["config", "set", "stack.backend", "graphite"]);
-  await w.refuse(["stack", "restack"], /graphite backend, which is not enabled yet/);
-  await w.refuse(["stack", "submit"], /graphite backend, which is not enabled yet/);
+  await w.refuse(["stack", "restack"], /uses the graphite backend, but /);
+  await w.refuse(["stack", "submit"], /uses the graphite backend, but /);
 });
 
 test("submit pushes with an exact lease, opens draft PRs with chained bases, and retargets after a reparent", async (t) => {

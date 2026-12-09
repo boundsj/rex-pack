@@ -76,6 +76,27 @@ export function operationInProgress(env: Env, dir: string): string | null {
   return null;
 }
 
+/** Every local branch and its commit (`refs/heads/*`). */
+export function localHeads(env: Env, dir: string): Map<string, string> {
+  const result = run(env, dir, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/"]);
+  if (result.status !== 0) throw new Error(`git for-each-ref failed: ${firstLine(result.stderr)}`);
+  const heads = new Map<string, string>();
+  for (const line of result.stdout.split("\n")) {
+    const [sha, ref] = [line.slice(0, line.indexOf(" ")), line.slice(line.indexOf(" ") + 1)];
+    if (sha && ref.startsWith("refs/heads/")) heads.set(ref.slice("refs/heads/".length), sha);
+  }
+  return heads;
+}
+
+export const topLevel = (env: Env, dir: string): string | null => output(env, dir, ["rev-parse", "--show-toplevel"]);
+
+export const commonDir = (env: Env, dir: string): string | null =>
+  output(env, dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+
+/** The text of the blob `ref` names, or null when it does not name one. */
+export const blobText = (env: Env, dir: string, ref: string): string | null =>
+  output(env, dir, ["cat-file", "blob", "--end-of-options", ref]);
+
 export const conflictedFiles = (env: Env, dir: string): string[] =>
   (output(env, dir, ["diff", "--name-only", "--diff-filter=U"]) ?? "").split("\n").filter(Boolean);
 
