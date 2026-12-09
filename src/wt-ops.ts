@@ -141,8 +141,11 @@ function readJobs(stateDir: string, wts: GitWorktree[]): JobsRead {
   }
 }
 
-const lingeringWarnings = (jobs: Job[], path: string) =>
-  jobs.map((job) => `job ${job.id} (${job.status}) still records ${path}; see \`rex-pack cleanup ${job.id}\``);
+/** Jobs `rex-pack cleanup JOB` still has work for: the worktree's own branch, an open pane, or still active. */
+const lingeringWarnings = (jobs: Job[], wt: GitWorktree) =>
+  jobs
+    .filter((job) => job.branch === wt.branch || job.block_id !== null || isActiveJob(job))
+    .map((job) => `job ${job.id} (${job.status}) still records ${wt.path}; see \`rex-pack cleanup ${job.id}\``);
 
 function cdTargetFor(repo: Repo, wt: GitWorktree, origin: string | null): string | null {
   if (!inside(wt.path, repo.cwd)) return null;
@@ -346,6 +349,27 @@ function cleanupReasons(repo: Repo, wt: GitWorktree, jobs: JobsRead, origin: str
   return reasons;
 }
 
+function headMoved(repo: Repo, wt: GitWorktree, verified: string): string | null {
+  const now = git.currentHead(wt.path, repo.env);
+  if (now === verified) return null;
+  return `HEAD moved from ${short(verified)} to ${now ? short(now) : "nothing"} while checking; run it again`;
+}
+
+// INVARIANT: with a verified SHA the branch is deleted only if it still points there, so a commit made during the
+// checks keeps its branch; only a forced cleanup (verified null) deletes whatever the branch holds.
+function deleteBranch(repo: Repo, branch: string, verified: string | null, warnings: string[]): boolean {
+  const { mainRoot } = repo.info;
+  if (verified === null) {
+    const deleted = git.deleteLocalBranch(mainRoot, branch, repo.env);
+    if (!deleted) warnings.push(`could not delete branch ${branch}`);
+    return deleted;
+  }
+  const state = git.deleteBranchAt(mainRoot, branch, verified, repo.env);
+  if (state === "moved") warnings.push(`branch ${branch} moved past ${short(verified)} during cleanup; kept it`);
+  if (state === "missing") warnings.push(`branch ${branch} was already gone`);
+  return state === "deleted";
+}
+
 /** Remove one linked worktree and its branch, refusing (unless forced) when work or jobs would be lost. */
 export function wtCleanupOp(opts: WtCleanupOptions): WtCleanupResult {
   const repo = openRepo(opts);
@@ -355,6 +379,9 @@ export function wtCleanupOp(opts: WtCleanupOptions): WtCleanupResult {
   const origin = wt.prunable ? null : git.readWtOrigin(path, repo.env);
   const reasons = cleanupReasons(repo, wt, jobs, origin, force);
   if (reasons.length) return { removed: false, name, branch, path, reasons };
+  const verified = force ? null : wt.head;
+  const moved = verified && !wt.prunable ? headMoved(repo, wt, verified) : null;
+  if (moved) return { removed: false, name, branch, path, reasons: [moved] };
   const cdTarget = cdTargetFor(repo, wt, origin);
   if (cdTarget) opts.beforeRemove?.(repo.info.mainRoot);
   try {
@@ -362,10 +389,9 @@ export function wtCleanupOp(opts: WtCleanupOptions): WtCleanupResult {
   } catch (error) {
     throw new WtError(messageOf(error), 1);
   }
-  const branchDeleted = branch ? git.deleteLocalBranch(repo.info.mainRoot, branch, repo.env) : false;
+  const warnings = lingeringWarnings(jobs.byPath.get(path) ?? [], wt);
+  const branchDeleted = branch ? deleteBranch(repo, branch, verified, warnings) : false;
   git.removeEmptyRepoDir(repo.root, repo.info.repoName);
-  const warnings = lingeringWarnings(jobs.byPath.get(path) ?? [], path);
-  if (branch && !branchDeleted) warnings.push(`could not delete branch ${branch}`);
   const after = { branch_deleted: branchDeleted, cd_target: cdTarget, warnings };
   return { removed: true, forced: force, name, branch, path, ...after };
 }
@@ -389,6 +415,47 @@ function mergedKeepReason(repo: Repo, wt: GitWorktree, jobs: JobsRead, lookup: W
   return null;
 }
 
+type Sweep = { repo: Repo; jobs: JobsRead; prs: Map<string, WtPrLookupResult>; out: WtCleanupMergedResult };
+
+/** The worktree as git sees it now, or why it must be kept because it changed since the snapshot `snap`. */
+function reverify(sweep: Sweep, snap: GitWorktree, fresh: GitWorktree | undefined): GitWorktree | string {
+  if (!fresh) return "worktree is no longer registered";
+  if (fresh.branch !== snap.branch) return "branch changed during the sweep";
+  const head = fresh.prunable ? fresh.head : git.currentHead(fresh.path, sweep.repo.env);
+  if (head !== snap.head) return `HEAD moved during the sweep (now ${head ? short(head) : "unreadable"})`;
+  return { ...fresh, head };
+}
+
+function sweepOne(sweep: Sweep, snap: GitWorktree, fresh: GitWorktree | undefined, opts: WtCleanupMergedOptions) {
+  const { repo, out } = sweep;
+  const { mainRoot } = repo.info;
+  const [name, path, branch] = [wtName(snap), snap.path, snap.branch];
+  const lookup = branch ? sweep.prs.get(branch) : undefined;
+  const wt = reverify(sweep, snap, fresh);
+  const reason = typeof wt === "string" ? wt : mergedKeepReason(repo, wt, sweep.jobs, lookup);
+  const pr = lookup?.ok ? lookup.pr : null;
+  if (reason || typeof wt === "string" || !branch || !pr || !wt.head) {
+    out.kept.push({ name, path, branch, reason: reason ?? "no pull request" });
+    return;
+  }
+  if (out.dry_run) {
+    out.removed.push({ name, path, branch, pr: pr.number, branch_deleted: false });
+    return;
+  }
+  const cdTarget = cdTargetFor(repo, wt, wt.prunable ? null : git.readWtOrigin(path, repo.env));
+  if (cdTarget) opts.beforeRemove?.(mainRoot);
+  try {
+    git.deleteLinkedWorktree(mainRoot, path, { prunable: wt.prunable }, repo.env);
+  } catch (error) {
+    out.kept.push({ name, path, branch, reason: `git refused to remove it: ${messageOf(error)}` });
+    return;
+  }
+  out.cd_target = cdTarget ?? out.cd_target;
+  const branchDeleted = deleteBranch(repo, branch, wt.head, out.warnings);
+  out.removed.push({ name, path, branch, pr: pr.number, branch_deleted: branchDeleted });
+  out.warnings.push(...lingeringWarnings(sweep.jobs.byPath.get(path) ?? [], wt));
+}
+
 /** Remove every linked worktree whose clean HEAD is contained in its branch's merged pull request. */
 export async function wtCleanupMergedOp(opts: WtCleanupMergedOptions): Promise<WtCleanupMergedResult> {
   const repo = openRepo(opts);
@@ -407,35 +474,14 @@ export async function wtCleanupMergedOp(opts: WtCleanupMergedOptions): Promise<W
   const jobs = readJobs(resolveStateDir(repo.env, opts.stateDir, opts.home), repo.worktrees);
   const linked = repo.worktrees.filter((wt) => !wt.isMain);
   const branches = linked.flatMap((wt) => (wt.branch ? [wt.branch] : []));
-  const prs = branches.length ? await lookupPrs(mainRoot, branches, repo.env, opts.signal) : null;
-  if (prs?.warning) out.warnings.push(prs.warning);
-  for (const wt of linked) {
+  const lookups = branches.length ? await lookupPrs(mainRoot, branches, repo.env, opts.signal) : null;
+  if (lookups?.warning) out.warnings.push(lookups.warning);
+  const sweep: Sweep = { repo, jobs, prs: lookups?.results ?? new Map(), out };
+  // INVARIANT: the fetch and lookups take seconds, so each worktree is re-read from git just before it is judged.
+  const fresh = new Map(git.listGitWorktrees(mainRoot, repo.env).map((wt) => [wt.path, wt]));
+  for (const snap of linked) {
     if (opts.signal?.aborted) throw new WtError("wt cleanup --merged was cancelled", 1);
-    const [name, path, branch] = [wtName(wt), wt.path, wt.branch];
-    const lookup = branch ? prs?.results.get(branch) : undefined;
-    const reason = mergedKeepReason(repo, wt, jobs, lookup);
-    const pr = lookup?.ok ? lookup.pr : null;
-    if (reason || !branch || !pr) {
-      out.kept.push({ name, path, branch, reason: reason ?? "no pull request" });
-      continue;
-    }
-    if (out.dry_run) {
-      out.removed.push({ name, path, branch, pr: pr.number, branch_deleted: false });
-      continue;
-    }
-    const origin = wt.prunable ? null : git.readWtOrigin(path, repo.env);
-    const cdTarget = cdTargetFor(repo, wt, origin);
-    if (cdTarget) opts.beforeRemove?.(mainRoot);
-    try {
-      git.deleteLinkedWorktree(mainRoot, path, { prunable: wt.prunable }, repo.env);
-    } catch (error) {
-      out.kept.push({ name, path, branch, reason: `git refused to remove it: ${messageOf(error)}` });
-      continue;
-    }
-    out.cd_target = cdTarget ?? out.cd_target;
-    const branchDeleted = git.deleteLocalBranch(mainRoot, branch, repo.env);
-    out.removed.push({ name, path, branch, pr: pr.number, branch_deleted: branchDeleted });
-    out.warnings.push(...lingeringWarnings(jobs.byPath.get(path) ?? [], path));
+    sweepOne(sweep, snap, fresh.get(snap.path), opts);
   }
   if (!out.dry_run && out.removed.length) git.removeEmptyRepoDir(repo.root, repo.info.repoName);
   return out;

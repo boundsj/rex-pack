@@ -22,21 +22,26 @@ import { DIST_CLI } from "../helpers/mcp-harness.ts";
 // biome-ignore lint/suspicious/noExplicitAny: CLI JSON output is asserted field by field.
 type Json = any;
 type Run = { code: number | null; stdout: string; stderr: string; json: Json };
-type Pr = { number: number; state: string; headRefOid: string; headRefName?: string };
+type Pr = { number: number; state: string; headRefOid: string; headRefName?: string; commitIn?: string };
 
 const GIT_ID = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
 const SCRUBBED =
   /^(WT_HOME$|REX_BLOCK$|REX_SESSION|REX_PACK_PARENT|REX_PACK_WT_DIRECTIVE_FILE$|GIT_|ANTHROPIC_|CLAUDE)/;
 
-// Answers `gh auth status` and `gh pr view BRANCH --json ...` from prs.json in its own folder.
+// Answers `gh auth status` and `gh pr view BRANCH --json ...` from prs.json in its own folder; FAKE_GH_STDERR
+// makes every lookup fail with that text, and a PR's commitIn makes the lookup commit in that folder first.
 const FAKE_GH = `
+const { execFileSync } = require("node:child_process");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const [cmd, sub, branch] = process.argv.slice(2);
 if (cmd === "auth" && sub === "status") process.exit(0);
 if (cmd !== "pr" || sub !== "view") process.exit(2);
+if (process.env.FAKE_GH_STDERR) { process.stderr.write(process.env.FAKE_GH_STDERR + "\\n"); process.exit(1); }
 const pr = JSON.parse(readFileSync(join(__dirname, "prs.json"), "utf8"))[branch];
 if (!pr) { process.stderr.write("no pull requests found for branch " + branch + "\\n"); process.exit(1); }
+const id = ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+if (pr.commitIn) execFileSync("git", ["-C", pr.commitIn, ...id, "commit", "-q", "--allow-empty", "-m", "late"]);
 const out = { url: "https://example.com/pull/" + pr.number, isDraft: false, headRefName: branch, ...pr };
 process.stdout.write(JSON.stringify(out));
 `;
@@ -213,6 +218,8 @@ test("wt NAME writes only into an existing directive file and then prints nothin
   const again = await w.cli(["wt", "feat/dir"], w.repo, { REX_PACK_WT_DIRECTIVE_FILE: stale });
   assert.equal(again.stdout, `${w.wtDir("feat--dir")}\n`, "a stale variable falls back to stdout");
   assert.equal(existsSync(stale), false, "and never creates the file");
+  const folder = await w.cli(["wt", "feat/dir"], w.repo, { REX_PACK_WT_DIRECTIVE_FILE: w.tmp });
+  assert.equal(folder.stdout, `${w.wtDir("feat--dir")}\n`, "a folder falls back to stdout too");
 });
 
 test("wt list and ls show state, pull requests, and matching jobs without creating state", async (t) => {
@@ -394,6 +401,118 @@ test("wt cleanup --merged removes only clean worktrees contained in a merged PR"
 
   assert.equal((await w.cli(["wt", "cleanup", "--merged", "feat/open"])).code, 2);
   assert.equal((await w.cli(["wt", "cleanup", "--merged", "-f"])).code, 2);
+});
+
+test("wt cleanup --merged keeps a worktree that gains a commit while pull requests are looked up", async (t) => {
+  const w = world(t);
+  const race = await w.enter("feat/race");
+  const before = w.commit(race, "r.txt");
+  w.prs({ "feat/race": { number: 9, state: "MERGED", headRefOid: before, commitIn: race } });
+  const run = await w.cli(["wt", "cleanup", "--merged", "--json"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(run.json.removed, []);
+  assert.match(run.json.kept[0]?.reason ?? "", /HEAD moved during the sweep/);
+  const after = w.git(race, "rev-parse", "HEAD");
+  assert.notEqual(after, before, "the late commit landed in the kept worktree");
+  assert.equal(w.git(w.repo, "rev-parse", "refs/heads/feat/race"), after, "and the branch still holds it");
+});
+
+test("wt cleanup --merged keeps unknown PR heads, locked, and detached worktrees with their reasons", async (t) => {
+  const w = world(t);
+  const head = (dir: string) => w.git(dir, "rev-parse", "HEAD");
+  const unknown = await w.enter("feat/unknown");
+  w.commit(unknown, "x.txt");
+  const locked = await w.enter("feat/locked");
+  w.git(w.repo, "worktree", "lock", locked);
+  const detached = await w.enter("feat/det");
+  w.git(detached, "checkout", "-q", "--detach");
+  w.prs({
+    "feat/unknown": { number: 1, state: "MERGED", headRefOid: "f".repeat(40) },
+    "feat/locked": { number: 2, state: "MERGED", headRefOid: head(locked) },
+  });
+  const run = await w.cli(["wt", "cleanup", "--merged", "--json"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(run.json.removed, []);
+  const kept = new Map(run.json.kept.map((k: Json) => [k.name, k.reason]));
+  assert.match(String(kept.get("feat/unknown")), /PR #1 head \(f{12}\) is not available locally/);
+  assert.equal(kept.get("feat/locked"), "worktree is locked");
+  assert.equal(kept.get("feat--det"), "detached HEAD (no branch)");
+  for (const dir of [unknown, locked, detached]) assert.ok(existsSync(dir), dir);
+});
+
+test("wt NAME from a linked worktree branches from its HEAD, and a prunable match is recreated", async (t) => {
+  const w = world(t);
+  const parent = await w.enter("feat/parent");
+  const parentHead = w.commit(parent, "p.txt");
+  const child = await w.cli(["wt", "feat/child", "--json"], parent);
+  assert.equal(child.code, 0, child.stderr);
+  assert.equal(child.json.base, parentHead);
+  assert.equal(w.git(w.wtDir("feat--child"), "rev-parse", "HEAD"), parentHead);
+
+  const gone = await w.enter("feat/gone");
+  rmSync(gone, { recursive: true, force: true });
+  const back = await w.cli(["wt", "feat/gone", "--json"]);
+  assert.equal(back.code, 0, back.stderr);
+  assert.equal(back.json.created, true);
+  assert.equal(back.json.branch_existed, true);
+  assert.ok(existsSync(join(gone, "sub", "a.txt")), "the worktree is checked out again");
+});
+
+test("wt cleanup accepts work merged into the branch upstream or the wt-origin HEAD, ahead of main", async (t) => {
+  const w = world(t);
+  const up = await w.enter("feat/up");
+  w.git(w.repo, "branch", "integration", w.commit(up, "u.txt"));
+  w.git(up, "branch", "-q", "--set-upstream-to=integration");
+  const base = await w.enter("feat/base");
+  w.commit(base, "b.txt");
+  const leaf = await w.enter("feat/leaf", base);
+  w.commit(leaf, "l.txt");
+  w.git(base, "merge", "-q", "--ff-only", "feat/leaf");
+  for (const name of ["feat/up", "feat/leaf"]) {
+    const run = await w.cli(["wt", "cleanup", name, "--json"]);
+    assert.equal(run.code, 0, `${name}: ${run.stdout}${run.stderr}`);
+    assert.equal(run.json.branch_deleted, true, name);
+  }
+  assert.equal(existsSync(up) || existsSync(leaf), false);
+});
+
+test("wt refuses a submodule checkout with exit 2", async (t) => {
+  const w = world(t);
+  const lib = join(w.root, "lib");
+  w.git(w.root, "init", "-q", "-b", "main", lib);
+  w.commit(lib, "lib.txt");
+  w.git(w.repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib");
+  const run = await w.cli(["wt", "feat/sub"], join(w.repo, "lib"));
+  assert.equal(run.code, 2, run.stdout + run.stderr);
+  assert.match(run.stderr, /not in a standard git checkout/);
+});
+
+test("wt help flags, --from help as a ref, and a repo without a GitHub remote", async (t) => {
+  const w = world(t);
+  for (const args of [["list", "--help"], ["ls", "-h"], ["cleanup", "-h"], ["init", "--help"], ["help"]]) {
+    const run = await w.cli(["wt", ...args]);
+    assert.equal(run.code, 0, `${args.join(" ")}: ${run.stderr}`);
+    assert.match(run.stdout, /^rex-pack wt: git worktrees/, args.join(" "));
+  }
+  const fromHelp = await w.cli(["wt", "feat/h", "--from", "help"]);
+  assert.equal(fromHelp.code, 2);
+  assert.match(fromHelp.stderr, /"help" does not name a commit/);
+  assert.equal(fromHelp.stdout, "");
+
+  await w.enter("feat/one");
+  await w.enter("feat/two");
+  const FAKE_GH_STDERR =
+    "none of the git remotes configured for this repository point to a known GitHub host. " +
+    "To tell gh about a new GitHub host, please use `gh auth login`";
+  const listed = await w.cli(["wt", "list"], w.repo, { FAKE_GH_STDERR });
+  assert.equal(listed.code, 0, listed.stderr);
+  const warnings = listed.stdout.split("\n").filter((line) => line.startsWith("warning:"));
+  assert.deepEqual(warnings, ["warning: pull request status unavailable: this repository has no GitHub remote"]);
+  const asJson = await w.cli(["wt", "list", "--json"], w.repo, { FAKE_GH_STDERR: "no git remotes found" });
+  assert.deepEqual(
+    asJson.json.worktrees.map((e: Json) => e.pr_error),
+    [null, "this repository has no GitHub remote", "this repository has no GitHub remote"],
+  );
 });
 
 const zsh = spawnSync("zsh", ["-fc", "true"]).status === 0;
