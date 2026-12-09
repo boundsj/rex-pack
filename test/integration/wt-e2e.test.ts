@@ -90,8 +90,8 @@ function world(t: TestContext, extraPath = "") {
   });
   const git = (dir: string, ...args: string[]) =>
     execFileSync("git", ["-C", dir, ...GIT_ID, ...args], { encoding: "utf8", env }).trim();
-  const commit = (dir: string, file: string) => {
-    writeFileSync(join(dir, file), `${file}\n`);
+  const commit = (dir: string, file: string, contents: string | Buffer = `${file}\n`) => {
+    writeFileSync(join(dir, file), contents);
     git(dir, "add", ".");
     git(dir, "commit", "-q", "-m", file);
     return git(dir, "rev-parse", "HEAD");
@@ -371,6 +371,26 @@ test("wt cleanup keeps a branch checked out in another worktree", async (t) => {
   assert.equal(w.git(w.repo, "symbolic-ref", "HEAD"), "refs/heads/main");
 });
 
+test("wt cleanup keeps the branch of an active bisect in another worktree", async (t) => {
+  const w = world(t);
+  const good = w.git(w.repo, "rev-parse", "HEAD");
+  w.commit(w.repo, "middle.txt");
+  const tip = w.commit(w.repo, "tip.txt");
+  const topic = await w.enter("topic");
+  w.git(topic, "bisect", "start", tip, good);
+  assert.equal(w.git(topic, "branch", "--show-current"), "");
+  const copy = w.wtDir("copy");
+  w.git(w.repo, "worktree", "add", "-q", "--force", copy, "topic");
+
+  const run = await w.cli(["wt", "cleanup", "copy", "--json"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.json.removed, true);
+  assert.equal(run.json.branch_deleted, false);
+  assert.equal(w.git(w.repo, "rev-parse", "refs/heads/topic"), tip);
+  w.git(topic, "bisect", "reset");
+  assert.equal(w.git(topic, "symbolic-ref", "HEAD"), "refs/heads/topic");
+});
+
 test("wt cleanup reports the Git error when an unchanged branch has a ref lock", async (t) => {
   const w = world(t);
   const topic = await w.enter("topic");
@@ -448,6 +468,43 @@ test("job cleanup keeps a surviving worker branch with a late unintegrated commi
   assert.equal(cleaned.json[0].worktree, "removed");
   assert.equal(w.git(w.repo, "branch", "--list", branch), "");
 });
+
+for (const [file, contents] of [
+  ["café.txt", "coffee\n"],
+  ["large.bin", Buffer.alloc(2 * 1024 * 1024)],
+] as const) {
+  test(`job cleanup keeps the surviving branch until ${file} matches the origin`, async (t) => {
+    const w = world(t);
+    const id = "job-gone";
+    const branch = `rex-pack/${id}`;
+    const path = await w.enter(branch);
+    const base = w.git(path, "rev-parse", "HEAD");
+    const head = w.commit(path, file, contents);
+    w.git(w.repo, "worktree", "remove", path);
+    w.seedJob(id, path, "done", { branch, base_commit: base, origin_dir: w.repo });
+    const cleanup = () => w.cli(["cleanup", id], w.repo, { REX_BLOCK: "block:parent" });
+
+    const kept = await cleanup();
+    assert.equal(kept.code, 1, kept.stdout + kept.stderr);
+    assert.equal(kept.json[0].worktree, "kept");
+    assert.equal(kept.json[0].reason, `not yet in ${w.repo}: ${file}`);
+    assert.equal(w.git(w.repo, "rev-parse", branch), head);
+
+    const onDisk = join(w.repo, file);
+    const different = Buffer.from(contents);
+    different[0] = 0xff;
+    writeFileSync(onDisk, different);
+    const mismatch = await cleanup();
+    assert.equal(mismatch.code, 1, mismatch.stdout + mismatch.stderr);
+    assert.equal(w.git(w.repo, "rev-parse", branch), head);
+
+    writeFileSync(onDisk, contents);
+    const cleaned = await cleanup();
+    assert.equal(cleaned.code, 0, cleaned.stdout + cleaned.stderr);
+    assert.equal(cleaned.json[0].worktree, "removed");
+    assert.equal(w.git(w.repo, "branch", "--list", branch), "");
+  });
+}
 
 test("wt cleanup requires force to remove a detached worktree", async (t) => {
   const w = world(t);
@@ -717,6 +774,41 @@ test("wt NAME from a linked worktree branches from its HEAD, and a prunable matc
   assert.equal(back.json.created, true);
   assert.equal(back.json.branch_existed, true);
   assert.ok(existsSync(join(gone, "sub", "a.txt")), "the worktree is checked out again");
+});
+
+test("wt refuses to recreate a prunable detached worktree and preserves its HEAD", async (t) => {
+  const w = world(t);
+  const path = w.wtDir("saved");
+  w.git(w.repo, "worktree", "add", "-q", "--detach", path);
+  const head = w.commit(path, "unique.txt");
+  rmSync(path, { recursive: true });
+  const registrations = () => w.git(w.repo, "worktree", "list", "--porcelain");
+  const before = registrations();
+  assert.ok(before.includes(`worktree ${path}\nHEAD ${head}\ndetached\nprunable`));
+
+  const run = await w.cli(["wt", "saved"]);
+  assert.equal(run.code, 1, run.stderr + run.stdout);
+  assert.ok(run.stderr.includes(head), run.stderr);
+  assert.match(run.stderr, /rex-pack wt cleanup -f saved/);
+  assert.equal(registrations(), before);
+  assert.equal(existsSync(path), false);
+});
+
+test("wt keeps a prunable registration after an invalid --from", async (t) => {
+  const w = world(t);
+  const path = await w.enter("feat/saved");
+  const head = w.commit(path, "saved.txt");
+  rmSync(path, { recursive: true });
+  const registrations = () => w.git(w.repo, "worktree", "list", "--porcelain");
+  const before = registrations();
+  assert.ok(before.includes(`worktree ${path}\nHEAD ${head}\nbranch refs/heads/feat/saved\nprunable`));
+
+  for (const name of ["feat/saved", "feat--saved"]) {
+    const run = await w.cli(["wt", name, "--from", "no-such-ref"]);
+    assert.equal(run.code, 2, run.stderr + run.stdout);
+    assert.equal(registrations(), before, name);
+    assert.equal(existsSync(path), false, name);
+  }
 });
 
 test("wt cleanup accepts work merged into the branch upstream or the wt-origin HEAD, ahead of main", async (t) => {
