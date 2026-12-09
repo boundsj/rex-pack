@@ -117,6 +117,36 @@ rex-pack playbooks                    # what's saved, which one wins here, and a
 rex-pack playbook remove orchestrate  # delete one (--global for the global one)
 ```
 
+## 🌳 Worktrees: one place for people and workers
+
+`rex-pack wt` keeps every git worktree in one place: `~/.rex-pack/worktrees/<repo>/<name>`, where
+branch `feat/foo` lives in `feat--foo`. Workers started with `launch --worktree` land there too,
+named after their job id, so `wt list` shows yours and theirs side by side. It works in any
+terminal, no Rex pane needed. Set `REX_PACK_WORKTREES_DIR` (or `WT_HOME`) to move the root.
+
+For zsh, add this after `compinit` in `~/.zshrc`:
+
+```sh
+eval "$(rex-pack wt init zsh)"
+```
+
+Now `wt <name>` (or `rex-pack wt <name>`) changes folder into the worktree and remembers where you
+were in `WT_PREV_DIR`. `wt <name> <cmd...>` goes there and runs the command. `wt cleanup` brings
+you back to `WT_PREV_DIR` (or the checkout it came from), and `wt` tab-completes subcommands,
+worktrees, and branches. Add `--no-cd` (or set `WT_NO_CD=1`) to print the path instead.
+
+```sh
+wt feat/parser                    # create or enter it (branch from HEAD, or --from REF)
+wt feat/parser npm test           # go there and run the tests
+wt list                           # dirty state, PRs (via gh), and rex-pack jobs
+wt cleanup                        # remove this worktree and its branch, back to where you were
+wt cleanup --merged --dry-run     # preview clean worktrees whose PR merged
+```
+
+Cleanup refuses dirty, unmerged, or active-job worktrees unless you pass `--force`, and never
+removes the main checkout or a locked worktree. Agents get the same worktrees and safety rules
+through the MCP `wt` tool (`list`, `create`, `cleanup`, `cleanup_merged`).
+
 ## 🔍 How it works
 
 rex-pack is a small CLI your agent calls. It doesn't run models or hold credentials. Rex does the
@@ -223,6 +253,10 @@ rex-pack usage                                        # how much each worker has
 rex-pack config set claude.model claude-opus-5-5      # save a default model
 rex-pack prune --dry-run                              # finished jobs older than 30 days, and the space they use
 rex-pack prune --older-than 30d                       # delete them (open panes and unmerged worktrees stay)
+rex-pack wt feat/parser --no-cd                       # create a worktree and print its path
+rex-pack wt feat/parser -- npm test                   # run a command in it (no shell integration needed)
+rex-pack wt list --json                               # every worktree, its PR, and its jobs
+rex-pack wt cleanup feat/parser                       # remove it and its branch (refuses if dirty or unmerged)
 ```
 
 `wait` exits **0** when everything is done, **10** if a worker needs you, **11** if one failed, and

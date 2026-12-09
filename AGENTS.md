@@ -6,8 +6,9 @@ Run `npm run check && npm test` before you call work done. For MCP changes, also
 
 ## Workflow
 
-- Put git worktrees in `.worktrees/` at the repo root (`git worktree add .worktrees/<name> -b <branch>`).
-  It is git-ignored. Don't create worktrees anywhere else.
+- Create or enter worktrees with `rex-pack wt <name>` (or the MCP `wt` tool); they live in
+  `~/.rex-pack/worktrees/<repo>/<name>` beside worker worktrees (`launch --worktree`). Clean up with
+  `rex-pack wt cleanup <name>` (or `--merged`). Don't create them by hand with `git worktree add`.
 - Run `git push` as its own standalone command (never chained with `&&`, `;`, or `cd ... &&`) so
   prefix-based permission allowlists match it.
 - Use `.agent-artifacts/<branch-or-task>/` at the repo root as a git-ignored scratchpad for notes,
