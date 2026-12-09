@@ -169,8 +169,9 @@ More detail: [how it works](docs/how-it-works.md) and
 - **Some agents can't take ask-first.** Grok and Pi act with your full user permissions, OpenCode
   follows its own broad permission rules, and `agy` over ACP lets agy's own allow rules and
   `toolPermission` settings take precedence over ACP's `default` mode. Give Grok, Pi, and OpenCode
-  only work you'd run yourself; rex-pack refuses `approvals: ask` for all four rather than pretend
-  (for `agy`, use `rex-pack config set agy.transport pane` for ask-first).
+  only work you'd run yourself; rex-pack refuses `approvals: ask` for them rather than pretend.
+  `agy` with `approvals: ask` runs on its pane transport instead, unless `agy.transport` is pinned
+  to `structured`.
 - **Workers share your checkout, politely.** Each brief tells the worker other agents may be in
   the same folder, to change only its task's files, and to leave git alone. Your agent reviews and
   integrates. Ask for worktrees when tasks overlap.

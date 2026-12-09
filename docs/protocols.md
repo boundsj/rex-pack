@@ -63,10 +63,12 @@ suffixed IDs such as `gemini-4-neon-xhigh` split into the base model (`gemini-4-
 `thought_level` (`xhigh`). Passing `-e` now works over ACP; if a model suffix disagrees with an
 explicit `-e` or saved effort, rex-pack fails with `model_unavailable` before any prompt rather
 than guessing. `approvals: auto` maps onto ACP's `mode: auto`, verified from
-`session/set_config_option` (re-checking any requested model and effort afterwards; business and
-enterprise accounts without `auto` mode fail closed). `approvals: ask` is refused over ACP because
-agy's own allow rules and `toolPermission` settings (`always-proceed`, `proceed-in-sandbox`) take
-precedence over ACP's `default` mode; use `rex-pack config set agy.transport pane` for ask-first.
+`session/set_config_option` (re-checking any requested model and effort afterwards; accounts or
+environments without `auto` mode, such as business and enterprise plans, accounts it has not
+rolled out to, or hosts without the OS terminal sandbox, fail closed with a hint to use the pane
+transport). `approvals: ask` runs agy on the pane transport, and is refused if `agy.transport` is
+pinned to `structured`, because agy's own allow rules and `toolPermission` settings
+(`always-proceed`, `proceed-in-sandbox`) take precedence over ACP's `default` mode.
 Escalations arrive on `session/request_permission`, where only built-in `write_file`/`edit_file`
 calls targeting the canonical report path are auto-approved. The job folder is shared via
 `additionalDirectories` (session open fails if `agy acp` does not advertise it, directing you to

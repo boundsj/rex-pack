@@ -46,7 +46,7 @@ import type { OpenPane, Rex } from "../../src/rex.ts";
 import { Job } from "../../src/store.ts";
 import { processInfo } from "../../src/sys/process.ts";
 import { HostTransport } from "../../src/transports/host.ts";
-import { resolveWorker } from "../../src/workers.ts";
+import { listWorkers, resolveWorker } from "../../src/workers.ts";
 import { type FakeClaudeScript, fakeClaudeCli, PLAN_AUTH_STATUS } from "../helpers/fake-claude-cli.ts";
 
 const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
@@ -1259,7 +1259,10 @@ test(
 
     for (const name of ["agy-mode-refused", "agy-no-auto-mode"] as const) {
       const refused = harness(t, "agy", { name, prompts: [], approvals: "auto" });
-      await assert.rejects(refused.session.open(), { class: "provider", message: /mode auto/ });
+      await assert.rejects(refused.session.open(), {
+        class: "provider",
+        message: /mode auto.*rex-pack config set agy\.transport pane/,
+      });
     }
 
     const reset = harness(t, "agy", {
@@ -1301,12 +1304,12 @@ test(
       ],
     );
     assert.deepEqual(
-      h.drafts.map(({ nativeId, kind, command }) => ({ nativeId, kind, command })),
+      h.drafts.map(({ nativeId, kind, command, cwd }) => ({ nativeId, kind, command, cwd })),
       [
-        { nativeId: '"3"', kind: "file_change", command: undefined },
-        { nativeId: '"4"', kind: "command", command: "date" },
-        { nativeId: '"5"', kind: "file_change", command: undefined },
-        { nativeId: '"6"', kind: "file_change", command: undefined },
+        { nativeId: '"3"', kind: "file_change", command: undefined, cwd: undefined },
+        { nativeId: '"4"', kind: "command", command: "date", cwd: "/fixture/sub" },
+        { nativeId: '"5"', kind: "file_change", command: undefined, cwd: undefined },
+        { nativeId: '"6"', kind: "file_change", command: undefined, cwd: undefined },
       ],
     );
     const log = readFileSync(join(h.dirs.jobDir, "approvals.log"), "utf8").trim().split("\n");
@@ -1407,13 +1410,20 @@ test(
   },
 );
 
-test("agy: worker defaults to structured ACP (refusing ask), while pane transport supports ask without effort", () => {
+test("agy: worker defaults to structured ACP, ask falls back to pane unless structured is pinned", () => {
   const acp = resolveWorker("agy", {}, "gemini-4-neon-xhigh", "xhigh");
   assert.equal(acp.transport, "structured");
   assert.equal(acp.model, "gemini-4-neon-xhigh");
   assert.equal(acp.effort, "xhigh");
+  for (const config of [{}, { workers: { agy: { approvals: "ask" as const } } }]) {
+    const ask = resolveWorker("agy", config, undefined, undefined, config.workers ? undefined : "ask");
+    assert.equal(ask.transport, "pane");
+    assert.equal(ask.approvals, "ask");
+    assert.equal(ask.launchDetail, "agy: approvals ask requires the pane transport");
+  }
+  assert.ok(listWorkers({ workers: { agy: { approvals: "ask" } } }).some((w) => w.name === "agy"));
   assert.throws(
-    () => resolveWorker("agy", {}, undefined, undefined, "ask"),
+    () => resolveWorker("agy", { workers: { agy: { transport: "structured" } } }, undefined, undefined, "ask"),
     /does not provide ask-first approvals over ACP; use `rex-pack config set agy\.transport pane` for ask-first/,
   );
 

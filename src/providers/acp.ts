@@ -19,6 +19,7 @@ export interface AcpAgent {
   addJobDirectory?: true | { required: string };
   splitModelEffort?: boolean;
   approvalModes?: Partial<Record<Approvals, string>>;
+  modeUnavailableHint?: string; // Appended when the approvals mode cannot be selected.
   disableProjectConfig?: boolean; // Suppress OpenCode project config (plugins, MCP servers) unless hooks are trusted.
   hasProjectCode?: (workdir: string) => boolean; // Fail closed when project code cannot be suppressed at launch.
   reportWriteTarget?: (input: Record<string, unknown>) => unknown;
@@ -272,7 +273,13 @@ export class AcpSession implements ProviderSession {
         );
       }
       if (targetMode !== null) {
-        config = await this.select(rpc, ready.sessionId, config, MODE, targetMode);
+        const hint = this.agent.modeUnavailableHint;
+        config = await this.select(rpc, ready.sessionId, config, MODE, targetMode).catch((error: unknown) => {
+          const failure = error as Partial<Failure>;
+          throw hint && typeof failure.class === "string"
+            ? { ...failure, message: `${failure.message}; ${hint}` }
+            : error;
+        });
         if (model !== null && find(config, MODEL)?.currentValue !== model) {
           throw configFailure(MODEL.failureClass, `ACP did not keep ${MODEL.configId} ${model}`);
         }
@@ -462,7 +469,8 @@ export class AcpSession implements ProviderSession {
     const kind = toolCall.kind === "execute" ? "command" : toolCall.kind === "edit" ? "file_change" : "permission";
     const title = toolCall.title ?? toolCall.toolCallId;
     const cmd = commandText(input);
-    const commandInfo = cmd !== undefined ? { command: cmd, cwd: this.spec.workdir } : {};
+    const cwd = typeof input.Cwd === "string" && isAbsolute(input.Cwd) ? input.Cwd : this.spec.workdir;
+    const commandInfo = cmd !== undefined ? { command: cmd, cwd } : {};
     const pathInfo = promptPaths.length ? { paths: promptPaths } : {};
     const draft = { ...ids, blocking: true, scope: "call", kind, title, ...commandInfo, ...pathInfo } as const;
     const decision = await this.hooks.request(draft, withdrawn);
