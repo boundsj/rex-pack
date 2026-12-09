@@ -110,19 +110,23 @@ export function createWorktree(dir: string, id: string, root: string, env: NodeJ
 
 /** Whether the branch's committed changes are in the origin's files, however they got there (dirty: not yet). */
 export function integration(wt: Worktree): { integrated: boolean; reason: string } {
-  if (!existsSync(wt.path)) return { integrated: true, reason: "worktree already gone" };
-  const dirty = git(wt.path, "status", "--porcelain");
-  if (dirty) return { integrated: false, reason: `uncommitted changes in ${wt.path}:\n${dirty}` };
-  const changed = git(wt.origin, "diff", "--name-only", "--no-renames", wt.base, wt.branch).split("\n").filter(Boolean);
-  const missing = changed.filter((f) => !sameAsBranch(wt, f));
+  if (existsSync(wt.path)) {
+    const dirty = git(wt.path, "status", "--porcelain");
+    if (dirty) return { integrated: false, reason: `uncommitted changes in ${wt.path}:\n${dirty}` };
+  } else if (!branchExists(wt.origin, wt.branch)) {
+    return { integrated: true, reason: "worktree already gone" };
+  }
+  const ref = `refs/heads/${wt.branch}`;
+  const changed = git(wt.origin, "diff", "--name-only", "--no-renames", wt.base, ref, "--").split("\n").filter(Boolean);
+  const missing = changed.filter((file) => !sameAsBranch(wt.origin, ref, file));
   if (missing.length) return { integrated: false, reason: `not yet in ${wt.origin}: ${missing.join(", ")}` };
   const reason = changed.length ? `all ${changed.length} changed file(s) are in ${wt.origin}` : "no changes";
   return { integrated: true, reason };
 }
 
-function sameAsBranch(wt: Worktree, file: string): boolean {
-  const onDisk = join(wt.origin, file);
-  const want = gitShow(wt.origin, `${wt.branch}:${file}`);
+function sameAsBranch(origin: string, ref: string, file: string): boolean {
+  const onDisk = join(origin, file);
+  const want = gitShow(origin, `${ref}:${file}`);
   if (want === null) return !existsSync(onDisk);
   return existsSync(onDisk) && readFileSync(onDisk).equals(want);
 }
@@ -137,8 +141,10 @@ function gitShow(dir: string, spec: string): Buffer | null {
 
 /** Remove the worktree and its branch. Call only after integration() says so, or on --force. */
 export function removeWorktree(wt: Worktree, force = false): void {
-  if (existsSync(wt.path)) git(wt.origin, "worktree", "remove", ...(force ? ["--force"] : []), wt.path);
-  else git(wt.origin, "worktree", "prune");
+  const matches = (entry: GitWorktree) => entry.path === wt.path && entry.branch === wt.branch;
+  if (existsSync(wt.path) || listGitWorktrees(wt.origin, process.env).some(matches)) {
+    deleteLinkedWorktree(wt.origin, wt.path, { force }, process.env);
+  }
   try {
     git(wt.origin, "branch", "-D", wt.branch);
   } catch {
@@ -224,8 +230,12 @@ export function listGitWorktrees(mainRoot: string, env: NodeJS.ProcessEnv): GitW
   return out;
 }
 
-export const branchExists = (mainRoot: string, branch: string, env: NodeJS.ProcessEnv): boolean =>
-  gitTry(env, mainRoot, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`).status === 0;
+export function branchExists(mainRoot: string, branch: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const run = gitTry(env, mainRoot, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`);
+  if (run.status === 1) return false;
+  if (run.status !== 0) throw gitFailure(["show-ref"], run.error ?? run);
+  return true;
+}
 
 export const isWorktreeDirty = (wtPath: string, env: NodeJS.ProcessEnv): boolean =>
   gitIn(env, wtPath, "status", "--porcelain") !== "";
@@ -289,8 +299,7 @@ export function deleteLinkedWorktree(
   opts: { force?: boolean; prunable?: boolean },
   env: NodeJS.ProcessEnv,
 ): void {
-  if (opts.prunable) gitIn(env, mainRoot, "worktree", "prune");
-  else gitIn(env, mainRoot, "worktree", "remove", ...(opts.force ? ["--force"] : []), wtPath);
+  gitIn(env, mainRoot, "worktree", "remove", ...(opts.force ? ["--force"] : []), wtPath);
 }
 
 export function deleteLocalBranch(mainRoot: string, branch: string, env: NodeJS.ProcessEnv): boolean {
@@ -309,15 +318,21 @@ export function deleteBranchAt(
   branch: string,
   expectedSha: string,
   env: NodeJS.ProcessEnv,
-): "deleted" | "moved" | "missing" {
-  const run = gitTry(env, mainRoot, "update-ref", "-d", `refs/heads/${branch}`, expectedSha);
-  if (run.status !== 0) return branchExists(mainRoot, branch, env) ? "moved" : "missing";
-  gitTry(env, mainRoot, "config", "--remove-section", `branch.${branch}`);
-  return "deleted";
-}
-
-export function pruneWorktrees(mainRoot: string, env: NodeJS.ProcessEnv): void {
-  gitIn(env, mainRoot, "worktree", "prune");
+): "deleted" | "moved" | "missing" | "in_use" | { status: "error"; message: string } {
+  try {
+    if (listGitWorktrees(mainRoot, env).some((wt) => wt.branch === branch)) return "in_use";
+    const ref = `refs/heads/${branch}`;
+    const run = gitTry(env, mainRoot, "update-ref", "-d", ref, expectedSha);
+    if (run.status !== 0) {
+      if (!branchExists(mainRoot, branch, env)) return "missing";
+      if (gitIn(env, mainRoot, "rev-parse", "--verify", ref) !== expectedSha) return "moved";
+      return { status: "error", message: gitFailure(["update-ref"], run.error ?? run).message };
+    }
+    gitTry(env, mainRoot, "config", "--remove-section", `branch.${branch}`);
+    return "deleted";
+  } catch (error) {
+    return { status: "error", message: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 /** Best effort: drop `<root>/<repo>` once its last worktree is gone; a non-empty or missing folder is left alone. */

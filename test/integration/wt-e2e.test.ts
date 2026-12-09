@@ -15,6 +15,7 @@ import {
 import { basename, join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { Job, type JobStatus, Store } from "../../src/store.ts";
+import { wtCleanupMergedOp, wtCleanupOp } from "../../src/wt-ops.ts";
 import { fakeClaudeCli } from "../helpers/fake-claude-cli.ts";
 import { fakeRexCli } from "../helpers/fake-rex-cli.ts";
 import { DIST_CLI } from "../helpers/mcp-harness.ts";
@@ -22,11 +23,18 @@ import { DIST_CLI } from "../helpers/mcp-harness.ts";
 // biome-ignore lint/suspicious/noExplicitAny: CLI JSON output is asserted field by field.
 type Json = any;
 type Run = { code: number | null; stdout: string; stderr: string; json: Json };
-type Pr = { number: number; state: string; headRefOid: string; headRefName?: string; commitIn?: string };
+type Pr = {
+  number: number;
+  state: string;
+  headRefOid: string;
+  headRefName?: string;
+  commitIn?: string;
+  startJob?: string;
+};
 
 const GIT_ID = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
 const SCRUBBED =
-  /^(WT_HOME$|REX_BLOCK$|REX_SESSION|REX_PACK_PARENT|REX_PACK_WT_DIRECTIVE_FILE$|GIT_|ANTHROPIC_|CLAUDE)/;
+  /^(WT_HOME$|REX_BLOCK$|REX_SESSION|REX_PACK_PARENT|REX_PACK_WT_DIRECTIVE_FILE$|GIT_|GH_REPO$|ANTHROPIC_|CLAUDE)/;
 
 // Answers `gh auth status` and `gh pr view BRANCH --json ...` from prs.json in its own folder; FAKE_GH_STDERR
 // makes every lookup fail with that text, and a PR's commitIn makes the lookup commit in that folder first.
@@ -37,11 +45,18 @@ const { join } = require("node:path");
 const [cmd, sub, branch] = process.argv.slice(2);
 if (cmd === "auth" && sub === "status") process.exit(0);
 if (cmd !== "pr" || sub !== "view") process.exit(2);
+if (process.env.GH_REPO !== undefined) { process.stderr.write("unexpected GH_REPO"); process.exit(1); }
 if (process.env.FAKE_GH_STDERR) { process.stderr.write(process.env.FAKE_GH_STDERR + "\\n"); process.exit(1); }
 const pr = JSON.parse(readFileSync(join(__dirname, "prs.json"), "utf8"))[branch];
 if (!pr) { process.stderr.write("no pull requests found for branch " + branch + "\\n"); process.exit(1); }
 const id = ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
 if (pr.commitIn) execFileSync("git", ["-C", pr.commitIn, ...id, "commit", "-q", "--allow-empty", "-m", "late"]);
+if (pr.startJob) {
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(join(process.env.REX_PACK_STATE_DIR, "jobs.sqlite"));
+  db.prepare("UPDATE jobs SET status = 'running' WHERE id = ?").run(pr.startJob);
+  db.close();
+}
 const out = { url: "https://example.com/pull/" + pr.number, isDraft: false, headRefName: branch, ...pr };
 process.stdout.write(JSON.stringify(out));
 `;
@@ -340,6 +355,154 @@ test("wt cleanup from inside the worktree returns to wt-origin and warns about l
   assert.deepEqual(json.json.warnings, []);
 });
 
+test("wt cleanup keeps a branch checked out in another worktree", async (t) => {
+  const w = world(t);
+  const head = w.git(w.repo, "rev-parse", "HEAD");
+  const copy = w.wtDir("copy");
+  w.git(w.repo, "worktree", "add", "-q", "--force", copy, "main");
+
+  const run = await w.cli(["wt", "cleanup", "copy", "--json"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.json.removed, true);
+  assert.equal(existsSync(copy), false);
+  assert.equal(run.json.branch_deleted, false);
+  assert.deepEqual(run.json.warnings, ["branch main is checked out in another worktree; kept it"]);
+  assert.equal(w.git(w.repo, "rev-parse", "--verify", "HEAD"), head);
+  assert.equal(w.git(w.repo, "symbolic-ref", "HEAD"), "refs/heads/main");
+});
+
+test("wt cleanup reports the Git error when an unchanged branch has a ref lock", async (t) => {
+  const w = world(t);
+  const topic = await w.enter("topic");
+  const head = w.git(topic, "rev-parse", "HEAD");
+  writeFileSync(join(w.repo, ".git", "refs", "heads", "topic.lock"), "");
+
+  const run = await w.cli(["wt", "cleanup", "topic", "--json"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.json.removed, true);
+  assert.equal(run.json.branch_deleted, false);
+  assert.match(run.json.warnings.join("\n"), /cannot lock ref 'refs\/heads\/topic'/);
+  assert.equal(w.git(w.repo, "rev-parse", "--verify", "refs/heads/topic"), head);
+});
+
+for (const merged of [false, true]) {
+  const args = merged ? ["--merged"] : ["parent"];
+  test(`wt cleanup ${args[0]} preserves a dirty, active nested worktree`, async (t) => {
+    const w = world(t);
+    const parent = await w.enter("parent");
+    writeFileSync(join(w.repo, ".git", "info", "exclude"), ".worktrees/\n");
+    const child = join(parent, ".worktrees", "child");
+    w.git(w.repo, "worktree", "add", "-q", "-b", "child", child);
+    const scratch = join(child, "unsaved.txt");
+    writeFileSync(scratch, "work in progress\n");
+    w.seedJob("job-child", child, "running");
+    assert.equal(w.git(parent, "status", "--porcelain"), "");
+    const head = w.git(parent, "rev-parse", "HEAD");
+    w.prs({ parent: { state: "MERGED", number: 1, headRefOid: head } });
+
+    const run = await w.cli(["wt", "cleanup", ...args, "--json"]);
+    assert.equal(run.code, merged ? 0 : 1, run.stderr + run.stdout);
+    const reason = `contains nested worktree ${child}; remove it first`;
+    if (merged) {
+      assert.deepEqual(run.json.removed, []);
+      assert.equal(run.json.kept.find((entry: Json) => entry.path === parent)?.reason, reason);
+    } else {
+      assert.equal(run.json.removed, false);
+      assert.ok(run.json.reasons.includes(reason), run.stdout);
+    }
+    assert.equal(readFileSync(scratch, "utf8"), "work in progress\n");
+    assert.equal(w.git(child, "branch", "--show-current"), "child");
+  });
+}
+
+test("job cleanup keeps a surviving worker branch with a late unintegrated commit", async (t) => {
+  const w = world(t);
+  const id = "job-late";
+  const branch = `rex-pack/${id}`;
+  const path = await w.enter(branch);
+  w.env.REX_BLOCK = "block:parent";
+  w.seedJob(id, path, "done", { branch, base_commit: w.git(path, "rev-parse", "HEAD"), origin_dir: w.repo });
+  let lateHead = "";
+  const result = wtCleanupOp({
+    cwd: path,
+    env: w.env,
+    beforeRemove: () => {
+      lateHead = w.commit(path, "late.txt");
+    },
+  });
+  assert.ok(result.removed);
+  assert.equal(result.branch_deleted, false);
+  assert.match(result.warnings.join("\n"), /moved past/);
+  assert.equal(existsSync(path), false);
+  assert.equal(w.git(w.repo, "rev-parse", branch), lateHead);
+
+  const kept = await w.cli(["cleanup", id]);
+  assert.equal(kept.code, 1, kept.stderr + kept.stdout);
+  assert.equal(kept.json[0].worktree, "kept");
+  assert.match(kept.json[0].reason, /not yet in .*: late\.txt/);
+  assert.equal(w.git(w.repo, "rev-parse", branch), lateHead);
+
+  w.git(w.repo, "merge", "-q", "--ff-only", branch);
+  const cleaned = await w.cli(["cleanup", id]);
+  assert.equal(cleaned.code, 0, cleaned.stderr + cleaned.stdout);
+  assert.equal(cleaned.json[0].worktree, "removed");
+  assert.equal(w.git(w.repo, "branch", "--list", branch), "");
+});
+
+test("wt cleanup requires force to remove a detached worktree", async (t) => {
+  const w = world(t);
+  const path = w.wtDir("detached");
+  w.git(w.repo, "worktree", "add", "-q", "--detach", path);
+  const head = w.git(path, "rev-parse", "HEAD");
+
+  const plain = await w.cli(["wt", "cleanup", "detached", "--json"]);
+  assert.equal(plain.code, 1, plain.stderr + plain.stdout);
+  assert.equal(plain.json.removed, false);
+  assert.ok(plain.json.reasons.includes("detached HEAD (no branch to protect commits; use --force to remove)"));
+  assert.equal(w.git(path, "rev-parse", "HEAD"), head);
+  const forced = await w.cli(["wt", "cleanup", "detached", "--force", "--json"]);
+  assert.equal(forced.code, 0, forced.stderr);
+  assert.equal(forced.json.branch_deleted, false);
+  assert.equal(existsSync(path), false);
+});
+
+test("wt cleanup keeps a commit made after the worktree detaches during cleanup", async (t) => {
+  const w = world(t);
+  const path = await w.enter("topic");
+  let lateHead = "";
+  const result = wtCleanupOp({
+    cwd: path,
+    env: w.env,
+    beforeRemove: () => {
+      w.git(path, "checkout", "-q", "--detach");
+      lateHead = w.commit(path, "late.txt");
+    },
+  });
+  assert.ok(!result.removed);
+  assert.ok(result.reasons.includes("detached HEAD (no branch to protect commits; use --force to remove)"));
+  assert.equal(w.git(path, "rev-parse", "HEAD"), lateHead);
+});
+
+test("wt list and cleanup omit a closed branchless job in a detached worktree", async (t) => {
+  const w = world(t);
+  const path = w.wtDir("detached");
+  w.git(w.repo, "worktree", "add", "-q", "--detach", path);
+  w.seedJob("job-closed", path, "done");
+  w.seedJob("job-open", path, "done", { block_id: "block:open" });
+
+  const listed = await w.cli(["wt", "list", "--json"]);
+  assert.equal(listed.code, 0, listed.stderr);
+  const entry = listed.json.worktrees.find((entry: Json) => entry.path === path);
+  assert.deepEqual(
+    entry.jobs.map((job: Json) => job.id),
+    ["job-open"],
+  );
+  const forced = await w.cli(["wt", "cleanup", "detached", "--force", "--json"]);
+  assert.equal(forced.code, 0, forced.stderr);
+  assert.equal(forced.json.warnings.length, 1);
+  assert.match(forced.json.warnings[0], /job-open/);
+});
+
 test("wt cleanup --merged removes only clean worktrees contained in a merged PR", async (t) => {
   const w = world(t);
   const head = (dir: string) => w.git(dir, "rev-parse", "HEAD");
@@ -416,6 +579,104 @@ test("wt cleanup --merged keeps a worktree that gains a commit while pull reques
   assert.notEqual(after, before, "the late commit landed in the kept worktree");
   assert.equal(w.git(w.repo, "rev-parse", "refs/heads/feat/race"), after, "and the branch still holds it");
 });
+
+test("wt cleanup --merged refreshes jobs after PR lookup", async (t) => {
+  const w = world(t);
+  const path = await w.enter("topic");
+  const head = w.git(path, "rev-parse", "HEAD");
+  w.seedJob("job-late", join(path, "sub"), "done");
+  w.prs({ topic: { number: 1, state: "MERGED", headRefOid: head, startJob: "job-late" } });
+
+  const run = await w.cli(["wt", "cleanup", "--merged", "--json"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(run.json.removed, []);
+  assert.equal(run.json.kept[0]?.reason, "active rex-pack job (job-late: running)");
+  assert.equal(w.git(path, "rev-parse", "HEAD"), head);
+});
+
+for (const failure of ["unreadable", "missing"]) {
+  test(`wt cleanup --merged keeps eligible worktrees when jobs.sqlite becomes ${failure} during removal`, async (t) => {
+    const w = world(t);
+    const first = await w.enter("a-first");
+    const later = await w.enter("b-later");
+    const head = w.git(w.repo, "rev-parse", "HEAD");
+    w.seedJob("job-later", later, "done");
+    w.prs({
+      "a-first": { number: 1, state: "MERGED", headRefOid: head },
+      "b-later": { number: 2, state: "MERGED", headRefOid: head },
+    });
+
+    const result = await wtCleanupMergedOp({
+      cwd: first,
+      env: w.env,
+      beforeRemove: () => {
+        const db = join(w.state, "jobs.sqlite");
+        if (failure === "missing") rmSync(db);
+        else writeFileSync(db, "invalid database");
+      },
+    });
+    assert.deepEqual(result.removed, []);
+    for (const path of [first, later]) {
+      const kept = result.kept.find((wt) => wt.path === path);
+      assert.match(kept?.reason ?? "", /cannot read .*jobs\.sqlite.*cannot rule out active rex-pack jobs/);
+      assert.equal(w.git(path, "rev-parse", "HEAD"), head);
+    }
+  });
+}
+
+test("wt cleanup --merged returns to main when the caller's wt-origin is also removed", async (t) => {
+  const w = world(t);
+  const parent = await w.enter("z-parent");
+  const child = await w.enter("a-child", parent);
+  const head = w.git(w.repo, "rev-parse", "HEAD");
+  w.prs({
+    "z-parent": { number: 1, state: "MERGED", headRefOid: head },
+    "a-child": { number: 2, state: "MERGED", headRefOid: head },
+  });
+
+  const run = await w.cli(["wt", "cleanup", "--merged", "--json"], child);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(run.json.removed.map((entry: Json) => entry.path).sort(), [child, parent].sort());
+  assert.equal(existsSync(parent) || existsSync(child), false);
+  assert.equal(run.json.cd_target, w.repo);
+});
+
+for (const action of ["merged cleanup", "recreation", "job cleanup"]) {
+  test(`${action} removes only the selected prunable registration`, async (t) => {
+    const w = world(t);
+    const target = await w.enter("topic");
+    const head = w.git(target, "rev-parse", "HEAD");
+    const keep = w.wtDir("detached");
+    w.git(w.repo, "worktree", "add", "-q", "--detach", keep);
+    const detachedHead = w.commit(keep, "unique.txt");
+    for (const path of [keep, target]) rmSync(path, { recursive: true });
+    const worktrees = () => w.git(w.repo, "worktree", "list", "--porcelain");
+    const detached = `worktree ${keep}\nHEAD ${detachedHead}\ndetached\nprunable`;
+    assert.ok(worktrees().includes(detached));
+
+    if (action === "merged cleanup") {
+      w.prs({ topic: { number: 1, state: "MERGED", headRefOid: head } });
+      const run = await w.cli(["wt", "cleanup", "--merged", "--json"]);
+      assert.equal(run.code, 0, run.stderr);
+      assert.deepEqual(
+        run.json.removed.map((entry: Json) => entry.path),
+        [target],
+      );
+      assert.equal(run.json.kept[0]?.path, keep);
+      assert.equal(worktrees().includes(`worktree ${target}\n`), false);
+    } else if (action === "recreation") {
+      assert.equal(await w.enter("topic"), target);
+      assert.equal(w.git(target, "rev-parse", "HEAD"), head);
+    } else {
+      w.seedJob("job-gone", target, "done", { branch: "topic", base_commit: head, origin_dir: w.repo });
+      const run = await w.cli(["cleanup", "job-gone"], w.repo, { REX_BLOCK: "block:parent" });
+      assert.equal(run.code, 0, run.stderr);
+      assert.equal(run.json[0].worktree, "removed");
+      assert.equal(worktrees().includes(`worktree ${target}\n`), false);
+    }
+    assert.ok(worktrees().includes(detached), "the kept registration still protects its detached commit");
+  });
+}
 
 test("wt cleanup --merged keeps unknown PR heads, locked, and detached worktrees with their reasons", async (t) => {
   const w = world(t);
@@ -516,6 +777,28 @@ test("wt help flags, --from help as a ref, and a repo without a GitHub remote", 
 });
 
 const zsh = spawnSync("zsh", ["-fc", "true"]).status === 0;
+
+test("wt list ignores an inherited GH_REPO when it looks up a PR", async (t) => {
+  const w = world(t);
+  const path = await w.enter("topic");
+  w.prs({ topic: { number: 17, state: "OPEN", headRefOid: w.git(path, "rev-parse", "HEAD") } });
+  const listed = await w.cli(["wt", "list", "--json"], w.repo, { GH_REPO: "example/other" });
+  assert.equal(listed.code, 0, listed.stderr);
+  const entry = listed.json.worktrees.find((entry: Json) => entry.path === path);
+  assert.equal(entry.pr_error, null);
+  assert.equal(entry.pr?.number, 17);
+});
+
+test("wt init zsh prints help without running the trailing command", {
+  skip: zsh ? false : "zsh is not on PATH",
+}, (t) => {
+  const w = world(t);
+  const script = 'eval "$(rex-pack wt init zsh)" && wt topic --help -- print -r CMD-RAN';
+  const run = spawnSync("zsh", ["-fc", script], { cwd: w.repo, env: w.env, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /^rex-pack wt: git worktrees/);
+  assert.doesNotMatch(run.stdout, /CMD-RAN/);
+});
 
 test("wt init zsh: the shell function cds, runs commands, parses shorthand, and returns on cleanup", {
   skip: zsh ? false : "zsh is not on PATH",

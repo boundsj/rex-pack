@@ -23,11 +23,13 @@ const NO_GITHUB = "this repository has no GitHub remote";
 const SHA_RE = /^[0-9a-f]{40,}$/i;
 const NO_PR_RE = /no pull requests? found/i;
 
-const ghEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({
-  ...cleanGitEnv(env),
-  GH_PROMPT_DISABLED: "1",
-  NO_COLOR: "1",
-});
+function ghEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const child = cleanGitEnv(env);
+  delete child.GH_REPO;
+  child.GH_PROMPT_DISABLED = "1";
+  child.NO_COLOR = "1";
+  return child;
+}
 
 function ghRun(mainRoot: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal) {
   return runSupervised("gh", args, {
