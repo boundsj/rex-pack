@@ -722,3 +722,147 @@ test("prune refuses linked state folders, never follows a row out of jobs/, and 
     assert.ok(existsSync(path), `${path} is intact`);
   assert.ok(existsSync(join(w.state, "jobs.sqlite")));
 });
+
+/** The host's events for a job, without asking the host or touching the row. */
+const hostEvents = (w: { state: string }, id: string): Json[] => {
+  const path = join(w.state, "hosts", id, "events.jsonl");
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+};
+/** Wait for a turn to end in the host's log; nothing reconciles the row meanwhile. */
+const turnEnded = (w: { state: string }, id: string, turn = 1) =>
+  until(
+    () => (hostEvents(w, id).some((e) => e.type === "turn.ended" && e.turn === turn) ? true : undefined),
+    `turn ${turn} end`,
+  );
+/** The row as SQLite holds it: `ls` reads the store and never reconciles. */
+const rowOf = async (w: { cli: (args: string[]) => Promise<Run> }, id: string): Promise<Json> =>
+  (await w.cli(["ls", "--all"])).json.find((job: Json) => job.id === id);
+
+test("result without a wait settles a finished structured turn to done and closes its pane", async (t) => {
+  const w = world(t, { turns: [report("unwaited report")] });
+  const job = await w.launch("claude");
+  await turnEnded(w, job.id);
+  assert.equal((await rowOf(w, job.id)).status, "running", "no wait has reconciled the row");
+
+  const read = await w.cli(["result", job.id]);
+  assert.equal(read.code, 0, read.stderr);
+  assert.match(read.stdout, /unwaited report/);
+  const row = await rowOf(w, job.id);
+  assert.equal(row.status, "done");
+  assert.equal(row.block_id, null);
+  assert.notEqual(row.finished_at, null);
+  assert.notEqual(row.native_session_id, null);
+  assert.equal(w.block(job.block_id)?.closed, true);
+  await until(() => (processGone(w.panePid(job.block_id)) ? true : undefined), "host exit");
+});
+
+test("result --keep without a wait settles the turn, keeps the pane, and a follow-up still works", async (t) => {
+  const w = world(t, { turns: [report("kept report"), report("follow-up report")] });
+  const job = await w.launch("claude");
+  await turnEnded(w, job.id);
+  const kept = await w.cli(["result", job.id, "--keep"]);
+  assert.equal(kept.code, 0, kept.stderr);
+  assert.match(kept.stdout, /kept report/);
+  const row = await rowOf(w, job.id);
+  assert.equal(row.status, "done");
+  assert.equal(row.block_id, job.block_id);
+  assert.equal(w.block(job.block_id)?.closed, false);
+  assert.equal(processGone(w.panePid(job.block_id)), false, "the host stays up for a follow-up");
+
+  const sent = await w.cli(["send", job.id, "one more thing"]);
+  assert.equal(sent.code, 0, sent.stderr);
+  await turnEnded(w, job.id, 2);
+  const final = await w.cli(["result", job.id]);
+  assert.equal(final.code, 0, final.stderr);
+  assert.match(final.stdout, /follow-up report/);
+  assert.equal((await rowOf(w, job.id)).status, "done");
+  assert.equal(w.block(job.block_id)?.closed, true);
+});
+
+test("result mid-turn: a running structured turn has no result, and a pane report leaves the row running", async (t) => {
+  const w = world(t);
+  w.variant("slow", [{ delayMs: 30_000 }]);
+  w.paneWorker("panes");
+  const slow = await w.launch("slow");
+  await until(() => (hostEvents(w, slow.id).some((e) => e.type === "turn.accepted") ? true : undefined), "turn 1");
+  const none = await w.cli(["result", slow.id]);
+  assert.equal(none.code, 1, none.stdout);
+  assert.match(none.stderr, /no result yet for \S+ \(status running\)/);
+  assert.equal((await rowOf(w, slow.id)).status, "running");
+  assert.equal(w.block(slow.block_id)?.closed, false);
+
+  const pane = await w.launch("panes");
+  await until(() => (existsSync(join(pane.job_dir, "result.md")) ? true : undefined), "the pane report");
+  const read = await w.cli(["result", pane.id]);
+  assert.equal(read.code, 0, read.stderr);
+  assert.match(read.stdout, /PANE REPORT/);
+  assert.equal((await rowOf(w, pane.id)).status, "running");
+  assert.equal(w.block(pane.block_id)?.closed, false, "a running row's pane stays open");
+});
+
+test("cleanup without a wait keeps a finished turn done and removes its worktree; a running one is cancelled", async (t) => {
+  const w = world(t);
+  w.variant("quick", [report("cleanup report")]);
+  w.variant("slow", [{ delayMs: 30_000 }]);
+  const quick = await w.launch("quick", "--worktree");
+  const slow = await w.launch("slow");
+  await turnEnded(w, quick.id);
+  await until(async () => ((await rowOf(w, slow.id)).status === "running" ? true : undefined), "running row");
+  assert.equal((await rowOf(w, quick.id)).status, "running", "no wait has reconciled the row");
+
+  const quickHost = w.panePid(quick.block_id);
+  const cleaned = await w.cli(["cleanup", quick.id]);
+  assert.equal(cleaned.code, 0, cleaned.stderr + cleaned.stdout);
+  assert.equal(w.block(quick.block_id)?.closed, true);
+  await until(() => (processGone(quickHost) ? true : undefined), "host exit");
+  assert.equal(existsSync(quick.workdir), false);
+  const row = await rowOf(w, quick.id);
+  assert.equal(row.status, "done", "a finished turn is not recorded as cancelled");
+  assert.equal(row.block_id, null);
+
+  const stopped = await w.cli(["cleanup", slow.id]);
+  assert.equal(stopped.code, 0, stopped.stderr + stopped.stdout);
+  assert.equal(w.block(slow.block_id)?.closed, true);
+  assert.equal((await rowOf(w, slow.id)).status, "cancelled");
+});
+
+test("result after a pane-typed turn reports and settles turn 1 but leaves the pane to the newer turn", async (t) => {
+  const w = world(t, { turns: [report("turn one report"), { delayMs: 30_000 }] });
+  const job = await w.launch("claude");
+  await turnEnded(w, job.id);
+  execFileSync(w.rex.rexBin, ["send", "-b", job.block_id], { input: "keep going\n" });
+  await until(
+    () =>
+      hostEvents(w, job.id).some((e) => e.type === "turn.accepted" && e.turn === 2 && e.by === "pane")
+        ? true
+        : undefined,
+    "the pane-typed turn",
+  );
+
+  const read = await w.cli(["result", job.id]);
+  assert.equal(read.code, 0, read.stderr);
+  assert.match(read.stdout, /turn one report/);
+  const row = await rowOf(w, job.id);
+  assert.equal(row.status, "done");
+  assert.equal(row.turn, 1, "result follows the row's own turn, not the pane's");
+  assert.equal(row.block_id, job.block_id);
+  assert.equal(w.block(job.block_id)?.closed, false, "the newer turn keeps the pane open");
+});
+
+test("result on a host killed mid-turn has no result and leaves the row running for resume", async (t) => {
+  const w = world(t, { turns: [{ delayMs: 30_000 }] });
+  const job = await w.launch("claude");
+  await until(() => (hostEvents(w, job.id).some((e) => e.type === "turn.accepted") ? true : undefined), "turn 1");
+  const host = w.panePid(job.block_id);
+  process.kill(host, "SIGKILL");
+  await until(() => (processGone(host) ? true : undefined), "host killed");
+
+  const read = await w.cli(["result", job.id]);
+  assert.equal(read.code, 1, read.stdout);
+  assert.match(read.stderr, /no result yet/);
+  assert.equal((await rowOf(w, job.id)).status, "running");
+});
