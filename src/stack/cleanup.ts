@@ -1,6 +1,8 @@
 // `stack cleanup`: drop steps whose pull requests merged, reparent what survives, and retarget their PRs.
+import { lstatSync } from "node:fs";
+import { canonicalPath } from "../sys/fs.ts";
 import * as wt from "../worktrees.ts";
-import { type JobsRead, readActiveJobs, stepProblem } from "./backend-git.ts";
+import { type JobsRead, jobsProblem, readActiveJobs, stepProblem } from "./backend-git.ts";
 import { editPrBase, requireGh, type StackPrLookup, stackPrs } from "./gh.ts";
 import * as git from "./git.ts";
 import {
@@ -18,43 +20,119 @@ import {
 export type CleanupCtx = BackendCtx & { save(apply: (state: StackRepoState) => void): Promise<void> };
 export type CleanupOptions = { dryRun: boolean; deleteEmptyStack: boolean };
 type Outcome = Omit<StackCleanupResult, "repo" | "main_root">;
-type Removable = { step: StackStep; pr: StackPr; head: string };
+type WorktreeAction = { mode: "remove" } | { mode: "prune"; path: string } | { mode: "missing" };
+/** `head` is null when the local branch is already gone; `parentSha` is what survivors keep as their parent commit. */
+type Removable = {
+  step: StackStep;
+  pr: StackPr;
+  head: string | null;
+  parentSha: string | null;
+  worktree: WorktreeAction;
+};
 type Verdict = { remove: Removable } | { keep: string };
 type Lookup = StackPrLookup | undefined;
+type Registrations = () => wt.GitWorktree[];
 
-function verdict(ctx: CleanupCtx, stack: StackRecord, step: StackStep, lookup: Lookup, jobs: JobsRead): Verdict {
+/** Only a definite ENOENT counts as missing; permission or I/O errors leave the step on the existing-worktree path. */
+function worktreeMissing(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+function ancestorProblem(
+  ctx: CleanupCtx,
+  stack: StackRecord,
+  step: StackStep,
+  pr: StackPr,
+  head: string,
+  headRefOid: string | null,
+): string | null {
+  if (!headRefOid) return `PR #${pr.number} merged, but its head or ${step.branch} is unknown`;
+  const contained = git.isAncestorOf(ctx.env, ctx.mainRoot, head, headRefOid);
+  if (contained === "not_ancestor")
+    return `PR #${pr.number} merged, but ${step.branch} has local commits that are not in it`;
+  if (contained === "unknown_ref")
+    return `PR #${pr.number} merged at ${headRefOid.slice(0, 12)}, which is not available locally; fetch ${stack.remote} and retry`;
+  return null;
+}
+
+function missingWorktreeVerdict(
+  ctx: CleanupCtx,
+  stack: StackRecord,
+  step: StackStep,
+  pr: StackPr,
+  headRefOid: string | null,
+  jobs: JobsRead,
+  registrations: Registrations,
+): Verdict {
+  const busy = jobsProblem(step, jobs);
+  if (busy) return { keep: `PR #${pr.number} merged, but ${busy}` };
+  const target = canonicalPath(step.worktree);
+  const reg = registrations().find((entry) => !entry.isMain && canonicalPath(entry.path) === target);
+  if (reg?.locked)
+    return {
+      keep: `PR #${pr.number} merged, but worktree ${step.worktree} is locked${reg.lockReason ? ` (${reg.lockReason})` : ""}`,
+    };
+  if (reg && reg.branch !== step.branch)
+    return {
+      keep: `PR #${pr.number} merged, but ${step.worktree} is registered for "${reg.branch ?? "(detached)"}", not "${step.branch}"`,
+    };
+  if (reg && !reg.prunable)
+    return { keep: `PR #${pr.number} merged, but worktree ${step.worktree} changed during cleanup` };
+  const worktree: WorktreeAction = reg ? { mode: "prune", path: reg.path } : { mode: "missing" };
+  const head = git.commitOf(ctx.env, ctx.mainRoot, `refs/heads/${step.branch}`);
+  if (!head) {
+    const known = (sha: string | null | undefined) => (sha ? git.commitOf(ctx.env, ctx.mainRoot, sha) : null);
+    const parentSha = known(headRefOid) ?? known(step.last_pushed_sha) ?? (headRefOid || step.last_pushed_sha || null);
+    return { remove: { step, pr, head: null, parentSha, worktree } };
+  }
+  const problem = ancestorProblem(ctx, stack, step, pr, head, headRefOid);
+  return problem ? { keep: problem } : { remove: { step, pr, head, parentSha: head, worktree } };
+}
+
+function verdict(
+  ctx: CleanupCtx,
+  stack: StackRecord,
+  step: StackStep,
+  lookup: Lookup,
+  jobs: JobsRead,
+  registrations: Registrations,
+): Verdict {
   if (!lookup) return { keep: "pull request was not looked up" };
   if ("error" in lookup) return { keep: `pull request lookup failed: ${lookup.error}` };
   const { pr, head_ref_oid } = lookup;
   if (!pr) return { keep: "no pull request" };
   if (pr.state !== "MERGED") return { keep: `PR #${pr.number} is ${pr.state}` };
+  if (worktreeMissing(step.worktree))
+    return missingWorktreeVerdict(ctx, stack, step, pr, head_ref_oid, jobs, registrations);
   const problem = stepProblem(ctx.env, step, jobs);
   if (problem) return { keep: `PR #${pr.number} merged, but ${problem}` };
   const head = git.commitOf(ctx.env, ctx.mainRoot, `refs/heads/${step.branch}`);
-  if (!head || !head_ref_oid) return { keep: `PR #${pr.number} merged, but its head or ${step.branch} is unknown` };
-  const contained = git.isAncestorOf(ctx.env, ctx.mainRoot, head, head_ref_oid);
-  if (contained === "not_ancestor")
-    return { keep: `PR #${pr.number} merged, but ${step.branch} has local commits that are not in it` };
-  if (contained === "unknown_ref")
-    return {
-      keep: `PR #${pr.number} merged at ${head_ref_oid.slice(0, 12)}, which is not available locally; fetch ${stack.remote} and retry`,
-    };
-  return { remove: { step, pr, head } };
+  if (!head) return { keep: `PR #${pr.number} merged, but its head or ${step.branch} is unknown` };
+  const unsafe = ancestorProblem(ctx, stack, step, pr, head, head_ref_oid);
+  return unsafe ? { keep: unsafe } : { remove: { step, pr, head, parentSha: head, worktree: { mode: "remove" } } };
 }
 
-// INVARIANT: the worktree goes first, so the branch is no longer checked out, then the branch is deleted only
-// while it still points at the commit verified to be inside the merged pull request.
+// INVARIANT: the worktree (or its stale registration) goes first, so the branch is no longer checked out, then the
+// branch is deleted only while it still points at the commit verified to be inside the merged pull request.
 function removeStep(ctx: CleanupCtx, item: Removable): string | { error: string } {
+  const action = item.worktree;
+  const path = action.mode === "prune" ? action.path : item.step.worktree;
   try {
-    wt.deleteLinkedWorktree(ctx.mainRoot, item.step.worktree, {}, ctx.env);
+    if (action.mode !== "missing") wt.deleteLinkedWorktree(ctx.mainRoot, path, {}, ctx.env);
   } catch (error) {
-    return { error: `cannot remove worktree ${item.step.worktree}: ${(error as Error).message}` };
+    return { error: `cannot remove worktree ${path}: ${(error as Error).message}` };
   }
+  if (item.head === null) return "already_deleted";
   const deleted = wt.deleteBranchAt(ctx.mainRoot, item.step.branch, item.head, ctx.env);
   return typeof deleted === "string" ? deleted : `error: ${deleted.message}`;
 }
 
-/** Each survivor's new parent, walking past every removed step; a null `parent_sha` takes the removed head. */
+/** Each survivor's new parent, walking past every removed step; a null `parent_sha` takes the removed parent commit. */
 function reparent(stack: StackRecord, removed: Map<string, Removable>): StackCleanupReparent[] {
   const out: StackCleanupReparent[] = [];
   for (const step of stack.steps) {
@@ -64,7 +142,7 @@ function reparent(stack: StackRecord, removed: Map<string, Removable>): StackCle
     const seen = new Set<string>();
     for (let gone = removed.get(parent); gone && !seen.has(parent); gone = removed.get(parent)) {
       seen.add(parent);
-      parentSha ??= gone.head;
+      parentSha ??= gone.parentSha;
       parent = gone.step.parent;
     }
     out.push({ id: step.id, branch: step.branch, from: step.parent, to: parent, parent_sha: parentSha });
@@ -132,13 +210,16 @@ export async function cleanupStack(ctx: CleanupCtx, stack: StackRecord, opts: Cl
   const removed = new Map<string, Removable>();
   const keep = (step: StackStep, reason: string) => out.kept.push({ id: step.id, branch: step.branch, reason });
   const jobs = readActiveJobs(ctx.stateDir);
+  let listed: wt.GitWorktree[] | null = null;
+  const registrations = () => (listed ??= wt.listGitWorktrees(ctx.mainRoot, ctx.env));
   for (const step of stack.steps) {
-    const decided = verdict(ctx, stack, step, lookups.prs.get(step.branch), jobs);
+    const decided = verdict(ctx, stack, step, lookups.prs.get(step.branch), jobs, registrations);
     if ("keep" in decided) keep(step, decided.keep);
     else removed.set(step.branch, decided.remove);
   }
   for (const item of removed.values()) {
-    const deleted = opts.dryRun ? "would_delete" : removeStep(ctx, item);
+    const dryStatus = item.head === null ? "already_deleted" : "would_delete";
+    const deleted = opts.dryRun ? dryStatus : removeStep(ctx, item);
     if (typeof deleted !== "string") {
       removed.delete(item.step.branch);
       keep(item.step, deleted.error);

@@ -57,6 +57,11 @@ export function stepProblem(env: NodeJS.ProcessEnv, step: StackStep, jobs: JobsR
   } catch (error) {
     return `cannot read the status of ${step.worktree}: ${messageOf(error)}`;
   }
+  return jobsProblem(step, jobs);
+}
+
+/** Why rex-pack jobs block changing `step`: the database is unreadable or a job is active inside its worktree. */
+export function jobsProblem(step: StackStep, jobs: JobsRead): string | null {
   if (jobs.error) return jobs.error;
   const busy = jobsIn(jobs.jobs, step.worktree);
   if (busy.length) return `active rex-pack jobs in ${step.worktree}: ${busy.map((job) => job.id).join(", ")}`;
