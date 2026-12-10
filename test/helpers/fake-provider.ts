@@ -67,6 +67,8 @@ const Step = z.strictObject({
   ending: z.enum(["completed", "hold", "exited", "steer"]).default("completed"),
   // startTurn waits until this file exists beside the script.
   startGate: z.string().optional(),
+  // Tools run, then messages, report, and ending wait until this file exists beside the script.
+  outputGate: z.string().optional(),
   // Overrides the script's confirmTurn for this turn.
   confirmTurn: Confirm.optional(),
   // Once the receipt is confirmed, end the turn failed with this failure instead of running it.
@@ -183,6 +185,11 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         toolsWork,
       ]);
       if (closed || active !== nativeTurnId) return;
+      if (step?.outputGate) {
+        const gate = join(dirname(path), step.outputGate);
+        while (!existsSync(gate) && !closed && active === nativeTurnId) await sleep(10, undefined, { ref: false });
+        if (closed || active !== nativeTurnId) return;
+      }
       for (const decision of step?.policyDecisions ?? []) {
         hooks.policyDecision({ ...decision, nativeTurnId });
       }

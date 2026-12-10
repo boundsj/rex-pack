@@ -9,10 +9,12 @@ import { type TestContext, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { displayWidth, stripTerminalEscapes } from "../../src/ui/format.ts";
+import { agyUsage } from "../../src/usage/cli-sources.ts";
 import { renderUsageChart } from "../../src/usage/render.ts";
 import {
   makeWindow,
   makeWindowFromFraction,
+  type UsageAccount,
   type UsageGroup,
   type UsageReport,
   UsageReportSchema,
@@ -442,6 +444,68 @@ test("agy below 1.1.11, or with an unverifiable --version, never runs agy -p /us
   const marker = agyFake(sb, "echo 'agy 1.1.11'", agyReply(sb, AGY_FIXTURE()));
   assert.equal(group(report(await run(sb, ["agy", "--json"])), "agy").status, "ok");
   assert.equal(readFileSync(marker, "utf8"), "-p /usage --output-format json\n", "1.1.11 is the first probed version");
+});
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function assertReaped(pidFile: string, what: string): Promise<void> {
+  const pids = readFileSync(pidFile, "utf8").trim().split("\n").map(Number);
+  assert.equal(pids.length, 2, `${what}: the shell and its sleep both wrote a PID`);
+  const deadline = Date.now() + 3000;
+  while (pids.some(pidAlive) && Date.now() < deadline) await sleep(20);
+  assert.deepEqual(pids.filter(pidAlive), [], `${what}: the hung --version process group was killed`);
+}
+
+/** An agy whose `--version` hangs 4s and then answers 1.5.20, so a timeout that fails to fire runs -p /usage. */
+function hungAgy(sb: Sandbox, name: string) {
+  const [pidFile, startedFile] = [join(sb.dir, `${name}-pids`), join(sb.dir, `${name}-started`)];
+  const marker = agyFake(
+    sb,
+    [
+      "sleep 4 & spid=$!",
+      `printf '%s\\n%s\\n' "$$" "$spid" > ${quote(pidFile)}`,
+      `: > ${quote(startedFile)}`,
+      'wait "$spid" || exit $?',
+      "echo 'agy 1.5.20'",
+      "exit 0",
+    ].join("; "),
+    agyReply(sb, AGY_FIXTURE()),
+  );
+  return { pidFile, startedFile, marker };
+}
+
+test("agy --version timeout never runs agy -p /usage and reaps the hung child", { timeout: 10_000 }, async (t) => {
+  const direct = sandbox(t);
+  const hung = hungAgy(direct, "direct");
+  const account: UsageAccount = {
+    ...{ key: "agy", provider: "agy", title: "agy", command: join(direct.bin, "agy"), configDir: null },
+    ...{ customCommand: false, hasExtraArgs: false, workers: [], declared: null },
+  };
+  const ctx = { timeoutMs: 800, signal: new AbortController().signal, now: Date.now, env: direct.env };
+  const reading = await agyUsage(account, ctx);
+  assert.equal(reading.status, "unknown");
+  assert.equal(reading.reason, "couldn't verify the agy version, so usage wasn't read.");
+  assert.ok(existsSync(hung.startedFile), "agy --version started before the timeout");
+  assert.equal(existsSync(hung.marker), false, "agy -p /usage must never run");
+  await assertReaped(hung.pidFile, "direct agyUsage");
+
+  const sb = sandbox(t);
+  const cli = hungAgy(sb, "cli");
+  const result = await run(sb, ["agy", "--json", "--timeout", "1500ms"]);
+  assert.equal(result.code, 0, result.stderr);
+  const agy = group(report(result), "agy");
+  assert.equal(agy.status, "unknown");
+  assert.deepEqual(agy.windows, []);
+  assert.ok(existsSync(cli.startedFile), "agy --version started before the timeout");
+  assert.equal(existsSync(cli.marker), false, "agy -p /usage must never run");
+  await assertReaped(cli.pidFile, "built CLI");
 });
 
 test("a saved agy worker with a custom command is never spawned", async (t) => {
