@@ -36,6 +36,7 @@ let mode = "boot";
 let line = "";
 let pending = null;
 let hangAfterApproval = false;
+let stuckAfterApproval = false;
 const ready = () => { mode = "ready"; log({ ev: "footer" }); out("\n".repeat(41) + "> \n? for shortcuts\n"); };
 out("Booting...\n");
 if (cfg.trustDir) {
@@ -46,8 +47,9 @@ function submit(text) {
   log({ ev: "submit", text });
   out("\n");
   status({ state: "working" });
-  if (text.startsWith("ask ") || text.startsWith("askhang ")) {
+  if (text.startsWith("ask ") || text.startsWith("askhang ") || text.startsWith("askstuck ")) {
     hangAfterApproval = text.startsWith("askhang ");
+    stuckAfterApproval = text.startsWith("askstuck ");
     const path = text.slice(text.indexOf(" ") + 1);
     return setTimeout(() => {
       mode = "approve";
@@ -72,7 +74,9 @@ process.stdin.on("data", (d) => {
     else if (mode === "approve") {
       writeFileSync(pending, "APPROVED\n");
       mode = "ready";
+      // askstuck: the Enter lands but the status record stays the same blocked prompt.
       if (hangAfterApproval) status({ state: "working" });
+      else if (stuckAfterApproval) log({ ev: "stuck" });
       else {
         out("\nwrote " + pending + "\n");
         status({ state: "idle" });
@@ -309,6 +313,18 @@ suite("pane driver", { concurrency: true }, () => {
     assert.equal(readFileSync(inside, "utf8"), "APPROVED\n");
     assert.equal(outcome.stalled, true, outcome.detail);
     assert.ok(Date.now() - started >= 800, "the wait stalled on time spent before the approval");
+  });
+
+  test("a prompt still blocked after its approval does not hold off the stall forever", async (t) => {
+    const r = rig(t);
+    const j = r.newJob("agy");
+    assert.equal((await r.launch(j)).ok, true);
+    const inside = join(j.job.job_dir, "result.md");
+    await r.send(j, `askstuck ${inside}`);
+    const outcome = await r.transport.wait(j.job, { timeoutMs: 6000, stallAfterMs: 800 });
+    assert.equal(readFileSync(inside, "utf8"), "APPROVED\n");
+    assert.equal(j.events().filter((e) => e.ev === "enter" && e.mode === "approve").length, 1);
+    assert.equal(outcome.stalled, true, outcome.detail);
   });
 
   test("a Rex outage mid-wait reports stale running, keeps state, and recovers", async (t) => {
