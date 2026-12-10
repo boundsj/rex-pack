@@ -159,6 +159,21 @@ function world(t: TestContext) {
     return file ? readFileSync(file, "utf8") : null;
   };
   const steps = (name = "demo"): Json[] => JSON.parse(stateText() ?? "{}").stacks?.[name]?.steps ?? [];
+  const patchStep = (id: string, patch: Json, name = "demo") => {
+    const file = stateFile();
+    if (!file) throw new Error("no stack state");
+    const doc = JSON.parse(readFileSync(file, "utf8"));
+    for (const s of doc.stacks[name].steps) if (s.id === id) Object.assign(s, patch);
+    writeFileSync(file, JSON.stringify(doc, null, 2));
+  };
+  const registered = () => git(repo, "worktree", "list", "--porcelain");
+  /** A detached worktree deleted from disk, so git lists it as prunable next to the step under test. */
+  const strayPrunable = () => {
+    const stray = join(root, "stray");
+    git(repo, "worktree", "add", "-q", "--detach", stray, "HEAD");
+    rmSync(stray, { recursive: true, force: true });
+    return stray;
+  };
   const seedJob = (id: string, workdir: string, status: JobStatus) => {
     mkdirSync(state, { recursive: true });
     const store = new Store(join(state, "jobs.sqlite"));
@@ -177,7 +192,7 @@ function world(t: TestContext) {
   };
   return {
     ...{ root, bin, repo, other, origin, state, env, git, commit, cli, ok, refuse, advanceOrigin, squashMerge },
-    ...{ prs, editPr, ghCalls, stateText, steps, seedJob, head, count, step },
+    ...{ prs, editPr, ghCalls, stateText, steps, patchStep, registered, strayPrunable, seedJob, head, count, step },
   };
 }
 
@@ -554,4 +569,198 @@ test("a parent that drops its last commit makes the child need a restack that dr
   assert.equal(w.steps()[1].parent_sha, w.head("feat/one"));
   const after = await w.ok(["stack", "status", "--no-pr", "--json"]);
   assert.equal(after.stacks[0].needs_restack, false);
+});
+
+/** s1 feat/one squash-merged as PR #1 and s2 feat/two still open as PR #2, which GitHub already moved onto main. */
+async function mergedPair(w: ReturnType<typeof world>) {
+  await w.ok(["stack", "init", "demo"]);
+  const wt1 = await w.step("feat/one", "one.txt");
+  const wt2 = await w.step("feat/two", "two.txt");
+  await w.ok(["stack", "submit"]);
+  const oneHead = w.head("feat/one");
+  w.squashMerge("feat/one");
+  w.editPr(1, { state: "MERGED" });
+  w.editPr(2, { baseRefName: "main" });
+  return { wt1, wt2, oneHead };
+}
+
+test("cleanup prunes a merged step whose worktree and branch were already deleted", async (t) => {
+  const w = world(t);
+  const { wt1, oneHead } = await mergedPair(w);
+  const twoParent = w.steps()[1].parent_sha;
+  rmSync(wt1, { recursive: true, force: true });
+  w.git(w.repo, "update-ref", "-d", "refs/heads/feat/one");
+  const stray = w.strayPrunable();
+
+  const [before, listed] = [w.stateText(), w.registered()];
+  const dry = await w.ok(["stack", "cleanup", "--dry-run", "--json"]);
+  assert.deepEqual(
+    dry.removed.map((r: Json) => [r.id, r.branch_deleted]),
+    [["s1", "already_deleted"]],
+  );
+  assert.deepEqual(
+    dry.reparented.map((r: Json) => [r.id, r.from, r.to, r.parent_sha]),
+    [["s2", "feat/one", "main", twoParent]],
+  );
+  assert.deepEqual(dry.retargeted, []);
+  assert.equal(w.stateText(), before, "--dry-run never writes state");
+  assert.equal(w.registered(), listed, "--dry-run never touches worktree registrations");
+  const human = await w.cli(["stack", "cleanup", "--dry-run", "--no-color"]);
+  assert.equal(human.code, 0, human.stderr);
+  assert.match(human.stdout, /would remove s1 feat\/one \(PR #1 merged; branch already deleted\)/);
+
+  writeFileSync(join(w.bin, "calls.log"), "");
+  const swept = await w.ok(["stack", "cleanup", "--json"]);
+  assert.deepEqual(
+    swept.removed.map((r: Json) => [r.id, r.pr, r.branch_deleted]),
+    [["s1", 1, "already_deleted"]],
+  );
+  assert.deepEqual(
+    swept.kept.map((k: Json) => [k.id, k.reason]),
+    [["s2", "PR #2 is OPEN"]],
+  );
+  assert.ok(!w.registered().includes(wt1), "the stale registration of the merged step is removed");
+  assert.ok(w.registered().includes(stray), "an unrelated prunable worktree is left alone");
+  assert.deepEqual(
+    w.steps().map((s: Json) => [s.id, s.parent, s.parent_sha, s.pr.base]),
+    [["s2", "main", twoParent, "main"]],
+  );
+  assert.deepEqual(
+    w.ghCalls().filter((args) => args[1] === "edit"),
+    [],
+    "a PR GitHub already retargeted is not edited",
+  );
+  const restacked = await w.ok(["stack", "restack", "--json"]);
+  assert.deepEqual(
+    restacked.completed.map((s: Json) => s.action),
+    ["rebased"],
+  );
+  assert.equal(w.count("origin/main..feat/two"), 1, "only step 2's own commit is replayed");
+  assert.notEqual(w.head("feat/two"), oneHead);
+});
+
+test("cleanup backfills a null parent_sha from the merged head, or the last push when that head is unknown", async (t) => {
+  for (const headRefOid of [null, "b".repeat(40)]) {
+    const w = world(t);
+    const { wt1, oneHead } = await mergedPair(w);
+    w.git(w.repo, "worktree", "remove", wt1);
+    w.git(w.repo, "branch", "-D", "feat/one");
+    w.patchStep("s2", { parent_sha: null });
+    if (headRefOid) w.editPr(1, { headRefOid });
+    else w.patchStep("s1", { last_pushed_sha: "" });
+    const swept = await w.ok(["stack", "cleanup", "--json"]);
+    assert.deepEqual(
+      swept.removed.map((r: Json) => r.branch_deleted),
+      ["already_deleted"],
+    );
+    assert.equal(w.steps()[0].parent_sha, oneHead, `backfilled with headRefOid ${headRefOid}`);
+  }
+});
+
+test("cleanup --delete-empty-stack drops a stack whose merged step's worktree and branch are gone", async (t) => {
+  const w = world(t);
+  await w.ok(["stack", "init", "solo"]);
+  const wt = await w.step("feat/solo", "solo.txt", "solo");
+  await w.ok(["stack", "submit"]);
+  w.squashMerge("feat/solo");
+  w.editPr(1, { state: "MERGED" });
+  w.git(w.repo, "worktree", "remove", wt);
+  w.git(w.repo, "branch", "-D", "feat/solo");
+  const done = await w.ok(["stack", "cleanup", "--delete-empty-stack", "--json"]);
+  assert.deepEqual([done.removed.map((r: Json) => r.branch_deleted), done.stack_deleted], [["already_deleted"], true]);
+  assert.deepEqual((await w.ok(["stack", "list", "--json"])).stacks, []);
+});
+
+test("cleanup deletes a merged branch whose worktree is gone only when the PR holds its head", async (t) => {
+  const w = world(t);
+  const { wt1 } = await mergedPair(w);
+  const pushed = w.head("feat/one");
+  const local = w.commit(wt1, "unpushed.txt");
+  rmSync(wt1, { recursive: true, force: true });
+  const stray = w.strayPrunable();
+
+  const unpushed = await w.ok(["stack", "cleanup", "--json"]);
+  assert.match(unpushed.kept[0]?.reason, /local commits that are not in it/);
+  assert.equal(w.head("feat/one"), local);
+  assert.ok(w.registered().includes(wt1));
+
+  w.git(w.repo, "update-ref", "refs/heads/feat/one", pushed);
+  w.editPr(1, { headRefOid: "b".repeat(40) });
+  const unknown = await w.ok(["stack", "cleanup", "--json"]);
+  assert.match(unknown.kept[0]?.reason, /not available locally/);
+  assert.ok(w.registered().includes(wt1));
+
+  w.editPr(1, { headRefOid: pushed });
+  const dry = await w.ok(["stack", "cleanup", "--dry-run", "--json"]);
+  assert.deepEqual(
+    dry.removed.map((r: Json) => [r.id, r.branch_deleted]),
+    [["s1", "would_delete"]],
+  );
+  const swept = await w.ok(["stack", "cleanup", "--json"]);
+  assert.deepEqual(
+    swept.removed.map((r: Json) => [r.id, r.branch_deleted]),
+    [["s1", "deleted"]],
+  );
+  assert.equal(w.git(w.repo, "branch", "--list", "feat/one"), "");
+  assert.ok(!w.registered().includes(wt1));
+  assert.ok(w.registered().includes(stray), "an unrelated prunable worktree is left alone");
+  assert.deepEqual(
+    w.steps().map((s: Json) => [s.id, s.parent, s.parent_sha]),
+    [["s2", "main", pushed]],
+  );
+});
+
+test("cleanup keeps a merged step whose worktree exists but whose branch is gone", async (t) => {
+  const w = world(t);
+  const { wt1 } = await mergedPair(w);
+  w.git(w.repo, "update-ref", "-d", "refs/heads/feat/one");
+  const kept = await w.ok(["stack", "cleanup", "--json"]);
+  assert.deepEqual(kept.removed, []);
+  assert.deepEqual(
+    kept.kept.map((k: Json) => k.id),
+    ["s1", "s2"],
+  );
+  assert.match(kept.kept[0].reason, /^PR #1 merged, but .*(uncommitted changes|is unknown)/);
+  assert.ok(existsSync(join(wt1, "one.txt")), "the checkout on disk is untouched");
+});
+
+test("cleanup keeps missing-worktree steps that are busy, locked, detached, or not merged", async (t) => {
+  const w = world(t);
+  await w.ok(["stack", "init", "demo"]);
+  const wt1 = await w.step("feat/one", "one.txt");
+  const wt2 = await w.step("feat/two", "two.txt");
+  const wt3 = await w.step("feat/three", "three.txt");
+  await w.ok(["stack", "submit"]);
+  w.squashMerge("feat/one");
+  w.squashMerge("feat/two");
+  w.editPr(1, { state: "MERGED" });
+  w.editPr(2, { state: "MERGED" });
+  w.git(w.repo, "worktree", "lock", "--reason", "on a usb disk", wt1);
+  w.git(wt2, "checkout", "-q", "--detach");
+  for (const dir of [wt1, wt2, wt3]) rmSync(dir, { recursive: true, force: true });
+  const reasons = async () => {
+    const run = await w.ok(["stack", "cleanup", "--json"]);
+    assert.deepEqual(run.removed, []);
+    return run.kept.map((k: Json) => k.reason) as string[];
+  };
+
+  const db = join(w.state, "jobs.sqlite");
+  mkdirSync(w.state, { recursive: true });
+  writeFileSync(db, "not a database");
+  const unreadable = await reasons();
+  assert.match(unreadable[0] ?? "", /cannot read .*jobs\.sqlite/);
+  assert.match(unreadable[1] ?? "", /cannot read .*jobs\.sqlite/);
+  rmSync(db);
+  w.seedJob("job-busy", wt1, "running");
+  assert.match((await reasons())[0] ?? "", /active rex-pack jobs in .*: job-busy/);
+  rmSync(db);
+
+  const [first, second, third] = await reasons();
+  assert.match(first ?? "", /worktree .* is locked \(on a usb disk\)/);
+  assert.match(second ?? "", /is registered for "\(detached\)", not "feat\/two"/);
+  assert.match(third ?? "", /PR #3 is OPEN/);
+  assert.ok(w.registered().includes(wt1) && w.registered().includes(wt2), "registrations are untouched");
+  assert.ok(w.head("feat/one") && w.head("feat/two"));
+  await w.refuse(["stack", "restack", "--no-fetch"], /worktree .* is missing/);
+  await w.refuse(["stack", "submit", "--no-restack"], /worktree .* is missing/);
 });
