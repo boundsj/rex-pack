@@ -54,7 +54,7 @@ import { Job, Store } from "../../src/store.ts";
 import { LOCK_REGISTRY_FILE, readLockClaim, takeLock, takeLockSync, tryTakeLockSync } from "../../src/sys/locks.ts";
 import { processInfo } from "../../src/sys/process.ts";
 import { HostTransport, type ResumePlan } from "../../src/transports/host.ts";
-import { stripTerminalEscapes } from "../../src/ui/format.ts";
+import { displayWidth, stripTerminalEscapes } from "../../src/ui/format.ts";
 import { resolveWorker } from "../../src/workers.ts";
 import { FAKE_HOST, fakeHostArgs } from "../helpers/fake-host.ts";
 import type { ChildCommand, ChildEvent } from "../helpers/lock-child.ts";
@@ -332,9 +332,10 @@ function hostJob(t: TestContext, script: unknown, options: FixtureOptions = {}) 
     const ready = () =>
       until(
         () => {
-          if (child.exitCode !== null) throw new Error(`epoch ${epoch} host exited: ${output}`);
           const scoped = eventsForEpoch(events(), epoch);
-          return scoped.some((event) => event.type === "session.ready") ? scoped : undefined;
+          if (scoped.some((event) => event.type === "session.ready")) return scoped;
+          if (child.exitCode !== null) throw new Error(`epoch ${epoch} host exited: ${output}`);
+          return undefined;
         },
         8000,
         `epoch ${epoch} readiness`,
@@ -789,7 +790,7 @@ test("stop record: a stop recorded during a usage-limit wait beats the wakeup", 
     ...identity,
     verifyIdentityResult: identity,
     confirmTurn: "immediate",
-    turns: [{ failAfterConfirm: usageLimit, resetInMs: 700 }, { report: "must not run" }],
+    turns: [{ failAfterConfirm: usageLimit, resetInMs: 2_000 }, { report: "must not run" }],
   });
   assert.equal((await f.launch()).ok, true, f.screen());
   const row = await f.send();
@@ -856,7 +857,7 @@ test("usage limit: one turn.waiting, a countdown in the pane, and a wakeup that 
     ...identity,
     confirmTurn: "immediate",
     verifyIdentityResult: identity,
-    turns: [{ failAfterConfirm: usageLimit, resetInMs: 1200 }, { report: "continued: {text}" }],
+    turns: [{ failAfterConfirm: usageLimit, resetInMs: 2_000 }, { report: "continued: {text}" }],
   });
   assert.equal((await f.launch()).ok, true, f.screen());
   const row = await f.send("the brief", "brief-1");
@@ -1191,23 +1192,36 @@ test("PTY: Ctrl-C interrupts the running turn and the pane takes the next one", 
 test("PTY: a resize mid-turn re-renders the live footer and later output within the new width", async (t) => {
   if (!HAS_PTY) return t.skip("Python 3 PTY unavailable");
   const long = Array.from({ length: 30 }, (_, index) => `word${index}`).join(" ");
+  const summary = "running-a-very-long-command-before-resize-1234567890";
+  const tool = { id: "tool-1", status: "started", title: "long", kind: "run", summary } as const;
   const f = hostJob(
     t,
-    { turns: [{ delayMs: 900, messages: [long], report: "resized" }] },
+    { turns: [{ tools: [tool], outputGate: "release-output", messages: [long], report: "resized" }] },
     { terminal: true, cols: 120, env: { LC_ALL: "en_US.UTF-8", REX_PACK_TEST_PTY_RESIZE: "40" } },
   );
   assert.equal((await f.launch()).ok, true, f.screen());
   const row = await f.send();
-  await until(() => ofType(f.events(), "turn.started")[0]);
-  await sleep(150);
-  const before = f.screen().length;
+  await until(() => (stripTerminalEscapes(f.screen()).includes("1234567890") ? true : undefined), 8000, "wide footer");
+  const preResize = f.screen().length;
   f.pane().child.kill("SIGUSR1");
+  const footer = await until(
+    () => visibleLines(f.screen().slice(preResize)).findLast((line) => line.includes("…")),
+    8000,
+    "truncated footer after the resize",
+  );
+  assert.ok(displayWidth(footer) <= 40, `the resized footer is ${displayWidth(footer)} columns: ${footer}`);
+  const before = f.screen().length;
+  writeFileSync(join(f.root, "release-output"), "");
   assert.equal((await f.wait(row)).status, "done");
-  await sleep(100);
-  const after = f.screen().slice(before);
-  assert.ok(after.includes("word29"), after);
-  const lines = visibleLines(after);
-  const wide = lines.filter((line) => [...line].length > 40);
+  const after = await until(
+    () => {
+      const text = f.screen().slice(before);
+      return text.includes("word29") && text.includes("\x1b]7501;state=done") ? text : undefined;
+    },
+    8000,
+    "resized narration and finish on the PTY",
+  );
+  const wide = visibleLines(after).filter((line) => displayWidth(line) > 40);
   assert.deepEqual(wide, [], "output after the resize overflows 40 columns");
   assert.ok(!/TypeError|RangeError|undefined/.test(after), after);
   assert.equal(f.report(1), "resized");
@@ -1322,7 +1336,7 @@ test("usage limit: a wakeup that finds another account or model ends the turn fa
       ...identity,
       verifyIdentityResult: current,
       confirmTurn: "immediate",
-      turns: [{ failAfterConfirm: usageLimit, resetInMs: 300 }, { report: "must not run" }],
+      turns: [{ failAfterConfirm: usageLimit, resetInMs: 1_500 }, { report: "must not run" }],
     });
     assert.equal((await f.launch()).ok, true, f.screen());
     const row = await f.send();

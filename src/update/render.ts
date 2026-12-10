@@ -167,7 +167,7 @@ function wrapHanging(prefix: string, body: string, width: number, indent: number
   const pad = " ".repeat(Math.min(indent, Math.max(0, width - 10)));
   const trim = (line: string) => line.replace(/ +$/, "");
   if (pw > width - 10) {
-    const head = truncateWidth(prefix, width, utf8);
+    const head = trim(truncateWidth(prefix, width, utf8));
     const rest = width - pad.length;
     return body ? [head, ...wrapWidthWithFirstLine(body, rest, rest).map((l) => trim(pad + l))] : [head];
   }

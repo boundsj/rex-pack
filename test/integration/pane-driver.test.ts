@@ -89,8 +89,13 @@ function stopGate() {
   let active = 0;
   let checkedInside = false;
   let chain: Promise<unknown> = Promise.resolve();
-  const dispatch: Dispatch = <T>(work: () => Promise<T>) => {
-    const run = chain.then(async () => {
+  const enqueue = <T>(work: () => Promise<T>): Promise<T> => {
+    const run = chain.then(work);
+    chain = run.catch(() => undefined);
+    return run;
+  };
+  const dispatch: Dispatch = <T>(work: () => Promise<T>) =>
+    enqueue(async () => {
       active++;
       try {
         return await work();
@@ -98,9 +103,6 @@ function stopGate() {
         active--;
       }
     });
-    chain = run.catch(() => undefined);
-    return run;
-  };
   return {
     dispatch,
     isStopped: () => {
@@ -109,6 +111,12 @@ function stopGate() {
     },
     recordStop: () =>
       dispatch(async () => {
+        stopped = true;
+      }),
+    /** Holds the section from now until `wait` settles, then records the stop before releasing it. */
+    recordStopAfter: (wait: () => Promise<void>) =>
+      enqueue(async () => {
+        await wait();
         stopped = true;
       }),
     checkedInside: () => checkedInside,
@@ -228,9 +236,8 @@ suite("pane driver", { concurrency: true }, () => {
     assert.equal((await r.launch(j)).ok, true);
     const block = j.job.block_id ?? "";
     const sending = r.transport.send(j.job, "report", "cmd");
-    await until(() => r.fake.screen(block).endsWith("report"), "typed prompt");
-    await r.gate.recordStop();
-    await assert.rejects(sending, PromptStopped);
+    const stopping = r.gate.recordStopAfter(() => until(() => r.fake.screen(block).endsWith("report"), "typed prompt"));
+    await Promise.all([stopping, assert.rejects(sending, PromptStopped)]);
     assert.ok(r.gate.checkedInside(), "the final stop check ran inside the dispatch section");
     await sleep(200);
     assert.equal(r.keysTo(block).length, 0);

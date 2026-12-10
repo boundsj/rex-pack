@@ -939,6 +939,20 @@ function d5AssertPlain(text: string, what: string): void {
 /** Text with colors removed and wrapped lines joined back together. */
 const d5Flat = (text: string): string => text.replace(D5_ESC, "").replace(/\s+/g, " ");
 
+/** Each `[ok]`/`[--]`/`[!!]` record before the summary, joined with its indented continuation lines. */
+function d5SettledRecords(text: string): string[] {
+  const end = text.search(/^rex-pack update \| finished/m);
+  const records: string[] = [];
+  let open = false;
+  for (const line of (end >= 0 ? text.slice(0, end) : text).split("\n")) {
+    if (/^\[(ok|--|!!)\] /.test(line)) records.push(line);
+    else if (open && /^ +\S/.test(line)) records[records.length - 1] += `\n${line}`;
+    else open = false;
+    open ||= /^\[(ok|--|!!)\] /.test(line);
+  }
+  return records.map((r) => d5Flat(r).trim());
+}
+
 /** Text after `prefix` on the line that holds `anchor` plus every continuation line indented to match. */
 function d5Unwrap(text: string, prefix: string, anchor = prefix): string {
   const lines = text.split("\n");
@@ -1157,10 +1171,12 @@ test("the built CLI fits 40..120 columns and writes zero escapes through a pipe 
   assert.equal(r.code, 0, r.stderr);
   d5AssertPlain(r.stdout, "--yes into a pipe");
   d5AssertFits(r.stdout, 40, "--yes into a pipe");
-  const settled = r.stdout.split("\n").filter((l) => /^\[(ok|--|!!)\] \S+ \/ /.test(l));
-  assert.equal(settled.filter((l) => l.includes(" / claude: ")).length, 1, "each settled line is written once");
-  assert.match(d5Flat(r.stdout), /\[ok\] \S+ \/ claude: 2\.1\.0 -> 2\.1\.5/);
-  assert.match(d5Flat(r.stdout), /\[--\] \S+ \/ pi: skipped: not installed/);
+  const settled = d5SettledRecords(r.stdout);
+  for (const id of ["claude", "codex", "pi"]) {
+    assert.equal(settled.filter((e) => e.includes(` / ${id}:`)).length, 1, `the ${id} record is written once`);
+  }
+  assert.match(settled.find((e) => e.includes(" / claude:")) ?? "", /^\[ok\] [^/]+ \/ claude: 2\.1\.0 -> 2\.1\.5/);
+  assert.match(settled.find((e) => e.includes(" / pi:")) ?? "", /^\[--\] [^/]+ \/ pi: skipped: not installed/);
   assertNoLeaks(r.stdout, "pipe output");
 });
 
@@ -1186,7 +1202,7 @@ test("in a sized PTY the live frame redraws within the width, and a short termin
   assert.ok(plan > 0, short.stdout);
   const after = short.stdout.slice(plan);
   assert.ok(!after.includes("\x1b[1A"), "no cursor-up once the frame is taller than the terminal");
-  assert.match(d5Flat(after), /✅ \S+ \/ claude: already latest \(2\.1\.5\)/);
+  assert.match(d5Flat(after), /✅ [^/]+? \/ claude: already latest \(2\.1\.5\)/);
   d5AssertFits(short.stdout, 80, "short PTY");
 });
 
@@ -1367,6 +1383,45 @@ test("host labels and errors never show credentials, and long labels stay ASCII 
   const narrow = renderPlan(p, { ...D5_PLAIN(40), showCommands: true });
   d5AssertPlain(narrow, "50-character label");
   assert.ok(!narrow.includes("…") && narrow.includes("..."), "ASCII truncation uses ...");
+});
+
+test("20, 35, and 37 character host labels wrap into one settled record each at 40 columns", () => {
+  const noTrailing = (text: string, what: string) =>
+    assert.ok(!/ $/m.test(text), `${what} has a trailing space: ${JSON.stringify(text)}`);
+  for (const host of [
+    "Terences-MacBook-Pro",
+    "tfernandes-macbookpro.roam.internal",
+    "tfernandes-macbookpro.corp.google.com",
+  ]) {
+    const what = `${host.length}-character label`;
+    const p = d5Plan(false);
+    p.hosts[0]!.hostLabel = host;
+    const plan = renderPlan(p, D5_PLAIN(40));
+    d5AssertFits(plan, 40, what);
+    d5AssertPlain(plan, what);
+    noTrailing(plan, `${what} plan`);
+    const lines = [
+      renderSettledLine(
+        host,
+        d5Result("claude", { beforeVersion: "2.1.0", afterVersion: "2.1.5", durationMs: 400 }),
+        D5_PLAIN(40),
+      ),
+      renderSettledLine(host, d5Result("codex", { status: "already_latest", afterVersion: "2.1.330" }), D5_PLAIN(40)),
+      renderSettledLine(host, d5Result("pi", { status: "skipped", reason: "not_installed" }), D5_PLAIN(40)),
+    ];
+    for (const line of lines) {
+      d5AssertFits(line, 40, what);
+      d5AssertPlain(line, what);
+      noTrailing(line, `${what} settled line`);
+    }
+    const settled = d5SettledRecords(`${lines.join("\n")}\n`);
+    assert.equal(settled.length, 3, `${what}: ${JSON.stringify(settled)}`);
+    for (const id of ["claude", "codex", "pi"]) {
+      assert.equal(settled.filter((e) => e.includes(` / ${id}:`)).length, 1, `${what}: one ${id} record`);
+    }
+    assert.match(settled[0]!, /^\[ok\] [^/]+ \/ claude: 2\.1\.0 -> 2\.1\.5/, what);
+    assert.match(settled[2]!, /^\[--\] [^/]+ \/ pi: skipped: not installed/, what);
+  }
 });
 
 test("discovery errors, cleanup warnings, and pending restarts are named plainly in plan and summary", () => {
