@@ -7,14 +7,17 @@ import {
   type Clock,
   type Ctx,
   holdJob,
+  isActive,
   judgeResume,
   type LaunchOutcome,
   type LaunchSpec,
   notResumed,
+  type ObservedJob,
   type ResumeRun,
   type SentJob,
   settleDecision,
   stopRecorded,
+  stopRequested,
   type TurnOutcome,
   withDispatchLock,
   writeOutcome,
@@ -215,7 +218,10 @@ export class PaneTransport {
     return gone ? "the worker pane closed before its brief was sent" : null;
   }
 
-  async wait(job: Job, { timeoutMs, signal }: { timeoutMs: number; signal?: AbortSignal }): Promise<TurnOutcome> {
+  async wait(
+    job: Job,
+    { timeoutMs, stallAfterMs, signal }: { timeoutMs: number; stallAfterMs?: number; signal?: AbortSignal },
+  ): Promise<TurnOutcome> {
     const position = { turn: job.turn, seq: job.event_seq };
     if (!job.block_id || !job.sent_at) return { ...position, status: job.status, detail: job.detail ?? "" };
     const since = Date.parse(job.sent_at);
@@ -235,9 +241,16 @@ export class PaneTransport {
         dispatch: this.dispatch(job.id),
         handled: handledApprovals(job.job_dir),
         ...(signal ? { signal } : {}),
+        ...(stallAfterMs !== undefined ? { stallAfterMs } : {}),
+        probeActivity: (o) => probePaneActivity(this.rex, job, () => this.clock.now(), o),
       },
       this.clock,
     );
+    if (outcome.status === "running" && "stalled" in outcome) {
+      await saveScreen(this.rex, job, job.block_id, signal ? { signal } : {}).catch(() => false);
+      const { lastActivityAt, quietMs } = outcome;
+      return { ...position, status: "running", detail: outcome.detail, stalled: true, lastActivityAt, quietMs };
+    }
     if (outcome.status === "running" && outcome.stopped) {
       return { ...position, status: job.status, detail: outcome.detail, stale: true };
     }
@@ -265,9 +278,23 @@ export class PaneTransport {
     return { ...position, status: outcome.status, detail: failed ? `${outcome.detail}${screen}` : outcome.detail };
   }
 
-  async settle(ctx: Ctx, job: Job, outcome: TurnOutcome, pinned: boolean) {
+  async settle(ctx: Ctx, job: Job, outcome: TurnOutcome, pinned: boolean): Promise<ObservedJob> {
+    if (outcome.stalled) return this.stalled(ctx, job, outcome);
     const written = writeOutcome(ctx, job, outcome, pinned);
     return "done" in written ? written.done : written.current;
+  }
+
+  /** INVARIANT: a stall never ends or cancels the turn; it only clears a blocked status the pane moved past. */
+  private stalled(ctx: Ctx, job: Job, outcome: TurnOutcome): ObservedJob {
+    const current = ctx.store.get(job.id);
+    const same = isActive(current.status) && current.command_id === job.command_id && !stopRequested(ctx, current);
+    if (!same || (current.status !== "running" && current.status !== "blocked")) return current;
+    const guard = { turn: current.turn, maxSeq: current.event_seq, statuses: ["blocked"] as const };
+    const row =
+      current.status === "blocked" ? ctx.store.updateIf(job.id, guard, { status: "running", detail: null }) : current;
+    if (row.status !== "running") return row;
+    const activity = { last_activity_at: outcome.lastActivityAt ?? null, quiet_ms: outcome.quietMs ?? null };
+    return { ...row, status: "running", detail: outcome.detail, stalled: true, ...activity };
   }
 
   async status(_ctx: Ctx, job: Job) {

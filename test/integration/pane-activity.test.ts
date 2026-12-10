@@ -102,16 +102,18 @@ out("pane worker ready\\n");
 let buffer = "";
 let report = null;
 let spinner = null;
+let ticker = null;
 let done = 0;
 process.stdin.on("data", (chunk) => {
   out(chunk);
   buffer += chunk;
+  if (!buffer.includes("\\n")) return;
   const brief = /Read (\\S+) and do/.exec(buffer)?.[1];
-  if (!brief || !buffer.includes("\\n")) return;
   buffer = "";
-  report = /\\/\\S*\\/result\\.md/.exec(readFileSync(brief, "utf8"))[0];
+  if (brief) report = /\\/\\S*\\/result\\.md/.exec(readFileSync(brief, "utf8"))[0];
+  if (!report) return;
   status("working");
-  out("Step 1: started\\n");
+  out(brief ? "Step 1: started\\n" : "Follow-up started\\n");
 });
 const frames = ["\\u280b", "\\u2819", "\\u2839", "\\u2838", "\\u283c", "\\u2834"];
 setInterval(() => {
@@ -128,7 +130,14 @@ setInterval(() => {
       }, 40);
     }
     if (cmd === "stop") clearInterval(spinner);
+    if (cmd === "tick") {
+      let n = 0;
+      ticker = setInterval(() => out("progress line " + ++n + "\\n"), 150);
+    }
+    if (cmd === "untick") clearInterval(ticker);
     if (cmd === "block") status("blocked", { kind: "permission", msg: "Approve this?" });
+    if (cmd === "resume") status("working");
+    if (cmd === "error") status("error", { msg: "the worker crashed" });
     if (cmd === "finish") { writeFileSync(report, "PANE REPORT\\n"); status("idle"); }
   }
   done = lines.length;
@@ -177,17 +186,22 @@ function world(t: TestContext) {
   writeFileSync(join(repo, "README.md"), "hello\n");
   git("add", ".");
   git("commit", "-q", "-m", "init");
-  const workerPath = join(root, "pane.cjs");
-  writeFileSync(workerPath, `#!${process.execPath}\n${PANE_WORKER}`, { mode: 0o755 });
-  const workers: Record<string, Json> = { pane: { use: "pi", command: workerPath, transport: "pane" } };
+  const workers: Record<string, Json> = {};
   const writeConfig = () => writeFileSync(join(config, "config.json"), JSON.stringify({ workers }));
-  writeConfig();
+  const addPane = (name: string) => {
+    const command = join(root, `${name}.cjs`);
+    writeFileSync(command, `#!${process.execPath}\n${PANE_WORKER}`, { mode: 0o755 });
+    workers[name] = { use: "pi", command, transport: "pane" };
+    writeConfig();
+  };
+  addPane("pane");
   const variant = (name: string, turns: FakeClaudeTurn[]) => {
     workers[name] = { use: "claude", command: fakeClaudeCli(t, { account: ACCOUNT, turns }).path };
     writeConfig();
   };
-  const steer = (...commands: string[]) =>
-    appendFileSync(join(root, "pane.ctl"), commands.map((c) => `${c}\n`).join(""));
+  const steerTo = (name: string, ...commands: string[]) =>
+    appendFileSync(join(root, `${name}.ctl`), commands.map((c) => `${c}\n`).join(""));
+  const steer = (...commands: string[]) => steerTo("pane", ...commands);
 
   const cli = (args: string[]): Promise<{ code: number | null; stdout: string; stderr: string; json: Json }> =>
     new Promise((resolve) => {
@@ -232,7 +246,27 @@ function world(t: TestContext) {
       return r.structuredContent;
     };
   };
-  return { root, rex, state, variant, steer, cli, status, launch, connect };
+  const rawCall = async (name: string, args: Json) => {
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [DIST_CLI, "mcp"],
+      cwd: repo,
+      env: Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)) as Record<string, string>,
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "pane-activity-raw", version: "0" });
+    await client.connect(transport);
+    try {
+      return (await client.callTool({ name, arguments: args })) as {
+        isError?: boolean;
+        content?: { text?: string }[];
+        structuredContent?: Json;
+      };
+    } finally {
+      await client.close();
+    }
+  };
+  return { root, rex, state, variant, addPane, steer, steerTo, cli, status, launch, connect, rawCall };
 }
 
 const activityFile = (job: Json) => join(job.job_dir, "activity.json");
@@ -370,5 +404,225 @@ test("structured status reports last_activity_at from the turn's logged events a
     Object.keys(viaMcp.pane ?? {}).filter((k) => !["alive", "unreachable", "outcome"].includes(k)),
     [],
   );
+  await w.cli(["cancel", job.id]);
+});
+
+const onScreen = (w: ReturnType<typeof world>, job: Json, text: string) =>
+  until(() => (w.rex.screen(job.block_id).includes(text) ? true : undefined), `"${text}" on screen`);
+const paneOpen = (w: ReturnType<typeof world>, job: Json) => w.rex.read().blocks[job.block_id]?.closed === false;
+const paneState = (w: ReturnType<typeof world>, job: Json, state: string) =>
+  until(async () => ((await w.status(job.id)).pane?.state === state ? true : undefined), `pane ${state}`);
+const stallWait = (w: ReturnType<typeof world>, ids: string[], stall = "700ms", ...more: string[]) =>
+  w.cli(["wait", ...ids, "--stall-after", stall, "--timeout", "20s", ...more]);
+
+test("wait --stall-after: steady real progress never stalls and the turn completes with exit 0", async (t) => {
+  const w = world(t);
+  const job = await w.launch("pane");
+  await onScreen(w, job, "Step 1");
+  w.steer("tick");
+  const waiting = stallWait(w, [job.id]);
+  await sleep(2500);
+  w.steer("untick", "finish");
+  const run = await waiting;
+  assert.equal(run.code, 0, run.stdout + run.stderr);
+  assert.equal(run.json[0].status, "done");
+  assert.equal(run.json[0].stalled, undefined);
+});
+
+test("wait --stall-after: spinner and timer churn exits 13 without cancelling or closing the worker", async (t) => {
+  const w = world(t);
+  const job = await w.launch("pane");
+  await onScreen(w, job, "Step 1");
+  w.steer("spin");
+  await onScreen(w, job, "Working");
+  const started = Date.now();
+  const run = await stallWait(w, [job.id], "700ms", "--close");
+  assert.equal(run.code, 13, run.stdout + run.stderr);
+  assert.ok(Date.now() - started < 10_000);
+  const [row] = run.json;
+  assert.equal(row.status, "running");
+  assert.equal(row.stalled, true);
+  assert.ok(row.quiet_ms >= 700, String(row.quiet_ms));
+  assert.match(row.last_activity_at, /^\d{4}-\d\d-\d\dT/);
+  assert.match(row.detail, /no meaningful screen activity/);
+  const after = await w.status(job.id);
+  assert.equal(after.job.status, "running", "the stored row stays running");
+  assert.equal(after.pane.alive, true);
+  assert.ok(paneOpen(w, job), "--close leaves a stalled pane open");
+  await w.cli(["cancel", job.id]);
+});
+
+test("wait --stall-after: a true hang exits 13 and saves the screen; a later finish still exits 0", async (t) => {
+  const w = world(t);
+  const job = await w.launch("pane");
+  await onScreen(w, job, "Step 1");
+  const run = await stallWait(w, [job.id]);
+  assert.equal(run.code, 13, run.stdout + run.stderr);
+  assert.equal(run.json[0].stalled, true);
+  assert.match(readFileSync(join(job.job_dir, "screen.txt"), "utf8"), /Step 1: started/);
+  assert.ok(paneOpen(w, job));
+
+  w.steer("finish");
+  const done = await w.cli(["wait", job.id, "--timeout", "20s"]);
+  assert.equal(done.code, 0, done.stdout + done.stderr);
+  assert.equal(done.json[0].status, "done");
+  assert.equal(done.json[0].stalled, undefined);
+  const result = await w.cli(["result", job.id]);
+  assert.match(result.stdout, /PANE REPORT/);
+});
+
+test("parallel wait --stall-after: a stall stops healthy siblings, --close spares live panes, blocked wins", async (t) => {
+  const w = world(t);
+  for (const name of ["busy", "finisher", "asker"]) w.addPane(name);
+  const hung = await w.launch("pane");
+  const busy = await w.launch("busy");
+  w.steerTo("busy", "tick");
+  await onScreen(w, hung, "Step 1");
+  const started = Date.now();
+  const first = await stallWait(w, [hung.id, busy.id], "700ms", "--close");
+  assert.equal(first.code, 13, first.stdout + first.stderr);
+  assert.ok(Date.now() - started < 8000, "the stall returns long before the timeout");
+  const [stalled, healthy] = first.json;
+  assert.equal(stalled.stalled, true);
+  assert.equal(healthy.status, "running");
+  assert.equal(healthy.stalled, undefined);
+  assert.ok(paneOpen(w, hung) && paneOpen(w, busy), "neither running pane is closed");
+
+  const finisher = await w.launch("finisher");
+  await onScreen(w, finisher, "Step 1");
+  w.steerTo("finisher", "finish");
+  await until(() => (existsSync(join(finisher.job_dir, "result.md")) ? true : undefined), "the finisher's report");
+  await paneState(w, finisher, "idle");
+  const second = await stallWait(w, [finisher.id, hung.id], "700ms", "--close");
+  assert.equal(second.code, 13, second.stdout + second.stderr);
+  assert.equal(second.json[0].status, "done");
+  assert.equal(paneOpen(w, finisher), false, "the settled pane is closed");
+  assert.ok(paneOpen(w, hung), "the stalled pane stays open");
+
+  const asker = await w.launch("asker");
+  await onScreen(w, asker, "Step 1");
+  w.steerTo("asker", "block");
+  await paneState(w, asker, "blocked");
+  const third = await stallWait(w, [asker.id, hung.id]);
+  assert.equal(third.code, 10, "blocked outranks stalled");
+  assert.equal(third.json[0].status, "blocked");
+  for (const job of [hung, busy, asker]) await w.cli(["cancel", job.id]);
+});
+
+test("mixed wait --stall-after: a structured worker never stalls while a hung pane exits 13", async (t) => {
+  const w = world(t);
+  w.variant("slow", [{ delayMs: 8000 }]);
+  const hung = await w.launch("pane");
+  const slow = await w.launch("slow");
+  await onScreen(w, hung, "Step 1");
+  const run = await stallWait(w, [hung.id, slow.id]);
+  assert.equal(run.code, 13, run.stdout + run.stderr);
+  const [pane, structured] = run.json;
+  assert.equal(pane.stalled, true);
+  assert.equal(structured.status, "running");
+  assert.equal(structured.stalled, undefined);
+  for (const job of [hung, slow]) await w.cli(["cancel", job.id]);
+});
+
+test("wait --stall-after never stalls during a Rex outage or a capture failure; it times out with 124", async (t) => {
+  const w = world(t);
+  const job = await w.launch("pane");
+  await onScreen(w, job, "Step 1");
+  await until(async () => (typeof (await w.status(job.id)).quiet_ms === "number" ? true : undefined), "a probe");
+  w.rex.update((world) => {
+    world.up = false;
+  });
+  const outage = await w.cli(["wait", job.id, "--stall-after", "300ms", "--timeout", "2s"]);
+  assert.equal(outage.code, 124, outage.stdout + outage.stderr);
+  assert.equal(outage.json[0].stalled, undefined);
+  w.rex.update((world) => {
+    world.up = true;
+    world.force.push({ prefix: ["capture"], code: 1, stdout: "", stderr: "capture refused\n" });
+  });
+  const blind = await w.cli(["wait", job.id, "--stall-after", "300ms", "--timeout", "2s"]);
+  assert.equal(blind.code, 124, blind.stdout + blind.stderr);
+  assert.equal(blind.json[0].stalled, undefined);
+  assert.equal(blind.json[0].status, "running");
+  w.rex.update((world) => {
+    world.force = [];
+  });
+  await w.cli(["cancel", job.id]);
+});
+
+test("wait --stall-after: blocked, done, and error turns keep their codes; a resumed turn can stall", async (t) => {
+  const w = world(t);
+  w.addPane("crashy");
+  const job = await w.launch("pane");
+  await onScreen(w, job, "Step 1");
+  w.steer("block");
+  await paneState(w, job, "blocked");
+  const blocked = await stallWait(w, [job.id], "200ms");
+  assert.equal(blocked.code, 10, blocked.stdout + blocked.stderr);
+  assert.equal((await w.status(job.id)).job.status, "blocked");
+
+  w.steer("resume");
+  await paneState(w, job, "working");
+  const stalled = await stallWait(w, [job.id]);
+  assert.equal(stalled.code, 13, stalled.stdout + stalled.stderr);
+  assert.equal(stalled.json[0].status, "running");
+  assert.equal(stalled.json[0].stalled, true);
+  assert.equal((await w.status(job.id)).job.status, "running", "the stale blocked status is cleared");
+
+  w.steer("finish");
+  await paneState(w, job, "idle");
+  const done = await stallWait(w, [job.id], "200ms");
+  assert.equal(done.code, 0, done.stdout + done.stderr);
+
+  const crashy = await w.launch("crashy");
+  await onScreen(w, crashy, "Step 1");
+  w.steerTo("crashy", "error");
+  await paneState(w, crashy, "error");
+  const failed = await stallWait(w, [crashy.id], "200ms");
+  assert.equal(failed.code, 11, failed.stdout + failed.stderr);
+});
+
+test("a follow-up send starts fresh activity tracking for its turn", async (t) => {
+  const w = world(t);
+  const job = await w.launch("pane");
+  await onScreen(w, job, "Step 1");
+  w.steer("finish");
+  assert.equal((await w.cli(["wait", job.id, "--timeout", "20s"])).code, 0);
+  const before = JSON.parse(readFileSync(activityFile(job), "utf8"));
+  const sent = await w.cli(["send", job.id, "Now check the tests."]);
+  assert.equal(sent.code, 0, sent.stdout + sent.stderr);
+  const after = await until(() => {
+    const record = JSON.parse(readFileSync(activityFile(job), "utf8"));
+    return record.commandId !== before.commandId ? record : undefined;
+  }, "the follow-up's activity record");
+  assert.ok(after.seq > before.seq);
+  assert.equal(after.commandId, (await w.status(job.id)).job.command_id);
+  await onScreen(w, job, "Follow-up started");
+  const run = await stallWait(w, [job.id]);
+  assert.equal(run.code, 13, run.stdout + run.stderr);
+  assert.ok(Date.parse(run.json[0].last_activity_at) >= Date.parse(after.lastActivityAt));
+  await w.cli(["cancel", job.id]);
+});
+
+test("CLI and MCP reject a zero or malformed stall threshold without echoing it; MCP wait reports stalled", async (t) => {
+  const w = world(t);
+  const job = await w.launch("pane");
+  for (const bad of ["0s", "zq9x"]) {
+    const run = await w.cli(["wait", job.id, "--stall-after", bad]);
+    assert.equal(run.code, 2, run.stdout + run.stderr);
+    assert.match(run.stderr, /positive duration/);
+    assert.ok(!run.stderr.includes("zq9x"));
+    const reply = await w.rawCall("wait", { jobs: [job.id], stall_after: bad });
+    const text = reply.content?.map((c) => c.text ?? "").join("\n") ?? "";
+    assert.equal(reply.isError, true, text);
+    assert.match(text, /positive duration/);
+    assert.ok(!text.includes("zq9x"), text);
+  }
+  await onScreen(w, job, "Step 1");
+  const call = await w.connect();
+  const res = await call("wait", { jobs: [job.id], stall_after: "700ms", timeout: "20s" });
+  assert.equal(res.outcome, "stalled");
+  assert.equal(res.jobs[0].stalled, true);
+  assert.equal(res.jobs[0].status, "running");
+  assert.equal(typeof res.jobs[0].quiet_ms, "number");
   await w.cli(["cancel", job.id]);
 });

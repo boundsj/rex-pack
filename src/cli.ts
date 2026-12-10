@@ -42,7 +42,11 @@ const HELP_DOC: HelpDoc = {
           "Open a worker pane, print job JSON (-d, -m, -e, --worktree, --trust).",
         ),
         cmd("run", "-w WORKER (-t TASK | -f FILE) [--keep]", "Launch, wait, print report, close pane."),
-        cmd("wait", "JOB... [--timeout 540s] [--close]", "Wait in parallel and optionally close settled panes."),
+        cmd(
+          "wait",
+          "JOB... [--timeout 540s] [--stall-after DUR] [--close]",
+          "Wait in parallel and optionally close settled panes; --stall-after returns 13 when a pane worker's screen goes quiet.",
+        ),
         cmd("status", "JOB [--events]", "Job record and live status, or the structured transcript."),
         cmd("result", "JOB [--keep]", "Worker's complete report (Markdown). Closes pane unless --keep."),
         cmd("send", "JOB TEXT", "Follow up with an idle worker, or steer a running claude/codex/muse turn."),
@@ -94,7 +98,10 @@ const HELP_DOC: HelpDoc = {
     },
   ],
   notes: [
-    { label: "Exit codes", text: "wait/run: 0 done · 10 blocked · 11 failed · 12 waiting (rate limit) · 124 running" },
+    {
+      label: "Exit codes",
+      text: "wait/run: 0 done · 10 blocked · 11 failed · 12 waiting (rate limit) · 13 stalled · 124 running",
+    },
     { label: "Approvals", text: "Automatic review where supported; pass --approvals ask to prompt a person." },
     {
       label: "Retries",
@@ -362,13 +369,17 @@ const COMMANDS: Record<string, Command> = {
   ),
   launch,
   run,
-  wait: command({ ...JOBS, options: { timeout: S, close: B } }, async (io, { values: v, positionals }) => {
-    if (!positionals.length) throw new Error("wait needs at least one JOB");
-    const opts = { ...(v.timeout !== undefined ? { timeout: v.timeout } : {}), close: v.close === true };
-    const { jobs } = await ops.waitJobs(io.ctx(), positionals, opts);
-    io.print(jobs);
-    return ops.exitFor(jobs);
-  }),
+  wait: command(
+    { ...JOBS, options: { timeout: S, "stall-after": S, close: B } },
+    async (io, { values: v, positionals }) => {
+      if (!positionals.length) throw new Error("wait needs at least one JOB");
+      const stall = v["stall-after"] !== undefined ? { stallAfter: v["stall-after"] } : {};
+      const opts = { ...(v.timeout !== undefined ? { timeout: v.timeout } : {}), ...stall, close: v.close === true };
+      const { jobs } = await ops.waitJobs(io.ctx(), positionals, opts);
+      io.print(jobs);
+      return ops.exitFor(jobs);
+    },
+  ),
   status: command({ ...JOBS, options: { events: B } }, async (io, { values, positionals: [id, ...extra] }) => {
     if (!id || extra.length) throw new Error("status needs JOB");
     const status = await ops.jobStatus(io.ctx(), id, { events: values.events === true });

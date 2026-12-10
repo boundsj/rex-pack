@@ -137,7 +137,13 @@ function submit(ctx: Ctx, t: Transport, job: Job, text: string, detail: string |
 }
 
 /** Wait for one turn; a caller's own job whose host died mid-turn is resumed within the same deadline. */
-export async function wait(ctx: Ctx, target: string | Job, timeout = "540s", signal?: AbortSignal) {
+export async function wait(
+  ctx: Ctx,
+  target: string | Job,
+  timeout = "540s",
+  signal?: AbortSignal,
+  stallAfterMs?: number,
+) {
   const deadline = Date.now() + durationMs(timeout);
   const pinned = typeof target !== "string";
   let current: string | Job = target;
@@ -145,8 +151,8 @@ export async function wait(ctx: Ctx, target: string | Job, timeout = "540s", sig
     if (pinned && typeof current !== "string" && row.turn !== null && row.turn >= (current.turn ?? 0)) current = row;
   };
   for (;;) {
-    const observed = await waitOnce(ctx, current, `${Math.max(0, deadline - Date.now())}ms`, signal);
-    if (signal?.aborted) return observed;
+    const observed = await waitOnce(ctx, current, `${Math.max(0, deadline - Date.now())}ms`, signal, stallAfterMs);
+    if (signal?.aborted || observed.stalled) return observed;
     if (transportFor(observed, ctx).takeovers && observed.status === "running" && Date.now() < deadline) {
       follow(ctx.store.get(observed.id));
       await new Promise((r) => setTimeout(r, Math.min(50, Math.max(0, deadline - Date.now()))));
@@ -187,13 +193,20 @@ function autoResumable(ctx: Ctx, job: Job): boolean {
   );
 }
 
-async function waitOnce(ctx: Ctx, target: string | Job, timeout: string, signal?: AbortSignal): Promise<ObservedJob> {
+async function waitOnce(
+  ctx: Ctx,
+  target: string | Job,
+  timeout: string,
+  signal?: AbortSignal,
+  stallAfterMs?: number,
+): Promise<ObservedJob> {
   const pinned = typeof target !== "string";
   const t = transportFor(typeof target === "string" ? ctx.store.get(target) : target, ctx);
   const job = t.reconcile(ctx, typeof target === "string" ? ctx.store.get(target) : target, { pinned, launch: true });
   if (job.status === "launching") return settleUnsentLaunch(ctx, t, job);
   if (!isActive(job.status) || !job.sent_at) return job;
-  const outcome = await t.wait(job, { timeoutMs: durationMs(timeout), ...(signal ? { signal } : {}) });
+  const stall = stallAfterMs !== undefined ? { stallAfterMs } : {};
+  const outcome = await t.wait(job, { timeoutMs: durationMs(timeout), ...stall, ...(signal ? { signal } : {}) });
   return t.settle(ctx, job, outcome, pinned);
 }
 

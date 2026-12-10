@@ -45,7 +45,7 @@ export interface Transport {
   launchFailed(ctx: Ctx, job: Job, error: unknown, stopped: boolean, baseDetail: string | null): Job | null;
   sendFailure(ctx: Ctx, job: Job, error: unknown): Promise<unknown>;
   unsentGone(ctx: Ctx, job: Job): Promise<string | null>;
-  wait(job: Job, o: { timeoutMs: number; signal?: AbortSignal }): Promise<TurnOutcome>;
+  wait(job: Job, o: { timeoutMs: number; stallAfterMs?: number; signal?: AbortSignal }): Promise<TurnOutcome>;
   settle(ctx: Ctx, job: Job, outcome: TurnOutcome, pinned: boolean): Promise<ObservedJob>;
   status(ctx: Ctx, job: Job): Promise<JobLiveStatus>;
   request(job: Job, requestId: string): PendingRequest;

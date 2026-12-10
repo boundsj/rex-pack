@@ -5,6 +5,7 @@ import { isAbsolute, join, normalize, relative } from "node:path";
 import type { Clock } from "../lifecycle.ts";
 import { type OpenPane, paneState, type Rex, type StatusRecord, safeReplyText } from "../rex.ts";
 import type { Kind } from "../workers.ts";
+import type { PaneActivityProbe } from "./pane-activity.ts";
 
 export const realClock: Clock = { now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
 
@@ -15,7 +16,8 @@ type StartResult =
   | { ok: false; block: string; status: "launching"; detail: string };
 type TurnResult =
   | { status: "done" | "blocked" | "error" | "exited"; detail: string }
-  | { status: "running"; detail: string; unreachable?: true; stopped?: true };
+  | { status: "running"; detail: string; unreachable?: true; stopped?: true }
+  | { status: "running"; detail: string; stalled: true; lastActivityAt: string; quietMs: number };
 /** The critical section shared with stop recording, around the final stop check and each submitting key. */
 export type Dispatch = <T>(work: () => Promise<T>) => Promise<T>;
 const direct: Dispatch = (work) => work();
@@ -182,7 +184,21 @@ export async function send(
 }
 
 /** `since`: only status reported after it counts. `approveIn`: approve the agent's plain-file writes there. */
-type WaitOptions = Guard & Hooks & { since: number; timeoutMs: number; approveIn?: string; signal?: AbortSignal };
+type WaitOptions = Guard &
+  Hooks &
+  Activity & { since: number; timeoutMs: number; approveIn?: string; signal?: AbortSignal };
+/** `stallAfterMs`: return stalled once an open, live pane's screen has not meaningfully changed for that long. */
+type Activity = { stallAfterMs?: number; probeActivity?: (o: Capture) => Promise<PaneActivityProbe> };
+type Capture = { deadline: number; signal?: AbortSignal };
+const PROBE_MS = 1500;
+const quietFor = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60_000)}m`);
+const stalledResult = (p: { lastActivityAt: string; quietMs: number }) => ({
+  status: "running" as const,
+  detail: `no meaningful screen activity for ${quietFor(p.quietMs)} (last activity at ${p.lastActivityAt}); the worker is still running and was not cancelled`,
+  stalled: true as const,
+  lastActivityAt: p.lastActivityAt,
+  quietMs: p.quietMs,
+});
 type Hooks = { finished?: () => boolean; onApproved?: (path: string) => void; handled?: HandledApprovals };
 // SAFETY: per-job log of answered write prompts, one fsynced "reserved <key>" line before the Enter and
 // "sent <key>" once Rex took it. Any entry means never press again; "reserved" alone is reported.
@@ -206,6 +222,9 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
   const pause = (ms: number) => abortable(clock.sleep(ms), o.signal);
   const noFresh = { status: "running", detail: NO_FRESH_STATUS, unreachable: true } as const;
   let [sawWorking, approved] = [false, ""];
+  const stallMs = o.stallAfterMs;
+  const every = stallMs === undefined ? 2000 : Math.min(2000, Math.max(100, Math.floor(stallMs / 3)));
+  let [nextProbe, stallDue] = [clock.now(), Number.POSITIVE_INFINITY];
   while (true) {
     if (o.signal?.aborted) return { status: "running", detail: STOPPED_WAITING, stopped: true };
     const state = await paneState(rex, block);
@@ -234,10 +253,21 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
       approved = rec.updated_at ?? "";
       if (answer !== HANDLED) o.onApproved?.(answer);
     }
+    const now = clock.now();
+    if (o.probeActivity && !outage && state === "open" && alive === true && (now >= nextProbe || now >= stallDue)) {
+      nextProbe = now + every;
+      const bound = { deadline: Math.min(now + PROBE_MS, deadline), ...(o.signal ? { signal: o.signal } : {}) };
+      const probe = await o.probeActivity(bound).catch(() => null);
+      const ready = probe?.ok === true && probe.baselineReady;
+      stallDue = ready && stallMs !== undefined ? clock.now() + stallMs - probe.quietMs : Number.POSITIVE_INFINITY;
+      if (ready && stallMs !== undefined && probe.quietMs >= stallMs && !o.signal?.aborted) return stalledResult(probe);
+    }
     const left = deadline - clock.now();
     if (left <= 0 && outage) return { status: "running", detail: UNREACHABLE, unreachable: true };
     if (left <= 0) return fresh ? { status: "running", detail: `still ${st ?? "working"}` } : noFresh;
-    await (outage ? pause(Math.min(left, 1000)) : abortable(rex.changed(block, Math.min(left, 3000)), o.signal));
+    const wake = stallMs === undefined ? 3000 : Math.max(50, Math.min(nextProbe, stallDue) - clock.now());
+    const nap = Math.min(left, 3000, wake);
+    await (outage ? pause(Math.min(left, 1000)) : abortable(rex.changed(block, nap), o.signal));
   }
 }
 

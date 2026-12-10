@@ -245,10 +245,20 @@ with a symbol.
    $RP wait "$A" "$B"
    ```
    Exit 0 all done · 10 a worker needs a person · 11 error / no report / exited / cancelled ·
-   12 a worker is `waiting` out a usage limit · 124 still running (run `wait` again). Read
-   `failure.class` and `detail` before deciding whether to retry or ask the user to sign in.
+   12 a worker is `waiting` out a usage limit · 13 a pane worker stalled (only with `--stall-after`) ·
+   124 still running (run `wait` again). Read `failure.class` and `detail` before deciding whether
+   to retry or ask the user to sign in.
    `wait` returns as soon as any job is blocked or waiting; see
    [Usage limits and interruptions](#usage-limits-and-interruptions) for exit 12.
+
+   **Stalled pane workers.** `$RP wait JOB... --stall-after 2m` (MCP `stall_after: "2m"`) also
+   returns early, with exit 13 (`outcome: "stalled"`), when a running pane worker (pi, agy in pane
+   mode) shows no meaningful screen change for that long. Spinners and elapsed timers don't count
+   as activity. The job has `stalled: true` but stays `running`: rex-pack never cancels or closes
+   it, even with `--close`. Its screen is saved to `screen.txt` in the job folder. Look at that or
+   the pane, then `wait` again, ask the user to nudge it in the pane, or `cancel` it. `$RP status JOB` shows
+   `last_activity_at` and `quiet_ms` (milliseconds since then, or null when the turn isn't
+   confirmed running) for every worker. Rex being unreachable never counts as a stall.
 
    **If Rex quits and reopens.** As long as Rex Server stays up, your workers keep running. Keep
    using the same job IDs: `wait` them again and read each report once. Don't launch a job again or

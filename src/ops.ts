@@ -20,7 +20,7 @@ import { type Ctx, durationMs, type LaunchOptions, type ObservedJob, type Resume
 import type { ApprovalPersist, Decision } from "./protocol/session.ts";
 import { pruneHint } from "./prune.ts";
 import { MalformedReplyError, safeMessageOf } from "./rex.ts";
-import type { Job } from "./store.ts";
+import type { Job, JobStatus } from "./store.ts";
 import { transportFor } from "./transport.ts";
 
 export * from "./admin.ts";
@@ -34,20 +34,21 @@ export const recoverJobs = (ctx: Ctx) => recover(ctx);
 export const listJobs = (ctx: Ctx, opts: { all?: boolean } = {}): Job[] =>
   ctx.store.list(opts.all ? undefined : ctx.parentBlock);
 
-type Outcome = "done" | "blocked" | "waiting" | "running" | "failed";
+type Outcome = "done" | "blocked" | "waiting" | "stalled" | "running" | "failed";
 
 const FAILED = ["error", "no_result", "exited", "cancelled"];
 
-/** The CLI exit code for wait/run: 10 blocked, 11 failed, 12 waiting, 124 running, else 0. */
-export function exitFor(jobs: Pick<Job, "status">[]): number {
+/** The CLI exit code for wait/run: 10 blocked, 11 failed, 12 waiting, 13 stalled, 124 running, else 0. */
+export function exitFor(jobs: { status: JobStatus; stalled?: boolean | undefined }[]): number {
   if (jobs.some((j) => j.status === "blocked")) return 10;
   if (jobs.some((j) => FAILED.includes(j.status))) return 11;
   if (jobs.some((j) => j.status === "waiting")) return 12;
+  if (jobs.some((j) => j.stalled === true)) return 13;
   if (jobs.some((j) => j.status === "running" || j.status === "launching")) return 124;
   return 0;
 }
 
-function outcomeFor(jobs: Pick<Job, "status">[]): Outcome {
+function outcomeFor(jobs: Parameters<typeof exitFor>[0]): Outcome {
   switch (exitFor(jobs)) {
     case 10:
       return "blocked";
@@ -55,6 +56,8 @@ function outcomeFor(jobs: Pick<Job, "status">[]): Outcome {
       return "failed";
     case 12:
       return "waiting";
+    case 13:
+      return "stalled";
     case 124:
       return "running";
     default:
@@ -146,23 +149,43 @@ export async function launchJob(ctx: Ctx, opts: LaunchOptions, o: LaunchJobOptio
 interface WaitJobsOptions extends TimeoutOption {
   close?: boolean;
   signal?: AbortSignal;
+  /** Return early once a running pane worker shows no meaningful screen change for this long. */
+  stallAfter?: string;
+  stallAfterMs?: number;
 }
 
-/** Wait in parallel; one blocked or waiting job stops the rest, and a failure drains every sibling first. */
+function stallArg(o: WaitJobsOptions): number | undefined {
+  const parse = (d: string) => {
+    try {
+      return durationMs(d);
+    } catch {
+      return Number.NaN;
+    }
+  };
+  const ms = o.stallAfterMs ?? (o.stallAfter !== undefined ? parse(o.stallAfter) : undefined);
+  if (ms !== undefined && !(Number.isFinite(ms) && ms > 0)) {
+    throw new Error("--stall-after must be a positive duration (use e.g. 2m or 90s)");
+  }
+  return ms;
+}
+
+/** Wait in parallel; one blocked, waiting, or stalled job stops the rest, and a failure drains every sibling first. */
 export async function waitJobs(
   ctx: Ctx,
   ids: string[],
   opts: WaitJobsOptions = {},
 ): Promise<{ outcome: Outcome; jobs: JobWithRequests[] }> {
   const timeout = timeoutArg(opts);
+  const stallAfterMs = stallArg(opts);
   const attention = new AbortController();
   const signal = opts.signal ? AbortSignal.any([attention.signal, opts.signal]) : attention.signal;
   let failure: { error: unknown } | null = null;
   const settled = await Promise.allSettled(
     ids.map(async (id) => {
       try {
-        const observed = await wait(ctx, id, timeout, signal);
-        if (observed.status === "blocked" || observed.status === "waiting") attention.abort();
+        const observed = await wait(ctx, id, timeout, signal, stallAfterMs);
+        const attend = observed.status === "blocked" || observed.status === "waiting" || observed.stalled === true;
+        if (attend) attention.abort();
         return opts.close && !failure ? (await closeSettledPane(ctx, observed)).job : observed;
       } catch (error) {
         failure ??= { error };
