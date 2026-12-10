@@ -24,6 +24,7 @@ import { providerFor } from "../providers/registry.ts";
 import { paneState, type Rex, type StatusRecord } from "../rex.ts";
 import type { Job } from "../store.ts";
 import { adapters, type Worker } from "../workers.ts";
+import { probePaneActivity, seedPaneActivity, turnActivityAt } from "./pane-activity.ts";
 import {
   closePane,
   type Dispatch,
@@ -143,7 +144,7 @@ export class PaneTransport {
     const fresh = { finished_at: null, failure: null, detail, speed: null, speed_note: null };
     if (!followUp) {
       const { sentAt } = await this.send(job, text);
-      return ctx.store.updateIf(
+      const sent = ctx.store.updateIf(
         job.id,
         { turn: job.turn, maxSeq: job.event_seq },
         {
@@ -155,6 +156,7 @@ export class PaneTransport {
           ...fresh,
         },
       );
+      return this.seeded(sent);
     }
     const prevPending = job.pending_command_id;
     const guard = { turn: job.turn, maxSeq: job.event_seq };
@@ -170,7 +172,7 @@ export class PaneTransport {
       if (!enterMayHaveLanded(error)) ctx.store.updateIf(job.id, mine, { pending_command_id: prevPending });
       throw error;
     }
-    return ctx.store.updateIf(
+    const sent = ctx.store.updateIf(
       job.id,
       { ...mine, maxSeq: pending.event_seq },
       {
@@ -183,6 +185,13 @@ export class PaneTransport {
         ...fresh,
       },
     );
+    return this.seeded(sent);
+  }
+
+  /** The turn's activity baseline is best effort: the prompt is already sent and recorded. */
+  private async seeded(sent: SentJob): Promise<SentJob> {
+    await seedPaneActivity(this.rex, sent, () => this.clock.now()).catch(() => undefined);
+    return sent;
   }
 
   launchFailed(ctx: Ctx, job: Job, error: unknown, stopped: boolean, baseDetail: string | null): Job | null {
@@ -262,7 +271,23 @@ export class PaneTransport {
   }
 
   async status(_ctx: Ctx, job: Job) {
-    return { job, pane: await this.live(job), requests: [], failure: job.failure };
+    const pane = await this.live(job);
+    return { job, pane, requests: [], failure: job.failure, ...(await this.activity(job, pane)) };
+  }
+
+  /** Quiet time is only reported while the turn is confirmed running and its screen could be read. */
+  private async activity(
+    job: Job,
+    pane: PaneLive,
+  ): Promise<{ last_activity_at: string | null; quiet_ms: number | null }> {
+    if (!job.sent_at) return { last_activity_at: null, quiet_ms: null };
+    const settledState = ["done", "idle", "blocked", "error"].includes(pane?.state ?? "");
+    const fresh = Date.parse(pane?.updated_at ?? "") > Date.parse(job.sent_at);
+    const busy = job.status === "running" && pane?.alive === true && !pane.unreachable && !(settledState && fresh);
+    if (!busy) return { last_activity_at: turnActivityAt(job), quiet_ms: null };
+    const probe = await probePaneActivity(this.rex, job, () => this.clock.now());
+    if (!probe.ok) return { last_activity_at: probe.lastActivityAt ?? turnActivityAt(job), quiet_ms: null };
+    return { last_activity_at: probe.lastActivityAt, quiet_ms: probe.quietMs };
   }
 
   request(): never {

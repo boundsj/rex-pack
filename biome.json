@@ -38,7 +38,7 @@
   },
   "overrides": [
     {
-      "includes": ["src/secrets.ts", "src/ui/format.ts"],
+      "includes": ["src/secrets.ts", "src/ui/format.ts", "src/ui/screen-activity.ts"],
       "linter": { "rules": { "suspicious": { "noControlCharactersInRegex": "off" } } }
     }
   ]

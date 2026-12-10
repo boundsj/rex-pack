@@ -62,6 +62,31 @@ type Takeover = Extract<ResumeDecision, { action: "resume" | "restore_wait" }>;
 const MAX = Number.MAX_SAFE_INTEGER;
 const isAccepted = (turn: number) => (e: LogEvent) => e.type === "turn.accepted" && e.turn === turn;
 
+/** The newest logged event of `turn`'s window: its own events, its native turns', and its requests'. */
+function turnActivityAt(events: LogEvent[], turn: number | null): string | null {
+  const start = turn === null ? -1 : events.findLastIndex(isAccepted(turn));
+  if (start < 0) return null;
+  const native = new Set<string>();
+  const requests = new Set<string>();
+  let last: string | null = null;
+  for (const e of events.slice(start)) {
+    if (e.type === "turn.accepted" && e.turn !== turn) break;
+    const own = "turn" in e && e.turn === turn;
+    if (own && (e.type === "turn.started" || e.type === "turn.confirmed" || e.type === "turn.steered"))
+      native.add(e.nativeTurnId);
+    if (e.type === "request.opened" && e.request.turn === turn) requests.add(e.request.id);
+    const mine =
+      e.type === "turn.probed"
+        ? own && e.state === "active"
+        : own ||
+          ("nativeTurnId" in e && native.has(e.nativeTurnId)) ||
+          ("id" in e && requests.has(e.id)) ||
+          (e.type === "request.opened" && requests.has(e.request.id));
+    if (mine) last = e.at;
+  }
+  return last;
+}
+
 /** The host folder's published lease epoch and newest claim, to notice a takeover across an await. */
 function hostOwners(hostDir: string): string {
   return `${readHostLease(hostDir)?.epoch ?? 0}:${claimedEpochs(hostDir).at(-1) ?? 0}`;
@@ -293,7 +318,10 @@ export class HostTransport extends HostProcess {
     const row = this.reconcile(ctx, job, { launch: true });
     const pane = await this.live(row);
     const { job: observed, requests } = observeLive(ctx, row, pane);
-    return { job: observed, pane, requests, failure: observed.failure };
+    const at = turnActivityAt(this.events(observed), observed.turn) ?? observed.sent_at;
+    const running = observed.status === "running" && pane.alive === true && at !== null;
+    const quiet = running ? Math.max(0, Date.now() - Date.parse(at)) : null;
+    return { job: observed, pane, requests, failure: observed.failure, last_activity_at: at, quiet_ms: quiet };
   }
 
   request(job: Job, requestId: string): PendingRequest {
