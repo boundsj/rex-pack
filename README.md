@@ -117,12 +117,17 @@ rex-pack playbooks                    # what's saved, which one wins here, and a
 rex-pack playbook remove orchestrate  # delete one (--global for the global one)
 ```
 
-## 🌳 Worktrees: one place for people and workers
+## 🌳 Worktrees & stacked PRs: one place for people and workers
+
+<p align="center">
+  <img src="docs/worktrees.gif" alt="Your agent stays in main while each stacked PR step and wt branch gets its own worktree under ~/.rex-pack/worktrees/. Review any step in rexdiff beside your pane, then restack and submit chained draft PRs." width="100%">
+</p>
 
 `rex-pack wt` keeps every git worktree in one place: `~/.rex-pack/worktrees/<repo>/<name>`, where
-branch `feat/foo` lives in `feat--foo`. Workers started with `launch --worktree` land there too,
-named after their job id, so `wt list` shows yours and theirs side by side. It works in any
-terminal, no Rex pane needed. Set `REX_PACK_WORKTREES_DIR` (or `WT_HOME`) to move the root.
+branch `feat/foo` lives in `feat--foo`. Workers started with `launch --worktree` and stacked PR
+steps from `rex-pack stack` land there too, so `wt list` shows yours, workers', and stacked PR
+worktrees side by side. It works in any terminal, no Rex pane needed. To move where worktrees live,
+set `REX_PACK_WORKTREES_DIR` (or `WT_HOME`, or `REX_PACK_STATE_DIR`, checked in that order).
 
 For zsh, add this after `compinit` in `~/.zshrc`:
 
