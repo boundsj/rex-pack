@@ -258,8 +258,11 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
         continue;
       }
       approved = rec.updated_at ?? "";
-      rebaseline = true;
-      if (answer !== HANDLED) o.onApproved?.(answer);
+      // Rebaseline only on a fresh approval; a prompt that stays blocked after it is worker quiet time.
+      if (answer !== HANDLED) {
+        rebaseline = true;
+        o.onApproved?.(answer);
+      }
     }
     const now = clock.now();
     if (o.probeActivity && !outage && state === "open" && alive === true && (now >= nextProbe || now >= stallDue)) {
