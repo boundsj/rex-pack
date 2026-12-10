@@ -64,6 +64,17 @@ const validDuration = (v: string) => {
 };
 const Duration = z.string().refine(validDuration, { message: "bad duration (use e.g. 540s, 9m, or 30d)" });
 const Timeout = Duration.optional().describe("How long to wait (default 540s)");
+const positiveDuration = (v: string) => {
+  try {
+    const ms = ops.durationMs(v);
+    return Number.isFinite(ms) && ms > 0;
+  } catch {
+    return false;
+  }
+};
+const PositiveDuration = z
+  .string()
+  .refine(positiveDuration, { message: "must be a positive duration (use e.g. 2m or 90s)" });
 const Seq = z.int().min(1).optional().describe("The request's sequence number (default: the request's own)");
 const JobIds = z.array(text).min(1);
 const flag = z.boolean().optional();
@@ -213,13 +224,21 @@ const TOOLS: readonly ToolDef[] = [
     name: "wait",
     title: "Wait for jobs",
     description:
-      "Wait for jobs in parallel. Returns as soon as any job is blocked or waiting, else when all settle or the timeout passes (status running).",
+      "Wait for jobs in parallel. Returns as soon as any job is blocked, waiting, or stalled (with stall_after), else when all settle or the timeout passes (status running).",
     input: () =>
-      strict({ jobs: JobIds, timeout: Timeout, close: flag.describe("Close each settled pane, keeping its files") }),
+      strict({
+        jobs: JobIds,
+        timeout: Timeout,
+        stall_after: PositiveDuration.optional().describe(
+          "Return early (outcome stalled) once a running pane worker shows no meaningful screen activity for this long; never cancels it",
+        ),
+        close: flag.describe("Close each settled pane, keeping its files"),
+      }),
     run: (v, c) =>
       withCtx(c.caller, (ctx) =>
         c.heartbeat(`waiting for ${v.jobs.length} job(s)`, async () => {
-          const how = { timeout: v.timeout ?? DEFAULT_WAIT, close: v.close === true, signal: c.signal };
+          const stall = optional("stallAfter", v.stall_after);
+          const how = { timeout: v.timeout ?? DEFAULT_WAIT, ...stall, close: v.close === true, signal: c.signal };
           const r = await ops.waitJobs(ctx, v.jobs, how);
           return okResult({ outcome: r.outcome, jobs: r.jobs });
         }),

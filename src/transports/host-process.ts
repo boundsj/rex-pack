@@ -314,7 +314,10 @@ export class HostProcess extends HostChannel {
     return !this.superseded(job, view.epoch);
   }
 
-  async wait(job: Job, { timeoutMs, signal }: { timeoutMs: number; signal?: AbortSignal }): Promise<TurnOutcome> {
+  async wait(
+    job: Job,
+    { timeoutMs, signal }: { timeoutMs: number; stallAfterMs?: number; signal?: AbortSignal },
+  ): Promise<TurnOutcome> {
     if (job.turn === null || !["running", "blocked", "waiting"].includes(job.status)) {
       return { turn: job.turn, seq: job.event_seq, status: job.status, detail: job.detail ?? "" };
     }

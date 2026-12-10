@@ -87,9 +87,18 @@ export interface TurnOutcome {
   interruptionReason?: InterruptionReason;
   /** Nothing resumes or closes the job by itself: a person must look first. */
   heldForInspection?: true;
+  /** The turn is still running but its pane showed no meaningful change for the stall threshold. */
+  stalled?: true;
+  lastActivityAt?: string | null;
+  quietMs?: number | null;
 }
 
-export type ObservedJob = Job & { requests?: PendingRequest[] };
+export type ObservedJob = Job & {
+  requests?: PendingRequest[];
+  stalled?: true;
+  last_activity_at?: string | null;
+  quiet_ms?: number | null;
+};
 export type SentJob = Job & { steered?: true };
 type LiveObservation = { job: Job; requests: PendingRequest[] };
 export type JobLiveStatus = {

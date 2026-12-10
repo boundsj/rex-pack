@@ -268,7 +268,8 @@ rex-pack stack diff 2                                 # review step 2 in rexdiff
 rex-pack stack restack && rex-pack stack submit       # rebase bottom to top, push, open draft PRs
 ```
 
-`wait` exits **0** when everything is done, **10** if a worker needs you, **11** if one failed, and
+`wait` exits **0** when everything is done, **10** if a worker needs you, **11** if one failed,
+**12** if one is waiting out a usage limit, **13** if a pane worker stalled under `--stall-after`, and
 **124** if one is still working (just `wait` again).
 
 ## 🔌 MCP server
