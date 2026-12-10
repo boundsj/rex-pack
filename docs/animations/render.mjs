@@ -224,7 +224,113 @@ function approvals(t) {
   return frame(b, cap, co);
 }
 
-const SCENES = { pack: [pack, 9], transports: [transports, 8], approvals: [approvals, 8] };
+// ---------- scene 4: worktrees & stacked PRs ----------
+function worktrees(t) {
+  let b = "";
+  const L = { x: 40, y: 40, w: 480, h: 500 };
+  b += pane(L.x, L.y, L.w, L.h, "your agent · main", C.mint);
+  b += pill(L.x + L.w - 156, L.y + 48, "main untouched", C.mint, { size: 13 });
+  const lines = [
+    [0.3, "› build a 2-PR stack for webhooks", C.text],
+    [1.0, "  rex-pack stack add feat/schema", C.dim],
+    [1.7, "  rex-pack stack add feat/handler", C.dim],
+    [2.5, "  rex-pack launch -w claude …", C.dim],
+    [5.0, "  rex-pack stack diff 2", C.cyan],
+    [6.6, "  rex-pack stack restack && submit", C.dim],
+  ];
+  lines.forEach(([at, s, fill], i) => {
+    const n = Math.floor(s.length * prog(t, at, at + 0.38));
+    if (n > 0) b += text(L.x + 22, L.y + 104 + i * 34, s.slice(0, n), { size: 16, fill });
+  });
+  if (t > 2.9 && t < 4.9) {
+    b += text(L.x + 22, L.y + 324, `  ${spin(t)} workers editing isolated worktrees`, { size: 15, fill: C.yellow });
+  }
+  if (t > 5.3 && t < 6.6) {
+    b += text(L.x + 22, L.y + 324, "  ◫ rexdiff opened beside this pane", { size: 15, fill: C.cyan, opacity: prog(t, 5.3, 5.6) });
+  }
+  if (t > 7.4) {
+    const o = prog(t, 7.4, 7.8);
+    b += text(L.x + 22, L.y + 358, "  ✓ PR #101 draft  (base: main)", { size: 16, fill: C.green, opacity: o });
+    b += text(L.x + 22, L.y + 390, "  ✓ PR #102 draft  (base: feat/schema)", { size: 16, fill: C.green, opacity: prog(t, 7.6, 8.0) });
+  }
+
+  // Right side: shared worktrees root container.
+  const R = { x: 560, y: 40, w: 600, h: 500 };
+  b += rect(R.x, R.y, R.w, R.h, { r: 14, fill: C.panel, stroke: C.edge, sw: 2 });
+  b += text(R.x + 22, R.y + 34, "~/.rex-pack/worktrees/my-app/", { size: 18, weight: 700, fill: C.text });
+  b += text(R.x + 22, R.y + 56, "customizable via REX_PACK_WORKTREES_DIR · WT_HOME", { size: 13, fill: C.dim });
+
+  // Card 1: s1 feat--schema
+  const s1In = ease(prog(t, 1.0, 1.5));
+  if (s1In > 0) {
+    const x = R.x + 22, y = R.y + 78, w = R.w - 44, h = 118;
+    const done = t >= 4.2, submitted = t >= 7.2;
+    b += `<g transform="translate(${lerp(40, 0, s1In)} 0)" opacity="${s1In}">`;
+    b += rect(x, y, w, h, { r: 12, fill: C.panelHi, stroke: C.orange, sw: 2 });
+    b += text(x + 18, y + 30, "feat--schema", { size: 17, weight: 700, fill: C.orange });
+    b += text(x + 18, y + 54, "s1 · base: main", { size: 14, fill: C.dim });
+    const p1 = submitted ? ["PR #101 draft", C.green] : done ? ["✓ committed", C.green] : t > 2.5 ? [`${spin(t)} claude`, C.yellow] : ["ready", C.dim];
+    b += pill(x + w - 154, y + 14, p1[0], p1[1], { size: 13 });
+    const w1 = prog(t, 2.5, 4.2);
+    b += rect(x + 18, y + 78, w - 36, 8, { r: 4, fill: "#000", stroke: "none", sw: 0, opacity: 0.35 });
+    b += rect(x + 18, y + 78, (w - 36) * w1, 8, { r: 4, fill: C.orange, stroke: "none", sw: 0 });
+    b += text(x + 18, y + 106, submitted ? "pushed --force-with-lease · main untouched" : done ? "schema.ts committed on feat/schema" : t > 2.5 ? "writing schema.ts …" : "waiting for worker …", { size: 13, fill: submitted ? C.green : C.dim });
+    b += "</g>";
+  }
+
+  // Chain link arrow between s1 and s2
+  const s2In = ease(prog(t, 1.7, 2.2));
+  if (s2In > 0) {
+    const cx = R.x + 74;
+    b += `<line x1="${cx}" y1="${R.y + 196}" x2="${cx}" y2="${R.y + 226}" stroke="${C.cyan}" stroke-width="2.5" opacity="${s2In}"/>`;
+    b += `<polygon points="${cx - 5},${R.y + 220} ${cx + 5},${R.y + 220} ${cx},${R.y + 229}" fill="${C.cyan}" opacity="${s2In}"/>`;
+    b += text(cx + 14, R.y + 217, "stacked on feat/schema", { size: 13, fill: C.cyan, opacity: s2In });
+  }
+
+  // Card 2: s2 feat--handler
+  if (s2In > 0) {
+    const x = R.x + 22, y = R.y + 230, w = R.w - 44, h = 132;
+    const done = t >= 4.7, diffing = t >= 5.0 && t < 6.6, submitted = t >= 7.5;
+    const glow = diffing ? 1 : 0;
+    b += `<g transform="translate(${lerp(40, 0, s2In)} 0)" opacity="${s2In}">`;
+    if (glow) b += `<rect x="${x - 5}" y="${y - 5}" width="${w + 10}" height="${h + 10}" rx="16" fill="none" stroke="${C.cyan}" stroke-width="3" opacity="0.55"/>`;
+    b += rect(x, y, w, h, { r: 12, fill: C.panelHi, stroke: C.cyan, sw: 2 });
+    b += text(x + 18, y + 30, "feat--handler", { size: 17, weight: 700, fill: C.cyan });
+    b += text(x + 18, y + 54, "s2 · base: feat/schema", { size: 14, fill: C.dim });
+    const p2 = submitted ? ["PR #102 draft", C.green] : diffing ? ["◫ rexdiff", C.cyan] : done ? ["✓ committed", C.green] : t > 2.8 ? [`${spin(t)} claude`, C.yellow] : ["ready", C.dim];
+    b += pill(x + w - 154, y + 14, p2[0], p2[1], { size: 13 });
+    const w2 = prog(t, 2.8, 4.7);
+    b += rect(x + 18, y + 78, w - 36, 8, { r: 4, fill: "#000", stroke: "none", sw: 0, opacity: 0.35 });
+    b += rect(x + 18, y + 78, (w - 36) * w2, 8, { r: 4, fill: C.cyan, stroke: "none", sw: 0 });
+    const msg2 = submitted ? "rebased onto s1 · PR base chained" : diffing ? "rexdiff -scope branch -base feat/schema" : done ? "handler.ts committed on feat/handler" : t > 2.8 ? "writing handler.ts …" : "waiting for worker …";
+    b += text(x + 18, y + 108, msg2, { size: 13, fill: diffing ? C.cyan : submitted ? C.green : C.dim });
+    b += "</g>";
+  }
+
+  // Card 3: your own wt worktree side by side
+  const x3 = R.x + 22, y3 = R.y + 382, w3 = R.w - 44, h3 = 96;
+  b += rect(x3, y3, w3, h3, { r: 12, fill: C.panelHi, stroke: C.violet, sw: 1.5, opacity: 0.9 });
+  b += text(x3 + 18, y3 + 30, "feat--parser", { size: 17, weight: 700, fill: C.violet });
+  b += text(x3 + 18, y3 + 54, "wt feat/parser · your shell", { size: 14, fill: C.dim });
+  b += pill(x3 + w3 - 134, y3 + 14, "clean · wt", C.violet, { size: 13 });
+  b += text(x3 + 18, y3 + 80, "wt list shows your worktrees, workers, and stacks together", { size: 13, fill: C.dim });
+
+  // Flow packets between orchestrator and worktrees
+  b += packet(L.x + L.w, 160, R.x + 22, R.y + 136, prog(t, 1.0, 1.8), C.orange, "wt");
+  b += packet(L.x + L.w, 220, R.x + 22, R.y + 296, prog(t, 1.7, 2.5), C.cyan, "wt");
+  b += packet(R.x + 22, R.y + 296, L.x + L.w, 280, prog(t, 5.0, 5.8), C.cyan, "rexdiff");
+  b += packet(R.x + 22, R.y + 200, L.x + L.w, 370, prog(t, 6.8, 7.6), C.green, "draft PRs");
+
+  const [cap, co] = captionAt(t, [
+    [0, "One worktree folder for you, workers, and stacked PRs"],
+    [1.8, "Each step gets its own worktree — main stays untouched"],
+    [4.9, "Review any PR step in rexdiff beside your agent pane"],
+    [6.8, "Restack bottom to top and submit chained draft PRs"],
+  ]);
+  return frame(b, cap, co);
+}
+
+const SCENES = { pack: [pack, 9], transports: [transports, 8], approvals: [approvals, 8], worktrees: [worktrees, 9] };
 
 for (const name of process.argv.slice(2).length ? process.argv.slice(2) : Object.keys(SCENES)) {
   const [scene, seconds] = SCENES[name];
