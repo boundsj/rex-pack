@@ -188,8 +188,13 @@ type WaitOptions = Guard &
   Hooks &
   Activity & { since: number; timeoutMs: number; approveIn?: string; signal?: AbortSignal };
 /** `stallAfterMs`: return stalled once an open, live pane's screen has not meaningfully changed for that long. */
-type Activity = { stallAfterMs?: number; probeActivity?: (o: Capture) => Promise<PaneActivityProbe> };
-type Capture = { deadline: number; signal?: AbortSignal };
+// `rebaseline`: the turn was blocked when this wait began, so its first running probe restarts the quiet clock.
+type Activity = {
+  stallAfterMs?: number;
+  rebaseline?: boolean;
+  probeActivity?: (o: Capture) => Promise<PaneActivityProbe>;
+};
+type Capture = { timeoutMs: number; signal?: AbortSignal; rebaseline?: boolean };
 const PROBE_MS = 1500;
 const quietFor = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60_000)}m`);
 const stalledResult = (p: { lastActivityAt: string; quietMs: number }) => ({
@@ -225,6 +230,8 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
   const stallMs = o.stallAfterMs;
   const every = stallMs === undefined ? 2000 : Math.min(2000, Math.max(100, Math.floor(stallMs / 3)));
   let [nextProbe, stallDue] = [clock.now(), Number.POSITIVE_INFINITY];
+  // Time spent waiting on a human answer is not worker quiet time.
+  let rebaseline = o.rebaseline === true;
   while (true) {
     if (o.signal?.aborted) return { status: "running", detail: STOPPED_WAITING, stopped: true };
     const state = await paneState(rex, block);
@@ -251,13 +258,19 @@ export async function waitTurn(rex: Rex, block: string, o: WaitOptions, clock: C
         continue;
       }
       approved = rec.updated_at ?? "";
+      rebaseline = true;
       if (answer !== HANDLED) o.onApproved?.(answer);
     }
     const now = clock.now();
     if (o.probeActivity && !outage && state === "open" && alive === true && (now >= nextProbe || now >= stallDue)) {
       nextProbe = now + every;
-      const bound = { deadline: Math.min(now + PROBE_MS, deadline), ...(o.signal ? { signal: o.signal } : {}) };
+      const bound = {
+        timeoutMs: Math.max(1, Math.min(PROBE_MS, deadline - now)),
+        ...(o.signal ? { signal: o.signal } : {}),
+        ...(rebaseline ? { rebaseline } : {}),
+      };
       const probe = await o.probeActivity(bound).catch(() => null);
+      if (probe?.ok) rebaseline = false;
       const ready = probe?.ok === true && probe.baselineReady;
       stallDue = ready && stallMs !== undefined ? clock.now() + stallMs - probe.quietMs : Number.POSITIVE_INFINITY;
       if (ready && stallMs !== undefined && probe.quietMs >= stallMs && !o.signal?.aborted) return stalledResult(probe);

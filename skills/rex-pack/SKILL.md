@@ -256,7 +256,8 @@ with a symbol.
    mode) shows no meaningful screen change for that long. Spinners and elapsed timers don't count
    as activity. The job has `stalled: true` but stays `running`: rex-pack never cancels or closes
    it, even with `--close`. Its screen is saved to `screen.txt` in the job folder. Look at that or
-   the pane, then `wait` again, ask the user to nudge it in the pane, or `cancel` it. `$RP status JOB` shows
+   the pane, then `wait` again, ask the user to nudge it in the pane, or `cancel` it. If the step is
+   legitimately quiet, wait again without `--stall-after` or with a longer one. `$RP status JOB` shows
    `last_activity_at` and `quiet_ms` (milliseconds since then, or null when the turn isn't
    confirmed running) for every worker. Rex being unreachable never counts as a stall.
 

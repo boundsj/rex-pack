@@ -242,6 +242,7 @@ export class PaneTransport {
         handled: handledApprovals(job.job_dir),
         ...(signal ? { signal } : {}),
         ...(stallAfterMs !== undefined ? { stallAfterMs } : {}),
+        ...(job.status === "blocked" ? { rebaseline: true } : {}),
         probeActivity: (o) => probePaneActivity(this.rex, job, () => this.clock.now(), o),
       },
       this.clock,

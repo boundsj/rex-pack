@@ -9,6 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { cliRex } from "../../src/rex.ts";
 import { Job } from "../../src/store.ts";
 import { PaneTransport } from "../../src/transports/pane.ts";
+import { probePaneActivity } from "../../src/transports/pane-activity.ts";
 import { type Dispatch, PromptStopped, realClock } from "../../src/transports/pane-driver.ts";
 import { resolveWorker } from "../../src/workers.ts";
 import { fakeRexCli } from "../helpers/fake-rex-cli.ts";
@@ -34,6 +35,7 @@ const status = (rec) => spawnSync("rex", ["fake", "set-status", "-b", process.en
 let mode = "boot";
 let line = "";
 let pending = null;
+let hangAfterApproval = false;
 const ready = () => { mode = "ready"; log({ ev: "footer" }); out("\n".repeat(41) + "> \n? for shortcuts\n"); };
 out("Booting...\n");
 if (cfg.trustDir) {
@@ -44,8 +46,9 @@ function submit(text) {
   log({ ev: "submit", text });
   out("\n");
   status({ state: "working" });
-  if (text.startsWith("ask ")) {
-    const path = text.slice(4);
+  if (text.startsWith("ask ") || text.startsWith("askhang ")) {
+    hangAfterApproval = text.startsWith("askhang ");
+    const path = text.slice(text.indexOf(" ") + 1);
     return setTimeout(() => {
       mode = "approve";
       pending = path;
@@ -69,8 +72,11 @@ process.stdin.on("data", (d) => {
     else if (mode === "approve") {
       writeFileSync(pending, "APPROVED\n");
       mode = "ready";
-      out("\nwrote " + pending + "\n");
-      status({ state: "idle" });
+      if (hangAfterApproval) status({ state: "working" });
+      else {
+        out("\nwrote " + pending + "\n");
+        status({ state: "idle" });
+      }
     } else if (mode === "ready") submit(line.trim());
     line = "";
   }
@@ -131,10 +137,10 @@ function rig(t: TestContext) {
   const script = join(root, "pane-cli.mjs");
   writeFileSync(script, PANE_CLI);
   const gate = stopGate();
-  const transportFor = (env: NodeJS.ProcessEnv = {}) => {
-    const rex = cliRex(parent.blockId, { rexBin: fake.rexBin, env: fake.env({ REX_BLOCK: parent.blockId, ...env }) });
-    return new PaneTransport(rex, realClock, gate.isStopped, () => gate.dispatch);
-  };
+  const rexFor = (env: NodeJS.ProcessEnv = {}) =>
+    cliRex(parent.blockId, { rexBin: fake.rexBin, env: fake.env({ REX_BLOCK: parent.blockId, ...env }) });
+  const transportFor = (env: NodeJS.ProcessEnv = {}) =>
+    new PaneTransport(rexFor(env), realClock, gate.isStopped, () => gate.dispatch);
   const transport = transportFor();
   let n = 0;
   const newJob = (provider: "agy" | "claude", cfg: PaneCfg = {}) => {
@@ -187,7 +193,8 @@ function rig(t: TestContext) {
     Object.assign(j.job, { sent_at: new Date(sentAt).toISOString(), status: "running" });
   };
   const keysTo = (block: string) => fake.calls().filter((c) => c.args[0] === "send-key" && c.args.includes(block));
-  return { fake, root, gate, transport, transportFor, newJob, launch, send, keysTo };
+  const probe = (j: ReturnType<typeof newJob>) => probePaneActivity(rexFor(), j.job, () => Date.now());
+  return { fake, root, gate, transport, transportFor, newJob, launch, send, keysTo, rexFor, probe };
 }
 
 async function until(check: () => boolean, what: string): Promise<void> {
@@ -282,6 +289,26 @@ suite("pane driver", { concurrency: true }, () => {
     assert.match(second.detail, new RegExp(`permission: Approve WriteFile: Write: ${outside}`));
     assert.equal(existsSync(outside), false);
     assert.equal(j.events().filter((e) => e.ev === "enter" && e.mode === "approve").length, 1);
+  });
+
+  test("time a write prompt waited for approval is not charged as quiet time", async (t) => {
+    const r = rig(t);
+    const j = r.newJob("agy");
+    assert.equal((await r.launch(j)).ok, true);
+    const inside = join(j.job.job_dir, "result.md");
+    await r.send(j, `askhang ${inside}`);
+    const rex = r.rexFor();
+    for (let seen = false; !seen; await sleep(25)) {
+      seen = (await rex.screen(j.job.block_id ?? "").catch(() => "")).includes("Do you want to create");
+    }
+    const baseline = await r.probe(j);
+    assert.equal(baseline.ok, true);
+    await sleep(1200);
+    const started = Date.now();
+    const outcome = await r.transport.wait(j.job, { timeoutMs: 10_000, stallAfterMs: 800 });
+    assert.equal(readFileSync(inside, "utf8"), "APPROVED\n");
+    assert.equal(outcome.stalled, true, outcome.detail);
+    assert.ok(Date.now() - started >= 800, "the wait stalled on time spent before the approval");
   });
 
   test("a Rex outage mid-wait reports stale running, keeps state, and recovers", async (t) => {

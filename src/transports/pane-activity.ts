@@ -30,7 +30,8 @@ export const PaneActivityRecord = z.strictObject({
 export type PaneActivityRecord = z.infer<typeof PaneActivityRecord>;
 
 type ActivityJob = Pick<Job, "job_dir" | "block_id" | "event_seq" | "command_id">;
-type Capture = { deadline?: number; signal?: AbortSignal };
+/** `timeoutMs`: the capture's own bound. `rebaseline`: restart the quiet clock at this capture. */
+type Capture = { timeoutMs?: number; signal?: AbortSignal; rebaseline?: boolean };
 export type PaneActivityProbe =
   | { ok: false; lastActivityAt: string | null }
   | { ok: true; changed: boolean; baselineReady: boolean; lastActivityAt: string; quietMs: number };
@@ -80,7 +81,7 @@ function writePaneActivity(job: Pick<Job, "job_dir">, record: PaneActivityRecord
 
 async function captureHash(rex: Rex, block: string, opts: Capture): Promise<string | null> {
   try {
-    const deadline = Math.min(Date.now() + CAPTURE_MS, opts.deadline ?? Number.POSITIVE_INFINITY);
+    const deadline = Date.now() + Math.min(CAPTURE_MS, opts.timeoutMs ?? CAPTURE_MS);
     const capture = (stop: AbortSignal) =>
       rex.screen(block, { signal: stop, timeoutMs: Math.max(1, deadline - Date.now()) });
     const read = await raceRead(capture, { deadline, ...(opts.signal ? { signal: opts.signal } : {}) });
@@ -95,7 +96,7 @@ export async function seedPaneActivity(rex: Rex, job: ActivityJob & Pick<Job, "s
   if (!job.block_id || !job.sent_at) return;
   const screenHash = await captureHash(rex, job.block_id, {});
   const current = readPaneActivity(job);
-  if (current && current.seq > job.event_seq) return;
+  if (current && current.seq >= job.event_seq) return;
   const lastCheckedAt = new Date(nowMs()).toISOString();
   const lastActivityAt = new Date(job.sent_at).toISOString();
   writePaneActivity(job, { seq: job.event_seq, commandId: job.command_id, screenHash, lastActivityAt, lastCheckedAt });
@@ -124,6 +125,11 @@ export async function probePaneActivity(
     return { ok: false, lastActivityAt: null };
   const mine = current && current.seq === job.event_seq ? current : null;
   if (hash === null) return { ok: false, lastActivityAt: mine?.lastActivityAt ?? null };
+  const record = { seq: job.event_seq, commandId: job.command_id, screenHash: hash, lastCheckedAt: nowIso };
+  if (opts.rebaseline) {
+    writePaneActivity(job, { ...record, lastActivityAt: nowIso });
+    return { ok: true, changed: false, baselineReady: true, lastActivityAt: nowIso, quietMs: 0 };
+  }
   if (mine && Date.parse(mine.lastCheckedAt) > probeStartedAtMs) {
     const at = mine.lastActivityAt;
     return {
@@ -134,7 +140,6 @@ export async function probePaneActivity(
       quietMs: quiet(nowMs, at),
     };
   }
-  const record = { seq: job.event_seq, commandId: job.command_id, screenHash: hash, lastCheckedAt: nowIso };
   if (!mine || mine.screenHash === null) {
     writePaneActivity(job, { ...record, lastActivityAt: nowIso });
     return { ok: true, changed: false, baselineReady: false, lastActivityAt: nowIso, quietMs: 0 };

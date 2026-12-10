@@ -86,6 +86,15 @@ suite("normalizePaneScreen", () => {
     assert.ok(performance.now() - started < 500, "normalizing took too long");
     assert.ok(out.endsWith("y"));
   });
+
+  test("unterminated DCS, SOS, PM, and APC sequences normalize in linear time", () => {
+    for (const intro of ["P", "X", "^", "_"]) {
+      const screen = `\x1b${intro}abc`.repeat(20_000);
+      const started = performance.now();
+      normalizePaneScreen(screen);
+      assert.ok(performance.now() - started < 500, `normalizing ESC ${intro} took too long`);
+    }
+  });
 });
 
 // A pane worker steered by a control file beside it: each new line is one command.
@@ -554,16 +563,21 @@ test("wait --stall-after: blocked, done, and error turns keep their codes; a res
   w.addPane("crashy");
   const job = await w.launch("pane");
   await onScreen(w, job, "Step 1");
+  await until(async () => (typeof (await w.status(job.id)).quiet_ms === "number" ? true : undefined), "a probe");
   w.steer("block");
   await paneState(w, job, "blocked");
   const blocked = await stallWait(w, [job.id], "200ms");
   assert.equal(blocked.code, 10, blocked.stdout + blocked.stderr);
   assert.equal((await w.status(job.id)).job.status, "blocked");
+  await sleep(1500);
 
   w.steer("resume");
   await paneState(w, job, "working");
-  const stalled = await stallWait(w, [job.id]);
+  const resumedAt = Date.now();
+  const stalled = await stallWait(w, [job.id], "1s");
+  assert.ok(Date.now() - resumedAt >= 1000, "the time spent blocked is not charged as quiet time");
   assert.equal(stalled.code, 13, stalled.stdout + stalled.stderr);
+  assert.ok(Date.parse(stalled.json[0].last_activity_at) >= resumedAt - 50, stalled.json[0].last_activity_at);
   assert.equal(stalled.json[0].status, "running");
   assert.equal(stalled.json[0].stalled, true);
   assert.equal((await w.status(job.id)).job.status, "running", "the stale blocked status is cleared");
