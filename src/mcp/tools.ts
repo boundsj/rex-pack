@@ -242,9 +242,9 @@ const TOOLS: readonly ToolDef[] = [
       withCtx(c.caller, async (ctx) => {
         const status = await ops.jobStatus(ctx, v.job, { events: v.events === true });
         if (status.kind === "events") return okResult({ job_id: status.job_id, events: status.events }, status.events);
-        const { job, pane, requests, failure } = status.status;
+        const { job, pane, requests, failure, last_activity_at, quiet_ms } = status.status;
         const recorded = c.caller.http && job.parent_identity?.startsWith("session:") ? job.parent_identity : undefined;
-        const fields = { pane: projectPane(pane, job.transport), requests, failure };
+        const fields = { pane: projectPane(pane, job.transport), requests, failure, last_activity_at, quiet_ms };
         return okResult({ job, ...fields, ...optional("session_id", recorded) });
       }),
   }),

@@ -92,7 +92,14 @@ export interface TurnOutcome {
 export type ObservedJob = Job & { requests?: PendingRequest[] };
 export type SentJob = Job & { steered?: true };
 type LiveObservation = { job: Job; requests: PendingRequest[] };
-export type JobLiveStatus = { job: Job; pane: unknown; requests: PendingRequest[]; failure: Failure | null };
+export type JobLiveStatus = {
+  job: Job;
+  pane: unknown;
+  requests: PendingRequest[];
+  failure: Failure | null;
+  last_activity_at: string | null;
+  quiet_ms: number | null;
+};
 
 export interface ResumeResult {
   job: Job;
