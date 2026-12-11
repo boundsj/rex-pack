@@ -63,6 +63,23 @@ export class EventLog {
     return this.continuationIds;
   }
 
+  /** fsync what is written so far; false when the writer is poisoned, superseded, or the sync fails. */
+  sync(): boolean {
+    if (this.broken || !isCurrentEpoch(this.hostDir, this.epoch)) return false;
+    try {
+      const fd = fs.openSync(this.path, "a", 0o600);
+      try {
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return true;
+    } catch (error) {
+      this.broken = asError(error);
+      return false;
+    }
+  }
+
   append(event: EventData, at?: string, opts?: AppendOptions): LogEvent;
   append(event: EventData, opts?: AppendOptions): LogEvent;
   append(event: EventData, atOrOpts?: string | AppendOptions, maybeOpts?: AppendOptions): LogEvent {

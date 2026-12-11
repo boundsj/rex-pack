@@ -1136,6 +1136,23 @@ test("codex: a requested service tier is verified on open and reported on turn e
   assert.equal(end?.speed, "priority");
 });
 
+test("codex: archive sends thread/archive for the session's own thread", opts, async (t) => {
+  const scenario: Scenario = { name: "immediate", prompts: ["fixture"] };
+  const h = harness(t, "codex", scenario);
+  const ready = await h.session.open();
+  await run(h, scenario);
+  await h.session.archive?.();
+  const archived = readFileSync(join(h.dirs.root, "wire.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { method?: string; params?: Record<string, unknown> })
+    .filter((frame) => frame.method === "thread/archive");
+  assert.deepEqual(
+    archived.map((frame) => frame.params),
+    [{ threadId: ready.nativeSessionId }],
+  );
+});
+
 test("codex: a service tier Codex did not apply is refused as speed_unavailable", opts, async (t) => {
   for (const thread of [{ serviceTier: null }, { serviceTier: "default" }]) {
     const scenario: Scenario = { name: "immediate", prompts: [], codex: { thread }, spec: { speed: "priority" } };

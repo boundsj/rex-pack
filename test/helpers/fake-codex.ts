@@ -134,6 +134,9 @@ for await (const line of lines) {
       });
       break;
     }
+    case "thread/archive":
+      reply({});
+      break;
     case "model/list":
       reply(spec.models ? { data: spec.models, nextCursor: null } : fixture[method][params.cursor ? 1 : 0]);
       break;
