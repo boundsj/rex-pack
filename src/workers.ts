@@ -152,6 +152,7 @@ export interface Worker {
   transport: "pane" | "structured";
   launchDetail: string | null;
   retry: RetryPolicy;
+  archiveThreads: boolean;
   /** Args after `--` for the driver. */
   args: (jobDir: string) => string[];
 }
@@ -210,7 +211,7 @@ export function resolveWorker(name: string, config: Config, ...[model, effort, a
   const own: WorkerConfig = workerConfig(config, key) ?? {};
   const base = own.use ? adapterFor(own.use) : adapterFor(key);
   if (!base) throw unknownWorker(name, key, own, config);
-  // An alias inherits the built-in's defaults; a variant (`use`) inherits only its speed and retry.
+  // An alias inherits the built-in's defaults; a variant (`use`) inherits only its speed, retry and archiveThreads.
   const baseOwner = key !== base.name ? workerConfig(config, base.name) : undefined;
   const inherited = own.use ? undefined : baseOwner;
   const saved = own.args ?? [];
@@ -238,6 +239,7 @@ export function resolveWorker(name: string, config: Config, ...[model, effort, a
         ? `${key}: approvals ask requires the pane transport`
         : null,
     retry: { usageLimits: retryFor("usageLimits"), afterInterruption: retryFor("afterInterruption") },
+    archiveThreads: own.archiveThreads ?? baseOwner?.archiveThreads ?? true,
     args: (jobDir) => {
       // Options go before a `--` end-of-options separator in the saved args. Speed comes last so it wins.
       const sep = saved.indexOf("--");

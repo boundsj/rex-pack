@@ -26,6 +26,8 @@ export const WorkerConfig = z.strictObject({
   args: z.array(z.string()).optional(),
   usage: z.enum(["local"]).optional(), // A local model worker has no usage limits.
   retry: RetryConfig.optional(),
+  /** Archive a Codex worker's finished thread when its pane closes. Defaults to true. */
+  archiveThreads: z.boolean().optional(),
 });
 export type WorkerConfig = z.infer<typeof WorkerConfig>;
 
@@ -101,6 +103,7 @@ export function setField(config: Config, key: string, value: string | undefined)
   } else {
     if (!FIELDS.includes(field)) throw new Error(`unknown field "${field}" (fields: ${FIELDS.join(", ")})`);
     if (value === undefined) delete entry[field];
+    else if (field === "archiveThreads") entry[field] = booleanValue(`${name}.${field}`, value);
     else entry[field] = field === "args" ? JSON.parse(value) : value;
   }
   if (Object.keys(entry).length) workers[name] = WorkerConfig.parse(entry);
@@ -144,7 +147,11 @@ function setRetryField(retry: RetryConfig | undefined, field: string, value: str
     throw new Error(`unknown retry field "${field}" (retry fields: ${RETRY_FIELDS.join(", ")})`);
   const next: Record<string, unknown> = { ...retry };
   if (value === undefined) delete next[field];
-  else if (value === "true" || value === "false") next[field] = value === "true";
-  else throw new Error(`retry.${field} must be true or false, got "${value}"`);
+  else next[field] = booleanValue(`retry.${field}`, value);
   return Object.keys(next).length ? RetryConfig.parse(next) : undefined;
+}
+
+function booleanValue(key: string, value: string): boolean {
+  if (value === "true" || value === "false") return value === "true";
+  throw new Error(`${key} must be true or false, got "${value}"`);
 }

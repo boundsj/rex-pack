@@ -1497,6 +1497,19 @@ test(
   },
 );
 
+test("archiveThreads: on by default, codex's setting covers its use: variants, and a variant can override it", () => {
+  assert.equal(resolveWorker("codex", {}).archiveThreads, true);
+  const off = { workers: { codex: { archiveThreads: false }, work: { use: "codex" } } };
+  assert.equal(resolveWorker("codex", off).archiveThreads, false);
+  assert.equal(resolveWorker("work", off).archiveThreads, false);
+  const override = { workers: { codex: { archiveThreads: false }, work: { use: "codex", archiveThreads: true } } };
+  assert.equal(resolveWorker("work", override).archiveThreads, true);
+  assert.equal(
+    resolveWorker("codex", { workers: { work: { use: "codex", archiveThreads: false } } }).archiveThreads,
+    true,
+  );
+});
+
 test("agy: worker defaults to structured ACP, ask falls back to pane unless structured is pinned", () => {
   const acp = resolveWorker("agy", {}, "gemini-4-neon-xhigh", "xhigh");
   assert.equal(acp.transport, "structured");

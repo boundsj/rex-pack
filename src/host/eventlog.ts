@@ -65,9 +65,16 @@ export class EventLog {
 
   /** fsync what is written so far; false when the writer is poisoned, superseded, or the sync fails. */
   sync(): boolean {
-    if (this.broken || !isCurrentEpoch(this.hostDir, this.epoch)) return false;
+    if (this.broken) return false;
     try {
-      const fd = fs.openSync(this.path, "a", 0o600);
+      // An unreadable lease can't prove this epoch current; it doesn't poison the writer either.
+      if (!isCurrentEpoch(this.hostDir, this.epoch)) return false;
+    } catch {
+      return false;
+    }
+    try {
+      // O_WRONLY without O_CREAT: a log that went missing fails with ENOENT, not as a new empty file.
+      const fd = fs.openSync(this.path, fs.constants.O_WRONLY);
       try {
         fs.fsyncSync(fd);
       } finally {

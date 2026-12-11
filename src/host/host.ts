@@ -508,7 +508,8 @@ class Host {
     this.ui.clearLive();
     this.ui.status("working");
     this.shutdownWork = (async () => {
-      const final = !this.active && !this.retry.waiting && !this.reconciling && !this.superseded();
+      const idle = this.open && !this.exited && !this.active && !this.retry.waiting && !this.reconciling;
+      const final = idle && this.spec.archiveThreads && !this.superseded();
       this.commands.stopAll("the host is stopping");
       await this.interrupt().catch(ignore);
       quietly(() => {

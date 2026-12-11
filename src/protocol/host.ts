@@ -68,6 +68,8 @@ export const HostSpec = z.strictObject({
   retry: z
     .strictObject({ usageLimits: z.boolean(), afterInterruption: z.boolean() })
     .default({ usageLimits: true, afterInterruption: true }),
+  // Specs written before this setting existed archive, as those hosts did.
+  archiveThreads: z.boolean().default(true),
   // The launching job: a replacement host rechecks its stop record before handing on a continuation.
   parentJobId: optId,
   epoch: positive.default(1),
