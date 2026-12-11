@@ -109,7 +109,7 @@ credential, so jobs never bill an API account by surprise.
 
 **Codex** runs as `codex app-server`, and rex-pack speaks its JSON-RPC protocol: threads, turns,
 approval requests, and errors such as usage limits with their reset time.
-When a Codex worker's pane closes gracefully while its host is idle (no turn in flight, no
+In structured mode (the default), when a Codex worker's pane closes gracefully while its host is idle (no turn in flight, no
 usage-limit wait or backoff, not reconciling, not replaced by a newer epoch) and its event log
 syncs, rex-pack archives the thread (`thread/archive`) so worker threads don't pile up in the
 Codex and ChatGPT apps. That covers `result`, `run`, `wait --close`, `cleanup`, and `cancel` of an
@@ -117,6 +117,8 @@ idle job. It's best effort: an app-server that already exited, a killed host, or
 holding the thread open leaves the thread in place. Every other shutdown keeps the thread, and
 `resume` decides as before. Codex can't resume an archived thread; `codex unarchive <id>` (the
 job's `native_session_id`, with the worker's `CODEX_HOME` if it has its own) brings one back.
+`rex-pack config set codex.archiveThreads false` keeps finished threads instead; it covers
+`codex` and every `use: "codex"` variant, and a variant can set its own.
 For native Computer Use, the worker pane shows the target app and requested action. Press
 `y` to allow that call once, `s` for this session or `a` always when Codex offers persistent
 grants, or `n` to decline. Keep the ChatGPT desktop app running to see its menu indicator on

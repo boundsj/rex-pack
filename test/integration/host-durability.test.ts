@@ -23,6 +23,7 @@ import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { Config } from "../../src/config.ts";
 import { removeLiveFiles, socketIdentity } from "../../src/host/control.ts";
 import { EventLog, StaleEpochError } from "../../src/host/eventlog.ts";
 import { CONTINUE_NUDGE, deterministicContinuationId, RESUME_NUDGE, STOPPED } from "../../src/host/retry.ts";
@@ -285,8 +286,8 @@ function hostJob(t: TestContext, script: unknown, options: FixtureOptions = {}) 
     rmSync(root, { recursive: true, force: true });
   });
   const pane = (block = job.block_id ?? "pane-1") => panes.get(block)!;
-  function launch(timeoutMs = 8000) {
-    const worker = { ...resolveWorker("codex", {}), command: process.execPath };
+  function launch(timeoutMs = 8000, config: Config = {}) {
+    const worker = { ...resolveWorker("codex", config), command: process.execPath };
     return transport.launch(job, {
       worker,
       trust: true,
@@ -826,11 +827,35 @@ test("archive: a host whose event log can't be synced keeps its session, since r
   const f = hostJob(t, { turns: [{ report: "done" }] });
   assert.equal((await f.launch()).ok, true, f.screen());
   assert.equal((await f.wait(await f.send())).status, "done");
+  // root opens a read-only file for writing anyway, so the sync can't be made to fail this way.
+  if (process.getuid?.() === 0) return t.skip("running as root");
   chmodSync(join(f.hostDir, "events.jsonl"), 0o400);
   const child = f.pane().child;
   child.kill("SIGHUP");
   await once(child, "exit");
   assert.ok(!existsSync(`${f.scriptPath}.archives`), "archived without a durable record of the finished turn");
+});
+
+test("archive: archiveThreads false keeps an idle, finished job's session", async (t) => {
+  const f = hostJob(t, { turns: [{ report: "done" }] });
+  assert.equal((await f.launch(8000, { workers: { codex: { archiveThreads: false } } })).ok, true, f.screen());
+  assert.equal((await f.wait(await f.send())).status, "done");
+  const child = f.pane().child;
+  child.kill("SIGHUP");
+  await once(child, "exit");
+  assert.ok(!existsSync(`${f.scriptPath}.archives`), "archived with archiveThreads false");
+});
+
+test("archive: a provider that dies mid-turn leaves its session for the resuming host", async (t) => {
+  const f = hostJob(t, { turns: [{ ending: "exited" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const child = f.pane().child;
+  const exited = once(child, "exit");
+  await f.send();
+  await exited;
+  const ended = ofType(f.events(), "turn.ended")[0];
+  assert.equal(ended?.interruptionReason, "provider_exited");
+  assert.ok(!existsSync(`${f.scriptPath}.archives`), "the host archived a crashed provider's session");
 });
 
 for (const archive of ["throw", "hang"] as const) {
@@ -1523,6 +1548,19 @@ test("event log: a failed write poisons the writer, so later appends throw even 
   assert.equal(readFileSync(join(hostDir, "events.jsonl"), "utf8"), before);
   // A fresh writer for the next epoch is what continues the log.
   assert.equal(log.nextSeq, 2);
+});
+
+test("event log: sync refuses an unreadable lease without poisoning, and never recreates a missing log", (t) => {
+  const hostDir = shortRoot(t);
+  const log = EventLog.open(hostDir);
+  log.append({ type: "message", nativeTurnId: "n", text: "ok" });
+  writeFileSync(join(hostDir, "lease.json"), "{not json");
+  assert.equal(log.sync(), false, "an unreadable lease can't prove this epoch current");
+  rmSync(join(hostDir, "lease.json"));
+  assert.equal(log.sync(), true, "an unreadable lease poisoned the writer");
+  rmSync(join(hostDir, "events.jsonl"));
+  assert.equal(log.sync(), false, "a missing log synced");
+  assert.ok(!existsSync(join(hostDir, "events.jsonl")), "sync created an empty log");
 });
 
 test("socketFor: every path fits the 100-byte sun_path and each epoch gets its own", () => {

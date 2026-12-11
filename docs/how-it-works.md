@@ -45,7 +45,8 @@ and muse do it natively. rex-pack ships a small extension that adds it to Pi.
 6. **Close.** `result` and `run` close the worker's pane once the report is read. Pass `--keep` to
    leave it open for a follow-up with `rex-pack send`. Closing an idle Codex worker's pane also
    archives its thread (best effort), so it leaves the Codex and ChatGPT apps' recent list; see
-   [protocols](protocols.md) for when it's kept.
+   [protocols](protocols.md) for when it's kept. `rex-pack config set codex.archiveThreads false`
+   turns that off.
 
 ## Two ways to talk to a worker
 

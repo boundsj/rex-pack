@@ -182,10 +182,18 @@ test("workers and config set/unset read and write the config file", async (t) =>
   assert.equal((await w.cli(["config", "set", "fast.use", "claude"])).code, 0);
   assert.equal((await w.cli(["config", "set", "fast.args", '["--verbose"]'])).code, 0);
   assert.equal((await w.cli(["config", "set", "retry.usageLimits", "false"])).code, 0);
+  assert.equal((await w.cli(["config", "set", "codex.archiveThreads", "false"])).code, 0);
   assert.deepEqual(JSON.parse(readFileSync(w.config, "utf8")), {
-    workers: { claude: { model: "claude-opus-5-5" }, fast: { use: "claude", args: ["--verbose"] } },
+    workers: {
+      claude: { model: "claude-opus-5-5" },
+      fast: { use: "claude", args: ["--verbose"] },
+      codex: { archiveThreads: false },
+    },
     retry: { usageLimits: false },
   });
+  const notBoolean = await w.cli(["config", "set", "codex.archiveThreads", "no"]);
+  assert.equal(notBoolean.code, 2);
+  assert.match(notBoolean.stderr, /codex\.archiveThreads must be true or false, got "no"/);
   const shown = await w.cli(["config"]);
   assert.equal(shown.code, 0);
   assert.match(shown.stdout, /claude-opus-5-5/);
@@ -201,6 +209,7 @@ test("workers and config set/unset read and write the config file", async (t) =>
   assert.equal((await w.cli(["config", "unset", "claude.model"])).code, 0);
   assert.equal((await w.cli(["config", "unset", "fast"])).code, 0);
   assert.equal((await w.cli(["config", "unset", "retry.usageLimits"])).code, 0);
+  assert.equal((await w.cli(["config", "unset", "codex.archiveThreads"])).code, 0);
   assert.deepEqual(JSON.parse(readFileSync(w.config, "utf8")), { workers: {} });
 });
 
