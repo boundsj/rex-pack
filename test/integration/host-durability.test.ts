@@ -785,6 +785,67 @@ test("stop record: written while the host waits for the dispatch lock, it wins a
   await assert.rejects(f.send("again"), /this job was stopped/);
 });
 
+test("archive: closing the pane of an idle, finished job archives the provider session once", async (t) => {
+  const f = hostJob(t, { turns: [{ report: "done" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  assert.equal((await f.wait(await f.send())).status, "done");
+  const child = f.pane().child;
+  child.kill("SIGHUP");
+  await once(child, "exit");
+  assert.equal(readFileSync(`${f.scriptPath}.archives`, "utf8"), "archived\n");
+});
+
+test("archive: a host stopped mid-turn or replaced by a newer epoch keeps its session resumable", async (t) => {
+  const f = hostJob(t, { turns: [{ delayMs: 60_000, report: "never" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  await f.send();
+  await until(() => ofType(f.events(), "turn.started")[0]);
+  const child = f.pane().child;
+  child.kill("SIGHUP");
+  await once(child, "exit");
+  assert.ok(!existsSync(`${f.scriptPath}.archives`), "a session with a turn in flight was archived");
+
+  const g = hostJob(t, { turns: [{ report: "done" }] });
+  assert.equal((await g.launch()).ok, true, g.screen());
+  assert.equal((await g.wait(await g.send())).status, "done");
+  const started = ofType(g.events(), "host.started")[0]!;
+  const me = {
+    pid: process.pid,
+    startedAt: processInfo(process.pid)!.startedAt,
+    socketPath: join(g.hostDir, "e2.sock"),
+  };
+  const claimedAt = new Date().toISOString();
+  const token = g.token();
+  publishHostLease(g.hostDir, { epoch: 2, ...me, claimedAt, protocolVersion: HOST_PROTOCOL_VERSION });
+  await rawRpc(join(g.hostDir, "host.sock"), token, { op: "send", text: "late", commandId: randomUUID() });
+  await until(() => (hostLiveness(started) === "dead" ? true : undefined), 8000, "the superseded host to exit");
+  assert.ok(!existsSync(`${g.scriptPath}.archives`), "a superseded epoch archived the session it handed over");
+});
+
+test("archive: a host whose event log can't be synced keeps its session, since resume may still need it", async (t) => {
+  const f = hostJob(t, { turns: [{ report: "done" }] });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  assert.equal((await f.wait(await f.send())).status, "done");
+  chmodSync(join(f.hostDir, "events.jsonl"), 0o400);
+  const child = f.pane().child;
+  child.kill("SIGHUP");
+  await once(child, "exit");
+  assert.ok(!existsSync(`${f.scriptPath}.archives`), "archived without a durable record of the finished turn");
+});
+
+for (const archive of ["throw", "hang"] as const) {
+  test(`archive: a provider whose archive ${archive}s still shuts down within the transport's budget`, async (t) => {
+    const f = hostJob(t, { archive, turns: [{ report: "done" }] });
+    assert.equal((await f.launch()).ok, true, f.screen());
+    assert.equal((await f.wait(await f.send())).status, "done");
+    const child = f.pane().child;
+    const started = Date.now();
+    child.kill("SIGHUP");
+    await once(child, "exit");
+    assert.ok(Date.now() - started < 4_000, `host took ${Date.now() - started} ms to exit`);
+  });
+}
+
 test("stop record: a stop recorded during a usage-limit wait beats the wakeup", async (t) => {
   const f = hostJob(t, {
     ...identity,
@@ -1445,6 +1506,7 @@ test("event log: a failed write poisons the writer, so later appends throw even 
   const log = EventLog.open(hostDir);
   const event = { type: "message", nativeTurnId: "n", text: "ok" } as const;
   log.append(event);
+  assert.equal(log.sync(), true);
   const before = readFileSync(join(hostDir, "events.jsonl"), "utf8");
   const writeSync = t.mock.method(fs, "writeSync", () => {
     throw Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
@@ -1457,6 +1519,7 @@ test("event log: a failed write poisons the writer, so later appends throw even 
     syncBuiltinESMExports();
   }
   assert.throws(() => log.append(event), /host event log is unwritable after an I\/O error: EIO/);
+  assert.equal(log.sync(), false, "a poisoned writer can't vouch for a durable tail");
   assert.equal(readFileSync(join(hostDir, "events.jsonl"), "utf8"), before);
   // A fresh writer for the next epoch is what continues the log.
   assert.equal(log.nextSeq, 2);

@@ -43,7 +43,9 @@ and muse do it natively. rex-pack ships a small extension that adds it to Pi.
 5. **Report.** `rex-pack result` prints `result.md`. For structured workers, the first line,
    `Model: …`, comes from the agent itself, so it names the model that actually ran.
 6. **Close.** `result` and `run` close the worker's pane once the report is read. Pass `--keep` to
-   leave it open for a follow-up with `rex-pack send`.
+   leave it open for a follow-up with `rex-pack send`. Closing an idle Codex worker's pane also
+   archives its thread (best effort), so it leaves the Codex and ChatGPT apps' recent list; see
+   [protocols](protocols.md) for when it's kept.
 
 ## Two ways to talk to a worker
 

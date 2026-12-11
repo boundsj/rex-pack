@@ -269,7 +269,8 @@ with a symbol.
    finish and return 0 then, since its host reports without Rex.
 5. **Read each report** with `$RP result JOB` and continue the user's task. Verify claimed changes
    on disk (diff, tests) before integrating; a report is not proof. `result` closes a finished
-   worker's pane; use `result JOB --keep` when you plan a follow-up `send`. `$RP cleanup --done`
+   worker's pane (and, best effort, archives an idle Codex worker's thread, which can't be resumed
+   afterwards); use `result JOB --keep` when you plan a follow-up `send`. `$RP cleanup --done`
    closes settled panes in bulk and keeps their worktrees.
 6. **Clean up** once you've combined the results: `$RP cleanup` closes this pane's workers and
    removes each worktree and branch rex-pack made, but only when every file the worker changed

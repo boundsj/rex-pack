@@ -24,6 +24,8 @@ export interface ProviderSession {
   // not taken, any other rejection when delivery is unknown. Never queues input for a later turn.
   steer?(nativeTurnId: string, text: string, commandId: string): Promise<void>;
   interrupt(): Promise<void>;
+  // Hides the session from the provider's own app history; called only at a final, idle shutdown.
+  archive?(): Promise<void>;
   close(): Promise<void>;
   // False once the provider runtime is dead, so the host never schedules an in-host retry on it.
   isUsable?(): boolean;

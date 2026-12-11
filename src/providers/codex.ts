@@ -262,6 +262,10 @@ class CodexSession implements Session.ProviderSession {
     const params = { threadId: this.threadId, turnId: this.activeTurn };
     await this.proc.rpc.call("turn/interrupt", params, 4_000).catch(rethrow);
   }
+  async archive(): Promise<void> {
+    if (this.threadId && this.proc?.usable)
+      await this.proc.rpc.call("thread/archive", { threadId: this.threadId }, 1_500);
+  }
   close(): Promise<void> {
     this.closed = true;
     return this.proc?.close() ?? Promise.resolve();

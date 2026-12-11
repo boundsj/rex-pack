@@ -98,6 +98,7 @@ const Script = z.strictObject({
   confirmTurn: Confirm.default("never"),
   // isUsable(): false makes the runtime unusable from the start; unusableAfterTurn, once that turn starts.
   usable: z.boolean().default(true),
+  archive: z.enum(["ok", "throw", "hang"]).default("ok"),
   unusableAfterTurn: z.int().positive().optional(),
   // probeTurn() answers this (a turn's own `probe` wins). Without either, the fake has no probeTurn.
   probeResult: ProbeResult.optional(),
@@ -364,6 +365,11 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
     },
     async interrupt() {
       if (active && !activeStep?.ignoreInterrupt) completion(active, "interrupted");
+    },
+    async archive() {
+      if (script.archive === "throw") throw new Error("fake archive refused");
+      if (script.archive === "hang") return new Promise<void>(() => undefined);
+      appendFileSync(`${path}.archives`, closed ? "after close\n" : "archived\n");
     },
     async close() {
       closed = true;

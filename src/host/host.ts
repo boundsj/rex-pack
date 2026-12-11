@@ -508,6 +508,7 @@ class Host {
     this.ui.clearLive();
     this.ui.status("working");
     this.shutdownWork = (async () => {
+      const final = !this.active && !this.retry.waiting && !this.reconciling && !this.superseded();
       this.commands.stopAll("the host is stopping");
       await this.interrupt().catch(ignore);
       quietly(() => {
@@ -517,7 +518,7 @@ class Host {
       });
       this.retry.dispose();
       this.ui.stop();
-      if (!(await this.closeProvider())) process.exitCode = 1;
+      if (!(await this.closeProvider(final))) process.exitCode = 1;
       this.ui.close();
       process.stdin.pause();
       await this.control?.close();
@@ -528,8 +529,11 @@ class Host {
   };
 
   /** Close the provider and reap its process group; false when the group could not be reaped. */
-  private async closeProvider(): Promise<boolean> {
+  private async closeProvider(final = false): Promise<boolean> {
     const provider = this.session;
+    // INVARIANT: an archived session can't be resumed: archive only when idle and the log durably says so.
+    const archive = final && this.log.sync() ? provider?.archive?.bind(provider) : undefined;
+    if (archive) await within(archive, 2000, "provider archive timed out").catch(ignore);
     if (provider) await within(() => provider.close(), 5000, "provider close timed out").catch(ignore);
     return !this.group || reapGroup(this.group, 2000, true);
   }

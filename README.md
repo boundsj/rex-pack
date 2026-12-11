@@ -252,7 +252,7 @@ B=$(rex-pack launch -w agy -d ../wt-b --trust -t "…" | jq -r .id)   # or in an
 rex-pack wait "$A" "$B"                               # parallel wait
 rex-pack result "$A"                                  # the worker's full report; closes its pane
 rex-pack cancel "$A"                                  # close its pane
-rex-pack run -w codex -e high -t "…"                  # launch + wait + result in one go
+rex-pack run -w codex -e high -t "…"                  # launch + wait + result; archives the Codex thread
 rex-pack run -w opencode -m provider/model -e high -t "…"   # OpenCode: pick the provider-qualified model
 rex-pack usage                                        # how much each worker has left
 rex-pack config set claude.model claude-opus-5-5      # save a default model
