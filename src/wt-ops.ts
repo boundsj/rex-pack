@@ -108,8 +108,8 @@ function openRepo(opts: WtBaseOptions): Repo {
   return { cwd, env: opts.env, info, root, worktrees: git.listGitWorktrees(info.mainRoot, opts.env) };
 }
 
-const deepestWorktree = (wts: GitWorktree[], path: string) =>
-  [...wts].sort((a, b) => b.path.length - a.path.length).find((wt) => inside(wt.path, path));
+const deepestFirst = (wts: GitWorktree[]) => wts.toSorted((a, b) => b.path.length - a.path.length);
+const currentWorktree = (repo: Repo) => deepestFirst(repo.worktrees).find((wt) => inside(wt.path, repo.cwd));
 
 const nestedWorktrees = (targetPath: string, allWorktrees: GitWorktree[]) =>
   allWorktrees.filter((wt) => wt.path !== targetPath && inside(targetPath, wt.path));
@@ -136,9 +136,14 @@ function readJobs(file: JobsFile, wts: GitWorktree[]): JobsRead {
     if (!file.seen && !statSync(file.path, { throwIfNoEntry: false })) return { byPath, error: null };
     file.seen = true;
     store = Store.readOnly(file.path);
+    const ordered = deepestFirst(wts);
     for (const job of store.list()) {
-      const wt = deepestWorktree(wts, job.worktree_root ?? canonicalPath(job.workdir));
-      if (wt) byPath.set(wt.path, [...(byPath.get(wt.path) ?? []), job]);
+      const path = job.worktree_root ?? canonicalPath(job.workdir);
+      const wt = ordered.find((entry) => inside(entry.path, path));
+      if (!wt) continue;
+      const jobs = byPath.get(wt.path);
+      if (jobs) jobs.push(job);
+      else byPath.set(wt.path, [job]);
     }
     return { byPath, error: null };
   } catch (error) {
@@ -301,7 +306,7 @@ export async function wtListOp(opts: WtListOptions): Promise<WtListResult> {
   const jobs = readJobs(jobsFile(opts), repo.worktrees);
   if (jobs.error) warnings.push(jobs.error);
   const prs = await prLookups(repo, repo.worktrees, warnings, opts.signal);
-  const current = deepestWorktree(repo.worktrees, repo.cwd);
+  const current = currentWorktree(repo);
   const worktrees = repo.worktrees.map((wt): WtListEntry => {
     const lookup = wt.branch ? prs.get(wt.branch) : undefined;
     const shown = lingeringJobs(jobs.byPath.get(wt.path) ?? [], wt);
@@ -329,7 +334,7 @@ function cleanupTarget(repo: Repo, name: string | undefined): GitWorktree {
   const main = repo.worktrees.find((wt) => wt.isMain);
   const mainRefusal = () => new WtError(`${repo.info.mainRoot} is the main worktree and is never cleaned up`, 2);
   if (name === undefined) {
-    const current = deepestWorktree(repo.worktrees, repo.cwd);
+    const current = currentWorktree(repo);
     if (!current || current.isMain) throw mainRefusal();
     return current;
   }
