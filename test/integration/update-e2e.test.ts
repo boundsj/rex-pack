@@ -485,19 +485,23 @@ test("--local --yes updates through each method with 0600 redacted logs and no s
   assert.match(claudeLog, /version after: 2\.1\.5/);
 });
 
-test("an active job and a live process keep a CLI in use until --force", { timeout: 120_000 }, async (t) => {
-  const sb = sandbox(t);
-  installFakes(sb);
+function insertRunningJob(sb: Sandbox, id: string, workerName: string) {
   const store = new Store(join(sb.state, "jobs.sqlite"));
   const now = new Date().toISOString();
   store.insert(
     Job.parse({
-      ...{ id: "job-1", parent_block: "block:p", block_id: null, provider: "codex", model: "cli-default" },
+      ...{ id, parent_block: "block:p", block_id: null, provider: "codex", model: "cli-default" },
       ...{ label: "busy", workdir: sb.root, job_dir: sb.root, status: "running", detail: null, created_at: now },
-      ...{ sent_at: null, finished_at: null, worker_name: "codex" },
+      ...{ sent_at: null, finished_at: null, worker_name: workerName },
     }),
   );
   store.close();
+}
+
+test("an active job and a live process keep a CLI in use until --force", { timeout: 120_000 }, async (t) => {
+  const sb = sandbox(t);
+  installFakes(sb);
+  insertRunningJob(sb, "job-1", "codex");
   const grok = join(sb.root, "mise", "installs", "grok", "1.0.0", "bin", "grok");
   const live = spawn("/bin/sh", [grok, "serve"], { env: sb.env, stdio: "ignore" });
   t.after(() => live.kill("SIGKILL"));
@@ -523,6 +527,16 @@ test("an active job and a live process keep a CLI in use until --force", { timeo
   }
 });
 
+function buildRexArchive(sb: Sandbox) {
+  const stage = join(sb.root, "stage", "rex-9.9.9");
+  script(join(stage, "rex"), `echo "rex 9.9.9"`);
+  const tarball = join(sb.root, "rex.tar.gz");
+  assert.equal(spawnSync("tar", ["-czf", tarball, "-C", join(sb.root, "stage"), "rex-9.9.9"]).status, 0);
+  const body = readFileSync(tarball);
+  const sha = createHash("sha256").update(body).digest("hex");
+  return { body, sha };
+}
+
 async function serve(t: TestContext, body: Buffer): Promise<string> {
   const server = createServer((req, res) => {
     if (req.url !== "/rex.tar.gz") return res.writeHead(404).end();
@@ -547,13 +561,8 @@ function archiveRun(sb: Sandbox, args: string[]): Promise<{ status: number | nul
 
 test("ARCHIVE_SCRIPT verifies SHA-256, swaps atomically, and leaves the binary alone on a bad hash", async (t) => {
   const sb = sandbox(t);
-  const stage = join(sb.root, "stage", "rex-9.9.9");
-  script(join(stage, "rex"), `echo "rex 9.9.9"`);
-  const tarball = join(sb.root, "rex.tar.gz");
-  assert.equal(spawnSync("tar", ["-czf", tarball, "-C", join(sb.root, "stage"), "rex-9.9.9"]).status, 0);
-  const body = readFileSync(tarball);
+  const { body, sha } = buildRexArchive(sb);
   const url = await serve(t, body);
-  const sha = createHash("sha256").update(body).digest("hex");
   const dir = join(sb.root, "opt", "rex");
   const dest = script(join(dir, "rex"), `echo "rex 1.0.0"`);
   const before = readFileSync(dest, "utf8");
@@ -644,6 +653,7 @@ test("fleet discovery groups host IDs, flags identity conflicts, probes remotes,
     rexState(sb, {
       hosts: [
         { label: "Alpha Studio", host_id: "H-A", endpoints: ["https://alpha.tail.ts.net"] },
+        { label: "ALPHA STUDIO", host_id: "H-A", icon: "star", endpoints: [] },
         { label: "alpha-mini", host_id: "H-A", endpoints: ["https://alpha-mini.tail.ts.net"] },
         { label: "alpha-ssh", endpoints: ["ssh://alpha"] },
         { label: "imposter", host_id: "H-I", endpoints: ["https://me.tail.ts.net"] },
@@ -1673,16 +1683,7 @@ test("5b: targets sharing one installation are updated once, and a busy member k
   assert.ok(claude.aliases.includes("claude-pinned"), String(claude.aliases));
   assert.match(claude.label, /, claude-pinned \(claude at \S+\/bin\/claude\)$/);
 
-  const store = new Store(join(sb.state, "jobs.sqlite"));
-  const now = new Date().toISOString();
-  store.insert(
-    Job.parse({
-      ...{ id: "job-pinned", parent_block: "block:p", block_id: null, provider: "codex", model: "cli-default" },
-      ...{ label: "busy", workdir: sb.root, job_dir: sb.root, status: "running", detail: null, created_at: now },
-      ...{ sent_at: null, finished_at: null, worker_name: "claude-pinned" },
-    }),
-  );
-  store.close();
+  insertRunningJob(sb, "job-pinned", "claude-pinned");
   const busy = await b5Plan(sb, only);
   assert.deepEqual([busy.get("claude-pinned")!.status, busy.get("claude-pinned")!.reason], ["skipped", "in_use"]);
   const folded = busy.get("claude")!;
@@ -2064,12 +2065,7 @@ test("5c: ARCHIVE_SCRIPT refuses symlinked, read-only, and mid-update replaced b
   timeout: 120_000,
 }, async (t) => {
   const sb = sandbox(t);
-  const stage = join(sb.root, "stage", "rex-9.9.9");
-  script(join(stage, "rex"), `echo "rex 9.9.9"`);
-  const tarball = join(sb.root, "rex.tar.gz");
-  assert.equal(spawnSync("tar", ["-czf", tarball, "-C", join(sb.root, "stage"), "rex-9.9.9"]).status, 0);
-  const body = readFileSync(tarball);
-  const sha = createHash("sha256").update(body).digest("hex");
+  const { body, sha } = buildRexArchive(sb);
   const os = process.platform === "darwin" ? "darwin" : "linux";
   const arch = process.arch === "arm64" ? "arm64" : "amd64";
   const hook: { fn: (() => void) | null } = { fn: null };
