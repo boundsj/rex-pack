@@ -170,31 +170,31 @@ function groupEntries(entries: Entry[]): Group[] {
       else union(first, i, key.startsWith("ep:") ? key.slice(3) : null);
     }
   });
-  const groups = new Map<number, Group>();
-  entries.forEach((e, i) => {
-    const root = find(i);
-    const group = groups.get(root) ?? {
-      entries: [],
-      hostId: ids[root] ?? null,
-      conflicts: [...new Set(conflicts[root])],
-    };
-    group.entries.push(e);
-    groups.set(root, group);
-  });
-  return [...groups.values()];
+  const groups = Map.groupBy(entries, (_, i) => find(i));
+  return Array.from(groups, ([root, members]) => ({
+    entries: members,
+    hostId: ids[root] ?? null,
+    conflicts: [...new Set(conflicts[root])],
+  }));
+}
+
+function firstBy<T>(values: Iterable<T>, keyOf: (value: T) => string): T[] {
+  const first = new Map<string, T>();
+  for (const value of values) {
+    const key = keyOf(value);
+    if (!first.has(key)) first.set(key, value);
+  }
+  return [...first.values()];
 }
 
 function dedupe(values: Iterable<string>): string[] {
-  const seen = new Set<string>();
-  return [...values].filter((v) => v !== "" && !seen.has(v.toLowerCase()) && seen.add(v.toLowerCase()));
+  return firstBy(values, (value) => value.toLowerCase()).filter(Boolean);
 }
 
 function toRemote(group: Group, usedIds: Set<string>): Remote {
   const raw = (label: string) => label.includes("://") || /^[a-z0-9-]+(?:\.[a-z0-9-]+)+\.?$/i.test(label);
   const human = (label: string) => /\s|[A-Z]/.test(label);
-  const unique = group.entries.filter(
-    (e, i, all) => all.findIndex((x) => x.rawLabel.toLowerCase() === e.rawLabel.toLowerCase()) === i,
-  );
+  const unique = firstBy(group.entries, (entry) => entry.rawLabel.toLowerCase());
   const ranked = unique.sort(
     (a, b) =>
       Number(raw(a.label)) - Number(raw(b.label)) ||
@@ -323,8 +323,11 @@ function selectHosts(
       : localRoutes.some((c) => routeMatches(c, name));
   const publicMatch = (x: FleetHost | Remote, name: string) =>
     [hostOf(x).label, ...hostOf(x).aliases].some((a) => a.toLowerCase() === name.toLowerCase());
-  const matches = (x: FleetHost | Remote, name: string) => publicMatch(x, name) || privateMatch(x, name);
-  const unknown = requested.filter((name) => !all.some((x) => matches(x, name)));
+  const matches = requested.map((name) => ({
+    name,
+    hosts: all.filter((x) => publicMatch(x, name) || privateMatch(x, name)),
+  }));
+  const unknown = matches.filter(({ hosts }) => !hosts.length).map(({ name }) => name);
   if (unknown.length) {
     const detail = listError ? ` (Rex hosts unavailable: ${listError})` : "";
     const message = `Unknown host${unknown.length > 1 ? "s" : ""}: ${unknown.map((n) => redactHostText(n)).join(", ")}. `;
@@ -333,18 +336,15 @@ function selectHosts(
       listError ? 1 : 2,
     );
   }
-  const selected: Array<FleetHost | Remote> = [];
+  const selected = new Set<FleetHost | Remote>();
   const explicit = new Map<Remote, string[]>();
-  for (const name of requested) {
-    let found = all.filter((x) => matches(x, name));
-    if (found.length > 1) {
-      const route = found.filter((x) => privateMatch(x, name));
-      found = route.length === 1 ? route : found.filter((x) => hostOf(x).label.toLowerCase() === name.toLowerCase());
+  for (const { name, hosts } of matches) {
+    let found = hosts;
+    if (hosts.length > 1) {
+      const route = hosts.filter((x) => privateMatch(x, name));
+      found = route.length === 1 ? route : hosts.filter((x) => hostOf(x).label.toLowerCase() === name.toLowerCase());
       if (found.length !== 1) {
-        const options = all
-          .filter((x) => matches(x, name))
-          .map((x) => hostOf(x).label)
-          .join(", ");
+        const options = hosts.map((x) => hostOf(x).label).join(", ");
         throw new UpdateError(
           `Host name "${redactHostText(name)}" is ambiguous: it matches ${options}. Use a more specific label or endpoint`,
           2,
@@ -353,9 +353,9 @@ function selectHosts(
     }
     const x = found[0]!;
     if ("candidates" in x) explicit.set(x, [...(explicit.get(x) ?? []), name]);
-    if (!selected.includes(x)) selected.push(x);
+    selected.add(x);
   }
-  return { selected, explicit };
+  return { selected: [...selected], explicit };
 }
 
 type VerifyEnv = { rexExec: RexExec; timeoutMs: number; signal: AbortSignal | undefined; warnings: string[] };
