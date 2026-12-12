@@ -1,9 +1,10 @@
 // `rex-pack wt`: create, enter, list, and clean up git worktrees for people (no Rex pane needed).
 import { spawn } from "node:child_process";
-import { closeSync, constants, openSync, statSync, writeSync } from "node:fs";
+import { closeSync, constants, openSync, writeSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { parseArgs } from "node:util";
 import { type WtEnterResult, WtError, wtCleanupMergedOp, wtCleanupOp, wtEnterOp, wtListOp } from "../ops.ts";
+import { isFile } from "../sys/fs.ts";
 import { detectRenderOptions, dim, green, red, singleLine } from "../ui/format.ts";
 import { type HelpDoc, renderHelp } from "../ui/help.ts";
 import { renderWtCleanup, renderWtCleanupMerged, renderWtList } from "./render.ts";
@@ -96,14 +97,6 @@ const usage = (c: Ctx) => {
 const json = (io: WtCliIo, value: unknown) => {
   io.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
   return 0;
-};
-
-const isFile = (path: string) => {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
 };
 
 // INVARIANT: only writes into a regular file that already exists (the shell function's mktemp file) and never

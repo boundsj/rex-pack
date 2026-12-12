@@ -1,6 +1,6 @@
 // Who is calling and where: stdio fills it from the environment, HTTP from the server's default
 // folder and a per-MCP-session Rex session.
-import { realpathSync, statSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,7 +20,7 @@ import {
   workerPlacement,
 } from "../rex.ts";
 import { type Job, Store } from "../store.ts";
-import { expandHome } from "../sys/fs.ts";
+import { expandHome, isDir } from "../sys/fs.ts";
 import type { usage } from "../usage/index.ts";
 
 /** Everything the server reads from its surroundings, injectable for tests. */
@@ -91,14 +91,6 @@ function safeConfigLoader(read: () => Config): () => Config {
       throw new ConfigReadError(configPath());
     }
   };
-}
-
-function isDir(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
 }
 
 function localPath(uri: string): string | null {
