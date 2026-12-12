@@ -189,13 +189,19 @@ test("a confirmed pane gets every tool, and the skill resource and help are byte
   assert.match(textOf(refused), /al/);
 });
 
-test("stdio worker tabs stay owned by the calling pane across sessions", async (t) => {
+test("stdio worker splits stay owned by the calling pane across sessions", async (t) => {
   const w = world(t);
   const target = w.rex.addSession("workers");
   const s = await w.connect({ env: { ...w.env, REX_SESSION: w.parent.sessionId } });
-  const { job, session_id } = await s.ok("launch", { worker: "claude", task: "x", session: "workers", trust: true });
+  const { job, session_id } = await s.ok("launch", {
+    worker: "claude",
+    task: "x",
+    session: "workers",
+    block: target.blockId,
+    trust: true,
+  });
   assert.equal(session_id, target.sessionId);
-  assert.equal(w.rex.read().blocks[job.block_id]?.session, target.sessionId);
+  assert.equal(w.rex.read().blocks[job.block_id]?.window, target.windowId);
   assert.deepEqual(
     (await s.ok("ls")).jobs.map((j: Json) => j.id),
     [job.id],

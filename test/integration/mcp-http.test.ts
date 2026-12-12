@@ -321,7 +321,7 @@ test("the first launch opens a Rex session lazily; session and X-Rex-Block targe
   const named = await c.ok("launch", { worker: "p", task: "x", trust: true, session: "parent" });
   assert.equal(named.session_id, w.parent.sessionId);
   assert.equal(w.rex.read().blocks[named.job.block_id]?.session, w.parent.sessionId);
-  assert.notEqual(w.rex.read().blocks[named.job.block_id]?.window, w.parent.windowId);
+  assert.equal(w.rex.read().blocks[named.job.block_id]?.window, w.parent.windowId);
   assert.equal(w.rex.read().sessions[w.parent.sessionId]?.active, w.parent.windowId);
   assert.equal((await c.ok("ls")).session_id, lazy.session_id);
   const again = await c.ok("launch", { worker: "p", task: "x", trust: true });
@@ -358,7 +358,9 @@ test("HTTP worker tabs and fresh sessions leave the default session unallocated"
   const session = w.parent.sessionId;
   assert.equal((await c.call("run", { ...input, session, new_session: true })).isError, true);
   assert.equal((await c.call("launch", { ...input, session: w.parent.blockId })).isError, true);
-  const ran = await c.ok("run", { ...input, session, timeout: "20s" });
+  assert.equal((await c.call("launch", { ...input, block: w.parent.blockId })).isError, true);
+  assert.equal((await c.call("launch", { ...input, session, block: w.parent.blockId, tab: true })).isError, true);
+  const ran = await c.ok("run", { ...input, session, tab: true, timeout: "20s" });
   assert.equal(ran.session_id, session);
   assert.equal(ran.job.block_id, null);
   assert.match(ran.result, /PANE REPORT/);
@@ -585,7 +587,11 @@ test("a named session never lists, closes, or recovers a local agent's jobs in t
   await until(() => (w.rex.exit(claudeJob.block_id) ? true : undefined), "the local host to die");
 
   const c = await client(server.url);
-  const named = (await c.ok("launch", { worker: "p", task: "x", trust: true, session: "parent" })).job;
+  const named = (
+    await c.ok("launch", { worker: "p", task: "x", trust: true, session: "parent", block: w.parent.blockId })
+  ).job;
+  assert.match(named.parent_block, /^mcp:/);
+  assert.equal(w.rex.read().blocks[named.block_id]?.window, w.parent.windowId);
   assert.equal((await c.ok("wait", { jobs: [named.id], timeout: "20s" })).outcome, "done");
   const listed = await c.ok("ls", { session: "parent" });
   assert.deepEqual(

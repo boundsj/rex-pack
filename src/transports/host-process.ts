@@ -181,7 +181,7 @@ export class HostProcess extends HostChannel {
   private async openAndAwait(job: Job, file: string, dir: string, epoch: number, o: Placement): Promise<Opened> {
     let block: string | null = null;
     try {
-      block = await this.openHost(job, dir, file, o.anchor, o.split, o.session);
+      block = await this.openHost(job, dir, file, o.anchor, o.split, epoch, o.session);
       o.opened(block, epoch);
       const deadline = o.deadline();
       const result = await this.awaitReady(job, block, epoch, deadline, o.signal);

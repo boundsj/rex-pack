@@ -175,11 +175,96 @@ function world(t: TestContext, script: FakeClaudeScript = {}) {
   };
 }
 
+test("session splits stack across concurrent CLI calls without adopting the target pane", async (t) => {
+  const w = world(t);
+  w.paneWorker("p");
+  const target = w.rex.addSession("workers");
+  const launch = ["launch", "-w", "p", "-t", "x", "--trust", "--session", "workers"];
+  const first = await w.cli(launch, "", { REX_SESSION: w.parent.sessionId });
+  assert.equal(first.code, 0, first.stderr + first.stdout);
+  assert.equal(first.json.worker_parent, target.blockId);
+  assert.equal(first.json.parent_identity, null);
+  assert.match(first.json.parent_block, /^cli:/);
+  const ambiguous = await w.cli([...launch, "--worktree"], target.blockId);
+  assert.equal(ambiguous.code, 2);
+  assert.match(ambiguous.stderr, /--block/);
+  assert.equal(w.git("branch", "--list", "rex-pack/*"), "");
+  const args = [...launch, "--block", target.blockId];
+  const pair = await Promise.all([w.cli(args), w.cli(args)]);
+  for (const r of pair) {
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    assert.equal(w.block(r.json.block_id)?.window, target.windowId);
+    assert.notEqual(r.json.parent_block, first.json.parent_block);
+  }
+  const splits = w.rex.calls().filter((c) => c.args[0] === "split");
+  assert.equal(splits.length, 3);
+  for (const [i, { args, env }] of splits.entries()) {
+    assert.deepEqual(args.slice(0, 4), ["split", "-s", target.sessionId, "-b"]);
+    if (i < 2) assert.equal(args[4], i ? first.json.block_id : target.blockId);
+    else assert.ok(pair.some((r) => r.json.block_id === args[4]));
+    assert.equal(args[6], i ? "below" : "right");
+    assert.ok(args.includes("--focus=false"));
+    assert.deepEqual(env, { REX_SESSION: null, REX_BLOCK: null });
+  }
+  assert.deepEqual((await w.cli(["ls"], target.blockId)).json, []);
+  w.rex.update((world) => {
+    for (const r of pair) world.blocks[r.json.block_id]!.window = w.parent.windowId;
+  });
+  const moved = await w.cli(args);
+  assert.equal(moved.code, 0, moved.stderr + moved.stdout);
+  assert.equal(w.block(moved.json.block_id)?.window, target.windowId);
+  const last = w.rex.calls().findLast((c) => c.args[0] === "split");
+  assert.deepEqual(last?.args.slice(4, 7), [first.json.block_id, "--split", "below"]);
+  assert.equal((await w.cli(["wait", first.json.id, "--timeout", "20s"], "")).code, 0);
+  assert.match((await w.cli(["result", first.json.id], "")).stdout, /PANE REPORT/);
+  assert.equal(w.block(target.blockId)?.closed, false);
+});
+
+test("ordinary launches split right of the parent when its only worker moved windows", async (t) => {
+  const w = world(t);
+  w.paneWorker("p");
+  const first = await w.launch("p");
+  w.rex.update((world) => {
+    world.blocks[first.block_id]!.window = "window:elsewhere";
+  });
+  const next = await w.launch("p");
+  assert.equal(w.block(next.block_id)?.window, w.parent.windowId);
+  const last = w.rex.calls().findLast((c) => c.args[0] === "split");
+  assert.deepEqual(last?.args.slice(1, 5), ["-b", w.parent.blockId, "--split", "right"]);
+});
+
+test("session splits reject invalid, lost and foreign parents without falling back", async (t) => {
+  const w = world(t);
+  w.paneWorker("p");
+  const other = w.rex.addSession("other");
+  const run = ["run", "-w", "p", "-t", "x", "--trust", "--worktree"];
+  const block = ["--block", w.parent.blockId];
+  for (const args of [
+    block,
+    ["--tab"],
+    ["--new-session", ...block],
+    ["--session", "parent", ...block, "--tab"],
+    ["--session", "other", ...block],
+    ["--session", "parent", "--block", "block:abc"],
+  ]) {
+    const r = await w.cli([...run, ...args]);
+    assert.equal(r.code, 2, r.stdout);
+  }
+  assert.equal(existsSync(join(w.state, "jobs")), false);
+  w.rex.update((world) => world.force.push({ prefix: ["split"], code: 3, stdout: "" }));
+  const failed = await w.cli(["launch", "-w", "p", "-t", "x", "--session", "other", "--block", other.blockId]);
+  assert.equal(failed.code, 11, failed.stderr + failed.stdout);
+  assert.equal(failed.json.block_id, null);
+  assert.ok(
+    !w.rex.calls().some((c) => ["window", "run", "whoami"].includes(c.args[0]!) || c.args.includes("session.create")),
+  );
+});
+
 test("worker tabs use the exact session, worktree and cwd without inheriting focus or ownership", async (t) => {
   const w = world(t, { turns: [report("tab report")] });
   const target = w.rex.addSession("other session");
   w.paneWorker("panes");
-  const args = ["launch", "-w", "claude", "-t", "x", "--session", "other session", "--worktree", "--trust"];
+  const args = ["launch", "-w", "claude", "-t", "x", "--session", "other session", "--tab", "--worktree", "--trust"];
   const launched = await w.cli(args, "", { REX_SESSION: w.parent.sessionId });
   assert.equal(launched.code, 0, launched.stderr + launched.stdout);
   const job = launched.json;
@@ -198,7 +283,7 @@ test("worker tabs use the exact session, worktree and cwd without inheriting foc
   const dir = join(w.root, "another folder");
   mkdirSync(dir);
   const run = await w.cli(
-    ["run", "-w", "panes", "-t", "x", "--trust", "-d", dir, "--session", target.sessionId],
+    ["run", "-w", "panes", "-t", "x", "--trust", "-d", dir, "--session", target.sessionId, "--tab"],
     w.parent.blockId,
     { REX_SESSION: w.parent.sessionId },
   );
@@ -251,7 +336,7 @@ test("worker tabs fail closed before worktree creation or after a session disapp
   assert.equal(existsSync(join(w.state, "jobs")), false);
   assert.equal(w.git("branch", "--list", "rex-pack/*"), "");
   w.rex.update((world) => world.force.push({ prefix: ["window", "new"], code: 3, stdout: "" }));
-  const lost = await w.cli([...launch, "--session", "parent"]);
+  const lost = await w.cli([...launch, "--session", "parent", "--tab"]);
   assert.equal(lost.code, 11);
   assert.match(lost.json.detail, /session .*not found/);
   assert.equal(lost.json.block_id, null);
@@ -262,7 +347,7 @@ test("worker tabs fail closed before worktree creation or after a session disapp
       stdout: JSON.stringify({ block_ids: ["--help"] }),
     }),
   );
-  const malformed = await w.cli([...launch, "--session", "parent"]);
+  const malformed = await w.cli([...launch, "--session", "parent", "--tab"]);
   assert.equal(malformed.code, 11);
   assert.match(malformed.json.detail, /invalid block ID/);
   assert.equal(malformed.json.block_id, null);
@@ -672,16 +757,20 @@ test("resume and recover take over a host killed mid-turn; resume refuses a canc
   const w = world(t);
   const fakes = {
     first: w.variant("first", [{ delayMs: 30_000 }]),
+    orphan: w.variant("orphan", [{ delayMs: 30_000 }]),
     second: w.variant("second", [{ delayMs: 30_000 }]),
+    tab: w.variant("tab", [{ delayMs: 30_000 }]),
   };
   w.variant("third", [{ delayMs: 30_000 }]);
   const target = w.rex.addSession("recovery");
+  const tab = await w.launch("tab", "--session", target.sessionId, "--tab");
+  const orphan = await w.launch("orphan", "--session", target.sessionId, "--block", target.blockId);
   const [first, second, third] = [
-    await w.launch("first", "--session", target.sessionId),
+    await w.launch("first", "--session", target.sessionId, "--block", target.blockId),
     await w.launch("second"),
     await w.launch("third"),
   ];
-  for (const job of [first, second, third]) {
+  for (const job of [first, second, third, tab, orphan]) {
     await until(async () => ((await w.statusOf(job.id)) === "running" ? true : undefined), `${job.id} running`);
   }
   // What Claude's own transcript shows of each running turn: the prompt arrived, no reply yet.
@@ -711,7 +800,9 @@ test("resume and recover take over a host killed mid-turn; resume refuses a canc
   });
   for (const [name, job] of [
     ["first", first],
+    ["orphan", orphan],
     ["second", second],
+    ["tab", tab],
   ] as const) {
     fakes[name].setScript(resumed(job, `${name} resumed`));
     transcribe(job);
@@ -724,7 +815,10 @@ test("resume and recover take over a host killed mid-turn; resume refuses a canc
   assert.equal(manual.code, 0, manual.stderr + manual.stdout);
   assert.equal(manual.json.resumed, true);
   assert.equal(w.block(manual.json.block_id)?.session, target.sessionId);
-  assert.notEqual(w.block(manual.json.block_id)?.window, w.block(first.block_id)?.window);
+  assert.equal(w.block(manual.json.block_id)?.window, target.windowId);
+  assert.ok(first.opened_at);
+  assert.equal(manual.json.opened_at, first.opened_at);
+  assert.equal((await w.cli(["status", first.id], "")).json.job.parent_identity, null);
   assert.equal(manual.json.status, "done");
   assert.notEqual(manual.json.block_id, first.block_id, "the replacement host runs in a new pane");
   assert.ok(
@@ -732,6 +826,21 @@ test("resume and recover take over a host killed mid-turn; resume refuses a canc
     "the provider session was resumed",
   );
   assert.match((await w.cli(["result", first.id])).stdout, /first resumed/);
+
+  w.rex.update((world) => {
+    world.blocks[target.blockId]!.closed = true;
+  });
+  const restored = await w.cli(["resume", orphan.id, "--timeout", "20s"], "");
+  assert.equal(restored.code, 0, restored.stderr + restored.stdout);
+  assert.equal(restored.json.resumed, true);
+  assert.equal(w.block(restored.json.block_id)?.session, target.sessionId);
+  assert.notEqual(w.block(restored.json.block_id)?.window, target.windowId);
+
+  const resumedTab = await w.cli(["resume", tab.id, "--timeout", "20s"], "");
+  assert.equal(resumedTab.code, 0, resumedTab.stderr + resumedTab.stdout);
+  assert.equal(w.block(resumedTab.json.block_id)?.session, target.sessionId);
+  assert.notEqual(w.block(resumedTab.json.block_id)?.window, w.block(tab.block_id)?.window);
+  assert.notEqual(w.block(resumedTab.json.block_id)?.window, target.windowId);
 
   const recovered = await w.cli(["recover"]);
   assert.equal(recovered.code, 0, recovered.stderr);

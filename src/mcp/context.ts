@@ -17,7 +17,7 @@ import {
   type RexSessionInfo,
   type SessionRexOptions,
   sessionRex,
-  workerSession,
+  workerPlacement,
 } from "../rex.ts";
 import { type Job, Store } from "../store.ts";
 import { expandHome } from "../sys/fs.ts";
@@ -50,7 +50,11 @@ export interface CallerContext {
   parentCwd: string;
   resolveDefaultDir: (signal?: AbortSignal) => Promise<string>;
   openCtx: () => OpenedCtx;
-  openWorker: (session?: string) => Promise<OpenedCtx & { activeSession: () => RexSessionInfo | null }>;
+  openWorker: (
+    session?: string,
+    block?: string,
+    tab?: boolean,
+  ) => Promise<OpenedCtx & { activeSession: () => RexSessionInfo | null }>;
   /** The caller's Rex alone, never opening the job database or creating the state folder. */
   openRex: () => Rex;
   /** The saved config; a failure is a ConfigReadError naming only the file. */
@@ -136,11 +140,10 @@ function openStoreCtx(deps: McpDeps, readConfig: () => Config, rex: () => Rex, b
 type StoreKeys = "store" | "rex" | "stateDir" | "config";
 
 function workerOpener(deps: McpDeps, read: () => Config, base: Omit<Ctx, StoreKeys>, inspect = inspectSession) {
-  return async (session?: string) => {
-    const target = session === undefined ? null : await workerSession(session, inspect);
-    const state = { attachedBlockId: null, session: target };
-    const rex = () => (deps.sessionRexFactory ?? sessionRex)(state, { workerTab: true });
-    const opened = openStoreCtx(deps, read, rex, { parentIdentity: target?.sessionId ?? null, ...base });
+  return async (session?: string, block?: string, tab?: boolean) => {
+    const { state, options } = await workerPlacement(session, block, tab, inspect);
+    const rex = () => (deps.sessionRexFactory ?? sessionRex)(state, options);
+    const opened = openStoreCtx(deps, read, rex, { parentIdentity: state.session?.sessionId ?? null, ...base });
     return { ...opened, activeSession: () => state.session };
   };
 }

@@ -471,9 +471,7 @@ export class HostTransport extends HostProcess {
     let opened: Job | null = null;
     let outcome: ResumeOutcome;
     try {
-      const place = oldOpen
-        ? { anchor: oldBlock!, split: "below" as const }
-        : await findAnchor(ctx, job.parent_block, job.id, look);
+      const place = oldOpen ? { anchor: oldBlock!, split: "below" as const } : await findAnchor(ctx, job, run);
       if (place === null) return notResumed(job, "none", run.endedReason(run.ended() ?? "deadline"));
       const session = job.parent_identity?.startsWith("session:") ? { session: job.parent_identity } : {};
       const { deadline, timeoutMs, signal } = run.opts;
@@ -488,6 +486,7 @@ export class HostTransport extends HostProcess {
           const sid = ctx.rex.sessionId?.();
           opened = ctx.store.update(job.id, {
             block_id: block,
+            ...(!oldOpen ? { opened_at: iso(ctx) } : {}),
             host_epoch: newEpoch,
             ...(!job.worker_session && sid && sid !== job.parent_identity ? { parent_identity: sid } : {}),
             turn: decision.sourceTurn,

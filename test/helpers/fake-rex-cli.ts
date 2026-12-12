@@ -302,9 +302,18 @@ function cli(dir: string) {
     const b = live(block);
     return b ? out({ block_id: block, session_id: b.session, window_id: b.window }) : fail(3, "not in a Rex pane");
   }
+  if (verb === "block ls") {
+    return out(
+      Object.keys(world.blocks)
+        .filter((id) => live(id)?.session === flags["-s"])
+        .join("\n"),
+    );
+  }
   if (verb === "block inspect") {
     const b = live(target);
-    return b ? out({ session_id: b.session, block: { block_id: target, label: b.label } }) : fail(3, "block not found");
+    return b
+      ? out({ session_id: b.session, block: { block_id: target, window_id: b.window, label: b.label } })
+      : fail(3, "block not found");
   }
   if (verb === "session inspect") {
     const s = findSession(target);

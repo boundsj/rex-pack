@@ -59,6 +59,32 @@ process.stdin.on("data", (d) => { process.stdout.write("got:" + d); if (String(d
   assert.ok(fake.events().some((e) => e.type === "block_closed" && e.block_id === block));
 });
 
+test("only confirmed parent loss on resume permits a tab in the recorded session", async (t) => {
+  const fake = fakeRexCli(t);
+  const { blockId, sessionId } = fake.addSession();
+  const rex = sessionRex({ attachedBlockId: null, session: null }, { rexBin: fake.rexBin, env: fake.env() });
+  const pane = {
+    dir: REPO,
+    label: "worker",
+    command: "/bin/true",
+    args: [],
+    anchor: blockId,
+    workerParent: blockId,
+    workerSession: sessionId,
+  };
+  fake.update((world) => world.force.push({ prefix: ["block", "inspect"], code: 1, stdout: "" }));
+  await assert.rejects(rex.open({ ...pane, resume: true }), /Cannot verify pane/);
+  fake.update((world) => {
+    world.force = [];
+    world.blocks[blockId]!.closed = true;
+  });
+  await assert.rejects(rex.open(pane), /Cannot verify pane/);
+  assert.ok(fake.calls().every((c) => c.args[0] === "block"));
+  fake.update((world) => delete world.sessions[sessionId]);
+  await assert.rejects(rex.open({ ...pane, resume: true }), /session .* was not found/);
+  assert.deepEqual(fake.calls().at(-1)?.args.slice(0, 4), ["window", "new", "-s", sessionId]);
+});
+
 test("fake rex serves sessionRex: on-demand session, then splits into it", async (t) => {
   const fake = fakeRexCli(t);
   const state: HttpRexSessionState = { attachedBlockId: null, session: null };
