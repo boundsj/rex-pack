@@ -22,6 +22,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { type FakeClaudeScript, type FakeClaudeTurn, fakeClaudeCli } from "../helpers/fake-claude-cli.ts";
 import { fakeRexCli } from "../helpers/fake-rex-cli.ts";
 import { DIST_CLI } from "../helpers/mcp-harness.ts";
+import { until as waitUntil } from "../helpers/until.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: CLI JSON output is asserted field by field.
 type Json = any;
@@ -58,15 +59,8 @@ process.stdin.on("data", (chunk) => {
 });
 `;
 
-async function until<T>(read: () => T | undefined | Promise<T | undefined>, what: string, ms = 10_000): Promise<T> {
-  const deadline = Date.now() + ms;
-  for (;;) {
-    const value = await read();
-    if (value !== undefined) return value;
-    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
-    await sleep(25);
-  }
-}
+const until = <T>(read: () => T | undefined | Promise<T | undefined>, what: string, ms = 10_000) =>
+  waitUntil(read, what, ms);
 
 function parseJson(text: string): Json {
   try {
