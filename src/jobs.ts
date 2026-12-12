@@ -36,7 +36,15 @@ import type { Job, JobStatus } from "./store.ts";
 import { LockWaitEnded } from "./sys/locks.ts";
 import { type Transport, transportFor, transportForWorker } from "./transport.ts";
 import { pinCommand, resolveCommand, resolveWorker } from "./workers.ts";
-import { createWorktree, integration, removeWorktree, type Worktree, worktreesRoot } from "./worktrees.ts";
+import {
+  createWorktree,
+  integration,
+  isWorktreeDir,
+  removeWorktree,
+  type Worktree,
+  worktreesRoot,
+  worktreeTarget,
+} from "./worktrees.ts";
 
 const launchGuard = { turn: null, maxSeq: 0, statuses: ["launching"] as const };
 
@@ -54,7 +62,8 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   const id = `${worker.name}-${stamp}-${randomBytes(3).toString("hex")}`;
   mkdirSync(join(ctx.stateDir, "jobs", id), { recursive: true, mode: 0o700 });
   const wt = opts.worktree ? createWorktree(startDir, id, worktreesRoot()) : null;
-  const job = newJob(ctx, worker, t, opts, id, wt);
+  const workdir = wt ? worktreeTarget(wt.path, wt.origin, startDir) : startDir;
+  const job = newJob(ctx, worker, t, { ...opts, workdir }, id, wt);
   writeFileSync(briefPath(job), renderBrief(opts.task, job, t.sharedReport));
   ctx.store.insert(job);
   opts.created?.(job.id);
@@ -63,6 +72,10 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
     const place = ctx.rex.workerTab
       ? { anchor: ctx.parentBlock, split: "right" as const }
       : (await findAnchor(ctx, ctx.parentBlock, job.id))!;
+    if (wt && !isWorktreeDir(wt.path, workdir)) {
+      const detail = `worktree folder changed before launch: ${workdir}`;
+      return failedStart(ctx, job, { ok: false, block: null, status: "error", detail }, false);
+    }
     const started = await t.launch(job, {
       worker,
       ...place,
@@ -415,7 +428,7 @@ async function stopJob(
 
 export const worktreeOf = (job: Job): Worktree | null =>
   job.branch && job.origin_dir && job.base_commit
-    ? { path: job.workdir, branch: job.branch, base: job.base_commit, origin: job.origin_dir }
+    ? { path: job.worktree_root ?? job.workdir, branch: job.branch, base: job.base_commit, origin: job.origin_dir }
     : null;
 
 export interface CleanupResult {
@@ -537,6 +550,6 @@ export async function cleanup(ctx: Ctx, id: string, force = false): Promise<Clea
   const check = integration(wt);
   if (!check.integrated && !force) return { id, pane, worktree: "kept", reason: check.reason };
   removeWorktree(wt, force);
-  ctx.store.update(id, { branch: null, origin_dir: null, base_commit: null });
+  ctx.store.update(id, { branch: null, worktree_root: null, origin_dir: null, base_commit: null });
   return { id, pane, worktree: "removed", reason: check.integrated ? check.reason : `forced: ${check.reason}` };
 }

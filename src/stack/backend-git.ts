@@ -41,7 +41,7 @@ export function readActiveJobs(stateDir: string): JobsRead {
 
 export const jobsIn = (jobs: Job[], worktree: string) => {
   const root = canonicalPath(worktree);
-  return jobs.filter((job) => inside(root, canonicalPath(job.workdir)));
+  return jobs.filter((job) => inside(root, job.worktree_root ?? canonicalPath(job.workdir)));
 };
 
 /** Why `step` cannot be changed safely right now, or null when its worktree is clean, idle, and on its branch. */

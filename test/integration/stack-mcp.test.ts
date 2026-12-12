@@ -293,3 +293,18 @@ test("read-only diff and open over MCP never create the job database or the stac
   assert.equal(named.session_id, w.parent.sessionId);
   assert.equal(existsSync(jobsDb), false, "opening a pane never opens the job database");
 });
+
+test("worktree subfolder: HTTP stack add and no_pane use the request dir", async (t) => {
+  const w = world(t);
+  mkdirSync(join(w.repo, "app"));
+  w.commit(w.repo, "app/file");
+  const server = await startHttpMcp(t, { env: w.env, cwd: w.root, defaultDir: w.work, token: TOKEN });
+  const s = tools(await server.connect());
+  const dir = "proj/app";
+  await s.ok({ action: "init", name: "demo", dir });
+  const added = await s.ok({ action: "add", branch: "feat/app", dir, from: "HEAD" });
+  assert.equal(added.target_dir, join(added.worktree, "app"));
+  const opened = await s.ok({ action: "open", dir, step: "1", no_pane: true });
+  assert.equal(opened.target_dir, added.target_dir);
+  assert.equal(opened.worktree, added.worktree);
+});

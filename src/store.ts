@@ -47,6 +47,7 @@ export const Job = z.object({
   // The parent's durable identity (REX_PACK_PARENT_ID, else REX_SESSION) and launching job, for recovery.
   ...nullStrings("parent_identity", "parent_job_id"),
   worker_session: nullString(),
+  worktree_root: nullString(),
 });
 export type Job = z.infer<typeof Job>;
 
@@ -55,7 +56,7 @@ const ADDED_COLUMNS = (
   "pending_command_id TEXT|event_seq INTEGER NOT NULL DEFAULT 0|failure TEXT|effort TEXT|requested_speed TEXT|" +
   "speed TEXT|speed_note TEXT|cancel_requested_at TEXT|worker_name TEXT|native_session_id TEXT|" +
   "retry_usage_limits INTEGER|retry_after_interruption INTEGER|host_epoch INTEGER|reset_at TEXT|wait_reason TEXT|" +
-  "interruption_reason TEXT|held_for_inspection INTEGER|parent_identity TEXT|parent_job_id TEXT|worker_session TEXT"
+  "interruption_reason TEXT|held_for_inspection INTEGER|parent_identity TEXT|parent_job_id TEXT|worker_session TEXT|worktree_root TEXT"
 ).split("|");
 
 const BOOLEAN_COLUMNS = ["retry_usage_limits", "retry_after_interruption", "held_for_inspection"] as const;

@@ -277,7 +277,7 @@ export async function stackAddOp(opts: StackAddOptions): Promise<StackAddResult>
     };
     stack.steps.splice(at, 0, step);
     stack.updated_at = now;
-    const made = { created: result.created, branch_existed: result.branch_existed };
+    const made = { created: result.created, branch_existed: result.branch_existed, target_dir: result.target_dir };
     return { ...repoRef(repo), stack: stack.name, step, index: at + 1, worktree: result.path, ...made, reparented };
   });
 }

@@ -100,7 +100,10 @@ const POLICIES: Record<ProviderId, TrustPolicy> = {
       const saved = projects(join(configDir || homedir(), ".claude.json"));
       return keys.some((key) => saved[key]?.hasTrustDialogAccepted === true);
     },
-    hooks: (workdir) => hasClaudeHooks(join(workdir, ".claude")),
+    hooks: (workdir) => {
+      const root = gitRepoRoot(workdir)?.checkout ?? workdir;
+      return upTo(workdir, root).some((dir) => hasClaudeHooks(join(dir, ".claude")));
+    },
   },
   // Antigravity stores trusted folders in ~/.gemini/antigravity-cli/settings.json (trustedWorkspaces).
   agy: {

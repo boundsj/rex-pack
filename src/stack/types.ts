@@ -81,6 +81,7 @@ export type StackAddResult = RepoRef & {
   step: StackStep;
   index: number;
   worktree: string;
+  target_dir: string;
   created: boolean;
   branch_existed: boolean;
   reparented: string[];
@@ -258,6 +259,7 @@ export type StackOpenResult = RepoRef & {
   step_id: string;
   branch: string;
   worktree: string;
+  target_dir: string;
   fallback_reason: string | null;
   cd_command: string;
 };

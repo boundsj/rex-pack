@@ -11,8 +11,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
-import { canonicalPath, expandHome } from "./sys/fs.ts";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { canonicalPath, expandHome, inside } from "./sys/fs.ts";
 import { cleanGitEnv, runSupervised } from "./sys/process.ts";
 import { UNSAFE_NAME_RE } from "./ui/format.ts";
 
@@ -95,6 +95,29 @@ export function writeWtOrigin(wtPath: string, origin: string, env: NodeJS.Proces
   writeFileSync(wtOriginFile(wtPath, env), `${origin}\n`);
 }
 
+/** Job paths are canonical at launch. Do not follow a replacement link when starting or resuming. */
+export function isWorktreeDir(root: string, dir: string): boolean {
+  if (!inside(root, dir)) return false;
+  try {
+    let path = root;
+    for (const part of relative(root, dir).split(sep)) {
+      path = join(path, part);
+      if (!lstatSync(path).isDirectory()) return false;
+    }
+    return realpathSync(dir) === dir;
+  } catch {
+    return false;
+  }
+}
+
+/** Map the caller's folder into another checkout without following links supplied by that checkout. */
+export function worktreeTarget(root: string, checkout: string, cwd: string): string {
+  if (!isWorktreeDir(root, root)) throw new Error(`worktree path changed: ${root}`);
+  if (checkout === cwd || !inside(checkout, cwd)) return root;
+  const target = join(root, relative(checkout, cwd));
+  return isWorktreeDir(root, target) ? target : root;
+}
+
 export function createWorktree(dir: string, id: string, root: string, env: NodeJS.ProcessEnv = process.env): Worktree {
   let origin: string;
   try {
@@ -110,7 +133,9 @@ export function createWorktree(dir: string, id: string, root: string, env: NodeJ
   }
   mkdirSync(join(root, repoName), { recursive: true });
   const base = gitIn(env, origin, "rev-parse", "HEAD");
-  const [branch, path] = [`rex-pack/${id}`, join(canonicalPath(root), repoName, id)];
+  const parent = join(realpathSync(root), repoName);
+  if (realpathSync(parent) !== parent) throw new Error(`worktree parent is a symlink: ${parent}`);
+  const [branch, path] = [`rex-pack/${id}`, join(parent, id)];
   const originDirty = gitIn(env, origin, "status", "--porcelain") !== "";
   gitIn(env, origin, "worktree", "add", "-q", "-b", branch, path, base);
   writeWtOrigin(path, canonicalPath(origin), env);
@@ -120,6 +145,7 @@ export function createWorktree(dir: string, id: string, root: string, env: NodeJ
 /** Whether the branch's committed changes are in the origin's files, however they got there (dirty: not yet). */
 export function integration(wt: Worktree): { integrated: boolean; reason: string } {
   if (existsSync(wt.path)) {
+    if (!isWorktreeDir(wt.path, wt.path)) throw new Error(`worktree path changed: ${wt.path}`);
     const dirty = git(wt.path, "status", "--porcelain");
     if (dirty) return { integrated: false, reason: `uncommitted changes in ${wt.path}:\n${dirty}` };
   } else if (!branchExists(wt.origin, wt.branch)) {
@@ -208,17 +234,15 @@ export interface CheckoutInfo {
   mainRoot: string;
   repoName: string;
   topLevel: string;
-  prefix: string;
   originDirty: boolean;
 }
 
-/** The checkout holding `cwd`: its repo's main root, its own top level, cwd's subfolder prefix, and dirtiness. */
+/** The checkout holding `cwd`: its repo's main root, its own top level, and dirtiness. */
 export function inspectCheckout(cwd: string, env: NodeJS.ProcessEnv): CheckoutInfo {
   const { mainRoot, repoName } = repoSlug(cwd, env);
   const topLevel = canonicalPath(gitIn(env, cwd, "rev-parse", "--show-toplevel"));
-  const prefix = gitIn(env, cwd, "rev-parse", "--show-prefix");
   const originDirty = gitIn(env, cwd, "status", "--porcelain") !== "";
-  return { mainRoot, repoName, topLevel, prefix, originDirty };
+  return { mainRoot, repoName, topLevel, originDirty };
 }
 
 export interface GitWorktree {

@@ -265,8 +265,8 @@ async function open(c: Ctx, args: string[]): Promise<number> {
     return 0;
   }
   const shell = shellOf(c.env);
-  c.io.stderr.write(`starting ${shell} in ${result.worktree}; exit it to come back\n`);
-  const child = spawnSync(shell, [], { cwd: result.worktree, env: c.env, stdio: "inherit" });
+  c.io.stderr.write(`starting ${shell} in ${result.target_dir}; exit it to come back\n`);
+  const child = spawnSync(shell, [], { cwd: result.target_dir, env: c.env, stdio: "inherit" });
   if (child.error) throw new StackError(`cannot start ${shell}: ${child.error.message}`);
   return child.status ?? 1;
 }

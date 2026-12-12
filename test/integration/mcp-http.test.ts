@@ -1050,3 +1050,21 @@ test("HTTP wt resolves dir against the server's default folder, never its cwd, a
   assert.equal(removed.removed, true);
   assert.equal(existsSync(made.path), false);
 });
+
+test("worktree subfolder: HTTP launch uses dir relative to the default folder", async (t) => {
+  const w = world(t);
+  w.git(w.work, "init", "-q", "-b", "main");
+  mkdirSync(join(w.work, "app"));
+  writeFileSync(join(w.work, "app", "file"), "");
+  w.git(w.work, "add", ".");
+  w.git(w.work, "commit", "-qm", "app");
+  const server = await w.serve({ cwd: w.root });
+  const c = await client(server.url);
+  const { job } = await c.ok("launch", { worker: "p", task: "x", dir: "app", worktree: true });
+  assert.equal(job.workdir, join(w.state, "worktrees", "work", job.id, "app"));
+  assert.equal(w.rex.read().blocks[job.block_id]?.cwd, job.workdir);
+  assert.equal(job.origin_dir, w.work);
+  assert.equal((await c.ok("wait", { jobs: [job.id], timeout: "20s" })).outcome, "done");
+  await c.ok("cleanup", { jobs: [job.id] });
+  await c.close();
+});

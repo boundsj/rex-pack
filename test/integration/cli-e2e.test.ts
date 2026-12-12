@@ -112,10 +112,15 @@ function world(t: TestContext, script: FakeClaudeScript = {}) {
   git("add", ".");
   git("commit", "-q", "-m", "init");
 
-  const cli = (args: string[], block = parent.blockId, extraEnv: Record<string, string> = {}): Promise<Run> =>
+  const cli = (
+    args: string[],
+    block = parent.blockId,
+    extraEnv: Record<string, string> = {},
+    cwd = repo,
+  ): Promise<Run> =>
     new Promise((resolve) => {
       const childEnv = { ...env, REX_BLOCK: block, ...extraEnv };
-      const child = spawn(process.execPath, [DIST_CLI, ...args], { cwd: repo, env: childEnv });
+      const child = spawn(process.execPath, [DIST_CLI, ...args], { cwd, env: childEnv });
       let [stdout, stderr] = ["", ""];
       child.stdout.on("data", (d) => (stdout += d));
       child.stderr.on("data", (d) => (stderr += d));
@@ -992,4 +997,82 @@ test("result on a host killed mid-turn has no result and leaves the row running 
   assert.equal(read.code, 1, read.stdout);
   assert.match(read.stderr, /no result yet/);
   assert.equal((await rowOf(w, job.id)).status, "running");
+});
+
+test("worktree subfolder: -d sets the worker cwd, cleanup owns the whole checkout", async (t) => {
+  const w = world(t, { turns: [report("done")] });
+  mkdirSync(join(w.repo, "app"));
+  writeFileSync(join(w.repo, "app", "AGENTS.md"), "local");
+  w.git("add", ".");
+  w.git("commit", "-qm", "app");
+  const run = await w.cli(["launch", "-w", "claude", "-t", "x", "--worktree", "-d", "app"]);
+  assert.equal(run.code, 0, run.stderr + run.stdout);
+  const job = run.json;
+  const root = join(w.state, "worktrees", basename(w.repo), job.id);
+  assert.equal(job.workdir, join(root, "app"));
+  assert.equal(w.block(job.block_id)?.cwd, job.workdir);
+  assert.equal(job.origin_dir, w.repo);
+  assert.equal((await w.wait(job.id)).code, 0);
+  rmSync(job.workdir, { recursive: true });
+  symlinkSync(w.repo, job.workdir);
+  writeFileSync(join(w.rex.bin, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const listed = await w.cli(["wt", "list", "--json"]);
+  assert.ok(listed.json.worktrees.find((wt: Json) => wt.path === root).jobs.some((j: Json) => j.id === job.id));
+  const kept = await w.cli(["cleanup", job.id]);
+  assert.equal(kept.code, 1, kept.stdout);
+  assert.match(kept.stdout, /uncommitted changes/);
+  assert.equal((await w.cli(["cleanup", job.id, "--force"])).code, 0);
+  assert.equal(existsSync(root), false);
+  assert.equal(w.git("status", "--porcelain"), "");
+});
+
+test("worktree subfolder: root and nested Claude hooks both require approval", async (t) => {
+  const w = world(t);
+  mkdirSync(join(w.repo, "app"));
+  writeFileSync(join(w.repo, "app", "file"), "");
+  for (const layer of ["app", ""]) {
+    const dir = join(w.repo, layer, ".claude");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ hooks: { Stop: [] } }));
+    w.git("add", ".");
+    w.git("commit", "-qm", "hooks");
+    const run = await w.cli(
+      ["launch", "-w", "claude", "-t", "x", "--worktree"],
+      w.parent.blockId,
+      {},
+      join(w.repo, "app"),
+    );
+    assert.equal(run.json.workdir, join(run.json.worktree_root, "app"));
+    assert.equal(run.json.status, "blocked", run.stdout);
+    assert.match(run.json.detail, /trust-hooks/);
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("worktree subfolder: missing and symlinked base folders fall back to root", async (t) => {
+  const w = world(t, { turns: [report("done")] });
+  mkdirSync(join(w.root, "outside", "app"), { recursive: true });
+  symlinkSync(join(w.root, "outside"), join(w.repo, "link"));
+  w.git("add", ".");
+  w.git("commit", "-qm", "link");
+  rmSync(join(w.repo, "link"));
+  for (const dir of ["link/app", "untracked"]) {
+    mkdirSync(join(w.repo, dir), { recursive: true });
+    const job = await w.launch("claude", "--worktree", "-d", dir);
+    assert.equal(job.workdir, join(w.state, "worktrees", basename(w.repo), job.id));
+    assert.equal((await w.wait(job.id)).code, 0);
+    assert.equal((await w.cli(["cleanup", job.id])).code, 0);
+  }
+});
+
+test("worktree subfolder: a linked repository folder cannot redirect worktree creation", async (t) => {
+  const w = world(t);
+  const trees = join(w.state, "worktrees");
+  mkdirSync(trees, { recursive: true });
+  symlinkSync(w.repo, join(trees, basename(w.repo)));
+  const run = await w.cli(["launch", "-w", "claude", "-t", "x", "--worktree"]);
+  assert.notEqual(run.code, 0);
+  assert.match(run.stderr + run.stdout, /worktree parent is a symlink/);
+  assert.equal(w.git("branch", "--list", "rex-pack/*"), "");
+  assert.equal(w.git("status", "--porcelain"), "");
 });

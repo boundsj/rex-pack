@@ -92,7 +92,7 @@ const launchShape = (base: string) => ({
   label: str,
   trust: flag.describe("Confirm the worker's folder-trust dialog for dir"),
   trust_hooks: flag,
-  worktree: flag.describe("Run in a new git worktree made from dir's checkout"),
+  worktree: flag.describe("Run in a new git worktree, keeping dir's subfolder when available"),
   retry_usage_limits: flag,
   retry_after_interruption: flag,
 });

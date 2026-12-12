@@ -30,6 +30,7 @@ import { writeFileAtomic } from "../sys/fs.ts";
 import { reapGroup, within } from "../sys/process.ts";
 import { hasProjectHooks, recordsFolderTrust } from "../trust.ts";
 import { resolveCommand } from "../workers.ts";
+import { isWorktreeDir } from "../worktrees.ts";
 import {
   type AcceptedEvent,
   chainState,
@@ -230,6 +231,8 @@ export class HostProcess extends HostChannel {
     const early = giveUp();
     if (early) return early;
     const previous = HostSpec.parse(JSON.parse(readFileSync(file, "utf8")));
+    if (job.worktree_root && !isWorktreeDir(job.worktree_root, previous.workdir))
+      return refuse("worktree folder changed before resume", true);
     const epoch = Math.max(view.epoch, ...claimedEpochs(hostDir)) + 1;
     const parent = job.parent_job_id ? { parentJobId: job.parent_job_id } : {};
     const next = HostSpec.parse({ ...previous, epoch, resume: plan, ...parent });

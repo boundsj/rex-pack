@@ -1,7 +1,7 @@
 // Worktree operations shared by `rex-pack wt` and the MCP `wt` tool. Callers pass cwd and env; nothing here chdirs.
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, join } from "node:path";
 import { type Job, type JobStatus, Store } from "./store.ts";
 import { canonicalPath, inside } from "./sys/fs.ts";
 import type { CheckoutInfo, GitWorktree } from "./worktrees.ts";
@@ -145,7 +145,7 @@ function readJobs(file: JobsFile, wts: GitWorktree[]): JobsRead {
     file.seen = true;
     store = Store.readOnly(file.path);
     for (const job of store.list()) {
-      const wt = deepestWorktree(wts, canonicalPath(job.workdir));
+      const wt = deepestWorktree(wts, job.worktree_root ?? canonicalPath(job.workdir));
       if (wt) byPath.set(wt.path, [...(byPath.get(wt.path) ?? []), job]);
     }
     return { byPath, error: null };
@@ -182,7 +182,6 @@ function cdTargetFor(repo: Repo, wt: GitWorktree, origin: string | null): string
 }
 
 function enterResult(repo: Repo, wt: { path: string; branch: string | null }, made: Partial<WtEnterResult>) {
-  const prefixed = repo.info.prefix ? resolve(wt.path, repo.info.prefix) : wt.path;
   const result: WtEnterResult = {
     created: false,
     branch_existed: true,
@@ -192,7 +191,7 @@ function enterResult(repo: Repo, wt: { path: string; branch: string | null }, ma
     repo: repo.info.repoName,
     main_root: repo.info.mainRoot,
     path: wt.path,
-    target_dir: isDir(prefixed) ? prefixed : wt.path,
+    target_dir: git.worktreeTarget(wt.path, repo.info.topLevel, repo.cwd),
     origin: git.readWtOrigin(wt.path, repo.env),
     base: null,
     origin_dirty: repo.info.originDirty,

@@ -84,6 +84,7 @@ export function renderStackAdd(result: StackAddResult, opts: StackRenderOptions)
     `${green("added", opts.color)} ${step.id} ${bold(safe(step.branch), opts.color)} on ${safe(step.parent)} ${dim(`(${how})`, opts.color)}`,
     `  ${dim("worktree:", opts.color)} ${safe(result.worktree)}`,
   ];
+  if (result.target_dir !== result.worktree) out.push(`  ${dim("target:", opts.color)} ${safe(result.target_dir)}`);
   if (result.reparented.length)
     out.push(`  ${dim("now on top of it:", opts.color)} ${result.reparented.map(safe).join(", ")}`);
   return out.join("\n");
@@ -280,8 +281,8 @@ export function renderStackOpen(result: StackOpenResult, opts: StackRenderOption
   const { color } = opts;
   const what = `${result.step_id} ${bold(safe(result.branch), color)}`;
   if (result.mode === "pane")
-    return `${green("opened shell", color)} for ${what} in ${safe(result.worktree)} ${dim(`(${safe(result.block_id ?? "?")})`, color)}`;
-  const out = [`${what}: ${safe(result.worktree)}`];
+    return `${green("opened shell", color)} for ${what} in ${safe(result.target_dir)} ${dim(`(${safe(result.block_id ?? "?")})`, color)}`;
+  const out = [`${what}: ${safe(result.target_dir)}`];
   if (result.fallback_reason) out.push(`  ${dim(`no shell pane: ${safe(result.fallback_reason)}`, color)}`);
   out.push(`  ${safe(result.cd_command)}`);
   return out.join("\n");

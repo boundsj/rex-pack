@@ -2,7 +2,16 @@
 // stateful fake `rex` CLI on PATH, and a fake `rexdiff` that records the argv and folder it ran with.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -292,4 +301,30 @@ test("stack diff and open fall back without starting a dormant Rex Server, and a
   assert.equal(pane.code, 0, pane.stderr);
   assert.match(pane.stdout, /^opened diff of s2 feat\/b against feat\/a in block:/);
   assert.match(pane.stdout, /needs a restack onto feat\/a; showing only this step's own changes/);
+});
+
+test("worktree subfolder: stack add and open preserve the linked checkout prefix", async (t) => {
+  const w = await world(t);
+  const cwd = join(w.wt2, "my app");
+  mkdirSync(cwd);
+  w.commit(w.wt2, "my app/file");
+  const added = await w.ok(["stack", "add", "feat/c", "--json"], { cwd });
+  const target = join(added.worktree, "my app");
+  assert.equal(added.target_dir, target);
+  assert.equal(added.step.worktree, added.worktree);
+  const open = ["stack", "open", "3"];
+  const path = await w.ok([...open, "--no-pane", "--json"], { cwd });
+  assert.deepEqual([path.worktree, path.target_dir, path.cd_command], [added.worktree, target, `cd '${target}'`]);
+  const pane = await w.ok([...open, "--json"], { cwd, env: w.inRex });
+  assert.equal(pane.target_dir, target);
+  assert.equal(flag(w.splits()[0]!.args, "--cwd"), target);
+  const inline = await w.cli([...open, "--shell"], { cwd });
+  assert.equal(inline.code, 0, inline.stderr);
+  assert.equal(records(join(w.root, "shell.jsonl")).at(-1).cwd, target);
+  const fallback = await w.ok(["stack", "open", "1", "--no-pane", "--json"], { cwd });
+  assert.equal(fallback.target_dir, w.wt1);
+  symlinkSync(w.repo, join(w.wt1, "my app"));
+  const unsafe = await w.ok(["stack", "open", "1", "--no-pane", "--json"], { cwd });
+  assert.equal(unsafe.target_dir, w.wt1);
+  assert.equal(unsafe.cd_command, `cd ${w.wt1}`);
 });

@@ -1,7 +1,7 @@
 // Job lifecycle primitives shared by jobs.ts and the transports: context, outcomes, stops, and locks.
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { Approvals, Config } from "./config.ts";
 import { readStopIntent, type StopIntent, takeJobLock, writeStopIntent } from "./host/state.ts";
 import { resultPath, screenPath } from "./jobfiles.ts";
@@ -480,7 +480,7 @@ export function renderBrief(
 a line \`Model: <your exact model ID>\` (the model you are actually running on).`
     : "";
   const place = job.branch
-    ? `- This directory is a git worktree made for you alone, on branch \`${job.branch}\`. When you are
+    ? `- This directory is in a git worktree made for you alone, on branch \`${job.branch}\`. When you are
   done, commit all your changes on that branch (do not push, merge, or switch branches). The
   requesting agent combines your commits.`
     : `- Other agents may be working in this directory at the same time. Change only the files your task
@@ -531,7 +531,6 @@ export function newJob(
   id: string,
   wt: Worktree | null,
 ) {
-  const workdir = wt ? realpathSync(wt.path) : realpathSync(resolve(opts.workdir));
   const parentJob = ctx.store.list().find((row) => row.block_id !== null && row.block_id === ctx.parentBlock);
   const dirty = wt?.originDirty
     ? `worktree made from ${wt.base.slice(0, 12)}; your uncommitted changes in ${wt.origin} are not in it`
@@ -543,7 +542,8 @@ export function newJob(
     provider: worker.adapter.name,
     model: worker.model ?? CLI_DEFAULT,
     label: opts.label ?? id,
-    workdir,
+    workdir: opts.workdir,
+    worktree_root: wt?.path ?? null,
     job_dir: join(ctx.stateDir, "jobs", id),
     status: "launching",
     detail: dirty,

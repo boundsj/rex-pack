@@ -216,7 +216,7 @@ with a symbol.
 
 ## Workflow
 
-1. **Pick where workers run.** (Before a big parallel run, glance at `$RP usage` for headroom.) There are two choices, and neither involves `git worktree` or `-d`:
+1. **Pick where workers run.** (Before a big parallel run, glance at `$RP usage` for headroom.) There are two choices:
    - **Join you (the default).** Run rex-pack from the folder you are working in and omit `-d`,
      even when that folder is your own worktree. Workers then see your uncommitted changes. Give
      each worker its own files in its task so edits don't collide; read-only work (review,
@@ -227,6 +227,10 @@ with a symbol.
      files or run those tasks one after another). rex-pack makes a worktree on branch `rex-pack/<job>` from
      your checkout's current commit, trusts it, and the worker commits there. Uncommitted changes
      are not in it (launch's `detail` warns); commit first if the worker needs them.
+     Launch and run keep your current subfolder (or the one you select with `-d`, MCP `dir`).
+     From `repo/app`, the worker starts in `<worktree>/app` so it sees local instructions, skills,
+     and build commands. If that folder is missing at the base commit or crosses a symlink, the
+     worker starts at the worktree root. Check the job's `workdir` for the actual folder.
 
    Never make a worker's worktree yourself with `git worktree` and point `-d` at it: rex-pack can
    clean up only what it made, and some workers refuse a folder they weren't told to trust.
@@ -407,8 +411,9 @@ Nothing here checks out or moves the user's local base branch.
 1. `$RP stack init NAME` (optionally `--base BRANCH`, `--backend git|graphite|auto`) starts a
    stack for the repo you are in and makes it active.
 2. `$RP stack add BRANCH --title TEXT --json` adds a step on top (or `--after STEP` to insert one)
-   and returns its `worktree`. Launch or run a worker with `-d <worktree>`, tell it to commit on
-   that branch, read its report, and close its pane.
+   and returns the step root in `worktree` and the matching subfolder in `target_dir` (or the root
+   if unavailable). Launch or run a worker with `-d "<target_dir>"` (MCP `dir`) without `--worktree`.
+   Tell it to commit on that branch, read its report, and close its pane.
 3. `$RP stack status` shows each step's dirty state, commits ahead or behind its parent,
    `needs_restack`, pull request, and active jobs. Check it before restack and submit.
 4. `$RP stack diff STEP` opens `rexdiff` on that step against its parent beside your pane, so the
@@ -426,9 +431,10 @@ Nothing here checks out or moves the user's local base branch.
    steps (worktree and branch), reparents the steps above, and retargets their PRs. Follow it with
    `$RP stack restack`.
 
-`$RP stack open STEP` opens a shell pane in a step's worktree for the user; `--no-pane` returns the
-path. STEP is an id (`s2`), branch, `#PR`, or 1-based position. Without `--stack`, the stack is the
-one owning the current folder, else the active one, else the only one.
+`$RP stack open STEP` opens a shell in the matching subfolder for the current call (MCP `dir`).
+Use `--no-pane --json` (MCP `no_pane: true`) to get `target_dir`, `cd_command`, and the step root
+`worktree` without opening a shell. STEP is an id (`s2`), branch, `#PR`, or 1-based position.
+Without `--stack`, the stack is the one owning the current folder, else the active one, else the only one.
 
 `stack.backend` picks the restack and submit engine: `git` (default), `graphite` (runs `gt`, and
 refuses unless every step is tracked in Graphite and local base matches the remote), or `auto`

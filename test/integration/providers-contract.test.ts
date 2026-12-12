@@ -946,7 +946,10 @@ test(
     ];
     for (const trust of untrusted) {
       const h = harness(t, "opencode", opencodeConfig(trust));
-      process.env.OPENCODE_CONFIG_DIR = join(h.dirs.workdir, ".opencode");
+      const project = trust.explicitHooks === false ? h.dirs.root : h.dirs.workdir;
+      mkdirSync(join(project, ".git"));
+      writeFileSync(join(project, ".git", "HEAD"), "ref: refs/heads/main");
+      process.env.OPENCODE_CONFIG_DIR = join(project, ".opencode");
       const env = recordEnv(h);
       await h.session.open();
       await h.session.close();

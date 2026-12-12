@@ -5,6 +5,7 @@ import { cliRex, type OpenPane, type Rex, safeReplyText } from "../rex.ts";
 import { canonicalPath, expandHome, inside } from "../sys/fs.ts";
 import { resolveCommand, searchPath } from "../sys/process.ts";
 import { singleLine } from "../ui/format.ts";
+import { worktreeTarget } from "../worktrees.ts";
 import * as git from "./git.ts";
 import { findStep, openRepo, pickStack, type Repo, repoRef, type StackBaseOptions } from "./ops.ts";
 import { readState } from "./store.ts";
@@ -172,16 +173,19 @@ export async function stackDiffOp(opts: StackDiffOptions): Promise<StackDiffResu
 /** Opens a shell in the step's worktree beside the caller, or returns the path and a `cd` line to use. */
 export async function stackOpenOp(opts: StackOpenOptions): Promise<StackOpenResult> {
   const { repo, stack, step } = target(opts);
+  const checkout = git.topLevel(repo.env, repo.cwd);
+  const targetDir = worktreeTarget(step.worktree, checkout ?? repo.cwd, repo.cwd);
   const result = {
     ...repoRef(repo),
     ...{ stack: stack.name, step_id: step.id, branch: step.branch, worktree: step.worktree },
-    cd_command: `cd ${quote(step.worktree)}`,
+    target_dir: targetDir,
+    cd_command: `cd ${quote(targetDir)}`,
   };
   let reason = "--no-pane was given";
   if (!opts.noPane) {
     const pane = paneRex(opts, repo.env);
     const split = opts.split ?? "right";
-    const shell = { dir: step.worktree, label: `shell:${step.branch}`, command: shellOf(repo.env), args: [], split };
+    const shell = { dir: targetDir, label: `shell:${step.branch}`, command: shellOf(repo.env), args: [], split };
     const opened = "reason" in pane ? pane : await openPane(pane, shell);
     if ("block" in opened) return { ...result, mode: "pane", block_id: opened.block, fallback_reason: null };
     reason = opened.reason;

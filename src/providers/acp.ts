@@ -5,6 +5,7 @@ import type { HostSpec } from "../protocol/host.ts";
 import type { Capabilities, Failure, ProviderSession, SessionEvent, SessionHooks } from "../protocol/session.ts";
 import { sanitizeToolOptionalFields, type ToolKind, type ToolProgress, transportFailure } from "../protocol/session.ts";
 import { canonicalPath, inside } from "../sys/fs.ts";
+import { gitRepoRoot } from "../sys/process.ts";
 import { classifyAcp } from "./errors.ts";
 import { type JsonRpc, RpcError, type RpcId, RpcTransportError } from "./jsonrpc.ts";
 import { RpcProcess } from "./rpc-process.ts";
@@ -380,8 +381,9 @@ export class AcpSession implements ProviderSession {
       else env[flag] = "1";
     }
     if (trusted) return env;
-    // SAFETY: relative overrides resolve against cwd=workdir, so they and in-workdir paths are project config.
-    const workRoot = canonicalPath(this.spec.workdir);
+    // SAFETY: a nested cwd must not let an override load project config from the checkout above it.
+    const cwd = canonicalPath(this.spec.workdir);
+    const workRoot = gitRepoRoot(cwd)?.checkout ?? cwd;
     for (const key of ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"]) {
       const raw = env[key];
       if (raw && (!isAbsolute(raw) || inside(workRoot, canonicalPath(raw)))) delete env[key];

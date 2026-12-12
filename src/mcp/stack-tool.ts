@@ -71,7 +71,7 @@ export function stackInput(dirBase: string, session: SessionShape) {
       split: z.enum(["right", "below"]).optional().describe("diff, open: where the Rex pane opens (default right)"),
       stat: flag("diff: return git diff --stat instead of opening a pane"),
       patch: flag("diff: return a capped unified patch instead of opening a pane"),
-      no_pane: flag("diff, open: never open a Rex pane; return the diff stat or the worktree path"),
+      no_pane: flag("diff, open: never open a Rex pane; return the diff stat or target_dir and cd_command"),
       ...session,
     })
     .superRefine((v, ctx) => {
