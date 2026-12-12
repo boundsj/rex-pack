@@ -11,6 +11,8 @@ updates:
       npm-minor-and-patch:
         applies-to: version-updates
         patterns: ["*"]
+        # The SDK install hint in src/providers/errors.ts must change with the package.
+        exclude-patterns: ["@anthropic-ai/claude-agent-sdk"]
         update-types: [minor, patch]
 
   - package-ecosystem: github-actions

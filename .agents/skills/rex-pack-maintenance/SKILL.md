@@ -35,12 +35,18 @@ and continue independent checks.
   installation. Match findings to open PRs before proposing another fix.
 - For each PR, record its head SHA, base, check results and link. Inspect the
   manifest, lockfile and workflow diff, upstream release notes, new install
-  scripts, runtime requirements and permissions. Check that the optional
-  Claude SDK peer and development pins still match. Flag breaking changes
+  scripts, runtime requirements and permissions. Flag breaking changes
   separately, including changes to provider protocols or MCP behavior.
+- Review Claude SDK bumps separately, including 0.x minor releases. Block a
+  merge unless the exact `@anthropic-ai/claude-agent-sdk` versions in
+  `devDependencies` and `peerDependencies` match `CLAUDE_SDK_VERSION` in
+  src/providers/errors.ts. Check the lockfile and the optional peer flag too.
 - Before recommending a merge, verify that exact head in isolation without
   credentials or access to user sessions. Inspect changes before executing
-  code. Run `npm ci`, `npm run check`, `npm test` and `npm run test:pack` in
+  code. Use a disposable sandbox with no personal home directory mounted.
+  With permission, the repo's CI workflow can run on a reviewed branch with
+  `full_suite: true`. Confirm the run SHA matches the PR head.
+  Run `npm ci`, `npm run check`, `npm test` and `npm run test:pack` in
   order. The default CI gate covers only part of this. If unsafe or unavailable,
   report the missing checks. Compare failures and skips with the base. Keep
   the first failure, investigate timing issues and rerun affected cases.
@@ -65,13 +71,22 @@ and continue independent checks.
   from retries. Distinguish release-note claims from observed capabilities.
 - For new Rex versions, transport changes or a release candidate, propose
   the matrix in docs/live-verification.md. With live permission and available
-  quota, use checksum-verified binaries, isolated sockets and private state.
+  quota, use the caller's isolated test setup. Verify each binary against
+  the release checksum. Confirm a private Rex socket, server state, test
+  session and parent pane, plus separate `REX_PACK_CONFIG` and
+  `REX_PACK_STATE_DIR`. If isolation is unclear, report the missing setup
+  and ask for the test environment before starting any live turns.
   Test matching stable and preview pairs and a stable CLI with a preview
   server. Verify one prompt delivery on the mixed pair. Save a separate
   receipt per pair before the next run overwrites it. Clean up only test
   resources. Report skipped pairs explicitly.
 
 ## Before publishing
+
+Run the full checks above on the clean release SHA. Propose
+`REX_PACK_LIVE=1 npm run test:live -- --http-mcp --update-dry-run` with the
+worker selections in docs/live-verification.md. For compatibility changes,
+record results there and check that the README recommendation still fits.
 
 Build the clean candidate. Check `npm pack --dry-run --json` for unexpected
 files and missing executables. Install the actual tarball in an empty temporary
