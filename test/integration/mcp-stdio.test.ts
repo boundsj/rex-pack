@@ -170,9 +170,12 @@ test("a confirmed pane gets every tool, and the skill resource and help are byte
   assert.equal(tools.length, TOOL_NAMES.length);
   for (const tool of tools) assert.equal(tool.inputSchema.additionalProperties, false, `${tool.name} is strict`);
   assert.equal(tools.find((tool) => tool.name === "help")?.annotations?.readOnlyHint, true);
-  assert.ok(
-    tools.every((tool) => !("session" in (tool.inputSchema.properties ?? {}))),
-    "no session argument",
+  assert.deepEqual(
+    tools
+      .filter((tool) => "session" in (tool.inputSchema.properties ?? {}))
+      .map((tool) => tool.name)
+      .sort(),
+    ["launch", "run"],
   );
 
   const resource = await s.client.readResource({ uri: SKILL_URI });
@@ -184,6 +187,28 @@ test("a confirmed pane gets every tool, and the skill resource and help are byte
   const refused = await s.call("ls", { al: true });
   assert.equal(refused.isError, true);
   assert.match(textOf(refused), /al/);
+});
+
+test("stdio worker tabs stay owned by the calling pane across sessions", async (t) => {
+  const w = world(t);
+  const target = w.rex.addSession("workers");
+  const s = await w.connect({ env: { ...w.env, REX_SESSION: w.parent.sessionId } });
+  const { job, session_id } = await s.ok("launch", { worker: "claude", task: "x", session: "workers", trust: true });
+  assert.equal(session_id, target.sessionId);
+  assert.equal(w.rex.read().blocks[job.block_id]?.session, target.sessionId);
+  assert.deepEqual(
+    (await s.ok("ls")).jobs.map((j: Json) => j.id),
+    [job.id],
+  );
+  assert.equal(job.parent_block, w.parent.blockId);
+  assert.equal(job.parent_identity, w.parent.sessionId);
+  assert.equal((await s.ok("wait", { jobs: [job.id], timeout: "20s" })).outcome, "done");
+  assert.match((await s.ok("result", { job: job.id, keep: true })).text, /first report/);
+  const local = await s.ok("launch", { worker: "claude", task: "local", trust: true });
+  assert.equal(w.rex.read().blocks[local.job.block_id]?.window, w.parent.windowId);
+  await s.ok("cleanup");
+  assert.equal(w.rex.read().blocks[job.block_id]?.closed, true);
+  assert.equal(w.rex.read().blocks[target.blockId]?.closed, false);
 });
 
 test("launch, wait, status, result, and cleanup run a real host end to end; replies are redacted", async (t) => {

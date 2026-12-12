@@ -60,15 +60,18 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   opts.created?.(job.id);
   const release = await layoutLock(ctx);
   try {
-    const place = (await findAnchor(ctx, ctx.parentBlock, job.id))!;
+    const place = ctx.rex.workerTab
+      ? { anchor: ctx.parentBlock, split: "right" as const }
+      : (await findAnchor(ctx, ctx.parentBlock, job.id))!;
     const started = await t.launch(job, {
       worker,
       ...place,
       opened: (block) => {
         if (block) {
           const sid = ctx.rex.sessionId?.();
-          const session = sid && sid !== job.parent_identity ? { parent_identity: sid } : {};
-          ctx.store.updateIf(job.id, launchGuard, { block_id: block, ...session });
+          const session = sid && !ctx.keepParentIdentity ? { parent_identity: sid } : {};
+          const tab = sid && ctx.rex.workerTab ? { worker_session: sid } : {};
+          ctx.store.updateIf(job.id, launchGuard, { block_id: block, ...session, ...tab });
         }
         release();
       },

@@ -93,7 +93,7 @@ history, or service unit files. When `REX_PACK_MCP_TOKEN` is used, the server de
 
 HTTP callers do not need a pre-existing `REX_BLOCK`:
 
-- **Lazy session per MCP session:** the first `launch` or `run` in an MCP session creates a labeled
+- **Lazy session per MCP session:** the first untargeted `launch` or `run` in an MCP session creates a labeled
   Rex session (`rex-pack-<6hex>`) directly with that worker pane (no idle dummy shell pane).
   Subsequent parallel or follow-up workers split into the same Rex session.
 - **Live visibility:** `launch`, `run`, and `ls` return `session_id` and `session_label` so you can
@@ -101,6 +101,11 @@ HTTP callers do not need a pre-existing `REX_BLOCK`:
 - **Disconnects keep sessions alive:** closing or disconnecting the MCP client never kills Rex
   sessions or open worker panes. (`launch` + `wait` or `run` with `keep: true` leaves panes open;
   default `run` closes settled panes.)
+- **Worker tabs:** On `launch` or `run`, `session` must be a full `session:<uuid>` or an exact,
+  unique label. Each call opens a dedicated tab with `--focus=false` in the resolved session and
+  uses the resolved `dir` or worker worktree. An invalid or lost target fails without fallback.
+  To request a fresh session for just this worker, pass `new_session: true` alone. Neither option
+  changes the default session for later calls.
 - **Attaching to an existing session or pane:**
   - Pass `session: "<session-id-or-label>"` on `launch`, `run`, `ls`, `cleanup`, or `recover`.
     (`ls`, `cleanup`, and `recover` with `session` only touch HTTP-launched jobs, never local

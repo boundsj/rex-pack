@@ -320,7 +320,16 @@ export class HostChannel {
     const entry = this.options.hostEntrypoint ?? DEFAULT_HOST_ENTRYPOINT;
     const args = [...(entry.endsWith(".ts") ? ["--experimental-strip-types"] : []), entry, "--spec", specFile];
     const where = session ? { session } : {};
-    return this.rex.open({ dir, label: job.label, command: process.execPath, args, anchor, split, ...where });
+    return this.rex.open({
+      dir,
+      label: job.label,
+      command: process.execPath,
+      args,
+      anchor,
+      split,
+      workerSession: job.worker_session,
+      ...where,
+    });
   }
 
   /** Poll an epoch until its provider is ready, it fails, its pane or host is gone (throws), or time runs out. */

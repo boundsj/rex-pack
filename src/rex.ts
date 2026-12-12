@@ -19,6 +19,7 @@ export interface OpenPane {
   args: string[];
   anchor: string; // the block to split next to
   split?: "right" | "below";
+  workerSession?: string | null; // dedicated tab on resume
   session?: string; // the Rex session (`session:<id>`) the job last ran in, preferred when resuming it
 }
 
@@ -38,6 +39,7 @@ export interface Rex {
   changed(block: string, ms: number): Promise<void>; // the next status or exit event for block, or after ms
   reachable?(): Promise<boolean>;
   sessionId?(): string | null;
+  workerTab?: boolean;
 }
 
 type RexProcessOptions = { env?: NodeJS.ProcessEnv; rexBin?: string };
@@ -178,11 +180,13 @@ const nonEmpty = (value: unknown): string | null => (typeof value === "string" &
 
 /** The real Rex, scoped to the session holding `session` (empty: the watched block's own session). */
 export function cliRex(session: string, proc: RexProcessOptions = {}): Rex {
+  if (!session) proc = { ...proc, env: sanitizedRexEnv(proc.env) };
   const with_ = (opts?: RexCallOptions): RunOptions => ({ ...proc, ...opts });
   const inspect = async (block: string, opts?: RexCallOptions) =>
     (await run(["block", "inspect", block], undefined, with_(opts))).code;
   return {
     async open(o) {
+      if (o.workerSession) return workerWindow({ ...proc, env: sanitizedRexEnv(proc.env) }, o.workerSession, o);
       const split = ["split", "-b", o.anchor, "--split", o.split ?? "right", ...paneArgs(o)];
       return firstBlockId(await ok(split, undefined, with_()), "split");
     },
@@ -335,7 +339,52 @@ async function checkRexReachable(opts: RexProbeOptions = {}): Promise<boolean> {
   return (await run(["api", "call", "server.status", "--autostart=false"], undefined, probeOptions(opts))).code === 0;
 }
 
+const SESSION_ID = /^session:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const BLOCK_ID = /^block:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+export async function workerSession(target: string, inspect = inspectSession): Promise<RexSessionInfo> {
+  if (!target.trim()) throw new Error("Specify a full Rex session ID or a non-empty label");
+  const info = await inspect(target);
+  if (info.status === "gone") throw new Error(`Rex session ${target} was not found`);
+  if (info.status !== "open")
+    throw new Error(`Cannot verify Rex session ${target}; check Rex Server and use a unique label or full ID`);
+  if (
+    !SESSION_ID.test(info.sessionId) ||
+    (target !== info.sessionId && (target.startsWith("session:") || target !== info.sessionLabel))
+  ) {
+    throw new Error(`Rex session ${target} did not match a full session ID or exact label`);
+  }
+  return { sessionId: info.sessionId, sessionLabel: info.sessionLabel };
+}
+
+async function workerWindow(proc: RunOptions, sid: string, o: OpenPane): Promise<string> {
+  if (!SESSION_ID.test(sid)) throw new Error("Missing or invalid worker session ID");
+  // A window name is positional. Keep a dash-prefixed job label out of Rex's option parser.
+  const name = o.label.startsWith("-") ? `worker ${o.label}` : o.label;
+  const args = [
+    "window",
+    "new",
+    "-s",
+    sid,
+    ...PANE_FLAGS,
+    "--autostart=false",
+    "--cwd",
+    o.dir,
+    name,
+    "--",
+    o.command,
+    ...o.args,
+  ];
+  const r = await run(args, undefined, proc);
+  if (r.code === 3) throw new Error(`Rex session ${sid} was not found`);
+  if (r.code !== 0) throw failure("window new", r);
+  const block = firstBlockId(r.stdout, "window new");
+  if (!BLOCK_ID.test(block)) throw new Error("rex window new returned an invalid block ID");
+  return block;
+}
+
 export interface SessionRexOptions extends RexProcessOptions {
+  workerTab?: boolean;
   targetSession?: RexSessionInfo | null; // this call's target (the `session` tool argument); default `state.session`
   explicitSession?: boolean; // the caller named the target: a missing session is an error, never recreated
   probeTimeoutMs?: number;
@@ -346,7 +395,7 @@ const targetOf = (c: SessionCtx): RexSessionInfo | null => c.opts.targetSession 
 
 type CreateReply = { session_id?: unknown; label?: unknown; initial_windows?: unknown };
 
-async function createSession({ state, proc }: SessionCtx, o: OpenPane): Promise<string> {
+async function createSession({ state, proc, opts }: SessionCtx, o: OpenPane): Promise<string> {
   const label = `rex-pack-${randomBytes(3).toString("hex")}`;
   const options = { cwd: o.dir, command: [o.command, ...o.args] };
   const block = { flavor: "com.superlogical.terminal.shell", label: o.label, options };
@@ -358,6 +407,8 @@ async function createSession({ state, proc }: SessionCtx, o: OpenPane): Promise<
   const [sessionId, blockId] = [nonEmpty(reply?.session_id), nonEmpty(Array.isArray(ids) ? ids[0] : undefined)];
   if (sessionId === null) throw new Error("rex session.create returned no session ID");
   if (blockId === null) throw new Error("rex session.create returned no block ID");
+  if (opts.workerTab && (!SESSION_ID.test(sessionId) || !BLOCK_ID.test(blockId)))
+    throw new Error("rex session.create returned invalid IDs");
   state.session = { sessionId, sessionLabel: nonEmpty(reply?.label) ?? label };
   return blockId;
 }
@@ -380,6 +431,10 @@ async function openIn({ proc, probe }: SessionCtx, sid: string, o: OpenPane): Pr
 }
 
 async function place(c: SessionCtx, o: OpenPane): Promise<{ block: string; sid: string }> {
+  if (c.opts.workerTab || o.workerSession) {
+    const sid = o.workerSession ?? targetOf(c)?.sessionId;
+    if (sid) return { block: await workerWindow(c.proc, sid, o), sid };
+  }
   const recorded = !c.opts.targetSession && o.session ? await inspectSession(o.session, c.probe) : null;
   const sid = recorded?.status === "open" ? recorded.sessionId : targetOf(c)?.sessionId;
   // Split next to a sibling pane, but only one in this call's session.
@@ -407,7 +462,7 @@ async function place(c: SessionCtx, o: OpenPane): Promise<{ block: string; sid: 
   return { block, sid: (c.state.session as RexSessionInfo).sessionId };
 }
 
-/** HTTP mode: no REX_SESSION/REX_BLOCK; `open` creates the Rex session on demand, then adds panes to it. */
+/** No REX_SESSION/REX_BLOCK; `open` creates the Rex session on demand, then adds panes to it. */
 export function sessionRex(state: HttpRexSessionState, opts: SessionRexOptions = {}): Rex {
   const proc: RunOptions = { env: sanitizedRexEnv(opts.env), ...(opts.rexBin && { rexBin: opts.rexBin }) };
   const probe = { ...proc, ...(opts.probeTimeoutMs !== undefined && { timeoutMs: opts.probeTimeoutMs }) };
@@ -415,6 +470,7 @@ export function sessionRex(state: HttpRexSessionState, opts: SessionRexOptions =
   let lastOpenedSessionId: string | null = null;
   return {
     ...cliRex("", proc),
+    workerTab: opts.workerTab === true,
     async open(o) {
       const { block, sid } = await place(c, o);
       lastOpenedSessionId = sid;

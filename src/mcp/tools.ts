@@ -80,6 +80,8 @@ const JobIds = z.array(text).min(1);
 const flag = z.boolean().optional();
 const SessionArg = nonBlank.optional().describe("An existing Rex session ID or label instead of this MCP session's");
 const launchShape = (base: string) => ({
+  session: nonBlank.optional().describe("Open a background tab in this existing Rex session (full ID or exact label)"),
+  new_session: flag.describe("Launch in a fresh Rex session instead of using a parent pane or an existing session"),
   worker: nonBlank.describe("A built-in (claude, codex, agy, grok, opencode, muse, pi) or configured worker"),
   task: nonBlank.describe("The complete brief for the worker"),
   dir: str.describe(`Folder the worker runs in, and a relative configured command is found from; ${base}`),
@@ -174,15 +176,15 @@ async function launchOptions(caller: CallerContext, v: LaunchInput, signal: Abor
   };
 }
 
-async function launchAndReport(
-  v: LaunchInput & { session?: string | undefined },
-  c: Call,
-  run?: { timeout?: string; keep?: boolean },
-) {
-  const { session, ...input } = v;
+async function launchAndReport(v: LaunchInput, c: Call, run?: { timeout?: string; keep?: boolean }) {
+  const { session, new_session, ...input } = v;
+  if (session !== undefined && new_session) throw new Error("Choose either session or new_session");
   const opts = await launchOptions(c.caller, input, c.signal);
-  const { ctx, target, close } = await openFor(c.caller, session);
-  const session_ = () => sessionFields(target ?? c.caller.http?.activeSession());
+  const { ctx, close, activeSession } =
+    session !== undefined || new_session
+      ? await c.caller.openWorker(session)
+      : { ...c.caller.openCtx(), activeSession: c.caller.http?.activeSession };
+  const session_ = () => sessionFields(activeSession?.());
   try {
     if (!run) {
       const r = await ops.launchJob(ctx, opts, { pruneHint: true, signal: c.signal, receipt: true });
@@ -217,7 +219,7 @@ const TOOLS: readonly ToolDef[] = [
     title: "Launch a worker",
     description:
       "Open a worker pane, send the brief, and return the job without waiting. A job that failed to start still has a durable job ID.",
-    input: (s) => strict({ ...s.launch, ...s.session }),
+    input: (s) => strict(s.launch),
     run: (v, c) => launchAndReport(v, c),
   }),
   defineTool({
@@ -248,7 +250,7 @@ const TOOLS: readonly ToolDef[] = [
     name: "run",
     title: "Run a worker to completion",
     description: "Launch, wait, return the report, and close the settled pane unless keep.",
-    input: (s) => strict({ ...s.launch, timeout: Timeout, keep: flag.describe("Keep the pane open"), ...s.session }),
+    input: (s) => strict({ ...s.launch, timeout: Timeout, keep: flag.describe("Keep the pane open") }),
     run: ({ timeout, keep, ...v }, c) =>
       launchAndReport(v, c, { ...optional("timeout", timeout), ...optional("keep", keep) }),
   }),
