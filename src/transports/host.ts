@@ -460,7 +460,7 @@ export class HostTransport extends HostProcess {
     const oldState = oldBlock === null ? null : await look(oldBlock);
     if (oldBlock !== null && oldState === null)
       return notResumed(job, "none", run.endedReason(run.ended() ?? "deadline"));
-    const oldOpen = oldState === "open";
+    const oldPane = oldBlock && oldState === "open" ? oldBlock : undefined;
     let layout: () => void;
     try {
       layout = await layoutLock(ctx, run.lockOpts);
@@ -471,7 +471,7 @@ export class HostTransport extends HostProcess {
     let opened: Job | null = null;
     let outcome: ResumeOutcome;
     try {
-      const place = oldOpen ? { anchor: oldBlock!, split: "below" as const } : await findAnchor(ctx, job, run);
+      const place = await findAnchor(ctx, job, run, oldPane);
       if (place === null) return notResumed(job, "none", run.endedReason(run.ended() ?? "deadline"));
       const session = job.parent_identity?.startsWith("session:") ? { session: job.parent_identity } : {};
       const { deadline, timeoutMs, signal } = run.opts;
@@ -486,7 +486,7 @@ export class HostTransport extends HostProcess {
           const sid = ctx.rex.sessionId?.();
           opened = ctx.store.update(job.id, {
             block_id: block,
-            ...(!oldOpen ? { opened_at: iso(ctx) } : {}),
+            ...(place.anchor !== oldPane ? { opened_at: iso(ctx) } : {}),
             host_epoch: newEpoch,
             ...(!job.worker_session && sid && sid !== job.parent_identity ? { parent_identity: sid } : {}),
             turn: decision.sourceTurn,
@@ -505,7 +505,7 @@ export class HostTransport extends HostProcess {
       layout();
     }
     if (!outcome.ok) return this.failedTakeover(ctx, job, decision, outcome, opened !== null, run);
-    if (oldOpen && oldBlock !== outcome.block) await ctx.rex.close(oldBlock!).catch(() => undefined);
+    if (oldPane && oldPane !== outcome.block) await ctx.rex.close(oldPane).catch(() => undefined);
     const row = this.recordNativeSession(ctx, ctx.store.get(job.id));
     return { job: row, action: decision.action, resumed: true, reason: null };
   }

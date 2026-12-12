@@ -237,19 +237,22 @@ export function parentStopped(ctx: Ctx, job: Job): boolean {
   }
 }
 
-/** Stack below the newest sibling still in the parent's window. Null when the resume read timed out. */
+/** Prefer the old pane, then the newest sibling in the parent's window. Null on resume timeout. */
 export async function findAnchor(
   ctx: Ctx,
   job: Job,
   run?: ResumeRun,
+  oldPane?: string,
 ): Promise<{ anchor: string; split: "right" | "below" } | null> {
   const parent = job.worker_parent ?? job.parent_block;
   const candidates = ctx.store.layoutBlocks(parent, job.id);
   const inspect = parent.startsWith("block:") && ctx.rex.inspect;
+  if (oldPane) candidates.unshift(oldPane);
   const sibling = async (signal?: AbortSignal) => {
     const opts = signal ? { signal } : undefined;
+    if (oldPane && !inspect) return oldPane;
     const home = inspect && candidates.length ? await inspect(parent, opts) : null;
-    if (home && (home.status !== "open" || !home.windowId || !home.sessionId)) return undefined;
+    if (home && (home.status !== "open" || !home.windowId || !home.sessionId)) return oldPane;
     for (const anchor of candidates) {
       if (signal?.aborted) return undefined;
       if (inspect && home) {
@@ -263,7 +266,7 @@ export async function findAnchor(
   const anchor = run ? await run.within(sibling) : await sibling();
   if (anchor === null) return null;
   if (anchor) return { anchor, split: "below" };
-  return { anchor: job.worker_parent ?? ctx.parentBlock, split: "right" };
+  return { anchor: oldPane ? parent : (job.worker_parent ?? ctx.parentBlock), split: "right" };
 }
 
 /** The row fields a settled or observed turn outcome sets. */

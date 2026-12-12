@@ -753,6 +753,78 @@ test("run launches, waits, prints the report, and closes the pane; --keep leaves
   assert.deepEqual(workerPanes(), []);
 });
 
+async function killForResume(
+  w: ReturnType<typeof world>,
+  job: Json,
+  fake: ReturnType<typeof fakeClaudeCli>,
+  name: string,
+) {
+  // What Claude's own transcript shows of each running turn: the prompt arrived, no reply yet.
+  const events = await until(() => {
+    const log = readFileSync(join(w.state, "hosts", job.id, "events.jsonl"), "utf8");
+    const rows = log
+      .split("\n")
+      .slice(0, -1)
+      .map((line) => JSON.parse(line));
+    return rows.some((e) => e.effectiveModel) && rows.some((e) => e.type === "turn.accepted") ? rows : undefined;
+  }, `${name} model and turn recorded`);
+  const session = events.findLast((e: Json) => e.nativeSessionId).nativeSessionId;
+  const { commandId } = events.find((e: Json) => e.type === "turn.accepted");
+  const dir = join(w.root, "home", ".claude", "projects", w.repo.replace(/[^a-zA-Z0-9]/g, "-"));
+  mkdirSync(dir, { recursive: true });
+  const message = { role: "user", content: "Summarize the repo." };
+  const line = { type: "user", uuid: commandId, parentUuid: null, sessionId: session, cwd: w.repo, message };
+  writeFileSync(join(dir, `${session}.jsonl`), `${JSON.stringify({ ...line, timestamp: new Date().toISOString() })}\n`);
+  // The replacement provider writes its report straight to the job's result.md.
+  const text = `${name} resumed`;
+  fake.setScript({
+    account: ACCOUNT,
+    turns: [
+      { text, tool: { name: "Write", input: { file_path: join(job.job_dir, "result.md"), content: `${text}\n` } } },
+    ],
+  });
+  const host = w.panePid(job.block_id);
+  process.kill(host, "SIGKILL");
+  await until(() => (processGone(host) ? true : undefined), `${name} host killed`);
+}
+
+for (const explicit of [true, false]) {
+  test(`resume returns a moved worker to its ${explicit ? "explicit" : "ordinary"} parent window`, async (t) => {
+    const w = world(t);
+    const fake = w.variant("moving", [{ delayMs: 30_000 }]);
+    w.paneWorker("p");
+    const parent = explicit ? w.rex.addSession("workers") : w.parent;
+    const args = explicit ? ["--session", parent.sessionId, "--block", parent.blockId] : [];
+    const job = await w.launch("moving", ...args);
+    const sibling = explicit ? await w.launch("p", ...args) : null;
+    w.rex.update((world) => {
+      world.blocks[job.block_id]!.window = "window:elsewhere";
+    });
+    await killForResume(w, job, fake, "moving");
+    assert.equal(w.block(job.block_id)?.closed, false);
+
+    const result = await w.cli(["resume", job.id, "--timeout", "20s"], explicit ? "" : parent.blockId);
+    assert.equal(result.code, 0, result.stderr + result.stdout);
+    const replacement = result.json;
+    assert.equal(replacement.resumed, true);
+    assert.equal(w.block(replacement.block_id)?.window, parent.windowId);
+    const split = () => w.rex.calls().findLast((c) => c.args[0] === "split")?.args;
+    const offset = explicit ? 4 : 2;
+    assert.deepEqual(split()?.slice(offset, offset + 3), [
+      sibling?.block_id ?? parent.blockId,
+      "--split",
+      sibling ? "below" : "right",
+    ]);
+    assert.ok(replacement.opened_at > (sibling ?? job).opened_at);
+    assert.equal(w.block(job.block_id)?.closed, true);
+    const next = await w.launch("p", ...args);
+    assert.deepEqual(split()?.slice(offset, offset + 3), [replacement.block_id, "--split", "below"]);
+    const ids = [replacement.id, next.id, ...(sibling ? [sibling.id] : [])];
+    const closed = await w.cli(["wait", ...ids, "--close", "--timeout", "20s"], explicit ? "" : parent.blockId);
+    assert.equal(closed.code, 0, closed.stderr + closed.stdout);
+  });
+}
+
 test("resume and recover take over a host killed mid-turn; resume refuses a cancelled job", async (t) => {
   const w = world(t);
   const fakes = {
@@ -773,42 +845,13 @@ test("resume and recover take over a host killed mid-turn; resume refuses a canc
   for (const job of [first, second, third, tab, orphan]) {
     await until(async () => ((await w.statusOf(job.id)) === "running" ? true : undefined), `${job.id} running`);
   }
-  // What Claude's own transcript shows of each running turn: the prompt arrived, no reply yet.
-  const transcribe = (job: Json) => {
-    const log = readFileSync(join(w.state, "hosts", job.id, "events.jsonl"), "utf8");
-    const events = log
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line));
-    const session = events.findLast((e: Json) => e.nativeSessionId).nativeSessionId;
-    const { commandId } = events.find((e: Json) => e.type === "turn.accepted");
-    const dir = join(w.root, "home", ".claude", "projects", w.repo.replace(/[^a-zA-Z0-9]/g, "-"));
-    mkdirSync(dir, { recursive: true });
-    const message = { role: "user", content: "Summarize the repo." };
-    const line = { type: "user", uuid: commandId, parentUuid: null, sessionId: session, cwd: w.repo, message };
-    writeFileSync(
-      join(dir, `${session}.jsonl`),
-      `${JSON.stringify({ ...line, timestamp: new Date().toISOString() })}\n`,
-    );
-  };
-  // The replacement provider writes its report straight to the job's result.md.
-  const resumed = (job: Json, text: string): FakeClaudeScript => ({
-    account: ACCOUNT,
-    turns: [
-      { text, tool: { name: "Write", input: { file_path: join(job.job_dir, "result.md"), content: `${text}\n` } } },
-    ],
-  });
   for (const [name, job] of [
     ["first", first],
     ["orphan", orphan],
     ["second", second],
     ["tab", tab],
   ] as const) {
-    fakes[name].setScript(resumed(job, `${name} resumed`));
-    transcribe(job);
-    const host = w.panePid(job.block_id);
-    process.kill(host, "SIGKILL");
-    await until(() => (processGone(host) ? true : undefined), `${name} host killed`);
+    await killForResume(w, job, fakes[name], name);
   }
 
   const manual = await w.cli(["resume", first.id, "--timeout", "20s"], "");
