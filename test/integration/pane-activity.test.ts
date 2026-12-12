@@ -21,6 +21,7 @@ import { normalizePaneScreen, paneScreenFingerprint } from "../../src/ui/screen-
 import { type FakeClaudeTurn, fakeClaudeCli } from "../helpers/fake-claude-cli.ts";
 import { fakeRexCli } from "../helpers/fake-rex-cli.ts";
 import { DIST_CLI } from "../helpers/mcp-harness.ts";
+import { until } from "../helpers/until.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: CLI and tool JSON is asserted field by field.
 type Json = any;
@@ -155,16 +156,6 @@ setInterval(() => {
 
 const ACCOUNT = { email: "worker@example.com", subscriptionType: "max", apiProvider: "firstParty" };
 const GIT_ID = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
-
-async function until<T>(read: () => T | undefined | Promise<T | undefined>, what: string, ms = 15_000): Promise<T> {
-  const deadline = Date.now() + ms;
-  for (;;) {
-    const value = await read();
-    if (value !== undefined) return value;
-    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
-    await sleep(25);
-  }
-}
 
 /** One isolated install with a fake Rex, a parent pane, a pane worker named `pane`, and claude variants. */
 function world(t: TestContext) {

@@ -43,6 +43,7 @@ import { TOOL_NAMES } from "../../src/mcp/tools.ts";
 import { fakeClaudeCli } from "../helpers/fake-claude-cli.ts";
 import { fakeRexCli } from "../helpers/fake-rex-cli.ts";
 import { DIST_CLI, freePort, startHttpMcp, tempDir } from "../helpers/mcp-harness.ts";
+import { until } from "../helpers/until.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: tool replies are asserted field by field.
 type Json = any;
@@ -76,16 +77,6 @@ process.stdin.on("data", (chunk) => {
   setTimeout(() => status("idle"), 50);
 });
 `;
-
-async function until<T>(read: () => T | undefined | Promise<T | undefined>, what: string, ms = 15_000): Promise<T> {
-  const deadline = Date.now() + ms;
-  for (;;) {
-    const value = await read();
-    if (value !== undefined) return value;
-    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
-    await sleep(25);
-  }
-}
 
 function world(t: TestContext) {
   const root = realpathSync(mkdtempSync(join("/tmp", "rpmh-")));

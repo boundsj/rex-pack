@@ -7,7 +7,6 @@ import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -19,6 +18,7 @@ import { readLockClaim } from "../../src/sys/locks.ts";
 import { type FakeClaudeScript, type FakeClaudeTurn, fakeClaudeCli } from "../helpers/fake-claude-cli.ts";
 import { fakeRexCli } from "../helpers/fake-rex-cli.ts";
 import { DIST_CLI, REPO } from "../helpers/mcp-harness.ts";
+import { until } from "../helpers/until.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: tool replies are asserted field by field.
 type Json = any;
@@ -34,16 +34,6 @@ const report = (text: string): FakeClaudeTurn => ({
 });
 const bash = (command: string): FakeClaudeTurn => ({ tool: { name: "Bash", input: { command } } });
 const textOf = (r: Reply) => r.content.map((c) => c.text ?? "").join("\n");
-
-async function until<T>(read: () => T | undefined | Promise<T | undefined>, what: string, ms = 15_000): Promise<T> {
-  const deadline = Date.now() + ms;
-  for (;;) {
-    const value = await read();
-    if (value !== undefined) return value;
-    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
-    await sleep(25);
-  }
-}
 
 /** One isolated install: state, config, home, a git repo, a fake Rex with a parent pane, and fake claude. */
 function world(t: TestContext, turns: FakeClaudeTurn[] = [report("first report")], script: FakeClaudeScript = {}) {
