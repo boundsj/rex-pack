@@ -1,0 +1,86 @@
+name: Dependabot auto-merge
+
+# Arms GitHub auto-merge for low-risk Dependabot PRs. GitHub then merges only after
+# the required checks on main pass. Everything this rule does not match stays open
+# for the weekly maintenance review (see .agents/skills/rex-pack-maintenance/SKILL.md).
+#
+# Auto-merged: npm minor and patch updates, including indirect security fixes.
+# Left for review: majors, @anthropic-ai/claude-agent-sdk (0.x, and the install hint in
+# src/providers/errors.ts must change with it), any other 0.x package, and every
+# GitHub Actions update.
+
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    # Only PRs that Dependabot opened and last pushed to. A human push to the branch
+    # runs this as that person and is skipped.
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: rule
+        name: Decide whether this update is low risk
+        env:
+          ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          NAMES: ${{ steps.meta.outputs.dependency-names }}
+          NEW_VERSION: ${{ steps.meta.outputs.new-version }}
+        run: |
+          reason=""
+          if [ "$ECOSYSTEM" != "npm" ]; then
+            reason="ecosystem '$ECOSYSTEM' is reviewed by hand"
+          elif [ "$UPDATE_TYPE" != "version-update:semver-minor" ] && [ "$UPDATE_TYPE" != "version-update:semver-patch" ]; then
+            reason="update type '${UPDATE_TYPE:-unknown}' is reviewed by hand"
+          elif printf '%s' "$NAMES" | grep -q 'claude-agent-sdk'; then
+            reason="the Claude Agent SDK is reviewed by hand"
+          elif [ "${NEW_VERSION#0.}" != "$NEW_VERSION" ]; then
+            reason="0.x versions can break in a minor or patch release"
+          fi
+          if [ -n "$reason" ]; then
+            echo "Leaving for review: $reason ($NAMES)"
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Eligible for auto-merge: $NAMES ($UPDATE_TYPE)"
+            echo "eligible=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Require CI to gate merges into main
+        if: steps.rule.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+          REQUIRED: "check & fast gate (ubuntu)"
+        run: |
+          # Without a required check, `gh pr merge --auto` merges at once instead of waiting
+          # for CI. Refuse to arm unless branch protection or a ruleset requires CI.
+          classic=$(gh api "repos/$REPO/branches/$BASE" \
+            --jq '[.protection.required_status_checks.contexts[]?, .protection.required_status_checks.checks[]?.context] | .[]')
+          ruleset=$(gh api "repos/$REPO/rules/branches/$BASE" \
+            --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context')
+          if printf '%s\n%s\n' "$classic" "$ruleset" | grep -Fxq "$REQUIRED"; then
+            echo "'$REQUIRED' is a required check on $BASE."
+          else
+            echo "::error::'$REQUIRED' is not a required check on $BASE, so auto-merge would skip CI. Leaving this PR for review."
+            exit 1
+          fi
+
+      - name: Arm auto-merge
+        if: steps.rule.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
