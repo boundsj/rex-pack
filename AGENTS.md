@@ -44,3 +44,9 @@ If a task came from a ticket (Notion, Linear, GitHub Issues), keep it current:
 - Before opening a PR, suggest running `REX_PACK_LIVE=1 npm run test:live` (with flags matching the
   change) rather than running it unprompted, and note in the PR whether live verification was run or
   not.
+
+## Maintenance
+
+For dependency reviews and Rex release checks, follow the
+[rex-pack maintenance skill](.agents/skills/rex-pack-maintenance/SKILL.md).
+Agents without skill discovery can read that file directly.
