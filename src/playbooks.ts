@@ -200,12 +200,13 @@ function scan(opts: PlaybookOptions): { listing: PlaybookListing; scanned: Scann
   const scanned = files
     .filter((file) => isFile(join(opts.dir, file)))
     .map((file) => scanFile(join(opts.dir, file), file.slice(0, -3), ctx));
-  const byName = new Map<string, Scanned[]>();
-  for (const e of scanned) if (e.participates) byName.set(e.name, [...(byName.get(e.name) ?? []), e]);
+  const participants = scanned.filter((entry) => entry.participates);
+  const byName = Map.groupBy(participants, (entry) => entry.name);
   for (const [name, group] of byName) {
     const [projects, globals] = [group.filter((e) => e.scope === "project"), group.filter((e) => e.scope === "global")];
     for (const same of [projects, globals]) {
-      for (const e of same.length > 1 ? same : []) {
+      if (same.length < 2) continue;
+      for (const e of same) {
         const others = same.filter((o) => o !== e).map((o) => o.path);
         e.errors.push(`another ${e.scope} playbook here is also named "${name}": ${others.join(", ")}`);
       }
