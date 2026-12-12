@@ -43,36 +43,3 @@ export function seedClaim(
     db.close();
   }
 }
-
-/** Remove the key's claim behind its holder's back, as a broken tool might. */
-export function dropClaim(target: LockTarget): void {
-  const { db, name } = registry(target);
-  try {
-    db.prepare("DELETE FROM claims WHERE lock_key = ?").run(name);
-  } finally {
-    db.close();
-  }
-}
-
-/** The registry file a lock's row lives in. */
-export function registryFile(target: LockTarget): string {
-  const key = lockKey(target);
-  return join(realpathSync(key.registry), LOCK_REGISTRY_FILE);
-}
-
-/**
- * The key's row through a plain read-write connection, as the next writer sees it: opening it rolls
- * back a hot journal a killed writer left.
- */
-export function rawClaim(target: LockTarget): { claimId: bigint; pid: unknown; token: string } | null {
-  const key = lockKey(target);
-  const db = new DatabaseSync(registryFile(key), { timeout: 5000 });
-  try {
-    const statement = db.prepare("SELECT claim_id, pid, token FROM claims WHERE lock_key = ?");
-    statement.setReadBigInts(true);
-    const row = statement.get(key.name) as { claim_id: bigint; pid: unknown; token: string } | undefined;
-    return row ? { claimId: row.claim_id, pid: row.pid, token: row.token } : null;
-  } finally {
-    db.close();
-  }
-}
