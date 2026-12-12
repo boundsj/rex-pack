@@ -1,21 +1,16 @@
 // The MCP `stack` tool end to end: the built server over stdio (inside a fake Rex pane) and over loopback HTTP
 // (no REX_BLOCK, `dir` resolved against --default-dir), with a stateful fake `gh` and a recording fake `rexdiff`.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { fakeRexCli } from "../helpers/fake-rex-cli.ts";
 import { startHttpMcp, startStdioMcp } from "../helpers/mcp-harness.ts";
+import { initStackRepo, type Json, stackSandbox } from "../helpers/stack.ts";
 
-// biome-ignore lint/suspicious/noExplicitAny: tool replies are asserted field by field.
-type Json = any;
 type Reply = { isError?: boolean; content: Array<{ type: string; text?: string }>; structuredContent?: Json };
 
-const GIT_ID = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
-const SCRUBBED =
-  /^(WT_HOME$|WT_PREV_DIR$|WT_NO_CD$|REX_BLOCK$|REX_SESSION|REX_PACK_|GIT_|GH_REPO$|XDG_|ANTHROPIC_|CLAUDE)/;
 const SECRET = "sk-ant-api03-SECRETSECRETSECRETSECRET0123456789";
 const TOKEN = "stack-mcp-token-0123456789abcdef";
 
@@ -63,37 +58,20 @@ const afterDash = (args: string[]) => args.slice(args.indexOf("--") + 1);
 
 /** A scratch repo at `<root>/work/proj` with a bare origin, fake `rex`, `gh`, and `rexdiff`, and isolated state. */
 function world(t: TestContext) {
-  const root = realpathSync(mkdtempSync(join("/tmp", "rpstackmcp-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const [bin, viewerBin, home, work, origin, wts, state] = [
-    ...["bin", "viewer-bin", "home", "work", "origin.git", "wts", "state"].map((n) => join(root, n)),
-  ] as [string, string, string, string, string, string, string];
-  const repo = join(work, "proj");
-  for (const dir of [bin, viewerBin, home, work, repo]) mkdirSync(dir);
+  const { root, bin, repo, origin, state, environment } = stackSandbox(t, "rpstackmcp-", "work/proj");
+  const work = join(root, "work");
+  const viewerBin = join(root, "viewer-bin");
+  mkdirSync(viewerBin);
   writeFileSync(join(bin, "gh"), `#!${process.execPath}\n${FAKE_GH}`, { mode: 0o755 });
   writeFileSync(join(bin, "prs.json"), "[]");
   writeFileSync(join(viewerBin, "rexdiff"), recorder(join(root, "rexdiff.jsonl")), { mode: 0o755 });
   const rex = fakeRexCli(t);
   const parent = rex.addSession("orchestrator");
-  const env: NodeJS.ProcessEnv = rex.env({});
-  for (const key of Object.keys(env)) if (SCRUBBED.test(key)) delete env[key];
-  Object.assign(env, {
-    ...{ PATH: `${rex.bin}:${viewerBin}:${bin}:${process.env.PATH ?? ""}`, HOME: home, GIT_EDITOR: "true" },
-    ...{ REX_PACK_CONFIG: join(root, "config.json"), REX_PACK_WORKTREES_DIR: wts, REX_PACK_STATE_DIR: state },
-  });
-  const git = (dir: string, ...args: string[]) =>
-    execFileSync("git", ["-C", dir, ...GIT_ID, ...args], { encoding: "utf8", env }).trim();
-  const commit = (dir: string, file: string, body = `${file}\n`) => {
-    writeFileSync(join(dir, file), body);
-    git(dir, "add", ".");
-    git(dir, "commit", "-q", "-m", file);
-    return git(dir, "rev-parse", "HEAD");
-  };
-  execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin], { env });
-  git(repo, "init", "-q", "-b", "main");
-  commit(repo, "a.txt");
-  git(repo, "remote", "add", "origin", origin);
-  git(repo, "push", "-q", "-u", "origin", "main");
+  const env = environment(rex.env({}));
+  for (const key of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE)/.test(key)) delete env[key];
+  env.GIT_EDITOR = "true";
+  env.PATH = `${rex.bin}:${viewerBin}:${env.PATH}`;
+  const { git, commit } = initStackRepo(repo, origin, env);
   git(repo, "remote", "set-head", "origin", "main");
   const prs = (): Json[] => JSON.parse(readFileSync(join(bin, "prs.json"), "utf8"));
   const splits = () => rex.calls().filter((call) => call.args[0] === "split");

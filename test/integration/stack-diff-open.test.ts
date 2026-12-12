@@ -1,41 +1,16 @@
 // `rex-pack stack diff` and `stack open` end to end: the built CLI in a scratch repo with a two-step stack, the
 // stateful fake `rex` CLI on PATH, and a fake `rexdiff` that records the argv and folder it ran with.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fakeRexCli } from "../helpers/fake-rex-cli.ts";
-import { DIST_CLI } from "../helpers/mcp-harness.ts";
-
-// biome-ignore lint/suspicious/noExplicitAny: CLI JSON output is asserted field by field.
-type Json = any;
-type Run = { code: number | null; stdout: string; stderr: string; json: Json };
-
-const GIT_ID = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
-const SCRUBBED = /^(WT_HOME$|WT_PREV_DIR$|WT_NO_CD$|REX_BLOCK$|REX_SESSION|REX_PACK_|GIT_|GH_REPO$|XDG_|SHELL$)/;
+import { initStackRepo, type Json, stackCli, stackSandbox } from "../helpers/stack.ts";
 
 // An executable that appends {argv, cwd} as one JSON line to `log`, then exits.
 const recorder = (log: string) =>
   `#!${process.execPath}\nrequire("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }) + "\\n");\n`;
-
-const parseJson = (text: string): Json => {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-};
 
 const records = (log: string): Json[] =>
   existsSync(log)
@@ -55,12 +30,9 @@ async function waitFor<T>(read: () => T | undefined, what: string): Promise<T> {
 }
 
 async function world(t: TestContext) {
-  const root = realpathSync(mkdtempSync(join("/tmp", "rpdiff-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const [bin, viewerBin, home, repo, origin, wts, state] = [
-    ...["bin", "viewer-bin", "home", "repo", "origin.git", "wts", "state"].map((n) => join(root, n)),
-  ] as [string, string, string, string, string, string, string];
-  for (const dir of [bin, viewerBin, home, repo]) mkdirSync(dir);
+  const { root, bin, repo, origin, environment } = stackSandbox(t, "rpdiff-");
+  const viewerBin = join(root, "viewer-bin");
+  mkdirSync(viewerBin);
   const rexdiff = join(viewerBin, "rexdiff");
   const viewerLog = join(root, "rexdiff.jsonl");
   writeFileSync(rexdiff, recorder(viewerLog), { mode: 0o755 });
@@ -70,38 +42,18 @@ async function world(t: TestContext) {
   writeFileSync(join(bin, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   const fake = fakeRexCli(t);
   const parent = fake.addSession("orchestrator");
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of Object.keys(env)) if (SCRUBBED.test(key)) delete env[key];
-  const path = `${fake.bin}:${viewerBin}:${bin}:${process.env.PATH ?? ""}`;
-  Object.assign(env, {
-    ...{ PATH: path, HOME: home, NO_COLOR: "1", SHELL: shell, REX_PACK_CONFIG: join(root, "config.json") },
-    ...{ REX_PACK_WORKTREES_DIR: wts, REX_PACK_STATE_DIR: state },
-  });
+  const env = environment();
+  env.NO_COLOR = "1";
+  env.PATH = `${fake.bin}:${viewerBin}:${env.PATH}`;
+  delete env.SHELL;
+  env.SHELL = shell;
   const inRex = { REX_BLOCK: parent.blockId, REX_SESSION: parent.sessionId };
-  const git = (dir: string, ...args: string[]) =>
-    execFileSync("git", ["-C", dir, ...GIT_ID, ...args], { encoding: "utf8", env }).trim();
-  const commit = (dir: string, file: string, body = `${file}\n`, ...flags: string[]) => {
-    writeFileSync(join(dir, file), body);
-    git(dir, "add", ".");
-    git(dir, "commit", "-q", "-m", file, ...flags);
-    return git(dir, "rev-parse", "HEAD");
-  };
-  execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin], { env });
-  git(repo, "init", "-q", "-b", "main");
-  commit(repo, "a.txt");
-  git(repo, "remote", "add", "origin", origin);
-  git(repo, "push", "-q", "-u", "origin", "main");
-  const cli = (args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {}): Promise<Run> =>
-    new Promise((resolve) => {
-      const child = spawn(process.execPath, [DIST_CLI, ...args], {
-        cwd: opts.cwd ?? repo,
-        env: { ...env, ...opts.env },
-      });
-      let [stdout, stderr] = ["", ""];
-      child.stdout.on("data", (d) => (stdout += d));
-      child.stderr.on("data", (d) => (stderr += d));
-      child.on("close", (code) => resolve({ code, stdout, stderr, json: parseJson(stdout) }));
-    });
+  const { git, commit: commitFile } = initStackRepo(repo, origin, env);
+  const commit = (dir: string, file: string, body = `${file}\n`, ...flags: string[]) =>
+    commitFile(dir, file, body, file, ...flags);
+  const { cli: runCli } = stackCli(repo, env);
+  const cli = (args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) =>
+    runCli(args, opts.cwd, { ...env, ...opts.env });
   const ok = async (args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {}): Promise<Json> => {
     const run = await cli(args, opts);
     assert.equal(run.code, 0, `${args.join(" ")}: ${run.stderr}`);
