@@ -21,7 +21,7 @@ pieces, all through the `rex` command:
 | Program Status Protocol | Agents running in Rex report their own state: idle, working, done, blocked, or error, plus *why* they're blocked (a permission, a question, sign-in). rex-pack reads it with `rex block call program_status`. This is how a pane worker's turn is known to be over without guessing from the screen. |
 | `rex events` | A live stream of status changes for the session. `wait` follows it instead of polling. |
 | `rex block call process` | Whether the worker's process is still alive, so a crash shows up as `exited`, not as a worker that never finishes. |
-| `rex api describe` | Checks the server's schemas for active screen reads and atomic input. A failed screen probe is retried on a later read. |
+| `rex api describe` | Checks the server's schemas for active screen reads and atomic input. Input also requires CLI and server API 35 or later. A failed screen probe is retried on a later read. |
 | `rex block call format` | Reads the active screen with soft wraps joined to check readiness, dialogs and activity. |
 | `rex block call input -` | Takes JSON on stdin and sends the prompt as a paste followed by Enter in one write. |
 | `rex send` and `rex send-key` | If Rex lacks active-screen reads or atomic input, types the prompt, checks for its echo, then presses Enter. Separate key presses also handle authorized trust and write prompts. |

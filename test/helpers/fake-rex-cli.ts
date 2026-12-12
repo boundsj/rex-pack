@@ -290,8 +290,12 @@ function cli(dir: string) {
   if (verb === "api call" && words[2] === "server.status")
     return world.up ? out({ pid: process.pid }) : fail(1, "no server");
   if (!world.up) return fail(1, "Rex Server is not running");
+  if (words[0] === "version" || verb === "server status")
+    return out({ rex_version: "1.0.2-preview.3", api_revision: 41 });
   if (verb === "api describe" && words[2] === "com.superlogical.terminal.format")
     return out({ invoke: { method: words[2] }, args_schema: { properties: { format: { type: "string" } } } });
+  if (verb === "api describe" && words[2] === "com.superlogical.terminal.input")
+    return fail(3, 'API method "com.superlogical.terminal.input" not found');
   const target = command[0] ?? words.at(-1) ?? "";
   const live = (b: string | undefined) => (b && world.blocks[b] && !world.blocks[b].closed ? world.blocks[b] : null);
   const findSession = (t: string) =>

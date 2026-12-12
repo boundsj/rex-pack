@@ -30,10 +30,18 @@ function run(fake: ReturnType<typeof fakeRexCli>, json = true) {
 
 test("doctor follows the server schemas across CLI versions and never starts a server", (t) => {
   const fake = fakeRexCli(t, { force: [cli, server, format, input] });
+  const mixed = JSON.parse(run(fake).stdout);
+  assert.deepEqual(mixed.capabilities, { activeArea: true, input: true });
+  assert.deepEqual(mixed.pane, { capture: "active", submit: "type-echo-enter" });
+  assert.match(run(fake, false).stdout, /API 35/);
+  fake.update((w) => {
+    w.force = [identity(["version"], "1.0.2-preview.3", 41), server, format, input];
+  });
+  fake.clearCalls();
   const result = run(fake);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), {
-    cli: { version: "1.0.1", apiRevision: 31 },
+    cli: { version: "1.0.2-preview.3", apiRevision: 41 },
     server: { version: "1.0.2-preview.3", apiRevision: 41 },
     capabilities: { activeArea: true, input: true },
     pane: { capture: "active", submit: "atomic" },
@@ -48,6 +56,7 @@ test("doctor reports the legacy path and distinguishes failed discovery from a m
   const fake = fakeRexCli(t, { force: [cli, server, missing] });
   const result = run(fake);
   assert.equal(result.status, 0);
+  assert.match(run(fake, false).stdout, /Compatible fallback/);
   const report = JSON.parse(result.stdout);
   assert.deepEqual(report.capabilities, { activeArea: false, input: false });
   assert.deepEqual(report.pane, { capture: "scrollback", submit: "type-echo-enter" });
@@ -58,6 +67,7 @@ test("doctor reports the legacy path and distinguishes failed discovery from a m
   fake.update((w) => {
     w.force = [cli, server, format, { ...input, stdout: "sensitive-output" }];
   });
+  assert.match(run(fake, false).stdout, /could not be confirmed/);
   const partial = JSON.parse(run(fake).stdout);
   assert.deepEqual(partial.capabilities, { activeArea: true, input: null });
   assert.deepEqual(partial.pane, { capture: "active", submit: "type-echo-enter" });
@@ -65,6 +75,10 @@ test("doctor reports the legacy path and distinguishes failed discovery from a m
     w.force = [cli, server, method("format", { area: {} }), method("input", { parts: {} })];
   });
   assert.deepEqual(JSON.parse(run(fake).stdout).capabilities, { activeArea: false, input: false });
+  fake.update((w) => {
+    w.force = [cli, server, { ...format, stdout: input.stdout }, { ...missing, stderr: "unknown target" }];
+  });
+  assert.deepEqual(JSON.parse(run(fake).stdout).capabilities, { activeArea: null, input: null });
 });
 
 test("doctor exits 1 without leaking raw output when server or CLI is unavailable", (t) => {

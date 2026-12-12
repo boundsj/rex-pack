@@ -301,8 +301,8 @@ Never hardcode a `REX_BLOCK` value: it has to be the pane the agent is actually 
   `wait`, `run`, `status`, `result`, `send`, `resume`, `recover`, `approve`, `deny`, `answer`,
   `cancel`, `cleanup`, `ls`, `workers`, `config`, `playbooks`, `usage`, `prune`, `wt`, `stack`, plus a
   read-only `help` tool. The skill is served both as the resource `skill://rex-pack/SKILL.md` and via `help`
-  (for clients that don't read MCP resources), with a one-line pointer to them. `update` stays
-  CLI-only.
+  (for clients that don't read MCP resources), with a one-line pointer to them. `doctor` and `update`
+  are CLI-only.
 - **Nothing outside Rex (stdio).** In default stdio mode, if `REX_BLOCK` is unset or Rex doesn't
   know that pane, the server starts empty: no tools, no instructions, no context cost.
 - **Remote clients over HTTP.** Run `rex-pack mcp --http` (or `rex-pack mcp service install` for a

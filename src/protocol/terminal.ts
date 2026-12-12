@@ -43,5 +43,14 @@ export function screenContent(value: unknown): string {
   return reply.data.content;
 }
 
-export const canSubmit = (activeArea: boolean | undefined, input: boolean | undefined) =>
-  activeArea === true && input === true;
+// Rex can advertise input even when block.method rejects it on an older connection.
+export const INPUT_API = 35;
+type Revision = { apiRevision: number } | null;
+
+export function canSubmit(
+  activeArea: boolean | undefined,
+  input: boolean | undefined,
+  { cli, server }: { cli: Revision; server: Revision },
+): boolean {
+  return !!activeArea && !!input && (cli?.apiRevision ?? 0) >= INPUT_API && (server?.apiRevision ?? 0) >= INPUT_API;
+}

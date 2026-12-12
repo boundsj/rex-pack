@@ -139,22 +139,29 @@ const enterUncertain = new WeakSet<object>();
 export const enterMayHaveLanded = (error: unknown) => typeof error === "object" && !!error && enterUncertain.has(error);
 
 const dialogLine = (line: string) => line.replace(/^[\s│|]+|[\s│|]+$/g, "");
-const CANCEL_HINT = /^(?:Press )?(?:Enter to confirm or )?Esc to (?:cancel|go back)$/i;
+const DIALOG_HINT =
+  /^(?:Press )?(?:Enter to (?:confirm|continue|select)|(?:Enter to confirm or )?Esc to (?:cancel|go back|exit|quit|dismiss))$/i;
 
-async function checkInput(rex: Rex, block: string): Promise<void> {
+async function checkInput(rex: Rex, block: string, kind: Kind | undefined): Promise<void> {
   const screen = await rex.screen(block, { area: "active", timeoutMs: PROBE_MS }).catch(() => null);
   if (!screen?.trim()) throw new PromptNotSent("could not read the active screen, so the prompt was not sent");
-  // Old choices can remain above new output. Only the bottom dialog can receive Enter.
+  // A ready prompt separates transcript text from a live dialog. Wrapped choices and footers do not.
   for (const raw of screen.trimEnd().split("\n").slice(-12).reverse()) {
     const line = dialogLine(raw);
     if (!line || BORDER_LINE.test(line)) continue;
-    const selected = /^[❯>›⟩]/.test(line) && (SELECTED_OPTION.test(line) || TRUST_SELECTED.test(line));
-    const cancel = line.split(/[·•]/).some((hint) => CANCEL_HINT.test(hint.trim()));
-    if (selected || /\(y\/n\)\s*[?:]?$/i.test(line) || cancel) {
+    const selected = /^[❯>›⟩]\s*\d+\./.test(line) || TRUST_SELECTED.test(line);
+    const hint = line.split(/[·•|,]/).some((part) => DIALOG_HINT.test(part.trim()));
+    if (selected || HOOKS_REVIEW.test(line) || /\(y\/n\)\s*[?:]?$/i.test(line) || hint) {
       throw new PromptNotSent("the worker is showing a dialog, so the prompt was not sent");
     }
-    if (!OPTION_LINE.test(line)) break;
+    if (/^[❯>›⟩]$/.test(line) || READY_RE.test(line)) break;
+    const continuation = /^(?:\s*[│|])?\s{2,}/.test(raw) || /^No, (exit|quit)$/i.test(line);
+    if (!OPTION_LINE.test(line) && !continuation) break;
   }
+  const rec = await rex.status(block, { strict: true, timeoutMs: PROBE_MS }).catch(unsent);
+  const busy = rec?.state === "working" && (kind !== "codex" || /esc to interrupt/i.test(screen));
+  if (busy || rec?.state === "blocked")
+    throw new PromptNotSent("worker is no longer ready, so the prompt was not sent");
 }
 
 async function submit(
@@ -205,7 +212,7 @@ export async function send(
   if (isStopped?.()) throw new PromptNotSent(STOPPED_NOT_SENT);
   const guard = { isStopped, dispatch };
   if (atomic) {
-    const at = await submit(guard, clock, atomic, () => checkInput(rex, block));
+    const at = await submit(guard, clock, atomic, () => checkInput(rex, block, kind));
     if (at === null) throw new PromptNotSent(STOPPED_NOT_SENT);
     return at;
   }

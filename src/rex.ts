@@ -10,6 +10,7 @@ import {
   type RexProcessOptions,
   type RunOptions,
   type RunResult,
+  rexVersions,
   run,
 } from "./sys/rex-command.ts";
 
@@ -36,7 +37,7 @@ export interface OpenPane {
 
 export interface Rex {
   open(o: OpenPane): Promise<string>;
-  status(block: string): Promise<StatusRecord | null>; // the pane's root status record, or null if none
+  status(block: string, opts?: RexCallOptions & { strict?: boolean }): Promise<StatusRecord | null>; // the pane's root status record, or null if none
   alive(block: string, opts?: RexCallOptions): Promise<boolean | null>; // null if the process query failed
   /** Soft wraps joined. Defaults to active with history fallback. An explicit area must be honored. */
   screen(block: string, opts?: RexCallOptions & { area?: "active" | "scrollback" }): Promise<string>;
@@ -174,10 +175,14 @@ export function cliRex(session: string, proc: RexProcessOptions = {}): Rex {
       const split = ["split", "-b", o.anchor, "--split", o.split ?? "right", ...paneArgs(o)];
       return firstBlockId(await ok(split, undefined, with_()), "split");
     },
-    async status(block) {
-      const r = await run(["block", "call", "-b", block, "program_status"], undefined, with_());
-      if (r.code !== 0) return null;
+    async status(block, { strict, ...opts } = {}) {
+      const r = await run(["block", "call", "-b", block, "program_status"], undefined, with_(opts));
+      if (r.code !== 0) {
+        if (strict) throw new Error("Rex could not confirm worker status");
+        return null;
+      }
       const reply = z.object({ records: z.array(StatusRecord).default([]) }).safeParse(parseReply(r.stdout, "status"));
+      if (strict && !reply.success) throw new Error("Rex returned invalid worker status");
       return reply.success ? rootRecord(reply.data.records) : null;
     },
     async alive(block, opts) {
@@ -205,13 +210,14 @@ export function cliRex(session: string, proc: RexProcessOptions = {}): Rex {
       return terminal.screenContent(parseReply(raw, "format"));
     },
     async prepareSubmit(block, text) {
+      if (active === false) return null;
       const inputSupported = await probeTerminal("input", proc);
       if (!inputSupported) return null;
       if (active === undefined) {
         const supported = await probeTerminal("format", proc);
         active ??= supported;
       }
-      if (!terminal.canSubmit(active, inputSupported)) return null;
+      if (!active || !terminal.canSubmit(active, inputSupported, await rexVersions(proc))) return null;
       return async () => {
         const input = terminal.pasteAndEnter(text);
         const r = await run(["block", "call", "-b", block, "input", "-"], input, proc);

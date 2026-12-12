@@ -223,28 +223,35 @@ async function workerRoundTrip(worker: string): Promise<void> {
     const split = r.stdout.indexOf("\n}\n");
     job = JSON.parse(split === -1 ? r.stdout : r.stdout.slice(0, split + 2));
     assert(job.transport === "host" || job.transport === "pane", "job has no recognized transport");
-    workerRuns.push({ worker, transport: job.transport });
     const report = split === -1 ? "" : r.stdout.slice(split + 3);
     assert(r.code === 0, `exited ${r.code}: ${r.stderr.slice(0, 300)}`);
     assert(/^Model:/m.test(report), "report has no Model: line");
     const local = join(dir, "result.md");
     const text = existsSync(local) ? readFileSync(local, "utf8") : report;
     assert(text.includes("LIVE_OK"), "LIVE_OK not found in result.md");
+    assert(job.id, "run returned no job ID");
+    workerRuns.push({ worker, transport: job.transport });
     return `job ${job.id}`;
   });
   if (!job.id) return;
-  await check(`run ${worker} closed its pane`, async () => {
+  let closed = false;
+  await check(`result ${worker} closed its pane`, async () => {
     assert(job.block_id, "run --keep returned no pane ID");
     const result = await cli(["result", job.id ?? ""]);
     assertNoSecrets("result", result.stdout + result.stderr);
     assert(result.code === 0, "result failed to collect the report");
     const r = await exec("rex", ["block", "inspect", "--autostart=false", "--json", "--", job.block_id]);
     assert(r.code === 3, `could not confirm pane closure (inspect exited ${r.code})`);
+    closed = true;
     return undefined;
   });
   await check(`cleanup ${worker}`, async () => {
-    const r = await cli(["cleanup", job.id ?? "", "--done"]);
+    const r = await cli(["cleanup", job.id ?? "", ...(closed ? ["--done"] : [])]);
     assert(r.code === 0, `cleanup exited ${r.code}: ${r.stderr.slice(0, 300)}`);
+    if (!closed && job.block_id) {
+      const after = await exec("rex", ["block", "inspect", "--autostart=false", "--json", "--", job.block_id]);
+      assert(after.code === 3, "cleanup could not confirm pane closure");
+    }
     return undefined;
   });
 }

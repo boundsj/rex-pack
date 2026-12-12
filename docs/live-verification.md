@@ -11,7 +11,9 @@ server or send a prompt. Use `--json` for automation. Exit 1 means the CLI or se
 not be identified. A working fallback exits 0.
 
 rex-pack checks the methods and arguments the server advertises. It uses active-screen
-capture when available. Atomic submission also requires terminal input support.
+capture when available. Atomic submission also requires terminal input support and
+API revision 35 or later on both the CLI and server. Older connections can report input
+support but reject the write. The check runs before any prompt is sent.
 Otherwise it types, checks the echo and sends Enter. A false capability means unsupported.
 A null capability means discovery was inconclusive. Both disable the affected optimization.
 If a write might have reached the pane, rex-pack stops to avoid a duplicate prompt.
@@ -22,11 +24,13 @@ If a write might have reached the pane, rex-pack stops to avoid a duplicate prom
 |---|---|---|---|---|
 | 2026-12-12 | 1.0.1 (31) | 1.0.1 (31) | Scrollback / type, check echo, Enter | Full, 24/24 |
 | 2026-12-12 | 1.0.2-preview.3 (41) | 1.0.2-preview.3 (41) | Active / atomic | Full, 24/24 |
-| 2026-12-12 | 1.0.1 (31) | 1.0.2-preview.3 (41) | Active / atomic | Doctor only |
+| 2026-12-12 | 1.0.1 (31) | 1.0.2-preview.3 (41) | Active / type, check echo, Enter | Codex pane, 7/7 |
 
 Full runs used macOS arm64 and Node 26.14.0. Each covered the checks below with agy and
 Codex in panes and Codex and Claude Opus on the structured host. These results cover the listed pairs and
-workers only. The versions are test records, not minimum requirements.
+workers only. The mixed run used `--workers codex` with pane transport. The table describes
+the paths detected before each run. It does not trace individual worker requests. Follow-up
+sends, stalls and interactive approval dialogs have automated coverage only in this matrix.
 
 ## Run it
 
@@ -54,10 +58,10 @@ Without `REX_PACK_LIVE=1` the script prints instructions and exits 0. The comman
 
 Each run replaces `.agent-artifacts/reduce-reuse-recycle/live-verify.json` (git-ignored).
 Save a copy before switching servers. Check `rex.cli`, `rex.server`, `rex.capabilities` and
-`rex.pane` for the detected paths. `workerRuns` records the transport each job actually
-used. A capability probe alone does not verify a worker turn.
+`rex.pane` for the detected paths. `workerRuns` lists the transport for each successful
+worker turn. A capability probe alone does not verify a worker turn.
 
 Report the timestamp, `gitSha`, `gitDirty`, platform, Node version, flags, pass count and any
 failed checks in the PR. Use a clean commit for release verification so the receipt identifies
-the tested code. The script exits 1 on failure. Keep failed receipts when retrying and update the table only
-with the coverage you verified.
+the tested code. The script exits 1 on failure. Keep failed receipts when retrying.
+Update the table only with the coverage you verified.

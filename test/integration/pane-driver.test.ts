@@ -310,6 +310,12 @@ suite("pane driver", { concurrency: 4 }, () => {
     for (const result of [
       reply("Do you want to create result.md?\n❯ 1. Yes\n  2. No"),
       reply("Do you trust the files in this folder?\n/project\n› Trust and continue"),
+      reply("Do you trust the files in this folder?\n/project\n› Trust and continue\n  No, exit"),
+      reply("› 1. Yes, continue\n  2. No, quit\nPress enter to continue"),
+      reply("❯ 1. Yes, proceed\n  2. No, exit\nEnter to confirm · Esc to exit"),
+      reply("❯ 1. Yes\n  2. Yes, allow all edits in this\n     session\n  3. No"),
+      reply("This workspace has hooks that need review\n❯ Trust all and continue\n  Continue without trusting"),
+      reply("⟩ 1. Yes\n  2. No"),
       reply("Allow this operation? (y/n)"),
       reply("Continue (Y/n)?"),
       reply("Enter to confirm · Esc to cancel"),
@@ -317,6 +323,7 @@ suite("pane driver", { concurrency: 4 }, () => {
       reply("Press enter to confirm or esc to cancel"),
       reply("│ Press Enter to confirm or Esc to go back │\n╰─────╯"),
       reply(""),
+      { code: 0, stdout: JSON.stringify({ content: "ready", eof: false }) },
       { code: 1, stdout: "", stderr: "private prompt" },
       { code: 0, stdout: "private prompt" },
       { code: 0, stdout: JSON.stringify({ content: "ready", id: 42 }) },
@@ -345,6 +352,10 @@ suite("pane driver", { concurrency: 4 }, () => {
     const stdout = JSON.stringify({ content: "Do you want to create result.md?\n❯ 1. Yes", id: 1 });
     r.fake.update((w) => w.force.push({ prefix: ["block", "call", "-b", block, "format"], code: 0, stdout }));
     await assert.rejects(r.rexFor().screen(block), /incomplete/);
+    r.fake.update((w) => {
+      w.force.at(-1)!.stdout = JSON.stringify({ content: "ready", eof: true });
+    });
+    assert.equal(await r.rexFor().screen(block), "ready");
     assert.ok(!r.fake.calls().some((c) => c.args[0] === "capture"));
   });
 
@@ -365,6 +376,23 @@ suite("pane driver", { concurrency: 4 }, () => {
     assert.equal(r.keysTo(j.job.block_id!).length, 1);
   });
 
+  test("a stable CLI with preview schemas reads the active screen but never calls input", async (t) => {
+    const r = rig(t);
+    advertise(r.fake, "format");
+    advertise(r.fake, "input");
+    const stdout = JSON.stringify({ rex_version: "1.0.1", api_revision: 31 });
+    r.fake.update((w) => w.force.unshift({ prefix: ["version"], code: 0, stdout }));
+    const j = r.newJob("agy");
+    assert.equal((await r.launch(j)).ok, true);
+    r.fake.clearCalls();
+    await r.send(j, "report");
+    const calls = r.fake.calls();
+    assert.ok(!calls.some((c) => c.args[4] === "input"));
+    assert.ok(calls.some((c) => c.args[4] === "format"));
+    assert.ok(calls.some((c) => c.args[0] === "send"));
+    assert.equal(r.keysTo(j.job.block_id!).length, 1);
+  });
+
   test("input without format.area keeps the legacy send, capture echo check and Enter", async (t) => {
     const r = rig(t);
     advertise(r.fake, "input");
@@ -374,6 +402,7 @@ suite("pane driver", { concurrency: 4 }, () => {
     const j = r.newJob("agy");
     assert.equal((await r.launch(j)).ok, true);
     r.fake.clearCalls();
+    await assert.rejects(r.rexFor().screen(j.job.block_id!, { area: "active" }), /active screen support/);
     await send(r.rexFor(), j.job.block_id!, "report", "agy");
     const calls = r.fake.calls();
     const probe = calls.findIndex((c) => c.args[2] === name);
@@ -385,6 +414,30 @@ suite("pane driver", { concurrency: 4 }, () => {
     assert.ok(calls.some((c) => c.args[0] === "capture"));
     assert.ok(!calls.some((c) => c.args[4] === "input" || c.args[4] === "format"));
     assert.equal(r.keysTo(j.job.block_id!).length, 1);
+  });
+
+  test("the atomic guard rejects a new blocked status or lost status query inside dispatch", async (t) => {
+    const r = rig(t);
+    advertise(r.fake, "format");
+    advertise(r.fake, "input");
+    const j = r.newJob("agy");
+    assert.equal((await r.launch(j)).ok, true);
+    const block = j.job.block_id!;
+    for (const outage of [false, true]) {
+      r.fake.setStatus(block, [{ app: "antigravity", state: "idle" }]);
+      const dispatch: Dispatch = (work) => {
+        if (outage) {
+          const prefix = ["block", "call", "-b", block, "program_status"];
+          r.fake.update((w) => w.force.unshift({ prefix, code: 1, stdout: "" }));
+        } else r.fake.setStatus(block, [{ app: "antigravity", state: "blocked" }]);
+        return work();
+      };
+      await assert.rejects(
+        send(r.rexFor(), block, "report", undefined, realClock, () => false, dispatch),
+        PromptNotSent,
+      );
+    }
+    assert.ok(!r.fake.calls().some((c) => c.args.includes("input") || c.args[0]?.startsWith("send")));
   });
 
   test("a stop inside dispatch prevents the entire atomic submission", async (t) => {
@@ -417,6 +470,7 @@ suite("pane driver", { concurrency: 4 }, () => {
     store.insert({ ...j.job, status: "done" });
     const ctx = { store, rex: r.rexFor(), stateDir: r.root, parentBlock: j.job.parent_block, config: {} };
     for (const result of [
+      { code: 0, stdout: JSON.stringify({ bytes_written: 0 }) },
       { code: 1, stdout: "", stderr: "connection lost: private prompt" },
       { code: 0, stdout: "private prompt" },
       { code: 0, stdout: "{}" },

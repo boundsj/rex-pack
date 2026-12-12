@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { z } from "zod";
 import * as terminal from "../protocol/terminal.ts";
 
 /** Bounds for a read-only query: on abort or timeout the `rex` child is killed and reaped before it settles. */
@@ -56,4 +57,29 @@ export async function probeTerminal(method: terminal.TerminalMethod, opts: RunOp
   } catch {
     return undefined;
   }
+}
+
+const version = z.object({
+  rex_version: z
+    .string()
+    .max(80)
+    .regex(/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/),
+  api_revision: z.int().nonnegative(),
+});
+
+async function identify(args: string[], opts: RunOptions) {
+  const reply = await run([...args, "--json", "--autostart=false"], undefined, opts);
+  if (reply.code !== 0) return null;
+  try {
+    const parsed = version.safeParse(JSON.parse(reply.stdout));
+    return parsed.success ? { version: parsed.data.rex_version, apiRevision: parsed.data.api_revision } : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function rexVersions(opts: RunOptions) {
+  const bounds = { timeoutMs: 5000, ...opts };
+  const [cli, server] = await Promise.all([identify(["version"], bounds), identify(["server", "status"], bounds)]);
+  return { cli, server };
 }

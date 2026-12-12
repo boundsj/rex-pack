@@ -34,7 +34,7 @@ an on-demand Rex session, and replies carry its `session_id` and `session_label`
 `ls`, `cleanup`, and `recover` take an optional `session` (Rex session ID or label) to target an
 existing session, and `dir` resolves against the server's configured default folder, not yours.
 Pass `dir` when the job belongs in another folder; it defaults to the client's root or the
-server's working folder. `update` is CLI-only. With no `rex-pack` tools (outside Rex, or not
+server's working folder. `doctor` and `update` are CLI-only. With no `rex-pack` tools (outside Rex, or not
 configured), use the CLI as below.
 
 ```sh

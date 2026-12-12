@@ -18,7 +18,8 @@ Run `npm run check && npm test` before you call work done. For MCP changes, also
 
 - Support the current stable Rex Server. For new Rex APIs, check the advertised method and
   argument schema at runtime. Share the probe and decision with `doctor` (see
-  `src/sys/rex-command.ts` and `src/protocol/terminal.ts`). Versions are diagnostic only.
+  `src/sys/rex-command.ts` and `src/protocol/terminal.ts`). Check protocol revision requirements on both ends.
+  Do not infer capabilities from release versions.
 - Test supported, missing, partial and unknown responses. Keep a safe stable path. Never
   repeat a write if the server might have applied it. If a higher minimum is necessary,
   document the reason, affected users and migration steps.
