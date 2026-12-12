@@ -1,28 +1,12 @@
 // `rex-pack stack restack`, `submit`, and `cleanup` on the git backend, end to end: the built CLI in a scratch repo
 // with a real bare origin, a second clone standing in for GitHub merges, and a stateful fake `gh` on PATH.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { Job, type JobStatus, Store } from "../../src/store.ts";
-import { DIST_CLI } from "../helpers/mcp-harness.ts";
-
-// biome-ignore lint/suspicious/noExplicitAny: CLI JSON output is asserted field by field.
-type Json = any;
-type Run = { code: number | null; stdout: string; stderr: string; json: Json };
-
-const GIT_ID = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
-const SCRUBBED = /^(WT_HOME$|WT_PREV_DIR$|WT_NO_CD$|REX_BLOCK$|REX_SESSION|REX_PACK_|GIT_|GH_REPO$|XDG_)/;
+import { initStackRepo, type Json, parseJson, stackCli, stackSandbox } from "../helpers/stack.ts";
 
 // A GitHub stand-in: pull requests live in prs.json; create records the pushed head, edit moves the base.
 const FAKE_GH = `
@@ -60,64 +44,18 @@ if (sub === "view") {
 } else fail("unsupported", 2);
 `;
 
-const parseJson = (text: string): Json => {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-};
-
 function world(t: TestContext) {
-  const root = realpathSync(mkdtempSync(join("/tmp", "rpstackgit-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const [bin, home, repo, other, origin, wts, state] = [
-    "bin",
-    "home",
-    "repo",
-    "other",
-    "origin.git",
-    "wts",
-    "state",
-  ].map((n) => join(root, n)) as [string, string, string, string, string, string, string];
-  for (const dir of [bin, home, repo]) mkdirSync(dir);
+  const { root, bin, repo, origin, state, environment } = stackSandbox(t, "rpstackgit-");
+  const other = join(root, "other");
   writeFileSync(join(bin, "gh"), `#!${process.execPath}\n${FAKE_GH}`, { mode: 0o755 });
   writeFileSync(join(bin, "prs.json"), "[]");
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of Object.keys(env)) if (SCRUBBED.test(key)) delete env[key];
-  Object.assign(env, {
-    PATH: `${bin}:${process.env.PATH ?? ""}`,
-    ...{ HOME: home, NO_COLOR: "1", REX_PACK_CONFIG: join(root, "config.json"), GIT_EDITOR: "true" },
-    ...{ REX_PACK_WORKTREES_DIR: wts, REX_PACK_STATE_DIR: state },
-  });
-  const git = (dir: string, ...args: string[]) =>
-    execFileSync("git", ["-C", dir, ...GIT_ID, ...args], { encoding: "utf8", env }).trim();
-  const commit = (dir: string, file: string, content = `${file}\n`, message = file) => {
-    writeFileSync(join(dir, file), content);
-    git(dir, "add", ".");
-    git(dir, "commit", "-q", "-m", message);
-    return git(dir, "rev-parse", "HEAD");
-  };
-  execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin], { env });
-  git(repo, "init", "-q", "-b", "main");
-  commit(repo, "a.txt");
-  git(repo, "remote", "add", "origin", origin);
-  git(repo, "push", "-q", "-u", "origin", "main");
+  const env = environment();
+  env.NO_COLOR = "1";
+  env.GIT_EDITOR = "true";
+  const { git, commit } = initStackRepo(repo, origin, env);
   git(repo, "remote", "set-head", "origin", "main");
   execFileSync("git", ["clone", "-q", origin, other], { env });
-  const cli = (args: string[], cwd = repo): Promise<Run> =>
-    new Promise((resolve) => {
-      const child = spawn(process.execPath, [DIST_CLI, ...args], { cwd, env });
-      let [stdout, stderr] = ["", ""];
-      child.stdout.on("data", (d) => (stdout += d));
-      child.stderr.on("data", (d) => (stderr += d));
-      child.on("close", (code) => resolve({ code, stdout, stderr, json: parseJson(stdout) }));
-    });
-  const ok = async (args: string[], cwd = repo): Promise<Json> => {
-    const run = await cli(args, cwd);
-    assert.equal(run.code, 0, `${args.join(" ")}: ${run.stderr}`);
-    return run.json;
-  };
+  const { cli, ok } = stackCli(repo, env);
   const refuse = async (args: string[], pattern: RegExp) => {
     const run = await cli(args);
     assert.equal(run.code, 1, `${args.join(" ")} should be refused: ${run.stdout}${run.stderr}`);
