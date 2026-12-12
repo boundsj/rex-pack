@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { classifyCliInstall, classifyRexServerInstall } from "./adapters.ts";
+import { classifyCliInstall, classifyRexServerInstall, parseVersion } from "./adapters.ts";
 import type { RexRestartResult } from "./rex-restart.ts";
 import type { HostRunner } from "./runners.ts";
 import {
@@ -223,15 +223,9 @@ async function gateRexSessions(p: Pipeline, pre: RexServerProbeInfo, running: st
   const notTouched = (reason: SkipReason, note: string, why: string): TargetResult =>
     disk === running
       ? outcome(target, "skipped", reason, note, { beforeVersion: running, diskVersion: disk })
-      : outcome(
-          target,
-          "restart_pending",
-          reason,
-          `disk already at ${disk}, running ${running}; restart skipped (${why})`,
-          {
-            ...{ beforeVersion: running, afterVersion: disk, diskVersion: disk },
-          },
-        );
+      : outcome(target, "restart_pending", reason, `already on disk (${why})`, {
+          ...{ beforeVersion: running, afterVersion: disk, diskVersion: disk },
+        });
   if (ctx.opts.yes) {
     return notTouched(
       "active_sessions",
@@ -301,8 +295,9 @@ async function finishRex(p: Pipeline, pre: RexServerProbeInfo, ran: Ran, force: 
   }
   const onDisk = { ...base, diskVersion: disk, afterVersion: running };
   if (disk === running) return outcome(target, "already_latest", null, null, onDisk);
+  const state = parseVersion(target.targetId, pre.diskVersion) === disk ? "already on disk" : "installed";
   const pending = (note: string, reason: SkipReason | null = null) =>
-    outcome(target, "restart_pending", reason, note, onDisk);
+    outcome(target, "restart_pending", reason, note ? `${state} (${note})` : state, onDisk);
   if (force && run.host.isLocal) {
     const status = await run
       .runner!.queryRexStatus(clock.signal, Math.min(clock.remaining(), 15_000))
@@ -310,10 +305,10 @@ async function finishRex(p: Pipeline, pre: RexServerProbeInfo, ran: Ran, force: 
     const inside = coordinatorUnderLocalRex(ctx, status?.pid ?? null);
     if (inside !== null) {
       appendFileSync(logPath, `restart: deferred (${inside})\n`);
-      return pending(`updated on disk (${disk}); restart deferred (${inside})`);
+      return pending(inside);
     }
   }
-  if (clock.expired()) return fail(`updated on disk (${disk}); ${TIMED_OUT} before the restart`, onDisk);
+  if (clock.expired()) return fail(`${disk} ${state}; ${TIMED_OUT} before the restart`, onDisk);
   const restart = await restartRex(p, pre, disk, force);
   appendFileSync(logPath, `restart: ${restart.status}${restart.note ? ` (${redactSecrets(restart.note)})` : ""}\n`);
   const why = shortError(restart.note ?? "");
@@ -322,11 +317,10 @@ async function finishRex(p: Pipeline, pre: RexServerProbeInfo, ran: Ran, force: 
     return outcome(target, "updated", null, `${running} -> ${after}`, { ...onDisk, afterVersion: after });
   }
   if (restart.status === "skipped_active_sessions") {
-    return pending(`updated on disk (${disk}); restart skipped (session opened)`, "active_sessions");
+    return pending("server in use", "active_sessions");
   }
-  if (restart.status === "restart_pending")
-    return pending(`updated on disk (${disk}); restart pending${why ? ` (${why})` : ""}`);
-  return fail(`updated on disk (${disk}); restart failed: ${why || "unknown error"}`, onDisk);
+  if (restart.status === "restart_pending") return pending(why);
+  return fail(`${disk} ${state}; restart failed: ${why || "unknown error"}`, onDisk);
 }
 
 async function recheck(

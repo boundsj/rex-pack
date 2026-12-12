@@ -576,7 +576,7 @@ test("ARCHIVE_SCRIPT verifies SHA-256, swaps atomically, and leaves the binary a
   assert.equal(spawnSync(dest, ["version"], { encoding: "utf8" }).stdout.trim(), "rex 9.9.9");
   assert.equal(statSync(dest).mode & 0o111, 0o111);
   assert.deepEqual(leftovers(), []);
-  const again = await archiveRun(sb, [url, sha, "9.9.9", dest]);
+  const again = await archiveRun(sb, [url.replace("rex.tar.gz", "missing.tar.gz"), sha, "9.9.9", dest]);
   assert.match(again.stdout, /already at 9\.9\.9/);
 });
 
@@ -1232,8 +1232,8 @@ test("renderPlan, renderLiveFrame, renderSummary, and renderSettledLine fit ever
       const summary = d5Flat(outputs.summary);
       assert.equal(d5Unwrap(outputs.summary.replace(D5_ESC, ""), "log: "), D5_LONG_LOG, `full log path ${mode}`);
       assert.match(summary, /Mercury\.local \/ codex: exit 1: npm ERR! code EACCES permission denied/);
-      assert.match(summary, /old-box: not reachable: connection refused/);
-      assert.match(summary, /Restart pending:/);
+      assert.equal(summary.split("connection refused").length, 2);
+      assert.match(summary, /0\.1\.0 running, 0\.1\.1 on disk\. Restart pending/);
       assert.match(d5Flat(outputs.settled), /afk \/ codex: failed:/);
     }
   }
@@ -1354,6 +1354,20 @@ test("createLiveDisplay is append-only ASCII with zero escapes for every plain m
   }
 });
 
+test("an unreachable host gets one warning and a shared log directory", () => {
+  const report = d5Report();
+  const host = report.hosts[2]!;
+  host.error =
+    "server status request timed out after 10s; increase --timeout: context deadline exceeded (log: /tmp/probe.log)";
+  report.hosts = [host];
+  report.summary = summarizeReport(report);
+  const summary = d5Flat(renderSummary(report, D5_PLAIN(80)));
+  assert.match(summary, /old-box .*not reachable: server status request timed out after 10s/);
+  assert.equal(summary.split("old-box").length, 2);
+  assert.doesNotMatch(summary, /Failures:|deadline exceeded|probe.log/);
+  assert.match(summary, /Logs: /);
+});
+
 test("host labels and errors never show credentials, and long labels stay ASCII at 40 columns", () => {
   const label = "https://jesse:hunter2@rex-afk.example.ts.net/?token=qwerty123456&sig=abcdef";
   const p = d5Plan(false);
@@ -1453,11 +1467,11 @@ test("discovery errors, cleanup warnings, and pending restarts are named plainly
   r.hosts[1]!.results[0] = d5Result("rex-server", {
     ...{ status: "restart_pending", reason: "active_sessions", beforeVersion: "0.1.0" },
     ...{ afterVersion: "0.2.0", diskVersion: "0.2.0" },
-    note: "disk already at 0.2.0, running 0.1.0; restart skipped (active sessions)",
+    note: "already on disk (active sessions)",
   });
   assert.match(
     d5Flat(renderSummary(r, D5_PLAIN(120))),
-    /afk: Rex Server 0\.2\.0 is on disk but 0\.1\.0 is still running/,
+    /0\.1\.0 running, 0\.2\.0 already on disk \(active sessions\)\. Restart pending/,
   );
   assert.match(renderSummary(r, D5_UTF8(100)), /🔁/);
 });
@@ -1754,10 +1768,7 @@ case "$*" in *show*) printf 'LoadState=loaded\\nActiveState=active\\nMainPID=${S
     ["restart_pending", "1.0.0", "1.0.0"],
     pending.note ?? "",
   );
-  assert.match(
-    pending.note ?? "",
-    /updated on disk \(1\.1\.0\); restart pending \(the loaded service was not verified/,
-  );
+  assert.match(pending.note ?? "", /installed \(the loaded service was not verified/);
   const calls = sb.calls();
   assert.ok(calls.includes("brew upgrade rex"));
   assert.ok(
@@ -2026,11 +2037,8 @@ test("5c: a coordinator inside the local Rex Server defers a forced local restar
     assert.equal(r.code, 0, `${name}: ${r.stdout}\n${r.stderr}`);
     const rex = resultsOf(parse<ReportJson>(r)).get("rex-server")!;
     assert.equal(rex.status, "restart_pending", `${name}: ${rex.note}`);
-    assert.match(
-      rex.note ?? "",
-      /updated on disk \(1\.1\.0\); restart deferred \(coordinator is running inside this Rex server\)/,
-      name,
-    );
+    const state = name === "REX_SESSION" ? "installed" : "already on disk";
+    assert.equal(rex.note, `${state} (coordinator is running inside this Rex server)`, name);
     assert.equal(rex.afterVersion, "1.0.0", name);
     assert.match(readFileSync(rex.logPath!, "utf8"), /restart: deferred/, name);
   }

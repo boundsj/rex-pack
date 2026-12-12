@@ -117,8 +117,7 @@ function resultText(r: TargetResult, opts: RenderOptions): string {
     already_latest: () => `already latest (${v(r.afterVersion ?? r.beforeVersion)})`,
     skipped: () => `skipped: ${skipText(r.reason, r.note)}`,
     failed: () => failText(r.reason, r.note),
-    restart_pending: () =>
-      `${v(r.diskVersion ?? r.afterVersion)} on disk, restart pending${r.note ? ` (${r.note})` : ""}`,
+    restart_pending: () => `${v(r.beforeVersion)} running, ${v(r.diskVersion)} ${r.note ?? "on disk"}. Restart pending`,
     planned: () => `planned${r.note ? `: ${r.note}` : ""}`,
   };
   return texts[r.status]();
@@ -144,7 +143,9 @@ function hostSymbol(isLocal: boolean, status: LiveHostStatus, os: HostOs, opts: 
 
 function hostStateText(status: LiveHostStatus, error: string | null, opts: RenderOptions): string {
   const g = glyphs(opts);
-  const err = error ?? "unknown error";
+  const err = (error ?? "unknown error")
+    .replace(/\s*\(log: [^)]*\)\s*$/, "")
+    .replace(/^(server status request timed out after [0-9.]+s); increase --timeout: context deadline exceeded$/, "$1");
   const texts: Record<LiveHostStatus, string> = {
     ...{ ok: "online", unreachable: `${g.warn}not reachable: ${err}`, probe_failed: `probe failed: ${err}` },
     ...{ probing: `checking${g.ellipsis}`, pending: `waiting${g.ellipsis}` },
@@ -211,7 +212,7 @@ function hostHeaderLines(
     displayWidth(symbol) + 1,
     opts.utf8,
   );
-  return hostDown(host.status) ? lines.map((l, i) => (i === 0 ? l : red(l, opts.color))) : lines;
+  return host.status === "probe_failed" ? lines.map((l, i) => (i === 0 ? l : red(l, opts.color))) : lines;
 }
 
 interface RunNotices {
@@ -524,6 +525,7 @@ function summaryRows(report: ExecutedUpdateReport, width: number, opts: RenderOp
 
 function failureLines(report: ExecutedUpdateReport, width: number, opts: RenderOptions): string[] {
   const failures = report.hosts.flatMap((host) => {
+    if (host.status === "unreachable") return [];
     if (!hostDown(host.status)) {
       return host.results
         .filter((r) => r.status === "failed")
@@ -534,7 +536,7 @@ function failureLines(report: ExecutedUpdateReport, width: number, opts: RenderO
         }));
     }
     const error = (host.error ?? host.status).replace(/\s*\(log: [^)]*\)\s*$/, "");
-    const reason = host.status === "unreachable" ? `not reachable: ${error}` : `probe failed: ${error}`;
+    const reason = `probe failed: ${error}`;
     return [
       { title: hostName(host.hostLabel, opts), reason, logPath: host.results.find((r) => r.logPath)?.logPath ?? null },
     ];
@@ -550,22 +552,6 @@ function failureLines(report: ExecutedUpdateReport, width: number, opts: RenderO
   );
 }
 
-function restartLines(report: ExecutedUpdateReport, width: number, opts: RenderOptions): string[] {
-  const pending = report.hosts.flatMap((h) =>
-    h.results.filter((r) => r.status === "restart_pending").map((r) => ({ h, r })),
-  );
-  if (!pending.length) return [];
-  return ["", bold("Restart pending:", opts.color)].concat(
-    pending.flatMap(({ h, r }) => {
-      const [running, disk] = [r.beforeVersion ?? r.afterVersion ?? "?", r.diskVersion ?? r.afterVersion ?? "?"];
-      const text =
-        `${hostName(h.hostLabel, opts)}: Rex Server ${disk} is on disk but ${running} is still running. ` +
-        `It takes effect the next time Rex Server restarts${r.note ? ` (${r.note})` : ""}.`;
-      return hanging(`  ${glyphs(opts).restart} `, clean(text, opts), width, opts);
-    }),
-  );
-}
-
 export function renderSummary(report: ExecutedUpdateReport, opts: RenderOptions & { includeRows?: boolean }): string {
   const width = contentWidth(opts);
   const [started, finished] = [Date.parse(report.startedAt), Date.parse(report.finishedAt)];
@@ -574,6 +560,14 @@ export function renderSummary(report: ExecutedUpdateReport, opts: RenderOptions 
     report.exitCode === 130 || report.exitCode === 143 ? "interrupted" : report.dryRun ? "dry run" : "finished";
   const out = [...titleLines(`${status}${took}`, width, opts), ...discoveryLines(report, width, opts)];
   if (opts.includeRows !== false) out.push(...summaryRows(report, width, opts));
+  else {
+    for (const host of report.hosts) {
+      if (host.status === "unreachable") out.push(...hostHeaderLines(host, null, width, opts));
+      for (const r of host.results) {
+        if (r.status === "restart_pending") out.push(...renderSettledLine(host.hostLabel, r, opts).split("\n"));
+      }
+    }
+  }
   const s = report.summary;
   const counts = [`${s.updated} updated`, `${s.alreadyLatest} already latest`, `${s.skipped} skipped`];
   if (s.restartPending) counts.push(`${s.restartPending} restart pending`);
@@ -582,8 +576,8 @@ export function renderSummary(report: ExecutedUpdateReport, opts: RenderOptions 
     counts.push(`${s.hostsTotal - s.hostsReachable} of ${plural(s.hostsTotal, "host")} unreachable`);
   out.push("", ...wrapHanging("", counts.join(glyphs(opts).sep), width, 0, opts.utf8));
   const failures = failureLines(report, width, opts);
-  out.push(...failures, ...restartLines(report, width, opts), ...noticeLines(report, width, opts));
-  if (report.logDir && (failures.length || s.updated || s.restartPending)) {
+  out.push(...failures, ...noticeLines(report, width, opts));
+  if (report.logDir && (failures.length || s.hostsReachable < s.hostsTotal || s.updated || s.restartPending)) {
     out.push("", ...wrapExact("Logs: ", cleanExact(report.logDir, opts), width));
   }
   return out.map((l) => fit(l, width, opts)).join("\n");
