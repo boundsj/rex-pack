@@ -1,10 +1,10 @@
 // Saved playbooks: Markdown files in the rex-pack config folder that tell the parent agent how to run
 // the pack. rex-pack only lists and removes them; it never runs a playbook's steps.
-import { readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { type Config, configPath } from "./config.ts";
-import { expandHome } from "./sys/fs.ts";
+import { expandHome, isFile } from "./sys/fs.ts";
 import { gitRevParse } from "./sys/process.ts";
 import { resolveWorker } from "./workers.ts";
 
@@ -160,14 +160,6 @@ function repoOf(path: string, cache: Map<string, Lookup>): Lookup {
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const absent = (code?: string) => code === "ENOENT" || code === "ENOTDIR";
 const usable = (v: FrontValue | undefined) => (typeof v === "string" && v !== "" ? v : undefined);
-const isFile = (path: string) => {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-};
-
 type Issue = { path: PropertyKey[]; message: string };
 const issueText = (prefix: string, issue: Issue): string =>
   `${[prefix, ...issue.path.map(String)].filter(Boolean).join(".") || "front matter"}: ${issue.message}`;

@@ -3,7 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { type Job, type JobStatus, Store } from "./store.ts";
-import { canonicalPath, inside } from "./sys/fs.ts";
+import { canonicalPath, inside, isDir } from "./sys/fs.ts";
 import type { CheckoutInfo, GitWorktree } from "./worktrees.ts";
 import * as git from "./worktrees.ts";
 import { checkGhAvailable, lookupPrs, type WtPrInfo, type WtPrLookupResult } from "./wt-pr.ts";
@@ -118,14 +118,6 @@ const findLinked = (wts: GitWorktree[], name: string) => {
   const linked = wts.filter((wt) => !wt.isMain);
   return linked.find((wt) => wt.branch === name) ?? linked.find((wt) => basename(wt.path) === name);
 };
-
-function isDir(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
 
 type JobsRead = { byPath: Map<string, Job[]>; error: string | null };
 type JobsFile = { path: string; seen: boolean };
