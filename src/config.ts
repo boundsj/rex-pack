@@ -26,7 +26,7 @@ export const WorkerConfig = z.strictObject({
   args: z.array(z.string()).optional(),
   usage: z.enum(["local"]).optional(), // A local model worker has no usage limits.
   retry: RetryConfig.optional(),
-  /** Archive a Codex worker's finished thread when its pane closes. Defaults to true. */
+  /** Archive a finished structured Claude session or Codex thread on pane close. Defaults to true. */
   archiveThreads: z.boolean().optional(),
 });
 export type WorkerConfig = z.infer<typeof WorkerConfig>;

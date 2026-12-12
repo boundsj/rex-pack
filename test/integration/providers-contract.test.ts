@@ -21,6 +21,7 @@ import { PassThrough } from "node:stream";
 import { type TestContext, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import type { SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { type Approvals, PROVIDER_IDS, type ProviderId } from "../../src/protocol/common.ts";
 import type { HostSpec } from "../../src/protocol/host.ts";
 import {
@@ -31,6 +32,7 @@ import {
   type SessionEvent,
   SteerRefused,
 } from "../../src/protocol/session.ts";
+import { ClaudeSession } from "../../src/providers/claude.ts";
 import { JsonRpc, RpcError, RpcTimeoutError, RpcTransportError } from "../../src/providers/jsonrpc.ts";
 import {
   type AuthStatus,
@@ -162,7 +164,12 @@ interface Harness {
   spawned(): Promise<Spawned>;
 }
 
-function harness(t: TestContext, id: ProviderId, scenario: Scenario): Harness {
+function harness(
+  t: TestContext,
+  id: ProviderId,
+  scenario: Scenario,
+  createSession: ProviderDescriptor["createSession"] = PROVIDERS[id].createSession,
+): Harness {
   const d = dirs(t, id);
   const installed = FAKES[id].install(t, d, scenario);
   const spec: HostSpec = {
@@ -171,6 +178,7 @@ function harness(t: TestContext, id: ProviderId, scenario: Scenario): Harness {
     ...{ approvals: scenario.approvals ?? "auto", configHome: d.root, configDirEnv: null, cliDecisions: false },
     trust: { folder: true, hooks: false, reason: "contract fixture" },
     retry: { usageLimits: true, afterInterruption: true },
+    archiveThreads: true,
     epoch: 1,
     ...installed.spec,
     ...scenario.spec,
@@ -179,7 +187,7 @@ function harness(t: TestContext, id: ProviderId, scenario: Scenario): Harness {
   const drafts: RequestDraft[] = [];
   const policy: PolicyDecision[] = [];
   const decide = scenario.decide ?? byKind;
-  const session = PROVIDERS[id].createSession(spec, {
+  const session = createSession(spec, {
     emit: (event) => events.push(event),
     request: (draft, signal) => {
       drafts.push(draft);
@@ -750,6 +758,59 @@ const claudeScenario = (name: string, claude: FakeClaudeScript, extra: Partial<S
   claude,
   ...extra,
 });
+
+function archiveQuery(identified?: string) {
+  return ({ prompt }: { prompt: AsyncIterable<SDKUserMessage> }) => ({
+    accountInfo: async () => ({ apiProvider: "firstParty", subscriptionType: "max" }) as const,
+    getSettings: async () => ({ effective: {}, sources: [] }),
+    supportedModels: async () => [],
+    interrupt: async () => undefined,
+    close: () => undefined,
+    async *[Symbol.asyncIterator]() {
+      for await (const message of prompt) {
+        if (identified) yield { type: "system", subtype: "init", session_id: identified } as SDKMessage;
+        yield { type: "result", subtype: "success", user_message_uuid: message.uuid } as SDKMessage;
+      }
+    },
+  });
+}
+
+for (const source of ["init", "launch", "resume"] as const) {
+  test(`claude: archive uses the ${source} session ID and the worker directory`, opts, async (t) => {
+    const id = randomUUID();
+    const spec = source === "resume" ? { resume: { nativeSessionId: id, sourceTurn: 1 } } : {};
+    const scenario = claudeScenario("archive", {}, { spec });
+    const query = archiveQuery(source === "init" ? id : undefined);
+    const calls: unknown[] = [];
+    const h = harness(
+      t,
+      "claude",
+      scenario,
+      (spec, hooks) =>
+        new ClaudeSession(spec, hooks, {
+          query,
+          archiveSession: async (...args) => {
+            calls.push(args);
+          },
+        }),
+    );
+    const ready = await h.session.open();
+    assert.equal((await run(h, scenario)).ends[0]?.status, "completed");
+    assert.deepEqual(calls, []);
+    await h.session.archive!();
+    assert.deepEqual(calls, [[source === "launch" ? ready.nativeSessionId : id, { dir: h.dirs.workdir }]]);
+  });
+}
+
+for (const source of ["query", "loadQuery"] as const) {
+  test(`claude: injected ${source} without archiveSession skips archiving`, opts, async (t) => {
+    const query = archiveQuery();
+    const deps = source === "query" ? { query } : { loadQuery: async () => query };
+    const h = harness(t, "claude", FAKES.claude.turn, (spec, hooks) => new ClaudeSession(spec, hooks, deps));
+    await h.session.open();
+    await h.session.archive!();
+  });
+}
 
 test("claude: ANTHROPIC_* and CLAUDE_CODE_* credentials in the parent env never reach the CLI", opts, async (t) => {
   setEnv(t, "ANTHROPIC_API_KEY", "sk-ant-contract-fixture");

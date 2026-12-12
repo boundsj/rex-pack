@@ -25,7 +25,12 @@ type ClaudeQuery = (params: QueryParams) => QueryCore &
     cancelAsyncMessage?(uuid: string): Promise<boolean>;
   };
 type ReadTranscript = (sessionId: string, options?: Sdk.GetSessionMessagesOptions) => Promise<Sdk.SessionMessage[]>;
-type Injected = { query?: ClaudeQuery; loadQuery?: () => Promise<ClaudeQuery>; getSessionMessages?: ReadTranscript };
+type Injected = {
+  query?: ClaudeQuery;
+  loadQuery?: () => Promise<ClaudeQuery>;
+  getSessionMessages?: ReadTranscript;
+  archiveSession?: typeof Sdk.archiveSession;
+};
 // `drainMs` bounds how long a turn waits for a result to cover input that could not be cancelled.
 type ClaudeSessionOptions = Injected & { drainMs?: number };
 type Result = Extract<Sdk.SDKMessage, { type: "result" }>;
@@ -87,6 +92,7 @@ export class ClaudeSession implements P.ProviderSession {
   private readonly streamFailure = Promise.withResolvers<Failure>();
   private wakePrompt?: () => void;
   private query?: Running;
+  private archiveSession: typeof Sdk.archiveSession | undefined;
   private opening = false;
   private ready = false;
   private closed = false;
@@ -106,6 +112,7 @@ export class ClaudeSession implements P.ProviderSession {
     this.spec = spec;
     this.hooks = hooks;
     this.deps = deps;
+    this.archiveSession = deps.archiveSession;
   }
 
   async open() {
@@ -118,7 +125,14 @@ export class ClaudeSession implements P.ProviderSession {
     const onlyFast = "Claude speed must be fast (Claude offers fast mode only).";
     if (speed !== null && speed !== "fast") throw refuse("invalid_speed", onlyFast);
     this.fast = speed === "fast";
-    const load = this.deps.loadQuery ?? (() => import("@anthropic-ai/claude-agent-sdk").then((sdk) => sdk.query));
+    // Only a query loaded from the real SDK can use its session store.
+    const load =
+      this.deps.loadQuery ??
+      (async () => {
+        const sdk = await import("@anthropic-ai/claude-agent-sdk");
+        this.archiveSession ??= sdk.archiveSession;
+        return sdk.query;
+      });
     const loaded = this.deps.query ? undefined : Promise.resolve().then(load);
     const sdkQuery = this.deps.query ?? (await loaded?.catch(() => undefined));
     if (!sdkQuery) throw new ProviderFailure(missingClaudeSdk(ROOT));
@@ -315,6 +329,11 @@ export class ClaudeSession implements P.ProviderSession {
       turn.interruptsPending--;
       if (!turn.interruptSucceeded && turn.interruptsPending === 0) turn.interrupted = false;
     }
+  }
+
+  async archive(): Promise<void> {
+    const sessionId = this.identified ?? this.sessionId;
+    if (sessionId && this.isUsable()) await this.archiveSession?.(sessionId, { dir: this.spec.workdir });
   }
 
   close(): Promise<void> {

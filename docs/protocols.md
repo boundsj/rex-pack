@@ -109,20 +109,30 @@ credential, so jobs never bill an API account by surprise.
 
 **Codex** runs as `codex app-server`, and rex-pack speaks its JSON-RPC protocol: threads, turns,
 approval requests, and errors such as usage limits with their reset time.
-In structured mode (the default), when a Codex worker's pane closes gracefully while its host is idle (no turn in flight, no
-usage-limit wait or backoff, not reconciling, not replaced by a newer epoch) and its event log
-syncs, rex-pack archives the thread (`thread/archive`) so worker threads don't pile up in the
-Codex and ChatGPT apps. That covers `result`, `run`, `wait --close`, `cleanup`, and `cancel` of an
-idle job. It's best effort: an app-server that already exited, a killed host, or the ChatGPT app
-holding the thread open leaves the thread in place. Every other shutdown keeps the thread, and
-`resume` decides as before. Codex can't resume an archived thread; `codex unarchive <id>` (the
-job's `native_session_id`, with the worker's `CODEX_HOME` if it has its own) brings one back.
-`rex-pack config set codex.archiveThreads false` keeps finished threads instead; it covers
-`codex` and every `use: "codex"` variant, and a variant can set its own.
 For native Computer Use, the worker pane shows the target app and requested action. Press
 `y` to allow that call once, `s` for this session or `a` always when Codex offers persistent
 grants, or `n` to decline. Keep the ChatGPT desktop app running to see its menu indicator on
 that Mac.
+
+### Archiving on pane close
+
+In structured mode (the default), rex-pack tries to archive a Claude session or Codex thread
+when the pane closes gracefully. This includes `result`, `run`, `wait --close`, `cleanup`, and
+`cancel` of an idle job. The host must still own the session, the provider must be running, and
+the event log must sync. A turn in flight, a usage-limit wait, backoff, or reconciliation skips
+archiving so recovery can continue. The host waits up to two seconds for the archive call.
+
+- **Claude** uses the Agent SDK's `archiveSession` with the session ID and worker directory.
+  It marks the session as archived and leaves the transcript intact. A later prompt in that
+  session clears the mark. If the SDK lacks this function, rex-pack skips archiving.
+- **Codex** uses `thread/archive` to remove the thread from recent lists in Codex and ChatGPT.
+  The ChatGPT app holding a thread open can prevent this. To resume an archived thread, first
+  run `codex unarchive <id>` with the job's `native_session_id` and the worker's `CODEX_HOME`
+  if it has its own.
+
+To keep finished sessions unarchived, run `rex-pack config set claude.archiveThreads false` or
+`rex-pack config set codex.archiveThreads false`. Variants with `use: "claude"` or `use: "codex"`
+inherit that worker's setting unless they set their own `archiveThreads`.
 
 ## The pane path
 

@@ -532,7 +532,7 @@ class Host {
   /** Close the provider and reap its process group; false when the group could not be reaped. */
   private async closeProvider(final = false): Promise<boolean> {
     const provider = this.session;
-    // INVARIANT: an archived session can't be resumed: archive only when idle and the log durably says so.
+    // INVARIANT: some providers cannot resume archived sessions. Archive only after the log confirms idle state on disk.
     const archive = final && this.log.sync() ? provider?.archive?.bind(provider) : undefined;
     if (archive) await within(archive, 2000, "provider archive timed out").catch(ignore);
     if (provider) await within(() => provider.close(), 5000, "provider close timed out").catch(ignore);

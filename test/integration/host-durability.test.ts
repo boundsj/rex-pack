@@ -286,8 +286,9 @@ function hostJob(t: TestContext, script: unknown, options: FixtureOptions = {}) 
     rmSync(root, { recursive: true, force: true });
   });
   const pane = (block = job.block_id ?? "pane-1") => panes.get(block)!;
-  function launch(timeoutMs = 8000, config: Config = {}) {
-    const worker = { ...resolveWorker("codex", config), command: process.execPath };
+  function launch(timeoutMs = 8000, config: Config = {}, name = "codex") {
+    const worker = { ...resolveWorker(name, config), command: process.execPath };
+    job.provider = worker.adapter.name;
     return transport.launch(job, {
       worker,
       trust: true,
@@ -795,6 +796,31 @@ test("archive: closing the pane of an idle, finished job archives the provider s
   await once(child, "exit");
   assert.equal(readFileSync(`${f.scriptPath}.archives`, "utf8"), "archived\n");
 });
+
+for (const [description, worker, workers, expected] of [
+  ["archives by default", "claude", {}, true],
+  ["inherits opt-out", "review", { claude: { archiveThreads: false }, review: { use: "claude" } }, false],
+  [
+    "overrides opt-out",
+    "review",
+    { claude: { archiveThreads: false }, review: { use: "claude", archiveThreads: true } },
+    true,
+  ],
+] as const) {
+  test(`archive: Claude worker ${description} on idle pane close`, async (t) => {
+    const f = hostJob(t, { turns: [{ report: "done" }] });
+    assert.equal((await f.launch(8000, { workers }, worker)).ok, true, f.screen());
+    assert.equal((await f.wait(await f.send())).status, "done");
+    const path = `${f.scriptPath}.archives`;
+    assert.ok(!existsSync(path), "archived before pane close");
+    const child = f.pane().child;
+    child.kill("SIGHUP");
+    await once(child, "exit");
+    if (expected) assert.equal(readFileSync(path, "utf8"), "archived\n");
+    else assert.ok(!existsSync(path), "ignored inherited opt-out");
+    assert.equal(f.report(1), "done");
+  });
+}
 
 test("archive: a host stopped mid-turn or replaced by a newer epoch keeps its session resumable", async (t) => {
   const f = hostJob(t, { turns: [{ delayMs: 60_000, report: "never" }] });
