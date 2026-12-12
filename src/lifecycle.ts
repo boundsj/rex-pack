@@ -39,6 +39,8 @@ export interface Ctx {
   owns?: (job: Job) => boolean;
   /** The parent's durable identity. Default: REX_PACK_PARENT_ID, else REX_SESSION. */
   parentIdentity?: string | null;
+  /** A verified local caller owns its workers even when they run in another session. */
+  keepParentIdentity?: boolean;
 }
 
 export interface LaunchSpec {
@@ -243,7 +245,7 @@ export async function findAnchor(
   look: (block: string) => Promise<PaneLookup | null> = (block) => paneState(ctx.rex, block),
 ): Promise<{ anchor: string; split: "right" | "below" } | null> {
   for (const row of ctx.store.list(parentBlock).reverse()) {
-    if (row.id === skip || !row.block_id) continue;
+    if (row.id === skip || row.worker_session || !row.block_id) continue;
     const state = await look(row.block_id);
     if (state === null) return null;
     if (state === "open") return { anchor: row.block_id, split: "below" };
@@ -572,6 +574,7 @@ export function newJob(
     interruption_reason: null,
     held_for_inspection: false,
     parent_identity: parentIdentityOf(ctx),
+    worker_session: null,
     parent_job_id: parentJob?.id ?? null,
   };
   return job;

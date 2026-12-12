@@ -170,6 +170,116 @@ function world(t: TestContext, script: FakeClaudeScript = {}) {
   };
 }
 
+test("worker tabs use the exact session, worktree and cwd without inheriting focus or ownership", async (t) => {
+  const w = world(t, { turns: [report("tab report")] });
+  const target = w.rex.addSession("other session");
+  w.paneWorker("panes");
+  const args = ["launch", "-w", "claude", "-t", "x", "--session", "other session", "--worktree", "--trust"];
+  const launched = await w.cli(args, "", { REX_SESSION: w.parent.sessionId });
+  assert.equal(launched.code, 0, launched.stderr + launched.stdout);
+  const job = launched.json;
+  assert.equal(job.parent_identity, null);
+  assert.equal(job.worker_session, target.sessionId);
+  assert.equal(w.block(job.block_id)?.session, target.sessionId);
+  assert.notEqual(w.block(job.block_id)?.window, target.windowId);
+  assert.equal(w.block(job.block_id)?.cwd, job.workdir);
+  assert.notEqual(job.workdir, w.repo);
+  assert.equal((await w.cli(["wait", job.id, "--timeout", "20s"], "")).code, 0);
+  assert.match((await w.cli(["result", job.id], "")).stdout, /tab report/);
+  assert.equal(w.block(job.block_id)?.closed, true);
+  assert.equal((await w.cli(["cleanup", job.id], "")).code, 0);
+  assert.equal(existsSync(job.workdir), false);
+
+  const dir = join(w.root, "another folder");
+  mkdirSync(dir);
+  const run = await w.cli(
+    ["run", "-w", "panes", "-t", "x", "--trust", "-d", dir, "--session", target.sessionId],
+    w.parent.blockId,
+    { REX_SESSION: w.parent.sessionId },
+  );
+  assert.equal(run.code, 0, run.stderr + run.stdout);
+  assert.match(run.stdout, /PANE REPORT/);
+  const calls = w.rex.calls();
+  const windows = calls.filter((c) => c.args[0] === "window");
+  assert.equal(windows.length, 2);
+  for (const { args, env } of windows) {
+    assert.deepEqual(args.slice(0, 4), ["window", "new", "-s", target.sessionId]);
+    assert.ok(args.includes("--focus=false") && args.includes("--json"));
+    assert.equal(args.includes("--label"), false);
+    assert.deepEqual(env, { REX_SESSION: null, REX_BLOCK: null });
+  }
+  assert.ok(windows[1]!.args.includes(dir));
+  assert.ok(!calls.some((c) => ["split", "run", "whoami"].includes(c.args[0]!) || c.args.includes("session.create")));
+  assert.equal(Object.keys(w.rex.read().sessions).length, 2);
+  assert.equal(w.rex.read().sessions[target.sessionId]?.active, target.windowId);
+  assert.equal(w.block(target.blockId)?.closed, false);
+  assert.equal(w.block(w.parent.blockId)?.closed, false);
+});
+
+test("worker tabs fail closed before worktree creation or after a session disappears", async (t) => {
+  const w = world(t);
+  w.paneWorker("p");
+  const launch = ["launch", "-w", "p", "-t", "x", "--trust"];
+  for (const [block, ...args] of [
+    [""],
+    ["block:gone"],
+    ["", "--session", " "],
+    [w.parent.blockId, "--session", "missing"],
+    ["", "--session", w.parent.blockId],
+    ["", "--session", "parent", "--new-session"],
+  ]) {
+    const result = await w.cli([...launch, "--worktree", ...args], block);
+    assert.equal(result.code, 2, result.stdout);
+    assert.match(result.stderr, /session/i);
+  }
+  const partial = w.parent.sessionId.slice(-6);
+  w.rex.update((world) =>
+    world.force.push({
+      prefix: ["session", "inspect"],
+      code: 0,
+      stdout: JSON.stringify({ session_id: w.parent.sessionId, label: "parent" }),
+    }),
+  );
+  const suffix = await w.cli([...launch, "--session", partial, "--worktree"]);
+  assert.equal(suffix.code, 2);
+  assert.match(suffix.stderr, /full session ID/);
+  assert.equal(existsSync(join(w.state, "jobs")), false);
+  assert.equal(w.git("branch", "--list", "rex-pack/*"), "");
+  w.rex.update((world) => world.force.push({ prefix: ["window", "new"], code: 3, stdout: "" }));
+  const lost = await w.cli([...launch, "--session", "parent"]);
+  assert.equal(lost.code, 11);
+  assert.match(lost.json.detail, /session .*not found/);
+  assert.equal(lost.json.block_id, null);
+  w.rex.update((world) =>
+    world.force.unshift({
+      prefix: ["window", "new"],
+      code: 0,
+      stdout: JSON.stringify({ block_ids: ["--help"] }),
+    }),
+  );
+  const malformed = await w.cli([...launch, "--session", "parent"]);
+  assert.equal(malformed.code, 11);
+  assert.match(malformed.json.detail, /invalid block ID/);
+  assert.equal(malformed.json.block_id, null);
+  assert.ok(
+    !w.rex.calls().some((c) => ["split", "run", "whoami"].includes(c.args[0]!) || c.args.includes("session.create")),
+  );
+});
+
+test("explicit new-session and normal parent split remain separate choices", async (t) => {
+  const w = world(t);
+  w.paneWorker("p");
+  const fresh = await w.launch("p", "--new-session");
+  assert.equal(fresh.parent_identity, null);
+  assert.notEqual(fresh.worker_session, w.parent.sessionId);
+  assert.equal(w.block(fresh.block_id)?.session, fresh.worker_session);
+  const local = await w.launch("p");
+  assert.equal(w.block(local.block_id)?.window, w.parent.windowId);
+  assert.equal(Object.keys(w.rex.read().sessions).length, 2);
+  assert.equal((await w.cli(["cancel", fresh.id], "")).code, 0);
+  assert.equal(w.block(fresh.block_id)?.closed, true);
+});
+
 test("workers and config set/unset read and write the config file", async (t) => {
   const w = world(t);
   const listed = await w.cli(["workers"]);
@@ -560,7 +670,12 @@ test("resume and recover take over a host killed mid-turn; resume refuses a canc
     second: w.variant("second", [{ delayMs: 30_000 }]),
   };
   w.variant("third", [{ delayMs: 30_000 }]);
-  const [first, second, third] = [await w.launch("first"), await w.launch("second"), await w.launch("third")];
+  const target = w.rex.addSession("recovery");
+  const [first, second, third] = [
+    await w.launch("first", "--session", target.sessionId),
+    await w.launch("second"),
+    await w.launch("third"),
+  ];
   for (const job of [first, second, third]) {
     await until(async () => ((await w.statusOf(job.id)) === "running" ? true : undefined), `${job.id} running`);
   }
@@ -600,9 +715,11 @@ test("resume and recover take over a host killed mid-turn; resume refuses a canc
     await until(() => (processGone(host) ? true : undefined), `${name} host killed`);
   }
 
-  const manual = await w.cli(["resume", first.id, "--timeout", "20s"]);
+  const manual = await w.cli(["resume", first.id, "--timeout", "20s"], "");
   assert.equal(manual.code, 0, manual.stderr + manual.stdout);
   assert.equal(manual.json.resumed, true);
+  assert.equal(w.block(manual.json.block_id)?.session, target.sessionId);
+  assert.notEqual(w.block(manual.json.block_id)?.window, w.block(first.block_id)?.window);
   assert.equal(manual.json.status, "done");
   assert.notEqual(manual.json.block_id, first.block_id, "the replacement host runs in a new pane");
   assert.ok(

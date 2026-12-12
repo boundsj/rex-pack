@@ -337,15 +337,16 @@ function cli(dir: string) {
       initial_windows: [{ window_id: opened.window, block_ids: [opened.block] }],
     });
   }
-  if (words[0] === "split" || words[0] === "run") {
+  if (words[0] === "split" || words[0] === "run" || verb === "window new") {
     const anchor = flags["-b"];
     const session = words[0] === "split" ? live(anchor)?.session : findSession(flags["-s"] ?? "");
     if (!session || (flags["-s"] && findSession(flags["-s"]) !== session)) return fail(3, "target not found");
     const opened = openPane(
       dir,
-      { label: flags["--label"] ?? null, cwd: flags["--cwd"] ?? null, command },
+      { label: flags["--label"] ?? words[2] ?? null, cwd: flags["--cwd"] ?? null, command },
       { session, window: words[0] === "split" ? (live(anchor)?.window ?? null) : null },
       "",
+      !args.includes("--focus=false"),
     );
     return out({ block_ids: [opened.block] });
   }
@@ -391,6 +392,7 @@ function openPane(
   spec: { label: string | null; cwd: string | null; command: string[] },
   where: { session: string; window: string | null } | null,
   sessionLabel: string,
+  focus = true,
 ): { session: string; window: string; block: string } {
   const opened = withWorld(dir, (world) => {
     const session = where?.session ?? nextId(world, "session");
@@ -401,7 +403,7 @@ function openPane(
     const win = rec.windows.find((w) => w.id === window);
     if (win) win.focused = win.focused ?? block;
     else rec.windows.push({ id: window, focused: block });
-    if (!where?.window) rec.active = window;
+    if (!where?.window && (focus || !rec.active)) rec.active = window;
     world.blocks[block] = { session, window, ...spec, closed: false, status: [] };
     return { session, window, block };
   });

@@ -17,6 +17,7 @@ import {
   type RexSessionInfo,
   type SessionRexOptions,
   sessionRex,
+  workerSession,
 } from "../rex.ts";
 import { type Job, Store } from "../store.ts";
 import { expandHome } from "../sys/fs.ts";
@@ -49,6 +50,7 @@ export interface CallerContext {
   parentCwd: string;
   resolveDefaultDir: (signal?: AbortSignal) => Promise<string>;
   openCtx: () => OpenedCtx;
+  openWorker: (session?: string) => Promise<OpenedCtx & { activeSession: () => RexSessionInfo | null }>;
   /** The caller's Rex alone, never opening the job database or creating the state folder. */
   openRex: () => Rex;
   /** The saved config; a failure is a ConfigReadError naming only the file. */
@@ -133,13 +135,23 @@ function openStoreCtx(deps: McpDeps, readConfig: () => Config, rex: () => Rex, b
 }
 type StoreKeys = "store" | "rex" | "stateDir" | "config";
 
+function workerOpener(deps: McpDeps, read: () => Config, base: Omit<Ctx, StoreKeys>, inspect = inspectSession) {
+  return async (session?: string) => {
+    const target = session === undefined ? null : await workerSession(session, inspect);
+    const state = { attachedBlockId: null, session: target };
+    const rex = () => (deps.sessionRexFactory ?? sessionRex)(state, { workerTab: true });
+    const opened = openStoreCtx(deps, read, rex, { parentIdentity: target?.sessionId ?? null, ...base });
+    return { ...opened, activeSession: () => state.session };
+  };
+}
+
 export function stdioCaller(server: McpServer, deps: McpDeps = {}): CallerContext {
   const env = deps.env ?? process.env;
   const parentBlock = deps.parentBlock ?? env.REX_BLOCK?.trim() ?? "";
   const parentIdentity = env.REX_PACK_PARENT_ID || env.REX_SESSION || null;
   const parentCwd = deps.parentCwd ?? process.cwd();
   const readConfig = safeConfigLoader(deps.loadConfig ?? (() => defaultLoadConfig()));
-  const rex = () => (deps.rexFactory ?? cliRex)(parentBlock);
+  const rex = () => deps.rexFactory?.(parentBlock) ?? cliRex("");
   return {
     parentBlock,
     parentIdentity,
@@ -148,6 +160,12 @@ export function stdioCaller(server: McpServer, deps: McpDeps = {}): CallerContex
     config: readConfig,
     openCtx: () => openStoreCtx(deps, readConfig, rex, { parentBlock, parentIdentity, cwd: parentCwd }),
     openRex: rex,
+    openWorker: workerOpener(deps, readConfig, {
+      parentBlock,
+      parentIdentity,
+      cwd: parentCwd,
+      keepParentIdentity: true,
+    }),
   };
 }
 
@@ -217,6 +235,7 @@ export function httpCaller(_server: McpServer, opts: HttpCallerOptions, deps: Mc
     config: readConfig,
     openCtx: () => open(() => makeRex(), identity()),
     openRex: () => makeRex(),
+    openWorker: workerOpener(deps, readConfig, { parentBlock, cwd: null, owns: httpLaunched }, inspect),
     http: {
       dirDescription: "relative to the server's default folder",
       activeSession: () => rexState.session,

@@ -489,7 +489,7 @@ export class HostTransport extends HostProcess {
           opened = ctx.store.update(job.id, {
             block_id: block,
             host_epoch: newEpoch,
-            ...(sid && sid !== job.parent_identity ? { parent_identity: sid } : {}),
+            ...(!job.worker_session && sid && sid !== job.parent_identity ? { parent_identity: sid } : {}),
             turn: decision.sourceTurn,
             status: waitOut ? "waiting" : "running",
             detail: `resumed in host epoch ${newEpoch}`,

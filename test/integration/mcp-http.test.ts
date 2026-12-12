@@ -321,6 +321,13 @@ test("the first launch opens a Rex session lazily; session and X-Rex-Block targe
   const named = await c.ok("launch", { worker: "p", task: "x", trust: true, session: "parent" });
   assert.equal(named.session_id, w.parent.sessionId);
   assert.equal(w.rex.read().blocks[named.job.block_id]?.session, w.parent.sessionId);
+  assert.notEqual(w.rex.read().blocks[named.job.block_id]?.window, w.parent.windowId);
+  assert.equal(w.rex.read().sessions[w.parent.sessionId]?.active, w.parent.windowId);
+  assert.equal((await c.ok("ls")).session_id, lazy.session_id);
+  const again = await c.ok("launch", { worker: "p", task: "x", trust: true });
+  assert.equal(again.session_id, lazy.session_id);
+  assert.equal(w.rex.read().blocks[again.job.block_id]?.window, w.rex.read().blocks[lazy.job.block_id]?.window);
+  assert.equal(Object.keys(w.rex.read().sessions).length, 2);
   const scoped = await c.ok("ls", { session: "parent" });
   assert.deepEqual(
     scoped.jobs.map((j: Json) => j.id),
@@ -328,12 +335,39 @@ test("the first launch opens a Rex session lazily; session and X-Rex-Block targe
   );
   assert.equal((await c.call("ls", { session: "nope" })).isError, true);
 
+  assert.equal((await c.ok("wait", { jobs: [named.job.id], timeout: "20s" })).outcome, "done");
+  assert.ok((await c.ok("result", { job: named.job.id, keep: true })).text);
+  await c.ok("cleanup", { session: "parent" });
+  assert.equal(w.rex.read().blocks[named.job.block_id]?.closed, true);
+  assert.equal(w.rex.read().blocks[lazy.job.block_id]?.closed, false);
+  assert.equal(w.rex.read().blocks[w.parent.blockId]?.closed, false);
+
   const attached = await client(server.url, { headers: { "X-Rex-Block": w.parent.blockId } });
   const beside = await attached.ok("launch", { worker: "p", task: "x", trust: true });
   assert.equal(beside.session_id, w.parent.sessionId);
   assert.equal(beside.job.parent_block, w.parent.blockId);
   assert.ok(w.rex.calls().some((call) => call.args[0] === "split" && call.args.includes(w.parent.blockId)));
   await assert.rejects(client(server.url, { headers: { "X-Rex-Block": "block:nope" } }), /400|X-Rex-Block/);
+});
+
+test("HTTP worker tabs and fresh sessions leave the default session unallocated", async (t) => {
+  const w = world(t);
+  const server = await w.serve();
+  const c = await client(server.url);
+  const input = { worker: "p", task: "x", trust: true };
+  const session = w.parent.sessionId;
+  assert.equal((await c.call("run", { ...input, session, new_session: true })).isError, true);
+  assert.equal((await c.call("launch", { ...input, session: w.parent.blockId })).isError, true);
+  const ran = await c.ok("run", { ...input, session, timeout: "20s" });
+  assert.equal(ran.session_id, session);
+  assert.equal(ran.job.block_id, null);
+  assert.match(ran.result, /PANE REPORT/);
+  assert.equal(Object.keys(w.rex.read().sessions).length, 1);
+  const fresh = await c.ok("launch", { ...input, new_session: true });
+  assert.notEqual(fresh.session_id, session);
+  assert.equal(fresh.job.worker_session, fresh.session_id);
+  assert.equal(Object.keys(w.rex.read().sessions).length, 2);
+  assert.equal((await c.ok("ls")).session_id, undefined);
 });
 
 test("a DELETEd MCP session drains its calls and leaves Rex alone; SIGTERM drains in-flight calls and exits 0", async (t) => {

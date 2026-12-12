@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // rex-pack CLI: launch workers, wait for them, read their results. Output is JSON unless noted.
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
@@ -10,7 +11,7 @@ import { type McpCliDeps, runMcp } from "./mcp/cli.ts";
 import * as ops from "./ops.ts";
 import { ApprovalPersist } from "./protocol/session.ts";
 import { DEFAULT_PRUNE_AGE } from "./prune.ts";
-import { cliRex } from "./rex.ts";
+import { cliRex, inspectBlock, type RexSessionInfo, sessionRex, workerSession } from "./rex.ts";
 import { runStack } from "./stack/cli.ts";
 import { Store } from "./store.ts";
 import { detectRenderOptions, red } from "./ui/format.ts";
@@ -33,7 +34,7 @@ const HELP_DOC: HelpDoc = {
   sections: [
     {
       title: "Workers",
-      note: "run inside a Rex pane (REX_BLOCK set)",
+      note: "launch/run: use a Rex pane, --session ID_OR_LABEL for a background tab, or --new-session",
       entries: [
         cmd("workers", "[--check]", "List workers and models (--check probes sign-in)."),
         cmd(
@@ -135,7 +136,7 @@ interface CliDeps {
 }
 
 interface Io {
-  ctx: () => ops.Ctx;
+  ctx: (ids?: string[]) => ops.Ctx;
   stdout: LiveDisplayStream;
   stderr: { write(chunk: string): unknown };
   /** Print JSON to stdout; returns exit code 0. */
@@ -166,12 +167,46 @@ const command = <const O extends Opts = {}>(spec: Omit<Command<O>, "run">, run: 
 const S = { type: "string" } as const;
 const B = { type: "boolean" } as const;
 
-function ctx(): ops.Ctx {
-  const parentBlock = process.env.REX_BLOCK;
-  if (!parentBlock) throw new Error("REX_BLOCK is not set: run inside a Rex pane (or prefix with REX_BLOCK=…)");
+const LOCATION = "Use a verified REX_BLOCK, --session ID_OR_LABEL, or --new-session";
+
+function localStore() {
   const stateDir = ops.defaultStateDir();
-  const store = new Store(join(stateDir, "jobs.sqlite"));
-  return { store, rex: cliRex(parentBlock), stateDir, parentBlock, config: loadConfig() };
+  return { stateDir, config: loadConfig(), store: new Store(join(stateDir, "jobs.sqlite")) };
+}
+
+function tabCtx(base: ReturnType<typeof localStore>, session: RexSessionInfo | null): ops.Ctx {
+  const rex = sessionRex({ attachedBlockId: null, session }, { workerTab: true });
+  return { ...base, rex, parentBlock: `cli:${randomUUID()}`, parentIdentity: null, keepParentIdentity: true };
+}
+
+function ctx(ids?: string[]): ops.Ctx {
+  const parentBlock = process.env.REX_BLOCK?.trim();
+  if (!parentBlock && !ids?.length) throw new Error("REX_BLOCK is not set: run inside a Rex pane");
+  const base = localStore();
+  if (ids?.length && ids.every((id) => base.store.get(id).parent_block.startsWith("cli:"))) {
+    return {
+      ...base,
+      rex: cliRex(""),
+      parentBlock: "cli:jobs",
+      parentIdentity: null,
+      owns: (job) => ids.includes(job.id),
+    };
+  }
+  if (!parentBlock) throw new Error("REX_BLOCK is not set: use job IDs from --session or --new-session");
+  return { ...base, rex: cliRex(parentBlock), parentBlock };
+}
+
+async function launchCtx(io: Io, v: Parsed<typeof LAUNCH>["values"]): Promise<ops.Ctx> {
+  if (v.session !== undefined && v["new-session"]) throw new Error("Choose either --session or --new-session");
+  if (v.session !== undefined || v["new-session"]) {
+    const target = v.session === undefined ? null : await workerSession(v.session);
+    return tabCtx(localStore(), target);
+  }
+  const block = process.env.REX_BLOCK?.trim();
+  if (!block) throw new Error(`REX_BLOCK is not set. ${LOCATION}`);
+  if (!block.startsWith("block:") || (await inspectBlock(block)).status !== "open")
+    throw new Error(`Cannot verify the parent pane in REX_BLOCK. ${LOCATION}`);
+  return io.ctx();
 }
 
 function parseAnswers(input: string): Record<string, string> {
@@ -183,6 +218,8 @@ function parseAnswers(input: string): Record<string, string> {
 }
 
 const LAUNCH = {
+  session: S,
+  "new-session": B,
   ...{ worker: { ...S, short: "w" }, provider: { ...S, short: "p" }, dir: { ...S, short: "d" } },
   ...{ task: { ...S, short: "t" }, "task-file": { ...S, short: "f" }, model: { ...S, short: "m" } },
   ...{ effort: { ...S, short: "e" }, speed: S, approvals: S, label: { ...S, short: "l" }, timeout: S },
@@ -220,7 +257,7 @@ function launchOptions(v: Parsed<typeof LAUNCH>["values"]): ops.LaunchOptions {
 }
 
 const launch = command({ options: LAUNCH, negative: true, needsRexBlock: true }, async (io, { values }) => {
-  const c = io.ctx();
+  const c = await launchCtx(io, values);
   const { job } = await ops.launchJob(c, launchOptions(values));
   io.print(job);
   const pruneHint = ops.safePruneHint(c);
@@ -232,7 +269,7 @@ const run = command(
   { options: { ...LAUNCH, keep: B }, negative: true, needsRexBlock: true },
   async (io, { values: v }) => {
     const opts = { ...(v.timeout !== undefined ? { timeout: v.timeout } : {}), keep: v.keep === true };
-    const r = await ops.runJob(io.ctx(), launchOptions(v), opts);
+    const r = await ops.runJob(await launchCtx(io, v), launchOptions(v), opts);
     io.print(r.job);
     if (r.result) io.stdout.write(`\n${r.result}`);
     return ops.exitFor([r.job]);
@@ -261,7 +298,7 @@ function decision(name: "approve" | "deny" | "answer"): Command {
           ? { kind: "answer", ...text, ...(json !== undefined ? { answers: () => parseAnswers(json) } : {}) }
           : { kind: "approve", ...(persist ? { persist: persist.data } : {}) };
     const seq = values.seq === undefined ? undefined : Number(values.seq);
-    return io.print(await ops.respondRequest(io.ctx(), id, req, input, seq));
+    return io.print(await ops.respondRequest(io.ctx([id]), id, req, input, seq));
   });
 }
 
@@ -329,7 +366,7 @@ const playbookOpts = (io: Io) => ({
 
 async function resume(io: Io, id: string, timeout: string | undefined): Promise<number> {
   const deadline = Date.now() + ops.durationMs(timeout ?? "540s");
-  const outcome = await ops.resumeJob(io.ctx(), id, { deadline });
+  const outcome = await ops.resumeJob(io.ctx([id]), id, { deadline });
   if (outcome.resumed) {
     io.print({ ...outcome.job, action: outcome.action, resumed: true, reason: null });
     return ops.exitFor([outcome.job]);
@@ -375,14 +412,14 @@ const COMMANDS: Record<string, Command> = {
       if (!positionals.length) throw new Error("wait needs at least one JOB");
       const stall = v["stall-after"] !== undefined ? { stallAfter: v["stall-after"] } : {};
       const opts = { ...(v.timeout !== undefined ? { timeout: v.timeout } : {}), ...stall, close: v.close === true };
-      const { jobs } = await ops.waitJobs(io.ctx(), positionals, opts);
+      const { jobs } = await ops.waitJobs(io.ctx(positionals), positionals, opts);
       io.print(jobs);
       return ops.exitFor(jobs);
     },
   ),
   status: command({ ...JOBS, options: { events: B } }, async (io, { values, positionals: [id, ...extra] }) => {
     if (!id || extra.length) throw new Error("status needs JOB");
-    const status = await ops.jobStatus(io.ctx(), id, { events: values.events === true });
+    const status = await ops.jobStatus(io.ctx([id]), id, { events: values.events === true });
     if (status.kind !== "events") io.print(status.status);
     else if (status.events) io.stdout.write(`${status.events}\n`);
     return 0;
@@ -392,7 +429,7 @@ const COMMANDS: Record<string, Command> = {
   answer: decision("answer"),
   result: command({ ...JOBS, options: { keep: B } }, async (io, { values, positionals: [id] }) => {
     if (!id) throw new Error("result needs JOB");
-    const r = await ops.readResult(io.ctx(), id, { keep: values.keep === true });
+    const r = await ops.readResult(io.ctx([id]), id, { keep: values.keep === true });
     if (r.text === null) {
       io.stderr.write(`rex-pack: no result yet for ${id} (status ${r.job.status})\n`);
       return 1;
@@ -403,7 +440,7 @@ const COMMANDS: Record<string, Command> = {
   }),
   send: command({ needsRexBlock: true }, async (io, _, [id, ...words]) => {
     if (!id || !words.length) throw new Error("send needs JOB and TEXT");
-    return io.print(await ops.sendJob(io.ctx(), id, words.join(" ")));
+    return io.print(await ops.sendJob(io.ctx([id]), id, words.join(" ")));
   }),
   resume: command({ ...JOBS, options: { timeout: S } }, (io, { values, positionals: [id, ...extra] }) => {
     if (!id || extra.length) throw new Error("resume needs JOB");
@@ -415,7 +452,7 @@ const COMMANDS: Record<string, Command> = {
   }),
   cancel: command({ needsRexBlock: true }, async (io, _, [id]) => {
     if (!id) throw new Error("cancel needs JOB");
-    return io.print(await ops.cancelJob(io.ctx(), id));
+    return io.print(await ops.cancelJob(io.ctx([id]), id));
   }),
   cleanup: command({ ...JOBS, options: { force: B, done: B } }, async (io, { values: v, positionals }) => {
     const opts = {
@@ -423,7 +460,7 @@ const COMMANDS: Record<string, Command> = {
       done: v.done === true,
       force: v.force ?? false,
     };
-    const { results, incomplete } = await ops.cleanupJobs(io.ctx(), opts);
+    const { results, incomplete } = await ops.cleanupJobs(io.ctx(positionals), opts);
     io.print(results);
     return incomplete ? 1 : 0;
   }),
