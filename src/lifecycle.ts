@@ -8,7 +8,7 @@ import { resultPath, screenPath } from "./jobfiles.ts";
 import type { HostSpec, InterruptionReason, LogEvent, PendingRequest } from "./protocol/host.ts";
 import type { Failure } from "./protocol/session.ts";
 import { evaluateResume, type ResumeDecision } from "./resume.ts";
-import { type PaneLookup, paneState, type Rex, raceRead } from "./rex.ts";
+import { paneState, type Rex, raceRead } from "./rex.ts";
 import type { Job, JobStatus, Store } from "./store.ts";
 import { takeLock } from "./sys/locks.ts";
 import { CLI_DEFAULT, type Worker } from "./workers.ts";
@@ -237,20 +237,33 @@ export function parentStopped(ctx: Ctx, job: Job): boolean {
   }
 }
 
-/** The newest open worker pane of `parentBlock` to stack below, else the parent pane itself. Null when `look` gave up. */
+/** Stack below the newest sibling still in the parent's window. Null when the resume read timed out. */
 export async function findAnchor(
   ctx: Ctx,
-  parentBlock: string,
-  skip: string,
-  look: (block: string) => Promise<PaneLookup | null> = (block) => paneState(ctx.rex, block),
+  job: Job,
+  run?: ResumeRun,
 ): Promise<{ anchor: string; split: "right" | "below" } | null> {
-  for (const row of ctx.store.list(parentBlock).reverse()) {
-    if (row.id === skip || row.worker_session || !row.block_id) continue;
-    const state = await look(row.block_id);
-    if (state === null) return null;
-    if (state === "open") return { anchor: row.block_id, split: "below" };
-  }
-  return { anchor: ctx.parentBlock, split: "right" };
+  const parent = job.worker_parent ?? job.parent_block;
+  const candidates = ctx.store.layoutBlocks(parent, job.id);
+  const inspect = parent.startsWith("block:") && ctx.rex.inspect;
+  const sibling = async (signal?: AbortSignal) => {
+    const opts = signal ? { signal } : undefined;
+    const home = inspect && candidates.length ? await inspect(parent, opts) : null;
+    if (home && (home.status !== "open" || !home.windowId || !home.sessionId)) return undefined;
+    for (const anchor of candidates) {
+      if (signal?.aborted) return undefined;
+      if (inspect && home) {
+        const pane = await inspect(anchor, opts);
+        if (pane.status === "open" && pane.sessionId === home.sessionId && pane.windowId === home.windowId)
+          return anchor;
+      } else if ((await paneState(ctx.rex, anchor, opts)) === "open") return anchor;
+    }
+    return undefined;
+  };
+  const anchor = run ? await run.within(sibling) : await sibling();
+  if (anchor === null) return null;
+  if (anchor) return { anchor, split: "below" };
+  return { anchor: job.worker_parent ?? ctx.parentBlock, split: "right" };
 }
 
 /** The row fields a settled or observed turn outcome sets. */
@@ -574,7 +587,9 @@ export function newJob(
     interruption_reason: null,
     held_for_inspection: false,
     parent_identity: parentIdentityOf(ctx),
-    worker_session: null,
+    worker_session: ctx.rex.workerParent ? (ctx.rex.sessionId?.() ?? null) : null,
+    worker_parent: ctx.rex.workerParent ?? null,
+    opened_at: null,
     parent_job_id: parentJob?.id ?? null,
   };
   return job;

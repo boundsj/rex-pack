@@ -159,6 +159,30 @@ Uncommitted changes in your checkout aren't in it, and `launch` warns you if the
 but only once every file the worker changed matches your checkout. Anything not yet combined is
 kept, with the reason. `--force` throws it away.
 
+## Worker placement
+
+By default, `launch` and `run` keep the parent on the left. The first worker splits to its
+right. Later workers stack below the newest open worker in the same window and session.
+Workers moved to other windows are skipped. Replacing a worker in place keeps its position.
+This applies to every playbook. With a reliable Rex parent, omit placement flags.
+
+For a shared backend such as Codex, ask for the intended session and full parent block ID.
+Reuse both for each worker. Focus, `rex whoami` and inherited IDs can belong to another pane.
+
+```sh
+rex-pack launch --session "$session" --block "$parent" -w claude -t "Review the diff"
+rex-pack run --session "$session" --block "$parent" -w codex -t "Check test coverage"
+```
+
+Use a full `session:<uuid>` or exact unique label and a full `block:<uuid>`. Without
+`--block`, the session must contain exactly one pane. Use `--session "$session" --tab`
+for a separate background tab or `--new-session` alone for a fresh session. Save job IDs for
+follow-up outside Rex. Targeting a pane does not give you control of its jobs.
+If Rex confirms that the specified parent pane is gone, `resume` opens a tab in the
+recorded session. It cannot recreate a missing session.
+MCP uses `session`, `block`, `tab` and `new_session`. Untargeted HTTP launches still
+create a session on demand.
+
 ## Where things live
 
 | Path | What |

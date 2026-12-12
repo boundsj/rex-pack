@@ -101,13 +101,17 @@ HTTP callers do not need a pre-existing `REX_BLOCK`:
 - **Disconnects keep sessions alive:** closing or disconnecting the MCP client never kills Rex
   sessions or open worker panes. (`launch` + `wait` or `run` with `keep: true` leaves panes open;
   default `run` closes settled panes.)
-- **Worker tabs:** On `launch` or `run`, `session` must be a full `session:<uuid>` or an exact,
-  unique label. Each call opens a dedicated tab with `--focus=false` in the resolved session and
-  uses the resolved `dir` or worker worktree. An invalid or lost target fails without fallback.
-  To request a fresh session for just this worker, pass `new_session: true` alone. Neither option
-  changes the default session for later calls.
+- **Worker placement:** For `launch` or `run`, supply `session` (full `session:<uuid>` or exact
+  unique label) and `block` (full parent `block:<uuid>`). The first worker splits to the right.
+  Further workers stack below it in the same window with focus unchanged. Reuse the parent ID
+  for every call. Omitting `block` requires a single pane across the entire session.
+  A missing, ambiguous or mismatched target fails without fallback. Placement grants no
+  ownership of jobs from the target pane. Use `session` with `tab: true` and no `block`
+  for a dedicated tab. Use `new_session: true` alone for a fresh session. These options
+  leave the default session for later calls unchanged.
 - **Attaching to an existing session or pane:**
-  - Pass `session: "<session-id-or-label>"` on `launch`, `run`, `ls`, `cleanup`, or `recover`.
+  - For `launch` and `run`, see **Worker placement** above.
+    Pass `session: "<session-id-or-label>"` on `ls`, `cleanup`, or `recover`.
     (`ls`, `cleanup`, and `recover` with `session` only touch HTTP-launched jobs, never local
     terminal-launched panes.) `stack` takes `session` only for `action: "diff"` and `"open"`, to
     open the diff viewer or shell pane in that session.

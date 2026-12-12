@@ -80,7 +80,13 @@ const JobIds = z.array(text).min(1);
 const flag = z.boolean().optional();
 const SessionArg = nonBlank.optional().describe("An existing Rex session ID or label instead of this MCP session's");
 const launchShape = (base: string) => ({
-  session: nonBlank.optional().describe("Open a background tab in this existing Rex session (full ID or exact label)"),
+  session: nonBlank
+    .optional()
+    .describe("Stack workers in this Rex session (full ID or exact label). Supply block unless it has one pane."),
+  block: nonBlank
+    .optional()
+    .describe("Full parent block:<uuid> in session. Reuse for all workers. Never infer from focus."),
+  tab: flag.describe("Open a dedicated background tab in session instead of splitting. Omit block."),
   new_session: flag.describe("Launch in a fresh Rex session instead of using a parent pane or an existing session"),
   worker: nonBlank.describe("A built-in (claude, codex, agy, grok, opencode, muse, pi) or configured worker"),
   task: nonBlank.describe("The complete brief for the worker"),
@@ -177,12 +183,12 @@ async function launchOptions(caller: CallerContext, v: LaunchInput, signal: Abor
 }
 
 async function launchAndReport(v: LaunchInput, c: Call, run?: { timeout?: string; keep?: boolean }) {
-  const { session, new_session, ...input } = v;
+  const { session, new_session, block, tab, ...input } = v;
   if (session !== undefined && new_session) throw new Error("Choose either session or new_session");
   const opts = await launchOptions(c.caller, input, c.signal);
   const { ctx, close, activeSession } =
-    session !== undefined || new_session
-      ? await c.caller.openWorker(session)
+    session !== undefined || new_session || block !== undefined || tab
+      ? await c.caller.openWorker(session, block, tab)
       : { ...c.caller.openCtx(), activeSession: c.caller.http?.activeSession };
   const session_ = () => sessionFields(activeSession?.());
   try {

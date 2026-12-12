@@ -71,7 +71,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   try {
     const place = ctx.rex.workerTab
       ? { anchor: ctx.parentBlock, split: "right" as const }
-      : (await findAnchor(ctx, ctx.parentBlock, job.id))!;
+      : (await findAnchor(ctx, job))!;
     if (wt && !isWorktreeDir(wt.path, workdir)) {
       const detail = `worktree folder changed before launch: ${workdir}`;
       return failedStart(ctx, job, { ok: false, block: null, status: "error", detail }, false);
@@ -84,7 +84,7 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
           const sid = ctx.rex.sessionId?.();
           const session = sid && !ctx.keepParentIdentity ? { parent_identity: sid } : {};
           const tab = sid && ctx.rex.workerTab ? { worker_session: sid } : {};
-          ctx.store.updateIf(job.id, launchGuard, { block_id: block, ...session, ...tab });
+          ctx.store.updateIf(job.id, launchGuard, { block_id: block, opened_at: iso(ctx), ...session, ...tab });
         }
         release();
       },

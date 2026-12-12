@@ -315,6 +315,7 @@ export class HostChannel {
     specFile: string,
     anchor: string,
     split: "right" | "below",
+    epoch: number,
     session?: string,
   ) {
     const entry = this.options.hostEntrypoint ?? DEFAULT_HOST_ENTRYPOINT;
@@ -328,6 +329,8 @@ export class HostChannel {
       anchor,
       split,
       workerSession: job.worker_session,
+      workerParent: job.worker_parent,
+      resume: epoch > 1,
       ...where,
     });
   }

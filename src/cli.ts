@@ -11,7 +11,7 @@ import { type McpCliDeps, runMcp } from "./mcp/cli.ts";
 import * as ops from "./ops.ts";
 import { ApprovalPersist } from "./protocol/session.ts";
 import { DEFAULT_PRUNE_AGE } from "./prune.ts";
-import { cliRex, inspectBlock, type RexSessionInfo, sessionRex, workerSession } from "./rex.ts";
+import { cliRex, inspectBlock, sessionRex, workerPlacement } from "./rex.ts";
 import { runStack } from "./stack/cli.ts";
 import { Store } from "./store.ts";
 import { detectRenderOptions, red } from "./ui/format.ts";
@@ -34,7 +34,7 @@ const HELP_DOC: HelpDoc = {
   sections: [
     {
       title: "Workers",
-      note: "launch/run: use a Rex pane, --session ID_OR_LABEL for a background tab, or --new-session",
+      note: "launch/run: stack right of parent. --session ID_OR_LABEL [--block block:UUID | --tab] or --new-session",
       entries: [
         cmd("workers", "[--check]", "List workers and models (--check probes sign-in)."),
         cmd(
@@ -167,16 +167,11 @@ const command = <const O extends Opts = {}>(spec: Omit<Command<O>, "run">, run: 
 const S = { type: "string" } as const;
 const B = { type: "boolean" } as const;
 
-const LOCATION = "Use a verified REX_BLOCK, --session ID_OR_LABEL, or --new-session";
+const LOCATION = "Use a verified REX_BLOCK, --session ID_OR_LABEL --block block:UUID, or --new-session";
 
 function localStore() {
   const stateDir = ops.defaultStateDir();
   return { stateDir, config: loadConfig(), store: new Store(join(stateDir, "jobs.sqlite")) };
-}
-
-function tabCtx(base: ReturnType<typeof localStore>, session: RexSessionInfo | null): ops.Ctx {
-  const rex = sessionRex({ attachedBlockId: null, session }, { workerTab: true });
-  return { ...base, rex, parentBlock: `cli:${randomUUID()}`, parentIdentity: null, keepParentIdentity: true };
 }
 
 function ctx(ids?: string[]): ops.Ctx {
@@ -198,9 +193,10 @@ function ctx(ids?: string[]): ops.Ctx {
 
 async function launchCtx(io: Io, v: Parsed<typeof LAUNCH>["values"]): Promise<ops.Ctx> {
   if (v.session !== undefined && v["new-session"]) throw new Error("Choose either --session or --new-session");
-  if (v.session !== undefined || v["new-session"]) {
-    const target = v.session === undefined ? null : await workerSession(v.session);
-    return tabCtx(localStore(), target);
+  if (v.session !== undefined || v["new-session"] || v.block !== undefined || v.tab) {
+    const { state, options } = await workerPlacement(v.session, v.block, v.tab);
+    const rex = sessionRex(state, options);
+    return { ...localStore(), rex, parentBlock: `cli:${randomUUID()}`, parentIdentity: null, keepParentIdentity: true };
   }
   const block = process.env.REX_BLOCK?.trim();
   if (!block) throw new Error(`REX_BLOCK is not set. ${LOCATION}`);
@@ -219,6 +215,8 @@ function parseAnswers(input: string): Record<string, string> {
 
 const LAUNCH = {
   session: S,
+  block: S,
+  tab: B,
   "new-session": B,
   ...{ worker: { ...S, short: "w" }, provider: { ...S, short: "p" }, dir: { ...S, short: "d" } },
   ...{ task: { ...S, short: "t" }, "task-file": { ...S, short: "f" }, model: { ...S, short: "m" } },

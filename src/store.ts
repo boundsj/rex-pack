@@ -46,7 +46,7 @@ export const Job = z.object({
   held_for_inspection: z.boolean().default(false),
   // The parent's durable identity (REX_PACK_PARENT_ID, else REX_SESSION) and launching job, for recovery.
   ...nullStrings("parent_identity", "parent_job_id"),
-  worker_session: nullString(),
+  ...nullStrings("worker_session", "worker_parent", "opened_at"),
   worktree_root: nullString(),
 });
 export type Job = z.infer<typeof Job>;
@@ -56,7 +56,8 @@ const ADDED_COLUMNS = (
   "pending_command_id TEXT|event_seq INTEGER NOT NULL DEFAULT 0|failure TEXT|effort TEXT|requested_speed TEXT|" +
   "speed TEXT|speed_note TEXT|cancel_requested_at TEXT|worker_name TEXT|native_session_id TEXT|" +
   "retry_usage_limits INTEGER|retry_after_interruption INTEGER|host_epoch INTEGER|reset_at TEXT|wait_reason TEXT|" +
-  "interruption_reason TEXT|held_for_inspection INTEGER|parent_identity TEXT|parent_job_id TEXT|worker_session TEXT|worktree_root TEXT"
+  "interruption_reason TEXT|held_for_inspection INTEGER|parent_identity TEXT|parent_job_id TEXT|worker_session TEXT|" +
+  "worker_parent TEXT|opened_at TEXT|worktree_root TEXT"
 ).split("|");
 
 const BOOLEAN_COLUMNS = ["retry_usage_limits", "retry_after_interruption", "held_for_inspection"] as const;
@@ -171,6 +172,17 @@ export class Store {
       ? this.db.prepare(`SELECT * FROM jobs WHERE parent_block = ? ORDER BY created_at`).all(parentBlock)
       : this.db.prepare(`SELECT * FROM jobs ORDER BY created_at`).all();
     return rows.map(decodeJob);
+  }
+
+  // Launch order can differ from the order in which workers acquire the layout lock.
+  layoutBlocks(parent: string, skip: string): string[] {
+    return this.db
+      .prepare(`SELECT block_id FROM jobs
+      WHERE COALESCE(worker_parent, parent_block) = ? AND id != ? AND block_id IS NOT NULL
+      AND (worker_session IS NULL OR worker_parent IS NOT NULL)
+      ORDER BY COALESCE(opened_at, created_at) DESC, rowid DESC`)
+      .all(parent, skip)
+      .map((row) => String(row.block_id));
   }
 
   snapshot(id: string): Record<string, SQLInputValue> | null {
