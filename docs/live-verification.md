@@ -1,48 +1,63 @@
 # Live verification
 
-`npm test` uses scripted fakes, so it runs anywhere. `npm run test:live` checks the same paths
-against the real Rex Server and the CLIs signed in on your machine. It never runs in CI.
+`npm test` uses scripted fakes. The live suite uses the real Rex Server and signed-in CLIs.
+It never runs in CI.
+
+## Rex compatibility
+
+Use the stable channel. Newer terminal features are optional. Run `rex-pack doctor` from
+any shell to check the CLI on PATH and the connected server separately. It does not start a
+server or send a prompt. Use `--json` for automation. Exit 1 means the CLI or server could
+not be identified. A working fallback exits 0.
+
+rex-pack checks the methods and arguments the server advertises. It uses active-screen
+capture when available. Atomic submission also requires terminal input support.
+Otherwise it types, checks the echo and sends Enter. A false capability means unsupported.
+A null capability means discovery was inconclusive. Both disable the affected optimization.
+If a write might have reached the pane, rex-pack stops to avoid a duplicate prompt.
+
+### Tested combinations
+
+| Date (UTC) | Rex CLI (API) | Rex Server (API) | Detected by doctor (capture / submit) | Coverage |
+|---|---|---|---|---|
+| 2026-12-12 | 1.0.1 (31) | 1.0.1 (31) | Scrollback / type, check echo, Enter | Full, 24/24 |
+| 2026-12-12 | 1.0.2-preview.3 (41) | 1.0.2-preview.3 (41) | Active / atomic | Full, 24/24 |
+| 2026-12-12 | 1.0.1 (31) | 1.0.2-preview.3 (41) | Active / atomic | Doctor only |
+
+Full runs used macOS arm64 and Node 26.14.0. Each covered the checks below with agy and
+Codex in panes and Codex and Claude Opus on the structured host. These results cover the listed pairs and
+workers only. The versions are test records, not minimum requirements.
 
 ## Run it
 
+From a Rex pane, choose workers that `rex-pack workers --check` reports as signed in.
+The full run uses four real turns and consumes quota. To reproduce the transport mix,
+configure `agy` and `codex` with `transport: "pane"`, plus `codex-host` and `opus` as
+aliases of `codex` and `claude` with `transport: "structured"`. Keep host state outside
+worker-writable directories, including `/tmp`.
+
 ```sh
-REX_PACK_LIVE=1 npm run test:live -- --http-mcp --update-dry-run
-REX_PACK_LIVE=1 npm run test:live -- --workers claude,codex
+REX_PACK_LIVE=1 npm run test:live -- --http-mcp --update-dry-run --workers agy,codex,codex-host,opus
 ```
 
-Without `REX_PACK_LIVE=1` the script prints these instructions and exits 0. It builds `dist/`
-first, works only inside a fresh `mkdtemp` folder, and never edits tracked files.
+Without `REX_PACK_LIVE=1` the script prints instructions and exits 0. The command builds
+`dist/` first. The script uses a temporary working directory and the configured job store.
 
 | Flag | Checks |
 |---|---|
-| (always) | `rex whoami --json` (inside Rex), `workers --check`, `usage --json` validated with `UsageReportSchema` |
-| `--update-dry-run` | `update --local --dry-run --json` returns a dry-run plan |
-| `--http-mcp` | `mcp --http` with a `0600` token file: 401 without a token, real SDK client, `help` equals `SKILL.md`, `workers`, `usage`, clean exit on `SIGTERM` |
-| `--workers a,b` | `run -w <worker> --trust` in a temp folder: exit 0, `Model:` line, `LIVE_OK` written, pane closed, `cleanup --done` |
-
-`--workers` starts real turns and uses each worker's quota. Every check's output is scanned
-with `redactSecrets` and fails if it holds anything credential-shaped.
+| (always) | `doctor --json` with conclusive probes, `rex whoami --json` inside Rex, `workers --check`, `usage --json` validated with `UsageReportSchema` |
+| `--update-dry-run` | `update --local --dry-run --json` returns a plan |
+| `--http-mcp` | Server with a `0600` token file, 401 without a token, authenticated SDK client, `help` matches `SKILL.md`, `workers`, `usage`, clean exit on `SIGTERM` |
+| `--workers a,b` | `run --keep --trust` in a temp folder, exit 0, `Model:` line, `LIVE_OK`, `result` closes the recorded pane, Rex confirms it is gone, `cleanup --done` |
 
 ## Read the receipt
 
-Each run writes `.agent-artifacts/reduce-reuse-recycle/live-verify.json` (git-ignored):
+Each run replaces `.agent-artifacts/reduce-reuse-recycle/live-verify.json` (git-ignored).
+Save a copy before switching servers. Check `rex.cli`, `rex.server`, `rex.capabilities` and
+`rex.pane` for the detected paths. `workerRuns` records the transport each job actually
+used. A capability probe alone does not verify a worker turn.
 
-```json
-{
-  "timestamp": "2026-12-06T06:31:22.412Z",
-  "gitSha": "5de891c...",
-  "flags": { "httpMcp": true, "updateDryRun": true, "workers": [] },
-  "passed": 11,
-  "failed": 0,
-  "checks": [{ "name": "mcp help matches SKILL.md", "ok": true, "ms": 8, "detail": "ok" }]
-}
-```
-
-The script exits 1 if any check failed. Paste the `passed`/`failed` line, or the failing
-checks, into the PR's testing section.
-
-## Agent-driven runs
-
-An agent running inside a Rex pane can run the suite itself: run the command above, read the
-receipt, and report `gitSha`, the pass count, and any failing `detail`. Pick `--workers` from the
-workers `workers --check` reports as `signed_in`.
+Report the timestamp, `gitSha`, `gitDirty`, platform, Node version, flags, pass count and any
+failed checks in the PR. Use a clean commit for release verification so the receipt identifies
+the tested code. The script exits 1 on failure. Keep failed receipts when retrying and update the table only
+with the coverage you verified.

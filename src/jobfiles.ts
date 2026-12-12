@@ -18,7 +18,7 @@ export async function saveScreen(rex: Rex, job: JobDir, block: string | null, op
   try {
     const deadline = Math.min(Date.now() + CAPTURE_MS, opts.deadline ?? Number.POSITIVE_INFINITY);
     const capture = (stop: AbortSignal) =>
-      rex.screen(block, { signal: stop, timeoutMs: Math.max(1, deadline - Date.now()) });
+      rex.screen(block, { area: "scrollback", signal: stop, timeoutMs: Math.max(1, deadline - Date.now()) });
     const read = await raceRead(capture, { deadline, ...(opts.signal ? { signal: opts.signal } : {}) });
     if (read === null) return false;
     const staging = mkdtempSync(join(dirname(job.job_dir), ".screen-"));

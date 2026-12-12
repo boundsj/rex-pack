@@ -47,6 +47,10 @@ $RP workers
 only if it runs (a version-manager shim for another Node version won't), and `realpath` resolves a
 symlinked skill folder so the fallback lands in the repo's `dist/`.
 
+Use `$RP doctor --json` to check Rex CLI and server versions and pane capabilities without
+starting a server or a worker. Stable fallback is expected. A null capability means the probe
+was inconclusive. Check the connection before recommending an upgrade.
+
 `workers` lists built-in and saved workers, whether each CLI is installed, and its model.
 `neon` and `gemini` mean `agy`. Use `$RP workers --check` to check Claude, Codex, agy, Grok, and
 Muse sign-in without sending a prompt; OpenCode reports `unverified` because ACP auth does not prove

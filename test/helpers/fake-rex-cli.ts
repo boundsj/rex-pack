@@ -290,6 +290,8 @@ function cli(dir: string) {
   if (verb === "api call" && words[2] === "server.status")
     return world.up ? out({ pid: process.pid }) : fail(1, "no server");
   if (!world.up) return fail(1, "Rex Server is not running");
+  if (verb === "api describe" && words[2] === "com.superlogical.terminal.format")
+    return out({ invoke: { method: words[2] }, args_schema: { properties: { format: { type: "string" } } } });
   const target = command[0] ?? words.at(-1) ?? "";
   const live = (b: string | undefined) => (b && world.blocks[b] && !world.blocks[b].closed ? world.blocks[b] : null);
   const findSession = (t: string) =>
@@ -363,6 +365,15 @@ function cli(dir: string) {
     const block = flags["-b"] ?? "";
     const b = live(block);
     if (!b) return fail(3, "block not found");
+    if (words[2] === "format") return out({ content: readScreen(dir, block).split("\n").slice(-24).join("\n") });
+    if (words[2] === "input") {
+      const { parts } = JSON.parse(stdin ?? "{}");
+      if (parts?.length !== 2 || typeof parts[0].paste !== "string" || parts[1].key !== "enter")
+        return fail(4, "expected paste and Enter");
+      const input = `${parts[0].paste}\n`;
+      appendFileSync(join(paneDir(dir, block), "input"), input);
+      return out({ bytes_written: Buffer.byteLength(input) });
+    }
     if (words[2] === "program_status") return out({ records: b.status });
     if (words[2] === "process") {
       const pane = readJson<{ child?: number }>(join(paneDir(dir, block), "pane.json"), {});

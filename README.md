@@ -15,6 +15,15 @@
 > rex-pack is an independent project. It is not made by, affiliated with, or endorsed by
 > Superlogical, the makers of Rex.
 
+## Rex compatibility
+
+Use Rex stable. We tested Rex Server 1.0.1 with the standard pane controls. On servers that
+support them, rex-pack reads just the active screen and can paste a prompt and press Enter in
+one request. Preview is optional.
+
+Run `rex-pack doctor` to see your CLI and server versions and which pane controls are available.
+See [live verification](docs/live-verification.md) for tested versions and coverage.
+
 ## 🚀 Set it up: paste this to your agent
 
 Open your coding agent (Claude Code, Codex, or similar) **inside a Rex terminal** and paste:
@@ -246,6 +255,7 @@ knows a job is finished. rex-pack adds that for Pi with a small extension.
 Agents do this for you, but it's all plain commands:
 
 ```sh
+rex-pack doctor                                       # Rex versions and pane controls
 rex-pack workers --check                              # who's in the pack, and signed in
 A=$(rex-pack launch -w claude -t "…" | jq -r .id)       # runs in the current directory
 B=$(rex-pack launch -w agy -d ../wt-b --trust -t "…" | jq -r .id)   # or in another folder

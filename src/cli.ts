@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
 import { z } from "zod";
 import { Approvals, loadConfig } from "./config.ts";
+import { doctor, formatDoctor } from "./doctor.ts";
 import { runInstallCli } from "./install-cli.ts";
 import { type McpCliDeps, runMcp } from "./mcp/cli.ts";
 import * as ops from "./ops.ts";
@@ -83,6 +84,7 @@ const HELP_DOC: HelpDoc = {
         cmd("wt", "NAME [--from REF] [--no-cd] [-- CMD...]", "Enter or create a git worktree (`rex-pack wt --help`)."),
         cmd("wt", "list | cleanup [NAME] | init zsh", "List, clean up, or install zsh auto-cd."),
         cmd("stack", "init | add | status | list", "Stacked PRs, one worktree per step (`rex-pack stack --help`)."),
+        cmd("doctor", "[--json]", "Check Rex versions and pane features without starting a server."),
         cmd("usage", "[WORKER...] [--json] [--no-color]", "Remaining quota per worker (5-hour, weekly, model)."),
         cmd("update", "[--local | --hosts LIST] [--dry-run] [--yes]", "Update agent CLIs and Rex Server."),
         cmd("install-cli", "[--dir DIR] [--force] [--dry-run] [--json]", "Install a Node-pinned rex-pack launcher."),
@@ -380,6 +382,12 @@ const LOCAL = { needsRexBlock: false } as const;
 const JOBS = { positionals: true, needsRexBlock: true } as const;
 
 const COMMANDS: Record<string, Command> = {
+  doctor: command({ ...LOCAL, options: { json: B } }, async (io, { values }) => {
+    const report = await doctor(io.deps.env);
+    if (values.json) io.print(report);
+    else io.stdout.write(`${formatDoctor(report)}\n`);
+    return report.cli && report.server ? 0 : 1;
+  }),
   workers: command({ ...LOCAL, aliases: ["providers"], options: { check: B } }, async (io, { values }) =>
     io.print(await ops.inspectWorkers(io.readConfig(), { check: values.check === true })),
   ),

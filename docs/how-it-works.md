@@ -21,8 +21,11 @@ pieces, all through the `rex` command:
 | Program Status Protocol | Agents running in Rex report their own state: idle, working, done, blocked, or error, plus *why* they're blocked (a permission, a question, sign-in). rex-pack reads it with `rex block call program_status`. This is how a pane worker's turn is known to be over without guessing from the screen. |
 | `rex events` | A live stream of status changes for the session. `wait` follows it instead of polling. |
 | `rex block call process` | Whether the worker's process is still alive, so a crash shows up as `exited`, not as a worker that never finishes. |
-| `rex send` and `rex send-key` | Types the brief into a pane worker and answers its folder-trust prompt, when you allow it. |
-| `rex capture` | Saves the worker's screen to `screen.txt` when something goes wrong, so you can see what it saw. |
+| `rex api describe` | Checks the server's schemas for active screen reads and atomic input. A failed screen probe is retried on a later read. |
+| `rex block call format` | Reads the active screen with soft wraps joined to check readiness, dialogs and activity. |
+| `rex block call input -` | Takes JSON on stdin and sends the prompt as a paste followed by Enter in one write. |
+| `rex send` and `rex send-key` | If Rex lacks active-screen reads or atomic input, types the prompt, checks for its echo, then presses Enter. Separate key presses also handle authorized trust and write prompts. |
+| `rex capture` | Includes scrollback for diagnostics. rex-pack saves the last 400 lines to `screen.txt`. This command also supplies live reads when active area support is unavailable. |
 | `rex block close` | Closes a finished worker's pane. |
 
 A worker must report its status to Rex for the pane path to work. Claude Code, Codex, agy, grok,
@@ -70,8 +73,11 @@ The host writes everything to an event log, `~/.local/state/rex-pack/hosts/<id>/
 every folder the worker can write to, so a worker can't rewrite its own history.
 
 **Pane.** For agents with no structured mode, rex-pack runs the agent's normal app in the pane. It
-gets past the folder-trust prompt when you pass `--trust`, types the brief with `rex send`, and
-follows the agent's Rex status until the turn is over. Pi works this way today. Any
+handles folder trust when you pass `--trust`, submits the brief and follows the agent's Rex status
+until the turn is over. Before atomic submission, rex-pack checks the active screen for a dialog
+even if the worker reports idle. If it cannot confirm the screen, it leaves the prompt unsent.
+If Rex does not confirm the write, check the pane before retrying. rex-pack does not resend it.
+Pi works this way today. Any
 structured worker that has a pane form (including agy) can be switched to it with
 `rex-pack config set WORKER.transport pane`.
 

@@ -1,8 +1,17 @@
 // The Rex calls rex-pack makes, all through the documented `rex` CLI, behind one interface so tests can fake Rex.
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
+import * as terminal from "./protocol/terminal.ts";
+import {
+  probeTerminal,
+  type RexCallOptions,
+  type RexProcessOptions,
+  type RunOptions,
+  type RunResult,
+  run,
+} from "./sys/rex-command.ts";
 
 const optionalStrings = <K extends string>(...keys: K[]) =>
   Object.fromEntries(keys.map((key) => [key, z.string().optional()])) as Record<K, z.ZodOptional<z.ZodString>>;
@@ -25,14 +34,14 @@ export interface OpenPane {
   session?: string; // the Rex session (`session:<id>`) the job last ran in, preferred when resuming it
 }
 
-/** Bounds for a read-only query: on abort or timeout the `rex` child is killed and reaped before it settles. */
-type RexCallOptions = { signal?: AbortSignal; timeoutMs?: number };
-
 export interface Rex {
   open(o: OpenPane): Promise<string>;
   status(block: string): Promise<StatusRecord | null>; // the pane's root status record, or null if none
   alive(block: string, opts?: RexCallOptions): Promise<boolean | null>; // null if the process query failed
-  screen(block: string, opts?: RexCallOptions): Promise<string>; // screen and scrollback, soft wraps joined
+  /** Soft wraps joined. Defaults to active with history fallback. An explicit area must be honored. */
+  screen(block: string, opts?: RexCallOptions & { area?: "active" | "scrollback" }): Promise<string>;
+  /** Read-only capability check. Only null permits the legacy type/poll/Enter path. */
+  prepareSubmit?(block: string, text: string): Promise<(() => Promise<void>) | null>;
   type(block: string, text: string): Promise<void>;
   key(block: string, key: string): Promise<void>;
   close(block: string): Promise<void>;
@@ -45,11 +54,6 @@ export interface Rex {
   workerTab?: boolean;
   workerParent?: string | null;
 }
-
-type RexProcessOptions = { env?: NodeJS.ProcessEnv; rexBin?: string };
-
-type RunOptions = RexCallOptions & RexProcessOptions;
-type RunResult = { code: number; stdout: string; stderr: string };
 
 /** The env without REX_SESSION and REX_BLOCK, so `rex` resolves block IDs across every session. */
 function sanitizedRexEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -112,31 +116,6 @@ export async function raceRead<T>(
 const ignore = (): undefined => undefined;
 const box = <T>(value: T) => ({ value });
 
-const EXEC_BOUNDS = { maxBuffer: 64 << 20, killSignal: "SIGKILL" as const };
-
-/** Run `rex`. A cancelled child is SIGKILLed and reported as failed; this settles only once the child exited. */
-function run(args: string[], input?: string, opts: RunOptions = {}): Promise<RunResult> {
-  return new Promise((resolve) => {
-    let result: RunResult | null = null;
-    let exited = false;
-    const finish = (): void => {
-      if (result && (exited || child.pid === undefined)) resolve(result);
-    };
-    const { env, signal, timeoutMs } = opts;
-    const timeout = timeoutMs === undefined ? {} : { timeout: Math.max(1, Math.min(timeoutMs, MAX_TIMER_MS)) };
-    const bounds = { ...EXEC_BOUNDS, ...timeout, ...(env && { env }), ...(signal && { signal }) };
-    const child = execFile(opts.rexBin ?? "rex", args, bounds, (err, stdout, stderr) => {
-      result = { code: err ? (typeof err.code === "number" ? err.code : 1) : 0, stdout, stderr };
-      finish();
-    });
-    child.once("exit", () => {
-      exited = true;
-      finish();
-    });
-    if (input !== undefined) child.stdin?.end(input);
-  });
-}
-
 const failure = (what: string, r: RunResult) => new Error(`rex ${what} failed: ${r.stderr.trim() || `exit ${r.code}`}`);
 
 async function ok(args: string[], input?: string, opts?: RunOptions): Promise<string> {
@@ -188,6 +167,7 @@ export function cliRex(session: string, proc: RexProcessOptions = {}): Rex {
   const with_ = (opts?: RexCallOptions): RunOptions => ({ ...proc, ...opts });
   const inspect = async (block: string, opts?: RexCallOptions) =>
     (await run(["block", "inspect", block], undefined, with_(opts))).code;
+  let active: boolean | undefined;
   return {
     async open(o) {
       if (o.workerSession) return workerPane({ ...proc, env: sanitizedRexEnv(proc.env) }, o.workerSession, o);
@@ -206,7 +186,38 @@ export function cliRex(session: string, proc: RexProcessOptions = {}): Rex {
       const p = parseReply(r.stdout, "process") as { last_exit?: unknown; child?: unknown } | null;
       return p === null || typeof p !== "object" ? null : p.last_exit == null && p.child != null;
     },
-    screen: (block, opts) => ok(["capture", "-b", block, "--trim", "--unwrap"], undefined, with_(opts)),
+    async screen(block, { area, ...opts } = {}) {
+      const scrollback = area === "scrollback";
+      if (!scrollback && active === undefined) {
+        const start = Date.now();
+        const supported = await probeTerminal("format", with_(opts));
+        opts.signal?.throwIfAborted();
+        if (opts.timeoutMs !== undefined) {
+          opts.timeoutMs -= Date.now() - start;
+          if (opts.timeoutMs <= 0) throw new Error("Rex screen query timed out");
+        }
+        active ??= supported;
+      }
+      if (area === "active" && !active) throw new Error("Rex could not confirm active screen support");
+      const bounds = with_(opts);
+      if (scrollback || !active) return ok(["capture", "-b", block, "--trim", "--unwrap"], undefined, bounds);
+      const raw = await ok(["block", "call", "-b", block, "format", terminal.activeArea], undefined, bounds);
+      return terminal.screenContent(parseReply(raw, "format"));
+    },
+    async prepareSubmit(block, text) {
+      const inputSupported = await probeTerminal("input", proc);
+      if (!inputSupported) return null;
+      if (active === undefined) {
+        const supported = await probeTerminal("format", proc);
+        active ??= supported;
+      }
+      if (!terminal.canSubmit(active, inputSupported)) return null;
+      return async () => {
+        const input = terminal.pasteAndEnter(text);
+        const r = await run(["block", "call", "-b", block, "input", "-"], input, proc);
+        terminal.checkSubmission(r.code, parseReply(r.stdout));
+      };
+    },
     // Through stdin, so text that starts with "-" is not read as an option.
     type: async (block, text) => void (await ok(["send", "-b", block], text, with_())),
     key: async (block, key) => void (await ok(["send-key", "-b", block, key], undefined, with_())),

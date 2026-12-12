@@ -6,11 +6,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { suite, type TestContext, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { saveScreen, screenPath } from "../../src/jobfiles.ts";
 import { cliRex } from "../../src/rex.ts";
-import { Job } from "../../src/store.ts";
+import { Job, Store } from "../../src/store.ts";
 import { PaneTransport } from "../../src/transports/pane.ts";
 import { probePaneActivity } from "../../src/transports/pane-activity.ts";
-import { type Dispatch, PromptStopped, realClock } from "../../src/transports/pane-driver.ts";
+import {
+  type Dispatch,
+  enterMayHaveLanded,
+  PromptNotSent,
+  PromptStopped,
+  realClock,
+  send,
+} from "../../src/transports/pane-driver.ts";
 import { resolveWorker } from "../../src/workers.ts";
 import { fakeRexCli } from "../helpers/fake-rex-cli.ts";
 
@@ -209,8 +217,228 @@ async function until(check: () => boolean, what: string): Promise<void> {
   assert.fail(`timed out waiting for ${what}`);
 }
 
+function advertise(fake: ReturnType<typeof fakeRexCli>, method: "format" | "input") {
+  const name = `com.superlogical.terminal.${method}`;
+  const properties =
+    method === "format"
+      ? { area: { properties: { from: {} } } }
+      : { parts: { items: { properties: { paste: {}, key: {} } } } };
+  const stdout = JSON.stringify({ invoke: { method: name }, args_schema: { properties } });
+  fake.update((w) => w.force.push({ prefix: ["api", "describe", name, "--json"], code: 0, stdout }));
+}
+
 // Each test has its own fake Rex and panes, so they run side by side.
-suite("pane driver", { concurrency: true }, () => {
+// Each poll spawns a fake Rex process. Bound the load so polls can finish within their deadlines.
+suite("pane driver", { concurrency: 4 }, () => {
+  test("live polls use the active area, diagnostics keep history, and input submits once over stdin", async (t) => {
+    const r = rig(t);
+    advertise(r.fake, "format");
+    advertise(r.fake, "input");
+    const j = r.newJob("agy");
+    assert.equal((await r.launch(j)).ok, true);
+    const block = j.job.block_id!;
+    const polls = r.fake.calls().filter((c) => c.args[4] === "format");
+    assert.ok(polls.length >= 2);
+    assert.deepEqual(JSON.parse(polls[0]!.args[5]!), {
+      format: "text",
+      trim: true,
+      unwrap: true,
+      area: { from: { tag: "active", x: 0, y: 0 } },
+    });
+    assert.ok(!r.fake.calls().some((c) => c.args[0] === "capture"));
+    const rex = r.rexFor();
+    assert.doesNotMatch(await rex.screen(block), /Booting/);
+    assert.equal(await saveScreen(rex, j.job, block), true);
+    assert.match(readFileSync(screenPath(j.job), "utf8"), /Booting/);
+
+    r.fake.clearCalls();
+    await r.send(j, "--flag\nnext\tline");
+    await until(() => j.events().some((e) => e.ev === "submit"), "atomic submission");
+    assert.ok(r.gate.checkedInside());
+    const calls = r.fake.calls();
+    const writes = calls.filter((c) => c.args.includes("input"));
+    assert.deepEqual(
+      writes.map((c) => c.args),
+      [["block", "call", "-b", block, "input", "-"]],
+    );
+    assert.deepEqual(JSON.parse(writes[0]!.stdin!), { parts: [{ paste: "--flag next line" }, { key: "enter" }] });
+    assert.ok(!calls.some((c) => ["capture", "send", "send-key"].includes(c.args[0]!)));
+    const checks = calls.filter((c) => c.args[4] === "format");
+    assert.equal(checks.length, 1);
+    assert.ok(calls.indexOf(checks[0]!) < calls.indexOf(writes[0]!));
+    assert.deepEqual(
+      j
+        .events()
+        .filter((e) => e.ev === "submit")
+        .map((e) => e.text),
+      ["--flag next line"],
+    );
+  });
+
+  test("a transient format probe failure is retried until the schema is known", async (t) => {
+    const r = rig(t);
+    const block = r.fake.addSession().blockId;
+    const rex = r.rexFor();
+    advertise(r.fake, "format");
+    const prefix = ["api", "describe", "com.superlogical.terminal.format"];
+    for (const reply of [
+      { code: 1, stdout: "" },
+      { code: 0, stdout: "{}" },
+    ]) {
+      r.fake.update((w) => w.force.unshift({ prefix, ...reply }));
+      await rex.screen(block);
+      r.fake.update((w) => w.force.shift());
+    }
+    await rex.screen(block);
+    await rex.screen(block);
+    const calls = r.fake.calls();
+    assert.equal(calls.filter((c) => c.args[0] === "api").length, 3);
+    assert.equal(calls.filter((c) => c.args[4] === "format").length, 2);
+  });
+
+  test("idle status cannot submit into an approval or trust dialog or an uncertain screen", async (t) => {
+    const r = rig(t);
+    advertise(r.fake, "format");
+    advertise(r.fake, "input");
+    const j = r.newJob("agy");
+    assert.equal((await r.launch(j)).ok, true);
+    const block = j.job.block_id!;
+    r.fake.setStatus(block, [{ app: "antigravity", state: "idle" }]);
+    const prefix = ["block", "call", "-b", block, "format"];
+    const reply = (content: string) => ({ code: 0, stdout: JSON.stringify({ content }) });
+    r.fake.clearCalls();
+    for (const result of [
+      reply("Do you want to create result.md?\n❯ 1. Yes\n  2. No"),
+      reply("Do you trust the files in this folder?\n/project\n› Trust and continue"),
+      reply("Allow this operation? (y/n)"),
+      reply("Continue (Y/n)?"),
+      reply("Enter to confirm · Esc to cancel"),
+      reply("❯ 1. Yes\n  2. No\nEsc to cancel · Tab to amend"),
+      reply("Press enter to confirm or esc to cancel"),
+      reply("│ Press Enter to confirm or Esc to go back │\n╰─────╯"),
+      reply(""),
+      { code: 1, stdout: "", stderr: "private prompt" },
+      { code: 0, stdout: "private prompt" },
+      { code: 0, stdout: JSON.stringify({ content: "ready", id: 42 }) },
+    ]) {
+      r.fake.update((w) => w.force.unshift({ prefix, ...result }));
+      await assert.rejects(r.send(j, "private prompt"), (e) => {
+        assert.ok(e instanceof PromptNotSent && !enterMayHaveLanded(e));
+        assert.doesNotMatch(e.message + e.safeMessage, /private prompt/);
+        return true;
+      });
+    }
+    assert.ok(
+      !r.fake.calls().some((c) => c.args[4] === "input" || c.args[0]?.startsWith("send") || c.args[0] === "capture"),
+    );
+    const transcript =
+      "Do you want to see an example?\n❯ 1. Yes\n2. No\nEsc to cancel · Tab to amend\n> \n? for shortcuts";
+    r.fake.update((w) => w.force.unshift({ prefix, ...reply(`${transcript}\nYou can use Esc to cancel`) }));
+    await r.send(j, "report");
+    await until(() => j.events().some((e) => e.ev === "submit"), "ordinary transcript allowed");
+  });
+
+  test("a partial live reply cannot supply approval evidence or fall back to stale history", async (t) => {
+    const r = rig(t);
+    advertise(r.fake, "format");
+    const block = r.fake.addSession().blockId;
+    const stdout = JSON.stringify({ content: "Do you want to create result.md?\n❯ 1. Yes", id: 1 });
+    r.fake.update((w) => w.force.push({ prefix: ["block", "call", "-b", block, "format"], code: 0, stdout }));
+    await assert.rejects(r.rexFor().screen(block), /incomplete/);
+    assert.ok(!r.fake.calls().some((c) => c.args[0] === "capture"));
+  });
+
+  test("format support alone keeps the legacy send, live echo check and Enter", async (t) => {
+    const r = rig(t);
+    advertise(r.fake, "format");
+    const j = r.newJob("agy");
+    assert.equal((await r.launch(j)).ok, true);
+    r.fake.clearCalls();
+    await r.send(j, "-legacy");
+    const calls = r.fake.calls();
+    assert.deepEqual(
+      calls.filter((c) => c.args[0] === "send").map((c) => c.stdin),
+      ["-legacy"],
+    );
+    assert.ok(calls.some((c) => c.args[4] === "format"));
+    assert.ok(!calls.some((c) => c.args[4] === "input"));
+    assert.equal(r.keysTo(j.job.block_id!).length, 1);
+  });
+
+  test("input without format.area keeps the legacy send, capture echo check and Enter", async (t) => {
+    const r = rig(t);
+    advertise(r.fake, "input");
+    const name = "com.superlogical.terminal.format";
+    const stdout = JSON.stringify({ invoke: { method: name }, args_schema: { properties: { trim: {} } } });
+    r.fake.update((w) => w.force.push({ prefix: ["api", "describe", name, "--json"], code: 0, stdout }));
+    const j = r.newJob("agy");
+    assert.equal((await r.launch(j)).ok, true);
+    r.fake.clearCalls();
+    await send(r.rexFor(), j.job.block_id!, "report", "agy");
+    const calls = r.fake.calls();
+    const probe = calls.findIndex((c) => c.args[2] === name);
+    assert.ok(probe >= 0 && probe < calls.findIndex((c) => c.args[0] === "send"));
+    assert.deepEqual(
+      calls.filter((c) => c.args[0] === "send").map((c) => c.stdin),
+      ["report"],
+    );
+    assert.ok(calls.some((c) => c.args[0] === "capture"));
+    assert.ok(!calls.some((c) => c.args[4] === "input" || c.args[4] === "format"));
+    assert.equal(r.keysTo(j.job.block_id!).length, 1);
+  });
+
+  test("a stop inside dispatch prevents the entire atomic submission", async (t) => {
+    const r = rig(t);
+    advertise(r.fake, "format");
+    advertise(r.fake, "input");
+    const j = r.newJob("agy");
+    assert.equal((await r.launch(j)).ok, true);
+    let stopped = false;
+    const dispatch: Dispatch = (work) => {
+      stopped = true;
+      return work();
+    };
+    await assert.rejects(
+      send(r.rexFor(), j.job.block_id!, "report", undefined, realClock, () => stopped, dispatch),
+      PromptNotSent,
+    );
+    assert.ok(!r.fake.calls().some((c) => c.args.includes("input") || c.args[0]?.startsWith("send")));
+  });
+
+  test("failed or malformed atomic replies remain uncertain without a second write", async (t) => {
+    const r = rig(t);
+    advertise(r.fake, "format");
+    advertise(r.fake, "input");
+    const j = r.newJob("agy");
+    assert.equal((await r.launch(j)).ok, true);
+    const block = j.job.block_id!;
+    const store = new Store(":memory:");
+    t.after(() => store.close());
+    store.insert({ ...j.job, status: "done" });
+    const ctx = { store, rex: r.rexFor(), stateDir: r.root, parentBlock: j.job.parent_block, config: {} };
+    for (const result of [
+      { code: 1, stdout: "", stderr: "connection lost: private prompt" },
+      { code: 0, stdout: "private prompt" },
+      { code: 0, stdout: "{}" },
+    ]) {
+      r.fake.update((w) => w.force.unshift({ prefix: ["block", "call", "-b", block, "input"], ...result }));
+      r.fake.clearCalls();
+      const before = store.get(j.job.id);
+      await assert.rejects(r.transport.submit(ctx, before, "private prompt", null, true), (e) => {
+        assert.ok(e instanceof Error && enterMayHaveLanded(e));
+        assert.doesNotMatch(e.message, /private prompt/);
+        return true;
+      });
+      const pending = store.get(j.job.id).pending_command_id;
+      assert.ok(pending && pending !== before.pending_command_id);
+      const writes = r.fake.calls().filter((c) => c.args.includes("input") || c.args[0]?.startsWith("send"));
+      assert.deepEqual(
+        writes.map((c) => c.args),
+        [["block", "call", "-b", block, "input", "-"]],
+      );
+    }
+  });
+
   test("startup waits for the ready footer before anything is typed", async (t) => {
     const r = rig(t);
     const j = r.newJob("agy", { footerDelayMs: 1200 });
@@ -273,6 +501,8 @@ suite("pane driver", { concurrency: true }, () => {
 
   test("a write prompt inside the job folder is approved once; one outside is left to the user", async (t) => {
     const r = rig(t);
+    advertise(r.fake, "format");
+    advertise(r.fake, "input");
     const j = r.newJob("agy");
     assert.equal((await r.launch(j)).ok, true);
     const inside = join(j.job.job_dir, "result.md");

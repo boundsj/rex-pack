@@ -138,6 +138,45 @@ const enterUncertain = new WeakSet<object>();
 /** Whether `error` came from the submitting Enter itself, so the prompt may have been delivered. */
 export const enterMayHaveLanded = (error: unknown) => typeof error === "object" && !!error && enterUncertain.has(error);
 
+const dialogLine = (line: string) => line.replace(/^[\s│|]+|[\s│|]+$/g, "");
+const CANCEL_HINT = /^(?:Press )?(?:Enter to confirm or )?Esc to (?:cancel|go back)$/i;
+
+async function checkInput(rex: Rex, block: string): Promise<void> {
+  const screen = await rex.screen(block, { area: "active", timeoutMs: PROBE_MS }).catch(() => null);
+  if (!screen?.trim()) throw new PromptNotSent("could not read the active screen, so the prompt was not sent");
+  // Old choices can remain above new output. Only the bottom dialog can receive Enter.
+  for (const raw of screen.trimEnd().split("\n").slice(-12).reverse()) {
+    const line = dialogLine(raw);
+    if (!line || BORDER_LINE.test(line)) continue;
+    const selected = /^[❯>›⟩]/.test(line) && (SELECTED_OPTION.test(line) || TRUST_SELECTED.test(line));
+    const cancel = line.split(/[·•]/).some((hint) => CANCEL_HINT.test(hint.trim()));
+    if (selected || /\(y\/n\)\s*[?:]?$/i.test(line) || cancel) {
+      throw new PromptNotSent("the worker is showing a dialog, so the prompt was not sent");
+    }
+    if (!OPTION_LINE.test(line)) break;
+  }
+}
+
+async function submit(
+  guard: Guard,
+  clock: Clock,
+  press: () => Promise<void>,
+  check?: () => Promise<void>,
+): Promise<number | null> {
+  return guarded(guard, null, async () => {
+    if (check) await check();
+    const at = clock.now();
+    try {
+      await press();
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+      enterUncertain.add(failure);
+      throw failure;
+    }
+    return at;
+  });
+}
+
 export async function send(
   rex: Rex,
   block: string,
@@ -152,6 +191,7 @@ export async function send(
   if (!flat) throw new Error("empty prompt");
   if (flat.startsWith("!")) throw refuse("'!': the agent would run it as a shell command");
   if (kind === "claude" && /^\d/.test(flat)) throw refuse("a digit (claude would take it as a survey rating)");
+  const atomic = await rex.prepareSubmit?.(block, flat);
   const alive = await rex.alive(block).catch(() => null);
   if (alive === false) throw new Error("the worker has exited");
   const unconfirmed = `${UNREACHABLE}; could not confirm that the worker is running, so the prompt was not sent`;
@@ -163,20 +203,19 @@ export async function send(
   const during = "pane workers can't take input during a turn. Wait for it to end, then send again";
   if (busy || rec?.state === "blocked") throw new Error(`the worker is ${rec?.state}; ${during}`);
   if (isStopped?.()) throw new PromptNotSent(STOPPED_NOT_SENT);
+  const guard = { isStopped, dispatch };
+  if (atomic) {
+    const at = await submit(guard, clock, atomic, () => checkInput(rex, block));
+    if (at === null) throw new PromptNotSent(STOPPED_NOT_SENT);
+    return at;
+  }
   await rex.type(block, flat);
   const probe = squeeze(flat).slice(-20);
   for (let i = 0; i < 8; i++) {
     await clock.sleep(400);
     const screen = squeeze(await rex.screen(block));
     if (!screen.includes(probe) && !/\[Pasted (Content|text)/.test(screen)) continue;
-    const at = await guarded({ isStopped, dispatch }, null, async () => {
-      const t = clock.now();
-      await rex.key(block, "enter").catch((error) => {
-        if (typeof error === "object" && error !== null) enterUncertain.add(error);
-        throw error;
-      });
-      return t;
-    });
+    const at = await submit(guard, clock, () => rex.key(block, "enter"));
     if (at === null) throw new PromptStopped("the job was stopped while its prompt was typed, so it was not submitted");
     return at;
   }
@@ -316,8 +355,7 @@ const namesExactFile = (text: string, name: string) =>
 
 /** Whether the last selected option is "1. Yes" under a question (wrapped lines joined) to write that exact file. */
 const showsYes = (screen: string, path: string) => {
-  const trim = (l: string) => l.replace(/^[\s│|]+|[\s│|]+$/g, "");
-  const lines = screen.split("\n").slice(-30).map(trim);
+  const lines = screen.split("\n").slice(-30).map(dialogLine);
   const selected = lines.findLastIndex((l) => SELECTED_OPTION.test(l));
   if (selected < 0 || !SELECTED_YES.test(lines[selected] ?? "")) return false;
   const qEnd = lines.slice(0, selected).findLastIndex((l, i) => i >= selected - 8 && l.endsWith("?"));

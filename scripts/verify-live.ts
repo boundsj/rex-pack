@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { DoctorReport } from "../src/doctor.ts";
 import { redactSecrets } from "../src/secrets.ts";
 import { UsageReportSchema } from "../src/usage/types.ts";
 
@@ -39,6 +40,8 @@ const workers = (flags.workers ?? "")
 
 type Check = { name: string; ok: boolean; ms: number; detail: string };
 const checks: Check[] = [];
+let rex: DoctorReport | null = null;
+const workerRuns: Array<{ worker: string; transport: "host" | "pane" }> = [];
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-live-")));
 const childEnv = { ...process.env };
 delete childEnv.REX_PACK_MCP_TOKEN;
@@ -98,6 +101,14 @@ async function freePort(): Promise<number> {
 }
 
 async function preflight(): Promise<void> {
+  await check("doctor --json", async () => {
+    const result = await cli(["doctor", "--json"]);
+    assertNoSecrets("doctor", result.stdout + result.stderr);
+    rex = JSON.parse(result.stdout) as DoctorReport;
+    assert(result.code === 0 && rex.cli && rex.server && rex.pane, "Rex CLI or server unavailable");
+    assert(rex.capabilities.activeArea !== null && rex.capabilities.input !== null, "incomplete terminal probes");
+    return `CLI ${rex.cli.version}, server ${rex.server.version}, ${rex.pane.capture}, ${rex.pane.submit}`;
+  });
   if (process.env.REX_BLOCK) {
     await check("rex whoami --json", async () => {
       const r = await exec("rex", ["whoami", "--json"]);
@@ -202,12 +213,17 @@ async function httpMcp(): Promise<void> {
 
 async function workerRoundTrip(worker: string): Promise<void> {
   const dir = mkdtempSync(join(scratch, `${worker}-`));
-  let job: { id?: string; block_id?: string | null } = {};
+  let job: { id?: string; block_id?: string | null; transport?: string } = {};
   await check(`run ${worker}`, async () => {
-    const r = await cli(["run", "-w", worker, "-d", dir, "--trust", "-t", TASK, "--timeout", "120s"], 240_000);
+    const r = await cli(
+      ["run", "--keep", "-w", worker, "-d", dir, "--trust", "-t", TASK, "--timeout", "120s"],
+      240_000,
+    );
     assertNoSecrets(`run ${worker}`, r.stdout + r.stderr);
     const split = r.stdout.indexOf("\n}\n");
     job = JSON.parse(split === -1 ? r.stdout : r.stdout.slice(0, split + 2));
+    assert(job.transport === "host" || job.transport === "pane", "job has no recognized transport");
+    workerRuns.push({ worker, transport: job.transport });
     const report = split === -1 ? "" : r.stdout.slice(split + 3);
     assert(r.code === 0, `exited ${r.code}: ${r.stderr.slice(0, 300)}`);
     assert(/^Model:/m.test(report), "report has no Model: line");
@@ -218,9 +234,12 @@ async function workerRoundTrip(worker: string): Promise<void> {
   });
   if (!job.id) return;
   await check(`run ${worker} closed its pane`, async () => {
-    if (!job.block_id) return "no pane recorded";
+    assert(job.block_id, "run --keep returned no pane ID");
+    const result = await cli(["result", job.id ?? ""]);
+    assertNoSecrets("result", result.stdout + result.stderr);
+    assert(result.code === 0, "result failed to collect the report");
     const r = await exec("rex", ["block", "inspect", "--autostart=false", "--json", "--", job.block_id]);
-    assert(r.code !== 0, `pane ${job.block_id} is still open`);
+    assert(r.code === 3, `could not confirm pane closure (inspect exited ${r.code})`);
     return undefined;
   });
   await check(`cleanup ${worker}`, async () => {
@@ -236,6 +255,7 @@ async function gitSha(): Promise<string | null> {
 }
 
 const sha = await gitSha();
+const status = await exec("git", ["-C", REPO, "status", "--porcelain"]);
 try {
   assert(existsSync(CLI), "dist/cli.js is missing; run npm run build");
   await preflight();
@@ -249,6 +269,10 @@ const failed = checks.filter((c) => !c.ok).length;
 const receipt = {
   timestamp: new Date().toISOString(),
   gitSha: sha,
+  gitDirty: status.code === 0 ? status.stdout.length > 0 : null,
+  platform: `${process.platform}-${process.arch}`,
+  rex,
+  workerRuns,
   node: process.version,
   flags: { httpMcp: flags["http-mcp"] === true, updateDryRun: flags["update-dry-run"] === true, workers },
   passed: checks.length - failed,
