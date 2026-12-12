@@ -115,17 +115,16 @@ function mergeGroup(members: TargetPlan[], busy: TargetPlan | null): TargetPlan 
 }
 
 function collapseSharedInstalls(targets: TargetPlan[], clis: Record<string, CliProbeInfo>): TargetPlan[] {
-  const groups = new Map<string, TargetPlan[]>();
-  for (const t of targets) {
-    const key = t.kind === "cli" && !t.customWrapper ? installKey(clis[t.targetId]) : null;
-    if (key !== null) groups.set(key, [...(groups.get(key) ?? []), t]);
-  }
+  const groups = Map.groupBy(targets, (t) =>
+    t.kind === "cli" && !t.customWrapper ? installKey(clis[t.targetId]) : null,
+  );
+  groups.delete(null);
   const drop = new Set<TargetPlan>();
   const replace = new Map<TargetPlan, TargetPlan>();
   for (const members of groups.values()) {
     const busy = members.find((t) => t.status === "skipped" && t.reason === "in_use") ?? null;
-    for (const method of new Set(members.filter((t) => t.status === "planned").map((t) => t.method))) {
-      const same = members.filter((t) => t.status === "planned" && t.method === method);
+    const planned = members.filter((t) => t.status === "planned");
+    for (const same of Map.groupBy(planned, (t) => t.method).values()) {
       if (same.length === 1 && busy === null) continue;
       replace.set(same[0]!, mergeGroup(same, busy));
       for (const r of same.slice(1)) drop.add(r);
