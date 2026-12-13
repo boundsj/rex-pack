@@ -193,6 +193,21 @@ esac`,
   script(join(bin, "claude-wrap"), `echo "claude-wrap $*" >>"$FAKE_ROOT/calls.log"; exec claude "$@"`);
 }
 
+// Linux dash needs the controlling terminal Rex provides for set -m. Keep the wrapper's
+// stdout and stderr on their original pipes so the PTY cannot merge or translate them.
+const SESSION_PTY = `
+import os, pty, sys
+out, err = os.dup(1), os.dup(2)
+pid, master = pty.fork()
+if pid == 0:
+    os.dup2(out, 1)
+    os.dup2(err, 2)
+    os.execv(sys.argv[1], sys.argv[1:])
+_, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status))
+`;
+const PTY_PREFIX = process.platform === "linux" ? ["python3", "-c", SESSION_PTY] : [];
+
 // The fake `rex`: a node script with its state in fake-rex.json and one file per temporary session.
 const FAKE_REX = String.raw`
 import { appendFileSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -233,7 +248,7 @@ else if (cmd === "server" && sub === "stop") {
 } else if (cmd === "hosts") print({ hosts: st.hosts });
 else if (cmd === "ls") print({ sessions: host === "local" ? local.sessions : sessions().filter((s) => s.host === host).map((s) => ({ session_id: s.id, label: s.label })) });
 else if (cmd === "new") {
-  const argv = args.slice(args.indexOf("--") + 1);
+  const argv = [...${JSON.stringify(PTY_PREFIX)}, ...args.slice(args.indexOf("--") + 1)];
   const id = "s" + Math.random().toString(36).slice(2, 10);
   const r = spawnSync(argv[0], argv.slice(1), { encoding: "utf8", env: { ...process.env, FAKE_REX_AS: host }, timeout: 120000 });
   writeFileSync(join(root, "sessions", id + ".json"), JSON.stringify({ id, host, label: args[1], out: r.stdout, code: r.status ?? 1 }));
@@ -590,7 +605,8 @@ test("ARCHIVE_SCRIPT verifies SHA-256, swaps atomically, and leaves the binary a
 });
 
 function wrapper(sb: Sandbox, nonce: string, secs: number, expectHost: string, cmd: string[]) {
-  const r = spawnSync("/bin/sh", ["-c", REMOTE_WRAPPER, "w", nonce, String(secs), sb.root, expectHost, ...cmd], {
+  const argv = [...PTY_PREFIX, "/bin/sh", "-c", REMOTE_WRAPPER, "w", nonce, String(secs), sb.root, expectHost, ...cmd];
+  const r = spawnSync(argv[0]!, argv.slice(1), {
     env: sb.env,
     encoding: "utf8",
     timeout: 60_000,
