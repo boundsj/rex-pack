@@ -11,6 +11,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmdirSync,
   rmSync,
   statSync,
@@ -107,7 +108,10 @@ function withWorld<T>(dir: string, fn: (world: World) => T): T {
   try {
     const world = readJson<World>(join(dir, "world.json"), {} as World);
     const out = fn(world);
-    writeFileSync(join(dir, "world.json"), JSON.stringify(world));
+    // Readers do not hold the writer lock. Publish only a complete snapshot.
+    const next = join(dir, `world-${process.pid}.tmp`);
+    writeFileSync(next, JSON.stringify(world));
+    renameSync(next, join(dir, "world.json"));
     return out;
   } finally {
     rmdirSync(lock);
