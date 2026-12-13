@@ -65,7 +65,7 @@ function codexApprovalArgs(approvals: Approvals, args: string[]): string[] {
       .trim()
       .replace(/^(['"])(.*)\1$/, "$2");
     if (key === "approval_policy") {
-      if (approvals === "ask" && setting !== "on-request") approvalConflict("Codex");
+      if (approvals === "ask" && setting !== "on-request" && setting !== "untrusted") approvalConflict("Codex");
       policySet = true;
     }
     if (key === "approvals_reviewer") {
@@ -77,7 +77,7 @@ function codexApprovalArgs(approvals: Approvals, args: string[]): string[] {
   if (approvals === "ask") {
     if (
       hasFlag(args, "--approve-for-me", "--full-auto", "--yolo", "--dangerously-bypass-approvals-and-sandbox") ||
-      policies.some((v) => v !== "on-request") ||
+      policies.some((v) => v !== "on-request" && v !== "untrusted") ||
       optionValues(args, "--sandbox", "-s").includes("danger-full-access")
     ) {
       approvalConflict("Codex");

@@ -127,6 +127,7 @@ export class HostProcess extends HostChannel {
         trust: {
           folder: true,
           hooks: true,
+          ...(spec.inParentFolder ? { inParentFolder: true } : {}),
           ...(trust && !job.worktree_root ? { explicitFolder: true } : {}),
           ...(trustHooks ? { explicitHooks: true } : {}),
           reason,
@@ -225,6 +226,7 @@ export class HostProcess extends HostChannel {
     if (!previous.trust.folder || !previous.trust.hooks) return refuse("worker trust was not resolved", true);
     const problem = trustProblem(previous, {
       worktreeRoot: job.worktree_root,
+      inParentFolder: previous.trust.inParentFolder === true,
       trust: !!job.worktree_root || previous.trust.explicitFolder === true,
       trustHooks: previous.trust.explicitHooks === true,
     });
