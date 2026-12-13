@@ -24,7 +24,6 @@ export interface McpHttpOptions {
   defaultDir?: string;
   /** Wins over REX_PACK_MCP_TOKEN and REX_PACK_MCP_TOKEN_FILE. */
   tokenFile?: string;
-  scrubEnv?: boolean;
   maxSessions?: number;
   idleTtlMs?: number;
   sweepIntervalMs?: number;
@@ -139,16 +138,14 @@ export function createSessionPool(o: { now: () => number; maxSessions: number; i
 
 function startupConfig(opts: McpHttpOptions, deps: McpHttpDeps) {
   const env = deps.env ?? process.env;
-  const stderr = deps.stderr ?? process.stderr;
   const host = (opts.host ?? auth.DEFAULT_HTTP_HOST).trim();
   if (host === "") throw new auth.HttpConfigError("the host is empty");
   const port = opts.port ?? auth.DEFAULT_HTTP_PORT;
   if (!Number.isInteger(port) || port < 0 || port > 65535)
     throw new auth.HttpConfigError(`invalid port ${String(port)}`);
   const path = auth.normalizeHttpPath(opts.path ?? auth.DEFAULT_HTTP_PATH);
-  const warn = (m: string) => stderr.write(`rex-pack mcp: warning: ${m}\n`);
-  const token = auth.loadBearerToken({ ...opts, env, warn });
-  if (token === null && !auth.isLoopbackHost(host)) {
+  const token = auth.loadBearerToken({ ...opts, env });
+  if (token === null) {
     throw new auth.HttpConfigError(
       `refusing to listen on ${host} without a bearer token; set REX_PACK_MCP_TOKEN or REX_PACK_MCP_TOKEN_FILE, or pass --token-file`,
     );
@@ -168,7 +165,7 @@ function startupConfig(opts: McpHttpOptions, deps: McpHttpDeps) {
       ...(config ? { config } : {}),
     };
     const defaultDir = resolveHttpDefaultDir({ ...from, ...(deps.homeDir ? { homeDir: deps.homeDir } : {}) });
-    return { host, port, path, defaultDir, expected: token === null ? null : auth.tokenDigest(token) };
+    return { host, port, path, defaultDir, expected: auth.tokenDigest(token) };
   } catch (error) {
     throw new auth.HttpConfigError(error instanceof Error ? error.message : String(error));
   }
@@ -258,13 +255,13 @@ async function initialize(req: IncomingMessage, res: ServerResponse, sv: Served)
   }
 }
 
-async function handle(req: IncomingMessage, res: ServerResponse, sv: Served, path: string, expected: Buffer | null) {
+async function handle(req: IncomingMessage, res: ServerResponse, sv: Served, path: string, expected: Buffer) {
   if (sv.closing()) return sendJson(res, 503, SHUTTING_DOWN);
   if ((req.url ?? "").split(/[?#]/, 1)[0] !== path) return sendJson(res, 404, rpcError(-32601, "Not Found"));
-  if (expected !== null && !auth.bearerMatches(header(req, "authorization"), expected)) {
+  if (!auth.bearerMatches(header(req, "authorization"), expected)) {
     return sendJson(res, 401, rpcError(-32000, "Unauthorized"), { "WWW-Authenticate": "Bearer" });
   }
-  if (!auth.hostAndOriginAllowed({ host: header(req, "host"), origin: header(req, "origin") }, expected !== null)) {
+  if (!auth.hostAndOriginAllowed({ host: header(req, "host"), origin: header(req, "origin") })) {
     return sendJson(res, 403, rpcError(-32000, "Forbidden: Host or Origin not allowed"));
   }
   const method = req.method ?? "";
@@ -342,7 +339,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions = {}, deps: McpHtt
     ...bound,
     url,
     defaultDir,
-    auth: expected !== null,
+    auth: true,
     sessions: pool.sessions,
     sweep: pool.sweep,
     close,
@@ -351,7 +348,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions = {}, deps: McpHtt
 
 export async function runMcpHttpServer(opts: McpHttpOptions = {}, deps: McpHttpDeps = {}): Promise<number> {
   const http = await startMcpHttpServer(opts, deps);
-  const mode = `auth: ${http.auth ? "on" : "off"}, default_dir: ${http.defaultDir}`;
+  const mode = `auth: on, default_dir: ${http.defaultDir}`;
   (deps.stderr ?? process.stderr).write(`rex-pack mcp: listening on ${http.url} (${mode})\n`);
   return await runUntilSignal(http.close);
 }

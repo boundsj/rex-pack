@@ -409,7 +409,7 @@ export interface InstallOptions {
   dryRun?: boolean;
 }
 
-export type TokenAction = "generated" | "reused" | "none" | "would-generate" | "would-reuse";
+export type TokenAction = "generated" | "reused" | "would-generate" | "would-reuse";
 export type InstallResult = Awaited<ReturnType<typeof installService>>;
 export type UninstallResult = Awaited<ReturnType<typeof uninstallService>>;
 export type ServiceStatus = Awaited<ReturnType<typeof serviceStatus>>;
@@ -444,16 +444,12 @@ function bindOptions(opts: InstallOptions, homeDir: string) {
   );
   const isDir = defaultDir === undefined || statSync(defaultDir, { throwIfNoEntry: false })?.isDirectory();
   refuse(!isDir, `--default-dir is not a folder: ${defaultDir}`);
-  const mixed = opts.noAuth && (opts.tokenFile !== undefined || opts.generateToken);
-  refuse(mixed, "--no-auth cannot be combined with --token-file or --generate-token");
-  const exposed = opts.noAuth && !auth.isLoopbackHost(host);
-  refuse(exposed, `refusing --no-auth on non-loopback host ${host}; use a token file (the default) instead`);
+  refuse(!!opts.noAuth, "--no-auth is no longer supported; reinstall without it to use a bearer token");
   return { host, port, path, defaultDir };
 }
 
 /** SAFETY: a reused token file passes the same checks as `mcp --http` (blank, whitespace, mode). */
-function tokenPlan(opts: InstallOptions, deps: ServiceDeps, warnings: string[]) {
-  if (opts.noAuth) return { tokenFile: undefined, tokenAction: "none" as TokenAction };
+function tokenPlan(opts: InstallOptions, deps: ServiceDeps) {
   const given = opts.tokenFile !== undefined ? resolve(expandHome(opts.tokenFile, deps.homeDir)) : undefined;
   const tokenFile = given ?? defaultTokenFilePath(configHome(deps));
   const exists = existsSync(tokenFile);
@@ -463,9 +459,8 @@ function tokenPlan(opts: InstallOptions, deps: ServiceDeps, warnings: string[]) 
   });
   if (opts.generateToken || (!exists && !given)) return act("generated", "would-generate");
   if (!exists) throw new ServiceError(`token file does not exist: ${tokenFile} (pass --generate-token to create it)`);
-  const warn = (m: string) => warnings.push(m);
   asServiceError(
-    () => auth.readTokenFile(tokenFile, warn),
+    () => auth.readTokenFile(tokenFile),
     (m) => `${m} (pass --generate-token to replace it)`,
   );
   return act("reused", "would-reuse");
@@ -476,16 +471,15 @@ export async function installService(opts: InstallOptions = {}, depsIn: Partial<
   const dryRun = opts.dryRun === true;
   const bind = bindOptions(opts, deps.homeDir);
   const { host, port, path, defaultDir } = bind;
-  const early: string[] = [];
-  const { tokenFile, tokenAction } = tokenPlan(opts, deps, early);
-  const authEnabled = tokenFile !== undefined;
+  const { tokenFile, tokenAction } = tokenPlan(opts, deps);
+  const authEnabled = true;
   const flags = ["--host", host, "--port", String(port), "--path", path];
   if (defaultDir !== undefined) flags.push("--default-dir", defaultDir);
-  if (tokenFile !== undefined) flags.push("--token-file", tokenFile);
+  flags.push("--token-file", tokenFile);
   const programArguments = [deps.nodePath, deps.cliPath, "mcp", "--http", ...flags];
   const environment = serviceEnvironment(deps.env, deps.homeDir, deps.nodePath);
   const serviceFile = adapter.render({ programArguments, environment, workingDirectory: deps.homeDir, ...paths });
-  if (tokenAction === "generated" && tokenFile !== undefined) writeTokenFile(tokenFile, deps.randomToken);
+  if (tokenAction === "generated") writeTokenFile(tokenFile, deps.randomToken);
   const write = () => {
     if (paths.logPath) mkdirSync(dirname(paths.logPath), { recursive: true, mode: 0o700 });
     mkdirSync(dirname(paths.servicePath), { recursive: true });
@@ -502,10 +496,7 @@ export async function installService(opts: InstallOptions = {}, depsIn: Partial<
     plan.warnings.push(`The service did not stay running (state: ${state}). Check ${adapter.logHint(paths)}`);
   const generated = tokenAction === "generated" || tokenAction === "would-generate";
   const written = `Bearer token ${dryRun ? "would be written" : "written"} to ${tokenFile}`;
-  const notes = [
-    ...adapter.notes(deps),
-    ...(authEnabled ? [generated ? written : `Using the existing bearer token in ${tokenFile}`] : []),
-  ];
+  const notes = [...adapter.notes(deps), generated ? written : `Using the existing bearer token in ${tokenFile}`];
   const hint = await tailscaleServeHint({ host, port, path, authEnabled }, deps);
   const auth_ = {
     authEnabled,
@@ -516,8 +507,7 @@ export async function installService(opts: InstallOptions = {}, depsIn: Partial<
     notes,
     tailscaleServeHint: hint,
   };
-  const done = { ...plan, warnings: [...early, ...plan.warnings] };
-  return omitUndefined({ platform, dryRun, ...paths, serviceFile, programArguments, ...bind, ...auth_, ...done });
+  return omitUndefined({ platform, dryRun, ...paths, serviceFile, programArguments, ...bind, ...auth_, ...plan });
 }
 
 function installedArgs(adapter: (typeof PLATFORMS)[ServicePlatform], servicePath: string): string[] {

@@ -1,6 +1,6 @@
 // HTTP MCP bind, path, token, and Host/Origin rules shared by `mcp --http` and `mcp service`.
 import { createHash, timingSafeEqual } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 
 export const DEFAULT_HTTP_HOST = "127.0.0.1";
 export const DEFAULT_HTTP_PORT = 7429;
@@ -48,50 +48,47 @@ export function normalizeHttpPath(path: string): string {
   return path.replace(/\/+$/, "") || "/";
 }
 
-/** One trailing newline dropped; blank or whitespace refused; loose permissions warned about. Never echoes the token. */
-export function readTokenFile(path: string, warn: (message: string) => void): string {
-  let raw: string;
-  let mode: number;
-  try {
-    mode = statSync(path).mode;
-    raw = readFileSync(path, "utf8");
-  } catch {
-    throw new HttpConfigError(`could not read the token file ${path}`);
-  }
-  const token = raw.replace(/\r?\n$/, "");
-  if (token.trim() === "") throw new HttpConfigError(`the token file ${path} is empty`);
-  if (/\s/.test(token)) {
-    throw new HttpConfigError(
-      `the token file ${path} has whitespace in its token; it must be a single line with no spaces`,
-    );
-  }
-  if ((mode & 0o077) !== 0) warn(`token file ${path} is readable by other users; run chmod 600 ${path}`);
+function validateToken(token: string, source: string): string {
+  if (token.trim() === "") throw new HttpConfigError(`${source} is empty`);
+  if (/\s/.test(token)) throw new HttpConfigError(`${source} contains whitespace`);
+  if (!/^[A-Za-z0-9._~+/-]+=*$/.test(token)) throw new HttpConfigError(`${source} contains an invalid bearer token`);
   return token;
+}
+
+/** Check permissions on the same open file we read. O_NONBLOCK prevents a FIFO from stalling startup. */
+export function readTokenFile(path: string): string {
+  const source = `the token file ${path}`;
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new HttpConfigError(`${source} must be a regular file`);
+    if ((stat.mode & 0o077) !== 0) throw new HttpConfigError(`${source} must be private; run chmod 600 ${path}`);
+    return validateToken(readFileSync(fd, "utf8").replace(/\r?\n$/, ""), source);
+  } catch (error) {
+    if (error instanceof HttpConfigError) throw error;
+    throw new HttpConfigError(`could not read ${source}`);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 export interface TokenSource {
   tokenFile?: string;
   env?: NodeJS.ProcessEnv;
-  scrubEnv?: boolean;
-  warn?: (message: string) => void;
 }
 
 /** SAFETY: REX_PACK_MCP_TOKEN leaves `env` here, so no Rex or provider child ever inherits it. */
 export function loadBearerToken(opts: TokenSource = {}): string | null {
   const env = opts.env ?? process.env;
-  const warn = opts.warn ?? ((m: string) => process.stderr.write(`rex-pack mcp: warning: ${m}\n`));
   const fromEnv = env.REX_PACK_MCP_TOKEN;
-  if (fromEnv !== undefined && opts.scrubEnv !== false) delete env.REX_PACK_MCP_TOKEN;
-  if (opts.tokenFile !== undefined && opts.tokenFile.trim() !== "") return readTokenFile(opts.tokenFile, warn);
-  if (fromEnv !== undefined && fromEnv !== "") {
-    if (fromEnv.trim() === "") throw new HttpConfigError("REX_PACK_MCP_TOKEN is blank");
-    if (/\s/.test(fromEnv)) {
-      throw new HttpConfigError("REX_PACK_MCP_TOKEN has whitespace in it; it must have no spaces or newlines");
-    }
-    return fromEnv;
-  }
+  delete env.REX_PACK_MCP_TOKEN;
+  if (opts.tokenFile !== undefined) return readTokenFile(opts.tokenFile);
+  if (fromEnv !== undefined) return validateToken(fromEnv, "REX_PACK_MCP_TOKEN");
   const file = env.REX_PACK_MCP_TOKEN_FILE;
-  return file !== undefined && file.trim() !== "" ? readTokenFile(file, warn) : null;
+  if (file === undefined) return null;
+  if (!file.trim()) throw new HttpConfigError("REX_PACK_MCP_TOKEN_FILE is empty");
+  return readTokenFile(file);
 }
 
 export const tokenDigest = (value: string): Buffer => createHash("sha256").update(value, "utf8").digest();
@@ -108,13 +105,13 @@ export function hostHeaderName(header: string | null | undefined): string | null
   return bare(m[1]);
 }
 
-/** SAFETY: no token means loopback Host and Origin only; with one, an Origin is loopback or the Host. Null: duplicate. */
-export function hostAndOriginAllowed(
-  headers: { host?: string | null | undefined; origin?: string | null | undefined },
-  authOn: boolean,
-): boolean {
+/** SAFETY: after bearer authentication, an Origin is loopback or the Host. Null: duplicate. */
+export function hostAndOriginAllowed(headers: {
+  host?: string | null | undefined;
+  origin?: string | null | undefined;
+}): boolean {
   const host = hostHeaderName(headers.host);
-  if (host === null || (!authOn && !isLoopbackHost(host))) return false;
+  if (host === null) return false;
   if (headers.origin === undefined) return true;
   let origin: string;
   try {
@@ -122,5 +119,5 @@ export function hostAndOriginAllowed(
   } catch {
     return false;
   }
-  return origin !== "" && (isLoopbackHost(origin) || (authOn && origin === host));
+  return origin !== "" && (isLoopbackHost(origin) || origin === host);
 }

@@ -68,7 +68,7 @@ export async function startStdioMcp(t: TestContext, opts: McpChildOptions = {}):
 }
 
 export interface HttpMcpOptions extends McpChildOptions {
-  /** Bearer token written to a 0600 token file and passed with --token-file. Null: no auth. */
+  /** Bearer token written to a 0600 token file and passed with --token-file. Null: supply credentials via env or extraArgs. */
   token?: string | null;
   host?: string;
   /** Default: a port that was free a moment ago (the CLI refuses --port 0). */

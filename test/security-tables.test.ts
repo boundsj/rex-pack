@@ -825,28 +825,26 @@ table("hostHeaderName: well-formed Host headers only, brackets and port removed"
   [null, null],
 ]);
 
-const allowed = ([host, origin, auth]: readonly [string | null | undefined, string | null | undefined, boolean]) =>
-  hostAndOriginAllowed({ host, origin }, auth);
-table("hostAndOriginAllowed: loopback-only without a token; with one, Origin is loopback or the Host", allowed, [
-  [["127.0.0.1:7429", undefined, false], true],
-  [["localhost:7429", "http://localhost:3000", false], true],
-  [["[::1]:7429", "http://127.0.0.1", false], true],
-  [["evil.example", undefined, false], false],
-  [["127.0.0.1:7429", "http://evil.example", false], false],
-  [["127.0.0.1:7429", "null", false], false],
-  [["127.0.0.1:7429", "not a url", false], false],
-  [["127.0.0.1:7429", "file:///etc/passwd", false], false],
-  [["node.ts.net", undefined, true], true],
-  [["node.ts.net", "https://node.ts.net", true], true],
-  [["node.ts.net", "https://NODE.ts.net:8443", true], true],
-  [["node.ts.net", "http://localhost:5173", true], true],
-  [["node.ts.net", "https://evil.example", true], false],
-  [["node.ts.net", "https://node.ts.net.evil.example", true], false],
-  [[undefined, undefined, true], false],
-  [["", undefined, true], false],
-  [[null, undefined, true], false],
-  [["127.0.0.1:7429", null, true], false],
-  [["127.0.0.1:7429", null, false], false],
+const allowed = ([host, origin]: readonly [string | null | undefined, string | null | undefined]) =>
+  hostAndOriginAllowed({ host, origin });
+table("hostAndOriginAllowed: after authentication, Origin is loopback or the Host", allowed, [
+  [["127.0.0.1:7429", undefined], true],
+  [["localhost:7429", "http://localhost:3000"], true],
+  [["[::1]:7429", "http://127.0.0.1"], true],
+  [["127.0.0.1:7429", "http://evil.example"], false],
+  [["127.0.0.1:7429", "null"], false],
+  [["127.0.0.1:7429", "not a url"], false],
+  [["127.0.0.1:7429", "file:///etc/passwd"], false],
+  [["node.ts.net", undefined], true],
+  [["node.ts.net", "https://node.ts.net"], true],
+  [["node.ts.net", "https://NODE.ts.net:8443"], true],
+  [["node.ts.net", "http://localhost:5173"], true],
+  [["node.ts.net", "https://evil.example"], false],
+  [["node.ts.net", "https://node.ts.net.evil.example"], false],
+  [[undefined, undefined], false],
+  [["", undefined], false],
+  [[null, undefined], false],
+  [["127.0.0.1:7429", null], false],
 ]);
 
 test("bearerMatches: only `Bearer <token>` for the expected digest; duplicates never match", () => {

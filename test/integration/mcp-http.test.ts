@@ -181,11 +181,14 @@ function runCli(
   });
 }
 
-test("startup refuses an exposed bind without a token, a bad path, and a whitespace token; warns on a loose file", async (t) => {
+test("HTTP startup requires a private, valid bearer token even on loopback", async (t) => {
   const w = world(t);
   const port = String(await freePort());
   const http = (...extra: string[]) =>
     runCli(["mcp", "--http", "--port", port, "--default-dir", w.work, ...extra], w.env);
+  const missing = await http();
+  assert.equal(missing.code, 2);
+  assert.match(missing.err, /refusing to listen on 127\.0\.0\.1 without a bearer token.*--token-file/);
   const exposed = await http("--host", "0.0.0.0");
   assert.equal(exposed.code, 2);
   assert.match(exposed.err, /refusing to listen on 0\.0\.0\.0 without a bearer token/);
@@ -199,13 +202,30 @@ test("startup refuses an exposed bind without a token, a bad path, and a whitesp
   assert.match(bad.err, /whitespace/);
   assert.doesNotMatch(bad.err, /two words/, "the token is never echoed");
 
-  const loose = join(w.root, "loose-token");
-  writeFileSync(loose, `${TOKEN}\n`);
-  chmodSync(loose, 0o644);
-  const server = await w.serve({ token: null, extraArgs: ["--token-file", loose] });
-  assert.match(server.stderr(), /warning: token file .* is readable by other users; run chmod 600/);
+  const file = join(w.root, "token");
+  writeFileSync(file, "\n", { mode: 0o600 });
+  const empty = await http("--token-file", file);
+  assert.equal(empty.code, 2);
+  assert.match(empty.err, /is empty/);
+  writeFileSync(file, `${TOKEN}\r\n`);
+  chmodSync(file, 0o620);
+  const loose = await http("--token-file", file);
+  assert.equal(loose.code, 2);
+  assert.match(loose.err, /chmod 600/);
+  assert.doesNotMatch(loose.out + loose.err, new RegExp(TOKEN));
+
+  chmodSync(file, 0o600);
+  const env = { ...w.env, REX_PACK_MCP_TOKEN_FILE: file };
+  for (const value of ["", "  ", `${TOKEN}:`]) {
+    const bad = await runCli(["mcp", "--http", "--port", port], { ...env, REX_PACK_MCP_TOKEN: value });
+    assert.equal(bad.code, 2);
+    assert.match(bad.err, /REX_PACK_MCP_TOKEN (is empty|contains an invalid bearer token)/);
+    assert.doesNotMatch(bad.out + bad.err, new RegExp(TOKEN));
+  }
+  const server = await w.serve({ token: null, env });
   assert.match(server.stderr(), /auth: on/);
   assert.doesNotMatch(server.stderr(), new RegExp(TOKEN));
+  await server.connect(TOKEN);
 });
 
 test("every request passes 404, 401 before the body, 403, and 405 in order; duplicate headers are refused", async (t) => {
@@ -244,10 +264,8 @@ test("every request passes 404, 401 before the body, 403, and 405 in order; dupl
     "not an initialize request",
   );
 
-  const open = await w.serve({ token: null });
-  const openPort = Number(new URL(open.url).port);
-  const rebinding = await raw(openPort, ["POST /mcp HTTP/1.1", "Host: evil.example", "Content-Length: 2"], "{}");
-  assert.equal(rebinding.status, 403, "without a token, only a loopback Host is served");
+  const rebinding = await raw(port, ["POST /mcp HTTP/1.1", "Host: evil.example", "Content-Length: 2"], "{}");
+  assert.equal(rebinding.status, 401, "a non-loopback Host still requires authentication");
 });
 
 test("REX_PACK_MCP_TOKEN leaves the server's environment: a worker launched over HTTP never sees it", async (t) => {
@@ -404,20 +422,20 @@ test("idle sessions expire, the least recently used idle one makes room, and all
     })) as never;
   const http = await startMcpHttpServer(
     { port: 0, defaultDir: dir, maxSessions: 2, idleTtlMs: 60_000, sweepIntervalMs: 3_600_000 },
-    { env: {}, now: () => clock, loadConfig: () => ({}), usage },
+    { env: { REX_PACK_MCP_TOKEN: TOKEN }, now: () => clock, loadConfig: () => ({}), usage },
   );
   t.after(() => http.close());
-  const [a, b] = [await client(http.url, { token: null }), await client(http.url, { token: null })];
+  const [a, b] = [await client(http.url), await client(http.url)];
   assert.equal(http.sessions.size, 2);
   clock += 1_000;
   await b.ok("help");
-  const c = await client(http.url, { token: null });
+  const c = await client(http.url);
   assert.equal(http.sessions.size, 2);
   await assert.rejects(a.call("help"), /404|not found/i, "the least recently used idle session was evicted");
   void b.call("usage").catch(() => undefined);
   void c.call("usage").catch(() => undefined);
   await until(() => (blocked.size === 2 ? true : undefined), "both sessions busy");
-  await assert.rejects(client(http.url, { token: null }), /503|too many/i);
+  await assert.rejects(client(http.url), /503|too many/i);
   for (const stop of blocked) stop();
   await sleep(50);
   clock += 60_000;
@@ -467,6 +485,9 @@ test("mcp service install, status, and uninstall: 0600 token, no secrets, dry ru
   const odd = join(w.root, `Dev "q" 'x' & <y> 100%$HOME\\z`);
   mkdirSync(odd);
 
+  const open = await service("install", "--no-auth");
+  assert.equal(open.code, 2);
+  assert.match(open.err, /--no-auth is no longer supported/);
   const dry = await service("install", "--dry-run", "--json", "--default-dir", odd);
   assert.equal(dry.code, 0, dry.err);
   const planned = JSON.parse(dry.out);
@@ -512,8 +533,8 @@ test("mcp service install, status, and uninstall: 0600 token, no secrets, dry ru
   writeFileSync(r.tokenFile, `${TOKEN}\n`);
   chmodSync(r.tokenFile, 0o644);
   const loose = await service("install", "--json");
-  assert.equal(loose.code, 0, loose.err);
-  assert.ok(JSON.parse(loose.out).warnings.some((m: string) => /readable by other users/.test(m)));
+  assert.equal(loose.code, 2);
+  assert.match(loose.err, /chmod 600.*--generate-token/);
   assert.equal((await service("install", "--path", "/a b")).code, 2, "the same path rules as mcp --http");
 
   const removed = JSON.parse((await service("uninstall", "--json")).out);
@@ -701,7 +722,10 @@ test("resolveHttpDefaultDir: --default-dir, env, config, ~/Developer, then ~; ~ 
 
   // The server uses the same order: the env wins over config, and config over ~/Developer.
   const serve = async (deps: Json) => {
-    const http = await startMcpHttpServer({ port: 0 }, { homeDir: home, ...deps });
+    const http = await startMcpHttpServer(
+      { port: 0 },
+      { homeDir: home, ...deps, env: { ...deps.env, REX_PACK_MCP_TOKEN: TOKEN } },
+    );
     t.after(() => http.close());
     return http.defaultDir;
   };
@@ -710,6 +734,7 @@ test("resolveHttpDefaultDir: --default-dir, env, config, ~/Developer, then ~; ~ 
   assert.equal(await serve({ env: {}, loadConfig: () => ({}) }), join(home, "Developer"));
   const bad = await runCli(["mcp", "--http", "--port", String(await freePort())], {
     ...world(t).env,
+    REX_PACK_MCP_TOKEN: TOKEN,
     REX_PACK_MCP_DEFAULT_DIR: file,
   });
   assert.equal(bad.code, 2);
@@ -955,19 +980,11 @@ test("parseSystemctlShow reads load, active, and sub state; a failed show is not
   });
 });
 
-test("service auth: --no-auth only on loopback, a missing explicit token file needs --generate-token, ~ expands", async (t) => {
+test("service auth: --no-auth refused, a missing explicit token file needs --generate-token, ~ expands", async (t) => {
   const svc = serviceDeps(t, "darwin", { dns: "box.ts.net" });
-  const open = await installService({ noAuth: true }, svc.deps);
-  assert.deepEqual([open.authEnabled, open.tokenAction, open.tokenFile], [false, "none", undefined]);
-  assert.ok(!open.programArguments.includes("--token-file"));
-  assert.equal(open.tailscaleServeHint.command, undefined, "no tailscale serve command without auth");
-  assert.match(open.tailscaleServeHint.note, /Auth is off/);
-  assert.equal(existsSync(join(svc.home, ".config", "rex-pack", "mcp-token")), false, "no token was written");
-
   const refusals: Array<[Parameters<typeof installService>[0], RegExp]> = [
-    [{ noAuth: true, host: "0.0.0.0" }, /refusing --no-auth on non-loopback host 0\.0\.0\.0/],
-    [{ noAuth: true, generateToken: true }, /--no-auth cannot be combined/],
-    [{ noAuth: true, tokenFile: "/x" }, /--no-auth cannot be combined/],
+    [{ noAuth: true }, /--no-auth is no longer supported/],
+    [{ noAuth: true, host: "0.0.0.0" }, /--no-auth is no longer supported/],
     [
       { tokenFile: join(svc.home, "missing-token") },
       /token file does not exist: .*missing-token \(pass --generate-token to create it\)/,
