@@ -256,7 +256,7 @@ async function runMcpService([sub, ...args]: string[], io: McpIo): Promise<numbe
 
 const renderOr = <T>(value: T, render: (value: T) => string) => ({ value, text: () => render(value) });
 const authLine = (o: { authEnabled: boolean; tokenFile?: string }) =>
-  o.authEnabled ? `on (token file ${o.tokenFile ?? "?"})` : "off (loopback only)";
+  o.authEnabled ? `on (token file ${o.tokenFile ?? "?"})` : "off (unsupported, reinstall the service with a token)";
 const runningText = (running: boolean | undefined, pid: number | undefined) =>
   running ? `yes${pid !== undefined ? ` (pid ${pid})` : ""}` : "no";
 const SERVER_DEFAULT = "(server default: ~/Developer if present, else ~)";

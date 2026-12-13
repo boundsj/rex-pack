@@ -292,6 +292,7 @@ function hostJob(t: TestContext, script: unknown, options: FixtureOptions = {}) 
     return transport.launch(job, {
       worker,
       trust: true,
+      inParentFolder: true,
       trustHooks: false,
       timeoutMs,
       anchor: "parent",
@@ -1121,6 +1122,7 @@ test("resume: a host killed mid-turn is replaced by epoch 2, which sends the res
   assert.equal(readFileSync(turnInputPath(f.hostDir, 1), "utf8"), "the brief");
   assert.equal(f.report(2), `resumed: ${RESUME_NUDGE}`);
   const spec = JSON.parse(readFileSync(join(f.hostDir, "spec.json"), "utf8"));
+  assert.equal(spec.trust.inParentFolder, true);
   assert.deepEqual([spec.epoch, spec.resume?.nativeSessionId], [2, "thread-r"]);
   // The continuation was dispatched once: deciding again holds rather than sending it twice.
   const again = evaluateResume({

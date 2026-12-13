@@ -147,6 +147,19 @@ test("ask pins manual pane modes, keeps benign options and leaves positional arg
   assert.deepEqual(auto.args("/job"), ["--permission-mode", "auto", "--add-dir", "/job", "--verbose"]);
   const agy = resolveWorker("agy", { workers: { agy: { args: ["--sandbox"] } } }, undefined, undefined, "ask");
   assert.deepEqual(agy.args("/job"), ["--add-dir", "/job", "--sandbox"]);
+  for (const args of [
+    ["-a", "untrusted"],
+    ["-c", 'approval_policy="untrusted"'],
+  ]) {
+    assert.deepEqual(codexPane({ approvals: "ask", args }), [
+      ...paneBase,
+      "-c",
+      'approvals_reviewer="user"',
+      "--add-dir",
+      "/job",
+      ...args,
+    ]);
+  }
   const saved = ["-aon-request", "--config=approvals_reviewer=user", "--", "--approve-for-me"];
   assert.deepEqual(codexPane({ approvals: "ask", args: saved }), [...paneBase, "--add-dir", "/job", ...saved]);
 });

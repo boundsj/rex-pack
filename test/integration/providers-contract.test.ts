@@ -953,7 +953,7 @@ for (const link of ["symlink", "hardlink"] as const) {
   });
 }
 
-test("claude: ask explicitly selects the SDK's manual permission mode", opts, async (t) => {
+test("claude: ask explicitly selects the SDK's default permission mode", opts, async (t) => {
   const h = harness(t, "claude", { name: "manual", prompts: [], approvals: "ask" });
   await h.session.open();
   assert.ok(h.installed.claude?.launches()[0]?.args.includes("--permission-mode=default"));

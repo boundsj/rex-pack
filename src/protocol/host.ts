@@ -55,6 +55,7 @@ export const HostSpec = z.strictObject({
   trust: z.strictObject({
     folder: z.boolean(),
     hooks: z.boolean(),
+    inParentFolder: z.boolean().exactOptional(),
     explicitFolder: z.boolean().exactOptional(),
     explicitHooks: z.boolean().exactOptional(),
     reason: z.string(),
