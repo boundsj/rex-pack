@@ -14,11 +14,6 @@ updates:
         # The SDK install hint in src/providers/errors.ts must change with the package.
         exclude-patterns: ["@anthropic-ai/claude-agent-sdk"]
         update-types: [minor, patch]
-    ignore:
-      # TypeScript 7's package no longer exposes the compiler API that
-      # scripts/check-guardrails.ts imports. Remove once the guardrails move off it.
-      - dependency-name: typescript
-        versions: [">=7"]
 
   - package-ecosystem: github-actions
     directory: "/"
