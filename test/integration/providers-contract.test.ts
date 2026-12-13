@@ -953,6 +953,12 @@ for (const link of ["symlink", "hardlink"] as const) {
   });
 }
 
+test("claude: ask explicitly selects the SDK's manual permission mode", opts, async (t) => {
+  const h = harness(t, "claude", { name: "manual", prompts: [], approvals: "ask" });
+  await h.session.open();
+  assert.ok(h.installed.claude?.launches()[0]?.args.includes("--permission-mode=default"));
+});
+
 test("claude: fast mode is confirmed on init and on the result when the CLI reports it on", opts, async (t) => {
   const scenario = claudeScenario(
     "fast-on",
@@ -1307,6 +1313,15 @@ for (const [method, spec] of [
   ["thread/start", {}],
   ["thread/resume", resumeSpec],
 ] as const) {
+  test(`codex: ${method} refuses automatic review when ask is requested`, opts, async (t) => {
+    const codex = { thread: { approvalsReviewer: "auto_review" } };
+    const h = harness(t, "codex", { name: "immediate", prompts: [], approvals: "ask", codex, spec });
+    await assert.rejects(h.session.open(), { class: "provider", message: /reviewer user/ });
+    const params = wireFrames(h).find((frame) => frame.method === method)?.params;
+    assert.equal(params?.approvalPolicy, "on-request");
+    assert.equal(params?.approvalsReviewer, "user");
+  });
+
   test(`codex: ${method} turns off inherited network access with a dotted config override`, opts, async (t) => {
     const scenario: Scenario = { name: "immediate", prompts: ["fixture"], codex: { inheritNetworkAccess: true }, spec };
     const h = harness(t, "codex", scenario);

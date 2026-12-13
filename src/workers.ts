@@ -37,25 +37,61 @@ function hasFlag(args: string[], ...flags: string[]): boolean {
   return args.some((arg) => flags.some((flag) => arg === flag || arg.startsWith(`${flag}=`)));
 }
 
-function configSet(args: string[], key: string): boolean {
-  const pattern = new RegExp(`^(?:-c|--config)\\s*=?\\s*${key}\\s*=`);
-  return args.some((arg, i) => pattern.test(`${arg} ${args[i + 1] ?? ""}`));
+function optionValues(args: string[], flag: string, short?: string): string[] {
+  return args.flatMap((arg, i) => {
+    if (arg === flag || arg === short) return [args[i + 1] ?? ""];
+    if (arg.startsWith(`${flag}=`)) return [arg.slice(flag.length + 1)];
+    if (short && arg.startsWith(short)) return [arg.slice(short.length).replace(/^=/, "")];
+    return [];
+  });
+}
+
+function approvalConflict(agent: string): never {
+  throw new Error(
+    `${agent}: approvals ask conflicts with a native permission override. Remove it from args or modelFlag.`,
+  );
 }
 
 function codexApprovalArgs(approvals: Approvals, args: string[]): string[] {
-  const policySet =
-    hasFlag(args, "--ask-for-approval") || args.some((arg) => /^-a/.test(arg)) || configSet(args, "approval_policy");
-  const reviewerSet = hasFlag(args, "--approve-for-me") || configSet(args, "approvals_reviewer");
+  const policies = optionValues(args, "--ask-for-approval", "-a");
+  let policySet = policies.length > 0;
+  let reviewerSet = hasFlag(args, "--approve-for-me");
+  for (const entry of optionValues(args, "--config", "-c")) {
+    const equals = entry.indexOf("=");
+    if (equals < 0) continue;
+    const key = entry.slice(0, equals).trim();
+    const setting = entry
+      .slice(equals + 1)
+      .trim()
+      .replace(/^(['"])(.*)\1$/, "$2");
+    if (key === "approval_policy") {
+      if (approvals === "ask" && setting !== "on-request") approvalConflict("Codex");
+      policySet = true;
+    }
+    if (key === "approvals_reviewer") {
+      if (approvals === "ask" && setting !== "user") approvalConflict("Codex");
+      reviewerSet = true;
+    }
+    if (approvals === "ask" && key === "sandbox_mode" && setting === "danger-full-access") approvalConflict("Codex");
+  }
+  if (approvals === "ask") {
+    if (
+      hasFlag(args, "--approve-for-me", "--full-auto", "--yolo", "--dangerously-bypass-approvals-and-sandbox") ||
+      policies.some((v) => v !== "on-request") ||
+      optionValues(args, "--sandbox", "-s").includes("danger-full-access")
+    ) {
+      approvalConflict("Codex");
+    }
+    return [...(policySet ? [] : ["-a", "on-request"]), ...(reviewerSet ? [] : ["-c", 'approvals_reviewer="user"'])];
+  }
   if (policySet) return [];
   // Codex 0.174.0 rejects --approve-for-me with --sandbox.
-  const reviewer = approvals === "auto" && !reviewerSet ? ["-c", 'approvals_reviewer="auto_review"'] : [];
+  const reviewer = reviewerSet ? [] : ["-c", 'approvals_reviewer="auto_review"'];
   return ["-a", "on-request", ...reviewer];
 }
 
-const autoUnless =
-  (flag: string, ...set: string[]) =>
-  (approvals: Approvals, args: string[]): string[] =>
-    approvals === "auto" && !hasFlag(args, flag, ...set) ? [flag, "auto"] : [];
+const autoUnless = (args: string[], flag: string, ...set: string[]) =>
+  hasFlag(args, flag, ...set) ? [] : [flag, "auto"];
 const addDir = (d: string) => ["--add-dir", d];
 
 type Spec = Omit<Adapter, "name" | "command" | "args" | "approveWritesInJobDir" | "tested"> & Partial<Adapter>;
@@ -73,7 +109,26 @@ const specs: Record<string, Spec> = {
       if (speed !== "fast") throw new Error("Claude speed must be fast (Claude offers fast mode only)");
     },
     speedArgs: () => [],
-    approvalArgs: autoUnless("--permission-mode"),
+    approvalArgs: (approvals, args) => {
+      if (approvals === "auto") return autoUnless(args, "--permission-mode");
+      const modes = optionValues(args, "--permission-mode");
+      if (
+        modes.some((mode) => mode !== "manual" && mode !== "default") ||
+        hasFlag(
+          args,
+          "--dangerously-skip-permissions",
+          "--allow-dangerously-skip-permissions",
+          "--allowed-tools",
+          "--allowedTools",
+          "--settings",
+          "--permission-prompts",
+          "--permission-prompt-tool",
+        )
+      ) {
+        approvalConflict("Claude");
+      }
+      return modes.length ? [] : ["--permission-mode", "manual"];
+    },
     jobDirArgs: addDir,
     approveWritesInJobDir: true,
   },
@@ -94,7 +149,13 @@ const specs: Record<string, Spec> = {
     kind: "gemini",
     structured: "agy",
     modelFlag: "--model",
-    approvalArgs: autoUnless("--mode"),
+    approvalArgs: (approvals, args) => {
+      if (approvals === "auto") return autoUnless(args, "--mode");
+      if (args.some((arg) => /^--?(mode|dangerously-skip-permissions|settings)(=|$)/.test(arg))) {
+        approvalConflict("agy");
+      }
+      return [];
+    },
     neverAsks: "structured",
     jobDirArgs: addDir,
     approveWritesInJobDir: true,
@@ -105,7 +166,7 @@ const specs: Record<string, Spec> = {
     structured: "grok",
     modelFlag: "-m",
     effortArgs: (effort) => ["--reasoning-effort", effort],
-    approvalArgs: autoUnless("--permission-mode", "--always-approve"),
+    approvalArgs: (_, args) => autoUnless(args, "--permission-mode", "--always-approve"),
     // No jobDirArgs: grok lists --add-dir, but its session refuses extra folders. Its ACP mode never asks.
     neverAsks: true,
   },
@@ -172,7 +233,7 @@ function unknownWorker(name: string, key: string, own: WorkerConfig, config: Con
 
 type Overrides = [model?: string, effort?: string, approvals?: Approvals, speed?: string, retry?: RetryOverrides];
 
-function checkSettings(w: Worker, name: string, requested: string, modelFlag?: string): void {
+function checkSettings(w: Worker, name: string, pinned?: Worker["transport"], modelFlag?: string): void {
   const { adapter: base, name: key } = w;
   const unknownHow = (what: string) =>
     new Error(
@@ -181,12 +242,12 @@ function checkSettings(w: Worker, name: string, requested: string, modelFlag?: s
   if (w.approvals === "ask" && base.neverAsks === true) {
     throw new Error(`worker "${name}" does not provide ask-first approvals, so approvals ask is unavailable`);
   }
-  if (w.approvals === "ask" && base.neverAsks === "structured" && w.transport === "structured") {
+  if (w.approvals === "ask" && base.neverAsks === "structured" && pinned === "structured") {
     throw new Error(
       `worker "${name}" does not provide ask-first approvals over ACP; use \`rex-pack config set ${key}.transport pane\` for ask-first`,
     );
   }
-  if (!base.structured && requested === "structured") {
+  if (!base.structured && pinned === "structured") {
     throw new Error(`worker "${name}" has no structured transport; set ${key}.transport to pane`);
   }
   if (base.structuredOnly && w.transport === "pane") {
@@ -224,6 +285,8 @@ export function resolveWorker(name: string, config: Config, ...[model, effort, a
     retry?.[field] ?? own.retry?.[field] ?? baseOwner?.retry?.[field] ?? config.retry?.[field] ?? true;
   const modelFlag = own.modelFlag ?? base.modelFlag;
   const argsNeedPane = base.structured && requested === "structured" && saved.length;
+  const sep = saved.indexOf("--");
+  const options = sep < 0 ? saved : saved.slice(0, sep);
   const w: Worker = {
     name: key,
     adapter: base,
@@ -242,20 +305,23 @@ export function resolveWorker(name: string, config: Config, ...[model, effort, a
     archiveThreads: own.archiveThreads ?? baseOwner?.archiveThreads ?? true,
     args: (jobDir) => {
       // Options go before a `--` end-of-options separator in the saved args. Speed comes last so it wins.
-      const sep = saved.indexOf("--");
       return [
-        ...(w.model && modelFlag ? [modelFlag, w.model] : []),
+        ...modelArgs,
         ...base.args,
-        ...(base.approvalArgs?.(w.approvals, saved) ?? []),
+        ...approvalArgs,
         ...(base.jobDirArgs?.(jobDir) ?? []),
-        ...(sep < 0 ? saved : saved.slice(0, sep)),
+        ...options,
         ...(w.effort && base.effortArgs ? base.effortArgs(w.effort) : []),
         ...(w.speed && base.speedArgs ? base.speedArgs(w.speed) : []),
         ...(sep < 0 ? [] : saved.slice(sep)),
       ];
     },
   };
-  checkSettings(w, name, requested, modelFlag);
+  checkSettings(w, name, pinned, modelFlag);
+  const modelArgs = w.model && modelFlag ? [modelFlag, w.model] : [];
+  const askPane = base.approvalArgs && w.transport === "pane" && w.approvals === "ask";
+  if (askPane && modelArgs.includes("--")) approvalConflict(base.label);
+  const approvalArgs = base.approvalArgs?.(w.approvals, askPane ? [...modelArgs, ...options] : saved) ?? [];
   return w;
 }
 
