@@ -26,6 +26,7 @@ import { Failure } from "../protocol/session.ts";
 import { providerFor } from "../providers/registry.ts";
 import { paneState, type Rex, type StatusRecord } from "../rex.ts";
 import type { Job } from "../store.ts";
+import { trustProblem, workerSettings } from "../trust.ts";
 import { adapters, type Worker } from "../workers.ts";
 import { probePaneActivity, seedPaneActivity, turnActivityAt } from "./pane-activity.ts";
 import {
@@ -88,6 +89,11 @@ export class PaneTransport {
 
   async launch(job: Job, spec: LaunchSpec): Promise<LaunchOutcome> {
     const { worker, anchor, split, opened, trust, timeoutMs } = spec;
+    const provider = worker.adapter.structured;
+    if (provider) {
+      const detail = trustProblem(workerSettings(provider, job.workdir), spec);
+      if (detail) return { ok: false, block: null, status: "blocked", detail };
+    }
     const args = worker.args(job.job_dir);
     const executable = spec.located ?? worker.command;
     const preflight = providerFor(worker.adapter.name)?.panePreflight;

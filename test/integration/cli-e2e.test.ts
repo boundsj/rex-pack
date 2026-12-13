@@ -819,6 +819,57 @@ for (const explicit of [true, false]) {
   });
 }
 
+test("pane fallback checks folder trust before starting a worker with saved args", async (t) => {
+  const w = world(t);
+  const fake = w.variant("custom", []);
+  const custom = { use: "claude", command: fake.path, args: ["--verbose"] };
+  writeFileSync(w.config, JSON.stringify({ workers: { custom } }));
+  const run = await w.cli(["launch", "-w", "custom", "-t", "x", "--trust-hooks"]);
+  assert.equal(run.json.transport, "pane");
+  assert.equal(run.json.status, "blocked");
+  assert.equal(run.json.block_id, null);
+  assert.match(run.json.detail, /folder is untrusted/);
+});
+
+test("resume trust: a revoked folder decision blocks replacement even with hook approval", async (t) => {
+  const w = world(t);
+  const fake = w.variant("saved", [{ delayMs: 30_000 }]);
+  const settings = join(w.root, "home", ".claude.json");
+  writeFileSync(settings, JSON.stringify({ projects: { [w.repo]: { hasTrustDialogAccepted: true } } }));
+  const run = await w.cli(["launch", "-w", "saved", "-t", "x", "--trust-hooks"]);
+  assert.equal(run.code, 0, run.stderr + run.stdout);
+  const job = run.json;
+  await killForResume(w, job, fake, "saved");
+  writeFileSync(settings, "{}");
+  const resumed = await w.cli(["resume", job.id, "--timeout", "20s"]);
+  assert.equal(resumed.json.action, "hold", resumed.stdout);
+  assert.match(resumed.json.reason, /untrusted/);
+  assert.equal(resumed.json.host_epoch, 1);
+  assert.equal(resumed.json.held_for_inspection, true);
+  assert.equal(w.block(job.block_id)?.closed, false);
+});
+
+test("resume trust: only explicit hook approval allows new Claude project hooks", async (t) => {
+  const w = world(t);
+  const first = w.variant("plain", [{ delayMs: 30_000 }]);
+  const second = w.variant("approved", [{ delayMs: 30_000 }]);
+  const plain = await w.launch("plain");
+  const approved = await w.launch("approved", "--trust-hooks", "--approvals", "ask");
+  await killForResume(w, plain, first, "plain");
+  await killForResume(w, approved, second, "approved");
+  mkdirSync(join(w.repo, ".claude"));
+  writeFileSync(join(w.repo, ".claude", "settings.local.json"), JSON.stringify({ hooks: { Stop: [] } }));
+  const held = await w.cli(["resume", plain.id, "--timeout", "20s"]);
+  assert.equal(held.json.action, "hold", held.stdout);
+  assert.match(held.json.reason, /--trust-hooks/);
+  assert.equal(held.json.host_epoch, 1);
+  const allowed = await w.cli(["resume", approved.id, "--timeout", "20s"]);
+  assert.equal(allowed.json.resumed, true, allowed.stdout + allowed.stderr);
+  const spec = JSON.parse(readFileSync(join(w.state, "hosts", approved.id, "spec.json"), "utf8"));
+  assert.equal(spec.trust.explicitHooks, true);
+  assert.equal(spec.approvals, "ask");
+});
+
 test("resume and recover take over a host killed mid-turn; resume refuses a cancelled job", async (t) => {
   const w = world(t);
   const fakes = {

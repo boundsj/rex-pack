@@ -1,11 +1,14 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { z } from "zod";
 import type { ProviderId } from "./protocol/common.ts";
+import type { HostSpec } from "./protocol/host.ts";
+import { PROVIDERS, type ProviderDescriptor } from "./providers/registry.ts";
 import { hasAgyProjectConfig } from "./providers/shared.ts";
 import { inside } from "./sys/fs.ts";
 import { type GitRoots, gitRepoRoot } from "./sys/process.ts";
+import { isWorktreeDir } from "./worktrees.ts";
 
 /** keys: the folders whose saved trust applies, most specific first, as the CLI looks them up. */
 interface TrustPolicy {
@@ -167,4 +170,33 @@ export function hasProjectHooks(provider: ProviderId, workdir: string, configHom
   } catch {
     return true;
   }
+}
+
+type WorkerSettings = Pick<HostSpec, "provider" | "workdir" | "configDirEnv" | "configHome">;
+
+const configHomeFor = (provider: ProviderId, configDirEnv: string | null) =>
+  resolve(configDirEnv || join(homedir(), PROVIDERS[provider].configDirectory));
+
+export function workerSettings(provider: ProviderId, workdir: string): WorkerSettings {
+  const { configDirEnv: variable }: ProviderDescriptor = PROVIDERS[provider];
+  const configDir = variable ? process.env[variable] : undefined;
+  const configDirEnv = configDir ? resolve(configDir) : (configDir ?? null);
+  const configHome = configHomeFor(provider, configDirEnv);
+  return { provider, workdir, configDirEnv, configHome };
+}
+
+/** Recheck the files the worker will use. A previous absence of hooks grants no permission. */
+export function trustProblem(
+  { provider, workdir, configDirEnv, configHome }: WorkerSettings,
+  opts: TrustOptions & { trust: boolean; trustHooks: boolean; worktreeRoot?: string | null },
+): string | null {
+  const { folderTrust, label } = PROVIDERS[provider];
+  if (!isWorktreeDir(opts.worktreeRoot ?? workdir, workdir)) return "worker folder changed";
+  if (configHome !== configHomeFor(provider, configDirEnv)) return "the worker's configuration folder changed";
+  if (folderTrust !== "none" && !opts.trust && !recordsFolderTrust(provider, configHome, workdir, configDirEnv, opts)) {
+    return `folder is untrusted: ${label} has no saved trust for ${workdir} or its repository. If you made this folder for the task or it is the user's project, launch again with --trust`;
+  }
+  if (!opts.trustHooks && hasProjectHooks(provider, workdir, configHome))
+    return "project hooks need approval; launch with --trust-hooks";
+  return null;
 }
