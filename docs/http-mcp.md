@@ -51,11 +51,8 @@ Configure your client as a **Streamable HTTP** MCP server:
 - **URL:** `https://<your-host>.<your-tailnet>.ts.net/mcp`
 - **Header:** `Authorization: Bearer <token>`
 
-Read the token on the host without the trailing newline:
-
-```sh
-tr -d '\n' < ~/.config/rex-pack/mcp-token
-```
+Use the client's secret store or token-file setting. Omit the file's trailing newline from
+the header. Keep the token out of command arguments, shell history, and logs.
 
 If your MCP client only supports **tools** and cannot read **MCP resources**
 (`skill://rex-pack/SKILL.md`), tell it to call the read-only `help` tool to read the full
@@ -65,7 +62,21 @@ If your MCP client only supports **tools** and cannot read **MCP resources**
 
 ## Foreground mode and options
 
-For local testing or custom supervisors, run the HTTP server directly:
+**Migration from unauthenticated loopback.** Every HTTP server now requires a bearer token,
+including on `127.0.0.1` and `::1`. A foreground server without a token exits with code 2
+before listening. For an old service installed with `--no-auth`, run `rex-pack mcp service install`
+again with your original options except `--no-auth`. Existing services with a private, valid
+token file need no change. Set the Authorization header on every client, including local ones.
+
+For foreground use, pass an existing private token file or create one once. This example
+creates a separate file and refuses to overwrite it:
+
+```sh
+token_file="${XDG_CONFIG_HOME:-$HOME/.config}/rex-pack/foreground-token"
+(umask 077 && mkdir -p "$(dirname "$token_file")" && set -C && openssl rand -hex 32 > "$token_file")
+```
+
+Start the server with the path to the file:
 
 ```sh
 rex-pack mcp --http \
@@ -73,7 +84,7 @@ rex-pack mcp --http \
   --port 7429 \
   --path /mcp \
   --default-dir ~/Developer \
-  --token-file ~/.config/rex-pack/mcp-token
+  --token-file "$token_file"
 ```
 
 | Setting | Flag | Environment variable | Default |
@@ -82,7 +93,13 @@ rex-pack mcp --http \
 | Bind port | `--port` | `REX_PACK_MCP_PORT` | `7429` |
 | Endpoint path | `--path` | `REX_PACK_MCP_PATH` | `/mcp` |
 | Default folder | `--default-dir` | `REX_PACK_MCP_DEFAULT_DIR` | `config.mcp.defaultDir`, else `~/Developer`, else `$HOME` |
-| Bearer token | `--token-file` | `REX_PACK_MCP_TOKEN_FILE` or `REX_PACK_MCP_TOKEN` | none (loopback only) |
+| Bearer token | `--token-file` | `REX_PACK_MCP_TOKEN` or `REX_PACK_MCP_TOKEN_FILE` | required |
+
+The first configured source wins in this order — `--token-file`, `REX_PACK_MCP_TOKEN`, then
+`REX_PACK_MCP_TOKEN_FILE`. An empty or invalid value stops startup. Use a random token made of
+letters, digits, or `-._~+/` with optional trailing `=` padding. A regular file may end with
+one newline and must have no group or other permissions (`chmod 600`). If other users could
+read it, rotate the token and update clients. Restart the server to load the new token.
 
 There is intentionally **no `--token` CLI flag**, so secrets never appear in `ps` output, shell
 history, or service unit files. When `REX_PACK_MCP_TOKEN` is used, the server deletes it from
@@ -123,12 +140,13 @@ HTTP callers do not need a pre-existing `REX_BLOCK`:
 
 ## Security model
 
-- **Loopback by default:** non-loopback binds (including `0.0.0.0`) are refused at startup unless a
-  bearer token is configured.
+- **Bearer authority:** Anyone with the token and network access can use all HTTP tools as the
+  service account, including launching workers, modifying worktrees, and pushing branches with
+  the host's credentials. The default folder does not restrict access to that folder. Give the
+  token only to trusted clients. Keep the default loopback bind and use HTTPS for remote access.
 - **Constant-time auth before body read:** invalid or missing bearer tokens receive `401` before
   any request body is read.
-- **`Host` and `Origin` guard:** without a token, only loopback `Host` and `Origin` values are
-  accepted. With a token, any well-formed `Host` is allowed after auth succeeds, and any browser
+- **`Host` and `Origin` guard:** any well-formed `Host` is allowed after auth succeeds, and any browser
   `Origin` must be loopback or match `Host`.
 - **No daemon-cwd auto-trust:** HTTP mode disables `inParentFolder` auto-trust and never falls back
   to `process.cwd()` or client `roots/list`. Callers pass an explicit `dir` (absolute, or relative

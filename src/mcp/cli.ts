@@ -56,7 +56,7 @@ const MCP_HELP_DOC: HelpDoc = {
           prefix: "",
           command: "--host",
           args: "HOST",
-          summary: "Bind address (REX_PACK_MCP_HOST, default 127.0.0.1). Non-loopback needs a token.",
+          summary: "Bind address (REX_PACK_MCP_HOST, default 127.0.0.1).",
         },
         { prefix: "", command: "--port", args: "PORT", summary: "Port, 1-65535 (REX_PACK_MCP_PORT, default 7429)." },
         {
@@ -75,7 +75,8 @@ const MCP_HELP_DOC: HelpDoc = {
           prefix: "",
           command: "--token-file",
           args: "FILE",
-          summary: "Bearer token file (or REX_PACK_MCP_TOKEN / REX_PACK_MCP_TOKEN_FILE).",
+          summary:
+            "Private bearer token file (0600). Required even on loopback unless REX_PACK_MCP_TOKEN or REX_PACK_MCP_TOKEN_FILE is set.",
         },
       ],
     },
@@ -93,7 +94,7 @@ const MCP_SERVICE_HELP_DOC: HelpDoc = {
         {
           prefix: "rex-pack mcp service",
           command: "install",
-          args: "[--host HOST] [--port PORT] [--path PATH] [--default-dir DIR] [--token-file FILE] [--generate-token] [--no-auth] [--dry-run] [--json]",
+          args: "[--host HOST] [--port PORT] [--path PATH] [--default-dir DIR] [--token-file FILE] [--generate-token] [--dry-run] [--json]",
           summary:
             "Write the service file and start it. Defaults: 127.0.0.1, port 7429, path /mcp, token at ~/.config/rex-pack/mcp-token (0600).",
         },
@@ -113,7 +114,7 @@ const MCP_SERVICE_HELP_DOC: HelpDoc = {
     },
   ],
   notes: [
-    { label: "Security", text: "The token itself is never printed. --no-auth allows loopback hosts only." },
+    { label: "Security", text: "The token itself is never printed. All HTTP binds require authentication." },
     { label: "Exit codes", text: "0 ok · 2 bad flags or a service error" },
   ],
 };
@@ -272,7 +273,6 @@ const logLines = (r: { logPath?: string; errLogPath?: string }, pad: string, wid
 const TOKEN_NOTE: Record<InstallResult["tokenAction"], string> = {
   generated: " (new token written)",
   reused: " (existing token)",
-  none: "",
   "would-generate": " (would write a new token)",
   "would-reuse": " (would use the existing token)",
 };
@@ -283,7 +283,7 @@ function renderInstall(r: InstallResult): string {
     `  Service file: ${r.servicePath}`,
     `  URL:          ${formatHttpUrl(r)}`,
     `  Default dir:  ${r.defaultDir ?? SERVER_DEFAULT}`,
-    `  Auth:         ${authLine(r)}${r.authEnabled ? TOKEN_NOTE[r.tokenAction] : ""}`,
+    `  Auth:         ${authLine(r)}${TOKEN_NOTE[r.tokenAction]}`,
     ...(r.dryRun ? [] : [`  Running:      ${runningText(r.running, r.pid)}`]),
     ...logLines(r, "  ", 14),
     ...would(r),
