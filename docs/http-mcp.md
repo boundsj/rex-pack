@@ -2,7 +2,8 @@
 
 `rex-pack mcp --http` serves the same 22 MCP tools over Streamable HTTP so remote MCP clients (for
 example, an agent running on a cloud box joined to your Tailscale tailnet) can launch and watch
-workers on your Mac or Linux machine without sitting inside a pre-existing Rex pane.
+workers without sitting inside a pre-existing Rex pane. macOS is supported. The Linux
+`systemd --user` service and other Linux instructions are provided on a best-effort basis.
 
 Run **one server per worker machine**. `rex-pack` needs local access to your checkout folders, git
 worktrees, SQLite job store, host Unix sockets, and local Rex Server.

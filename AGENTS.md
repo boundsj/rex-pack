@@ -1,8 +1,14 @@
 # Agent guidance
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture, extension recipes, and guardrails.
-Run `npm run check && npm test` before you call work done. For MCP changes, also read
-[docs/http-mcp.md](docs/http-mcp.md); its security rules are enforced by `npm run check`.
+For MCP changes, also read [docs/http-mcp.md](docs/http-mcp.md). Run the
+[platform checks](CONTRIBUTING.md#platform-checks) before you call work done.
+
+- macOS is supported. Run `npm run check && npm test && npm run test:pack` on macOS.
+- Linux support is best effort. Run the fast Ubuntu checks and tests for the affected behavior.
+  Investigate new failures and report existing failures separately, with evidence from the base revision.
+- Preserve macOS behavior and test coverage. Verify platform-sensitive changes on macOS before
+  release. Report any missing verification.
 
 ## Workflow
 
