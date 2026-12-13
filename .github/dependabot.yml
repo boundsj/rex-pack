@@ -4,7 +4,7 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
-      day: monday
+      day: friday
       time: "06:00"
       timezone: America/Los_Angeles
     groups:
@@ -24,7 +24,7 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
-      day: monday
+      day: friday
       time: "06:00"
       timezone: America/Los_Angeles
     groups:
