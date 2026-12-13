@@ -15,6 +15,13 @@
 > rex-pack is an independent project. It is not made by, affiliated with, or endorsed by
 > Superlogical, the makers of Rex.
 
+## Platform support
+
+- **macOS** is the supported platform. We test on Apple Silicon.
+- **Linux** support is best effort. Some features, including remote updates and MCP, may behave
+  differently. We welcome Linux fixes.
+- **Windows** is unsupported.
+
 ## Rex compatibility
 
 Use Rex stable. We tested Rex Server 1.0.1 with the standard pane controls. On servers that

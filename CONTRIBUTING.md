@@ -1,19 +1,34 @@
 # Contributing to rex-pack
 
-rex-pack is a small TypeScript CLI and MCP server. Most of its rules are checked by tools, not by
-reviewers: if `npm run check` and `npm test` pass, the change fits the architecture.
-
 ## 🧭 Quick start
 
+Use Node 26 or later. Run `npm ci` from the repository root, then follow the checks for your platform.
+
+## Platform checks
+
+**macOS** is the supported platform. Run the full suite before submitting changes and before
+release. Verify platform-sensitive changes on macOS before release.
+
 ```sh
-npm ci
 npm run check      # Biome lint/format + strict tsc + scripts/check-guardrails.ts
 npm test           # build, then real-process integration tests + security tables
 npm run test:pack  # build, then the packed-tarball smoke test
 ```
 
-Node 26 or later. CI (`.github/workflows/ci.yml`) runs `check` and `test` on Ubuntu and macOS.
-`npm run test:live` drives real Rex panes and signed-in CLIs; it only runs with `REX_PACK_LIVE=1`.
+**Linux** support is best effort. Run the fast Ubuntu checks below and tests for the behavior
+you changed. If a test uses the built CLI, run `npm run build` first.
+
+```sh
+npm run check
+node --test --experimental-strip-types test/security-tables.test.ts test/integration/guardrails.test.ts
+```
+
+Investigate new failures. Compare with the base revision in the same environment and report
+existing failures separately. Preserve macOS behavior and test coverage. A Linux-only failure
+in the optional full suite does not by itself block a release.
+
+**Live verification** uses real Rex panes and signed-in CLIs on macOS. Get permission before
+running `REX_PACK_LIVE=1 npm run test:live` because worker turns consume quota.
 See [docs/live-verification.md](docs/live-verification.md).
 
 ## 🏗️ Architecture
@@ -149,12 +164,9 @@ checks that it fails with the right rule and file.
 
 ## 📬 Pull requests
 
-GitHub Actions runs the fast Ubuntu gate (`npm run check`, `security-tables`, and `guardrails`) on
-every push and PR to keep CI under a minute. Run the full integration and pack suite locally before
-opening a PR (or trigger `workflow_dispatch` with `full_suite: true`):
+[GitHub Actions](.github/workflows/ci.yml) runs the required fast Ubuntu checks on pull requests
+and pushes to `main`. You can also run the full Linux suite manually with `workflow_dispatch`
+and `full_suite: true`. CI does not run macOS or live tests.
 
-Use [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). Before opening one:
-
-```sh
-npm run check && npm test && npm run test:pack
-```
+Use [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). Report the platform,
+checks run, failures and any missing macOS or live verification.
