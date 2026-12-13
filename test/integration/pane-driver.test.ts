@@ -185,15 +185,18 @@ function rig(t: TestContext) {
     const events = (): Array<{ ev: string; at: number; [k: string]: unknown }> => lines().map((l) => JSON.parse(l));
     return { job, bin, events };
   };
-  const launch = async (j: ReturnType<typeof newJob>, opts: { trust?: boolean; via?: PaneTransport } = {}) => {
+  const launch = async (
+    j: ReturnType<typeof newJob>,
+    opts: { worker?: ReturnType<typeof resolveWorker>; trustHooks?: boolean; via?: PaneTransport } = {},
+  ) => {
     const config = { workers: { [j.job.provider]: { transport: "pane" as const } } };
     const outcome = await (opts.via ?? transport).launch(j.job, {
-      worker: resolveWorker(j.job.provider, config),
+      worker: opts.worker ?? resolveWorker(j.job.provider, config),
       anchor: parent.blockId,
       split: "right",
       opened: () => undefined,
-      trust: opts.trust ?? false,
-      trustHooks: false,
+      trust: true, // The rig created this private job folder.
+      trustHooks: opts.trustHooks ?? false,
       located: j.bin,
       timeoutMs: 15_000,
     });
@@ -509,11 +512,26 @@ suite("pane driver", { concurrency: 4 }, () => {
     assert.ok(submit.at >= footer.at);
   });
 
+  test("pane fallback checks project code before opening agy with ask-first approvals", async (t) => {
+    const r = rig(t);
+    const j = r.newJob("agy");
+    const worker = resolveWorker("agy", {}, undefined, undefined, "ask");
+    assert.equal(worker.transport, "pane");
+    mkdirSync(join(j.job.workdir, ".agents"));
+    writeFileSync(join(j.job.workdir, ".agents", "mcp_config.json"), "{}");
+    const blocked = await r.launch(j, { worker });
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.detail ?? "", /--trust-hooks/);
+    assert.equal(j.job.block_id, null);
+    assert.deepEqual(j.events(), []);
+    assert.equal((await r.launch(j, { worker, trustHooks: true })).ok, true);
+  });
+
   test("--trust confirms only a trust dialog that names the job's folder", async (t) => {
     const r = rig(t);
     const mine = r.newJob("agy", { trustDir: "workdir" });
     const other = r.newJob("agy", { trustDir: join(r.root, "elsewhere") });
-    const [ok, refused] = await Promise.all([r.launch(mine, { trust: true }), r.launch(other, { trust: true })]);
+    const [ok, refused] = await Promise.all([r.launch(mine), r.launch(other)]);
     assert.equal(ok.ok, true, JSON.stringify(ok));
     assert.equal(mine.events().filter((e) => e.ev === "trust").length, 1);
     assert.equal(refused.ok, false);

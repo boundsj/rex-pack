@@ -79,7 +79,9 @@ even if the worker reports idle. If it cannot confirm the screen, it leaves the 
 If Rex does not confirm the write, check the pane before retrying. rex-pack does not resend it.
 Pi works this way today. Any
 structured worker that has a pane form (including agy) can be switched to it with
-`rex-pack config set WORKER.transport pane`.
+`rex-pack config set WORKER.transport pane`. For those workers, the same folder and project hook
+checks apply before either transport starts, including when saved arguments or ask-first approvals
+select pane mode. Folder trust alone never approves project hooks.
 
 ## Durability and recovery
 
@@ -94,6 +96,11 @@ Structured workers (protocol 2) are built so a crash never loses a turn or sends
   `hosts/<id>/epochs/<n>.lease` before it writes anything, so only one host can own a job. Older
   epochs can't append to the log, answer approvals, or delete the new host's socket. A resumed
   host also checks the agent's account and model match the original before it continues.
+- **Trust on resume.** Before opening a replacement pane, rex-pack checks the original folder and
+  reads the worker's current trust and project settings. A redirected folder, lost trust, or new
+  hooks without explicit `--trust-hooks` approval put the job on hold. For older jobs without a
+  separate record of `--trust`, the worker must still have saved folder trust or be in a worktree
+  rex-pack created for that job.
 - **Usage limits.** On a usage limit with a known reset time, the host logs `turn.waiting`, shows
   a countdown, and sends one fixed continuation message at the reset. The job's status is
   `waiting` with `reset_at`, and `wait` exits `12` at once so the calling agent can choose to wait,

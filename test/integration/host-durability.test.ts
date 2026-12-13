@@ -1152,6 +1152,46 @@ function decide(f: ReturnType<typeof hostJob>, row: Job) {
   return decision;
 }
 
+test("resume trust: explicit folder trust does not follow a replacement symlink", async (t) => {
+  const f = hostJob(t, resumable);
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  await until(() => ofType(f.events(), "turn.confirmed")[0]);
+  await f.killHost();
+  const moved = join(f.root, "moved");
+  fs.renameSync(row.workdir, moved);
+  fs.symlinkSync(moved, row.workdir);
+  const outcome = await f.transport.takeover(row, planOf(decide(f, row)), {
+    anchor: "parent",
+    split: "right",
+    opened: () => assert.fail("opened replacement pane"),
+  });
+  assert.ok(!outcome.ok && outcome.held);
+  assert.match(outcome.detail, /folder changed/);
+  assert.equal(f.openedArgs.length, 1);
+});
+
+test("resume trust: automatic recovery holds new Codex hooks before replacing the spec or pane", async (t) => {
+  const f = hostJob(t, resumable);
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  await until(() => ofType(f.events(), "turn.confirmed")[0]);
+  const store = new Store(join(f.state, "jobs.sqlite"));
+  t.after(() => store.close());
+  store.insert(Job.parse({ ...row, host_epoch: 1 }));
+  await f.killHost();
+  const file = join(f.hostDir, "spec.json");
+  const before = readFileSync(file, "utf8");
+  mkdirSync(join(row.workdir, ".codex"));
+  writeFileSync(join(row.workdir, ".codex", "config.toml"), "[hooks]\n");
+  const [entry] = await recover({ store, rex: f.rex, stateDir: f.state, parentBlock: "parent", config: {} });
+  assert.equal(entry?.action, "hold");
+  assert.match(entry?.reason ?? "", /--trust-hooks/);
+  assert.equal(store.get(row.id).held_for_inspection, true);
+  assert.equal(f.openedArgs.length, 1);
+  assert.equal(readFileSync(file, "utf8"), before);
+});
+
 test("recover: a parent that comes back resumes its dead host job in a new epoch automatically", async (t) => {
   const f = hostJob(t, resumable);
   assert.equal((await f.launch()).ok, true, f.screen());

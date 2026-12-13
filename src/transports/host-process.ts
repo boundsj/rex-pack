@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   assertSupportedProtocol,
@@ -23,14 +22,13 @@ import {
   SHUTDOWN_CODE,
 } from "../protocol/host.ts";
 import { type Decision, type Failure, transportFailure } from "../protocol/session.ts";
-import { PROVIDERS, type ProviderDescriptor } from "../providers/registry.ts";
+import { PROVIDERS } from "../providers/registry.ts";
 import { paneState, safeReplyText } from "../rex.ts";
 import type { Job } from "../store.ts";
 import { writeFileAtomic } from "../sys/fs.ts";
 import { reapGroup, within } from "../sys/process.ts";
-import { hasProjectHooks, recordsFolderTrust } from "../trust.ts";
+import { trustProblem, workerSettings } from "../trust.ts";
 import { resolveCommand } from "../workers.ts";
-import { isWorktreeDir } from "../worktrees.ts";
 import {
   type AcceptedEvent,
   chainState,
@@ -92,26 +90,14 @@ type Opened =
 
 export class HostProcess extends HostChannel {
   async launch(job: Job, spec: LaunchSpec): Promise<LaunchOutcome> {
-    const { worker, anchor, split, opened, trust, trustHooks, inParentFolder, timeoutMs, located } = spec;
+    const { worker, anchor, split, opened, trust, trustHooks, timeoutMs, located } = spec;
     try {
       const provider = worker.adapter.structured;
       if (!provider) throw new Error(`${worker.adapter.label} has no structured transport`);
-      const descriptor: ProviderDescriptor = PROVIDERS[provider];
-      const { configDirEnv: configVariable, configDirectory, folderTrust } = descriptor;
-      const workdir = realpathSync(job.workdir);
-      const configDir = configVariable ? process.env[configVariable] : undefined;
-      const configDirEnv = configDir ? resolve(configDir) : (configDir ?? null);
-      const configHome = resolve(configDirEnv || join(homedir(), configDirectory));
-      const inParent = { inParentFolder: !!inParentFolder };
-      const folder =
-        folderTrust === "none" || trust || recordsFolderTrust(provider, configHome, workdir, configDirEnv, inParent);
-      if (!folder) {
-        const detail = `folder is untrusted: ${worker.adapter.label} has no saved trust for ${workdir} or its repository. If you made this folder for the task or it is the user's project, launch again with --trust`;
-        return { ok: false, block: null, status: "blocked", detail };
-      }
-      const hooks = trustHooks || !hasProjectHooks(provider, workdir, configHome);
-      const hooksDetail = "project hooks need approval; launch with --trust-hooks";
-      if (!hooks) return { ok: false, block: null, status: "blocked", detail: hooksDetail };
+      const descriptor = PROVIDERS[provider];
+      const settings = workerSettings(provider, job.workdir);
+      const detail = trustProblem(settings, spec);
+      if (detail) return { ok: false, block: null, status: "blocked", detail };
       const command = located !== undefined ? located : resolveCommand(worker.command);
       if (!command) {
         const detail = `${worker.command} is not installed or executable`;
@@ -121,7 +107,7 @@ export class HostProcess extends HostChannel {
       const stateDir = realpathSync(this.stateDir);
       const hostDir = hostDirectory(stateDir, job.id);
       const reason =
-        folderTrust === "none"
+        descriptor.folderTrust === "none"
           ? `${worker.adapter.label} does not prompt for folder trust`
           : trust
             ? "explicit folder trust or rex-pack worktree"
@@ -131,17 +117,20 @@ export class HostProcess extends HostChannel {
         jobId: job.id,
         stateDir,
         hostDir,
-        workdir,
+        ...settings,
         jobDir: realpathSync(job.job_dir),
-        provider,
         command,
         model: worker.model,
         effort: worker.effort,
         approvals: worker.approvals,
         ...(worker.speed !== null ? { speed: worker.speed } : {}),
-        trust: { folder, hooks, ...(trustHooks ? { explicitHooks: true } : {}), reason },
-        configHome,
-        configDirEnv,
+        trust: {
+          folder: true,
+          hooks: true,
+          ...(trust && !job.worktree_root ? { explicitFolder: true } : {}),
+          ...(trustHooks ? { explicitHooks: true } : {}),
+          reason,
+        },
         cliDecisions: this.options.cliDecisions?.(provider) ?? descriptor.cliDecisions,
         ...(worker.name ? { worker: worker.name } : {}),
         ...(job.label && job.label !== job.id ? { label: job.label } : {}),
@@ -158,7 +147,7 @@ export class HostProcess extends HostChannel {
       writeFileSync(file, `${JSON.stringify(hostSpec)}\n`, { mode: 0o600, flag: "wx" });
       writeFileSync(join(hostDir, "token"), `${randomBytes(32).toString("hex")}\n`, { mode: 0o600, flag: "wx" });
       const deadline = () => Date.now() + (timeoutMs ?? 90_000);
-      const run = await this.openAndAwait(job, file, workdir, 1, { anchor, split, deadline, opened });
+      const run = await this.openAndAwait(job, file, settings.workdir, 1, { anchor, split, deadline, opened });
       if ("error" in run) return { ok: false, block: run.block, status: "error", ...run.error };
       const { result } = run;
       if (result.state === "ready") {
@@ -231,8 +220,15 @@ export class HostProcess extends HostChannel {
     const early = giveUp();
     if (early) return early;
     const previous = HostSpec.parse(JSON.parse(readFileSync(file, "utf8")));
-    if (job.worktree_root && !isWorktreeDir(job.worktree_root, previous.workdir))
-      return refuse("worktree folder changed before resume", true);
+    if (previous.provider !== job.provider || previous.jobId !== job.id || previous.workdir !== job.workdir)
+      return refuse("the saved worker does not match this job", true);
+    if (!previous.trust.folder || !previous.trust.hooks) return refuse("worker trust was not resolved", true);
+    const problem = trustProblem(previous, {
+      worktreeRoot: job.worktree_root,
+      trust: !!job.worktree_root || previous.trust.explicitFolder === true,
+      trustHooks: previous.trust.explicitHooks === true,
+    });
+    if (problem) return refuse(problem, true);
     const epoch = Math.max(view.epoch, ...claimedEpochs(hostDir)) + 1;
     const parent = job.parent_job_id ? { parentJobId: job.parent_job_id } : {};
     const next = HostSpec.parse({ ...previous, epoch, resume: plan, ...parent });
