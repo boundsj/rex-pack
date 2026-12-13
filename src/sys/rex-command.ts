@@ -38,7 +38,8 @@ export function run(args: string[], input?: string, opts: RunOptions = {}): Prom
       child.stdin?.on("error", () => {
         inputFailed = true;
       });
-      child.stdin?.end(input);
+      // An empty write can hit EPIPE after a fast probe exits successfully. Only send EOF in that case.
+      child.stdin?.end(input || undefined);
     }
   });
 }
