@@ -706,11 +706,24 @@ test("lock registry: child processes racing takeLock on one key hold it strictly
 test("lock registry: a dead holder's claim goes to exactly one racing reclaimer, and a fresh dead claim waits out STALE_MS", async (t) => {
   const key = join(shortRoot(t), "job.dispatch.lock");
   const dead = await deadPid();
-  seedClaim(key, { ...dead, ageMs: 31_000 });
+  const staleId = seedClaim(key, { ...dead, ageMs: 31_000 });
   const children = await Promise.all([1, 2, 3, 4, 5].map(() => contender(t)));
-  const outcomes = children.map((child) => child.next((event) => event.ev === "entered" || event.ev === "busy"));
-  for (const child of children) child.send({ op: "take", target: key, mode: "try" });
-  const results = await Promise.all(outcomes);
+  // Nonblocking attempts can all hit SQLite contention. Race again only if nobody changed the stale claim.
+  const results = await until(
+    async () => {
+      for (const child of children) child.send({ op: "take", target: key, mode: "try" });
+      const round = await Promise.all(children.map((child) => child.next((e) => e.ev !== "handoff")));
+      if (!round.every((event) => event.ev === "busy")) return round;
+      assert.equal(readLockClaim(key)?.claimId, staleId);
+      return undefined;
+    },
+    8000,
+    "one contender to reclaim the stale lock",
+  );
+  assert.ok(
+    results.every((event) => event.ev === "entered" || event.ev === "busy"),
+    JSON.stringify(results),
+  );
   const winners = children.filter((_, index) => results[index]!.ev === "entered");
   assert.equal(winners.length, 1, JSON.stringify(results));
   const handoffs = children.flatMap((child) => child.seen.filter((event) => event.ev === "handoff"));
