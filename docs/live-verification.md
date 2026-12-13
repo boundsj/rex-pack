@@ -32,7 +32,46 @@ workers only. The mixed run used `--workers codex` with pane transport. The tabl
 the paths detected before each run. It does not trace individual worker requests. Follow-up
 sends, stalls and interactive approval dialogs have automated coverage only in this matrix.
 
-## Run it
+## Run the compatibility matrix
+
+Get approval for **nine real turns** before you run this command. Each full pair uses one
+agy pane, one Codex pane, one structured Codex turn and one structured Claude Opus turn.
+The mixed pair adds one Codex pane turn. Check plan quota and disable paid overages first.
+The harness disables rex-pack retries. It cannot enforce provider billing limits.
+
+Use a clean checkout outside `/tmp` on macOS arm64, Node 26+, `npm ci`, and signed-in
+`agy`, `codex` and `claude` on PATH. The matrix uses the CLIs' default accounts under
+HOME. It does not inherit API keys, alternate account directories or Rex settings.
+You can start it outside Rex.
+
+```sh
+REX_PACK_LIVE=1 npm run test:live:matrix
+```
+
+Without the opt-in it skips even the build and downloads. The command takes no flags.
+It builds once, downloads the official stable and preview macOS arm64 archives, and
+checks both SHA-256 hashes against their release manifests before starting Rex.
+Each pair gets a private socket, server state, session, parent pane, config and job store.
+The harness checks the server PID, endpoint and parent identity before worker turns.
+
+| CLI / server | Checks |
+|---|---|
+| Stable / stable | Full run below, including HTTP MCP and the local update dry run |
+| Preview / preview | Same full run |
+| Stable / preview | Codex pane only, with prompt delivery recorded |
+
+The mixed run records Rex calls for the worker pane. On API 31/41 it requires one
+typed prompt, active-screen echo evidence and one submitting Enter. It also requires
+the worker report. The trace stores pane IDs and event names only. It cannot count
+requests inside the provider.
+
+Each attempt creates `.agent-artifacts/live-matrix/run-*/`. Check each pair's
+`matrix.json` for status and stage, and `live.json` for the verifier receipt when
+available. The matrix stops on failure, marks later pairs skipped, and removes the
+test server, session, downloads and temporary state. It leaves earlier receipts intact.
+A retry can spend another nine turns. Review the failure before you retry.
+
+## Run a single pair
 
 From a Rex pane, choose workers that `rex-pack workers --check` reports as signed in.
 The full run uses four real turns and consumes quota. To reproduce the transport mix,
@@ -56,7 +95,7 @@ Without `REX_PACK_LIVE=1` the script prints instructions and exits 0. The comman
 
 ## Read the receipt
 
-Each run replaces `.agent-artifacts/reduce-reuse-recycle/live-verify.json` (git-ignored).
+Each single-pair run replaces `.agent-artifacts/reduce-reuse-recycle/live-verify.json` (git-ignored).
 Save a copy before switching servers. Check `rex.cli`, `rex.server`, `rex.capabilities` and
 `rex.pane` for the detected paths. `workerRuns` lists the transport for each successful
 worker turn. A capability probe alone does not verify a worker turn.

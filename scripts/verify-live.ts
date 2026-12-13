@@ -19,7 +19,6 @@ import { UsageReportSchema } from "../src/usage/types.ts";
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const CLI = join(REPO, "dist", "cli.js");
 const SKILL = join(REPO, "skills", "rex-pack", "SKILL.md");
-const RECEIPT = join(REPO, ".agent-artifacts", "reduce-reuse-recycle", "live-verify.json");
 const TASK = "Include LIVE_OK in your report and do nothing else.";
 
 if (process.env.REX_PACK_LIVE !== "1") {
@@ -31,16 +30,25 @@ See docs/live-verification.md.`);
 }
 
 const { values: flags } = parseArgs({
-  options: { "http-mcp": { type: "boolean" }, "update-dry-run": { type: "boolean" }, workers: { type: "string" } },
+  options: {
+    matrix: { type: "boolean" },
+    "http-mcp": { type: "boolean" },
+    "update-dry-run": { type: "boolean" },
+    workers: { type: "string" },
+  },
 });
 const workers = (flags.workers ?? "")
   .split(",")
   .map((w) => w.trim())
   .filter(Boolean);
 
+const RECEIPT = flags.matrix
+  ? join(process.cwd(), "live.json")
+  : join(REPO, ".agent-artifacts", "reduce-reuse-recycle", "live-verify.json");
 type Check = { name: string; ok: boolean; ms: number; detail: string };
 const checks: Check[] = [];
 let rex: DoctorReport | null = null;
+let delivery: string | undefined;
 const workerRuns: Array<{ worker: string; transport: "host" | "pane" }> = [];
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-live-")));
 const childEnv = { ...process.env };
@@ -107,8 +115,32 @@ async function preflight(): Promise<void> {
     rex = JSON.parse(result.stdout) as DoctorReport;
     assert(result.code === 0 && rex.cli && rex.server && rex.pane, "Rex CLI or server unavailable");
     assert(rex.capabilities.activeArea !== null && rex.capabilities.input !== null, "incomplete terminal probes");
+    if (flags.matrix) {
+      assert(
+        rex.cli.version === childEnv.MATRIX_CLI_VERSION && rex.server.version === childEnv.MATRIX_SERVER_VERSION,
+        "unexpected Rex pair",
+      );
+      assert(
+        typeof rex.capabilities.activeArea === "boolean" && typeof rex.capabilities.input === "boolean",
+        "unknown capabilities",
+      );
+      assert(
+        Number.isInteger(rex.cli.apiRevision) && Number.isInteger(rex.server.apiRevision),
+        "missing API revisions",
+      );
+      if (childEnv.MATRIX_DIR) {
+        childEnv.MATRIX_SUBMIT = rex.pane.submit;
+        childEnv.MATRIX_CAPTURE = rex.pane.capture;
+      }
+      if (rex.cli.apiRevision === 31 && rex.server.apiRevision === 41)
+        assert(
+          rex.capabilities.activeArea && rex.pane.capture === "active" && rex.pane.submit === "type-echo-enter",
+          "wrong mixed path",
+        );
+    }
     return `CLI ${rex.cli.version}, server ${rex.server.version}, ${rex.pane.capture}, ${rex.pane.submit}`;
   });
+  if (flags.matrix && checks.some((c) => !c.ok)) return;
   if (process.env.REX_BLOCK) {
     await check("rex whoami --json", async () => {
       const r = await exec("rex", ["whoami", "--json"]);
@@ -120,6 +152,16 @@ async function preflight(): Promise<void> {
   await check("workers --check", async () => {
     const list = parseJson("workers --check", await cli(["workers", "--check"], 120_000));
     assert(Array.isArray(list) && list.length > 0, "no workers listed");
+    if (flags.matrix)
+      for (const name of workers) {
+        const worker = list.find((w) => w.name === name);
+        assert(
+          worker?.installed &&
+            worker.check?.status === "signed_in" &&
+            (name !== "opus" || worker.check.sdkInstalled === true),
+          `${name} not ready`,
+        );
+      }
     return `${list.length} workers`;
   });
   await check("usage --json", async () => {
@@ -230,6 +272,25 @@ async function workerRoundTrip(worker: string): Promise<void> {
     const text = existsSync(local) ? readFileSync(local, "utf8") : report;
     assert(text.includes("LIVE_OK"), "LIVE_OK not found in result.md");
     assert(job.id, "run returned no job ID");
+    if (flags.matrix) {
+      assert(job.transport === (worker === "agy" || worker === "codex" ? "pane" : "host"), "wrong worker transport");
+      if (childEnv.MATRIX_DIR) {
+        const trace = readFileSync(join(childEnv.MATRIX_DIR, "delivery"), "utf8").trim().split("\n");
+        const events = trace.map((line) => {
+          const [block, event] = line.split(" ");
+          assert(block === job.block_id, "prompt went to another pane");
+          return event;
+        });
+        const expected =
+          rex?.pane?.submit === "atomic"
+            ? "atomic"
+            : rex?.pane?.capture === "active"
+              ? "type active-echo enter"
+              : "type enter";
+        assert(events.join(" ") === expected, `expected one prompt via ${expected}`);
+        delivery = expected;
+      }
+    }
     workerRuns.push({ worker, transport: job.transport });
     return `job ${job.id}`;
   });
@@ -265,9 +326,23 @@ const sha = await gitSha();
 const status = await exec("git", ["-C", REPO, "status", "--porcelain"]);
 try {
   assert(existsSync(CLI), "dist/cli.js is missing; run npm run build");
+  if (flags.matrix)
+    assert(
+      sha && status.code === 0 && !status.stdout && childEnv.REX_BLOCK && childEnv.REX_SESSION,
+      "missing matrix parent or clean commit",
+    );
   await preflight();
-  if (flags["http-mcp"]) await httpMcp();
-  for (const worker of workers) await workerRoundTrip(worker);
+  const proceed = () => !flags.matrix || checks.every((c) => c.ok);
+  if (flags["http-mcp"] && proceed()) await httpMcp();
+  for (const worker of workers) {
+    if (!proceed()) break;
+    await workerRoundTrip(worker);
+  }
+} catch (error) {
+  if (!flags.matrix) throw error;
+  await check("matrix verifier", async () => {
+    throw error;
+  });
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }
@@ -280,6 +355,7 @@ const receipt = {
   platform: `${process.platform}-${process.arch}`,
   rex,
   workerRuns,
+  delivery,
   node: process.version,
   flags: { httpMcp: flags["http-mcp"] === true, updateDryRun: flags["update-dry-run"] === true, workers },
   passed: checks.length - failed,
@@ -289,6 +365,6 @@ const receipt = {
 const body = `${JSON.stringify(receipt, null, 2)}\n`;
 assertNoSecrets("receipt", body);
 mkdirSync(join(RECEIPT, ".."), { recursive: true });
-writeFileSync(RECEIPT, body);
+writeFileSync(RECEIPT, body, { flag: flags.matrix ? "wx" : "w" });
 console.log(`verify-live: ${receipt.passed} passed, ${failed} failed; receipt at ${RECEIPT}`);
 process.exitCode = failed ? 1 : 0;
