@@ -32,6 +32,20 @@ workers only. The mixed run used `--workers codex` with pane transport. The tabl
 the paths detected before each run. It does not trace individual worker requests. Follow-up
 sends, stalls and interactive approval dialogs have automated coverage only in this matrix.
 
+### 2026-12-13 follow-up
+
+On macOS arm64 with Node 26.14.0, the combined pre-release checkout at `b065a65`
+used the same three version and API pairs listed above. The matching preview passed
+24/24. The mixed pair passed 7/7 and recorded one type, one active-screen echo check
+and one Enter for the same Codex pane.
+
+The first stable run passed HTTP, update and the agy pane. The Codex pane timed out
+with the prompt still visible in the input box. Report collection failed and cleanup
+succeeded. The matrix stopped with a nonzero exit. In a fresh stable session, a
+targeted run of the two structured workers and the Codex pane passed 21/21, including
+HTTP and update. This covers all four workers across two runs. A single uninterrupted
+stable run remains to be verified on the release commit.
+
 ## Run the compatibility matrix
 
 Get approval for **nine real turns** before you run this command. Each full pair uses one
