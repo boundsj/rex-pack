@@ -39,7 +39,7 @@ jobs:
           NEW_VERSION: ${{ steps.meta.outputs.new-version }}
         run: |
           reason=""
-          if [ "$ECOSYSTEM" != "npm" ]; then
+          if [ "$ECOSYSTEM" != "npm" ] && [ "$ECOSYSTEM" != "npm_and_yarn" ]; then
             reason="ecosystem '$ECOSYSTEM' is reviewed by hand"
           elif [ "$UPDATE_TYPE" != "version-update:semver-minor" ] && [ "$UPDATE_TYPE" != "version-update:semver-patch" ]; then
             reason="update type '${UPDATE_TYPE:-unknown}' is reviewed by hand"
