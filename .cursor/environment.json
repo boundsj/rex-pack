@@ -1,0 +1,4 @@
+{
+  "$schema": "https://www.cursor.com/schemas/environment.schema.json",
+  "install": "set -e; export NVM_DIR=\"$HOME/.nvm\"; . \"$NVM_DIR/nvm.sh\"; nvm install 26; nvm alias default 26; export PATH=\"$(dirname \"$(nvm which 26)\"):$PATH\"; node -v; npm ci"
+}
