@@ -51,6 +51,11 @@ export function initStackRepo(repo: string, origin: string, env: NodeJS.ProcessE
   };
   execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin], { env });
   git(repo, "init", "-q", "-b", "main");
+  // The sandbox drops every GIT_* variable and points HOME at an empty directory, so a CLI
+  // rebase has no committer unless this repo has one. Linked worktrees share this config.
+  git(repo, "config", "user.name", "Test");
+  git(repo, "config", "user.email", "test@example.com");
+  git(repo, "config", "commit.gpgsign", "false");
   commit(repo, "a.txt");
   git(repo, "remote", "add", "origin", origin);
   git(repo, "push", "-q", "-u", "origin", "main");
