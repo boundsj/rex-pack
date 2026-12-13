@@ -831,6 +831,25 @@ test("claude: ANTHROPIC_* and CLAUDE_CODE_* credentials in the parent env never 
   assert.ok(launch.env.includes("CLAUDE_CONFIG_DIR"), "the worker's config folder is set");
 });
 
+for (const reason of ["no_check_in_session", "no_verdict"] as const) {
+  test(`claude: an auto-mode turn whose safety check could not run (${reason}) fails clearly`, opts, async (t) => {
+    const turns = [{ text: "tried", autoModeUnchecked: reason }, { text: "still here" }];
+    const scenario = claudeScenario("unchecked", { turns }, { prompts: ["unchecked", "next"] });
+    const h = harness(t, "claude", scenario);
+    await h.session.open();
+    const {
+      ends: [refused, next],
+    } = await run(h, scenario);
+    assert.equal(refused?.status, "failed", JSON.stringify(refused));
+    assert.equal(refused?.failure?.class, "provider");
+    assert.equal(refused?.failure?.code, "auto_mode_unchecked");
+    assert.equal(refused?.failure?.retryable, false);
+    assert.match(refused?.failure?.message ?? "", /did not run/);
+    // The session survives: the refusal ends one turn, not the worker.
+    assert.equal(next?.status, "completed", JSON.stringify(next));
+  });
+}
+
 test("claude: a non-plan account is refused as sign_in before any prompt", opts, async (t) => {
   const accounts = [
     { subscriptionType: "max", apiProvider: "firstParty", apiKeySource: "ANTHROPIC_API_KEY" },

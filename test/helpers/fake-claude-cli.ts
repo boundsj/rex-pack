@@ -29,6 +29,8 @@ export interface FakeClaudeTurn {
   delayMs?: number;
   /** Exit the process with this code instead of answering. */
   exitCode?: number;
+  /** End the turn as SDK 0.3.337+ does when auto mode refused a call because its safety check could not run. */
+  autoModeUnchecked?: "no_check_in_session" | "no_verdict";
 }
 
 export interface FakeClaudeScript {
@@ -267,13 +269,16 @@ function cli(dir: string): void {
         message: { id: `msg_${turnIndex}`, role: "assistant", model, content: [{ type: "text", text }] },
       });
     }
-    const failed = interrupted || scripted.error !== undefined;
+    const unchecked = interrupted ? undefined : scripted.autoModeUnchecked;
+    const failed = interrupted || scripted.error !== undefined || unchecked !== undefined;
+    const denial = { tool_name: "Bash", tool_use_id: `toolu_${turnIndex}`, tool_input: { command: "true" } };
     send({
       type: "result",
       subtype: interrupted ? "error_during_execution" : "success",
       is_error: failed,
       result: scripted.error ?? (interrupted ? "" : text),
       ...(interrupted ? { errors: [] } : {}),
+      ...(unchecked ? { permission_denials: [{ ...denial, auto_mode_unchecked: unchecked }] } : {}),
       ...(scripted.errorStatus ? { api_error_status: scripted.errorStatus } : {}),
       ...(typeof frame.uuid === "string" ? { user_message_uuid: frame.uuid } : {}),
       session_id: sessionId,
