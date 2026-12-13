@@ -5,7 +5,8 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import ts from "typescript";
+import * as ts from "typescript/unstable/ast";
+import { API } from "typescript/unstable/sync";
 
 const ROOT = resolve(process.env.REX_PACK_GUARDRAILS_ROOT ?? fileURLToPath(new URL("..", import.meta.url)));
 const REGISTRY = "src/providers/registry.ts";
@@ -37,15 +38,27 @@ function walkFiles(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-function load(path: string): Source {
-  const text = readFileSync(path, "utf8");
-  const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  return { rel: relative(ROOT, path), sf, text, lines: text.split("\n").length - (text.endsWith("\n") ? 1 : 0) };
+function loadSources() {
+  const src = walkFiles(join(ROOT, "src"));
+  const tests = walkFiles(join(ROOT, "test"));
+  const api = new API({ cwd: ROOT });
+  try {
+    const snapshot = api.updateSnapshot({ openFiles: [...src, ...tests] });
+    const load = (path: string): Source => {
+      const sf = snapshot.getDefaultProjectForFile(path)?.program.getSourceFile(path);
+      if (!sf) throw new Error(`TypeScript did not load ${path}`);
+      const text = sf.text;
+      return { rel: relative(ROOT, path), sf, text, lines: text.split("\n").length - (text.endsWith("\n") ? 1 : 0) };
+    };
+    return { srcFiles: src.map(load), testFiles: tests.map(load) };
+  } finally {
+    api.close();
+  }
 }
 
 function visit(node: ts.Node, fn: (node: ts.Node) => void): void {
   fn(node);
-  ts.forEachChild(node, (child) => visit(child, fn));
+  node.forEachChild((child) => visit(child, fn));
 }
 
 function lineOf(sf: ts.SourceFile, pos: number): number {
@@ -77,15 +90,6 @@ function some(node: ts.Node, test: (n: ts.Node) => boolean): boolean {
   });
   return hit;
 }
-
-const isFunctionLike = (n: ts.Node): n is ts.FunctionLikeDeclaration =>
-  ts.isFunctionDeclaration(n) ||
-  ts.isFunctionExpression(n) ||
-  ts.isArrowFunction(n) ||
-  ts.isMethodDeclaration(n) ||
-  ts.isConstructorDeclaration(n) ||
-  ts.isGetAccessorDeclaration(n) ||
-  ts.isSetAccessorDeclaration(n);
 
 function layerOf(rel: string): number {
   if (/^src\/(protocol|ui)\//.test(rel) || rel === "src/secrets.ts") return 0;
@@ -197,13 +201,13 @@ function checkBudgets(src: Source): void {
     for (let line = lineOf(src.sf, n.getStart()) + 1; line <= lineOf(src.sf, n.end); line++) dataLines.add(line);
   });
   visit(src.sf, (n) => {
-    if (!isFunctionLike(n) || !n.body) return;
+    if (!ts.isFunctionLikeDeclaration(n) || !n.body) return;
     const [start, end] = [lineOf(src.sf, n.body.getStart()), lineOf(src.sf, n.body.end)];
     let data = 0;
     for (let line = start; line <= end; line++) if (dataLines.has(line)) data++;
     const loc = end - start + 1 - data;
     if (loc > FUNCTION_LOC_LIMIT) {
-      const name = n.name && ts.isIdentifier(n.name) ? n.name.text : "<anonymous>";
+      const name = "name" in n && n.name && ts.isIdentifier(n.name) ? n.name.text : "<anonymous>";
       report("budget/function-loc", src.rel, `${name} (line ${start + 1}) is ${loc} LOC > ${FUNCTION_LOC_LIMIT}`);
     }
   });
@@ -228,7 +232,7 @@ function checkNoTestCode(src: Source): void {
   const banned = /REX_PACK_FAKE_|^--fake\b|^(crashBeforeDispatch|lockHooks|fakeProvider)$/;
   const hits = new Set<string>();
   visit(src.sf, (n) => {
-    const text = ts.isIdentifier(n) || ts.isStringLiteralLike(n) || ts.isTemplateLiteralToken(n) ? n.text : null;
+    const text = ts.isIdentifier(n) || ts.isStringLiteralLikeNode(n) || ts.isTemplateLiteralToken(n) ? n.text : null;
     if (text !== null && banned.test(text)) hits.add(text.slice(0, 40));
   });
   if (hits.size) report("arch/no-test-code-in-src", src.rel, `test hooks: ${[...hits].join(", ")}`);
@@ -237,24 +241,24 @@ function checkNoTestCode(src: Source): void {
 type Comment = { text: string; start: number; end: number; ownLine: boolean };
 
 function commentsOf(src: Source): Comment[] {
-  const seen = new Map<number, ts.CommentRange>();
-  const add = (ranges: ts.CommentRange[] | undefined) => {
-    for (const r of ranges ?? []) seen.set(r.pos, r);
-  };
-  const walk = (n: ts.Node) => {
-    add(ts.getLeadingCommentRanges(src.text, n.pos));
-    add(ts.getTrailingCommentRanges(src.text, n.end));
-    for (const child of n.getChildren(src.sf)) walk(child);
-  };
-  walk(src.sf);
-  return [...seen.values()]
-    .sort((a, b) => a.pos - b.pos)
-    .map((r) => {
-      const start = lineOf(src.sf, r.pos);
-      const lineStart = src.sf.getPositionOfLineAndCharacter(start, 0);
-      const ownLine = src.text.slice(lineStart, r.pos).trim() === "";
-      return { text: src.text.slice(r.pos, r.end), start, end: lineOf(src.sf, r.end), ownLine };
-    });
+  // Only the parser knows when a slash starts a regex or a closing brace resumes a template.
+  const literalEnds = new Map<number, number>();
+  visit(src.sf, (n) => {
+    if (ts.isRegularExpressionLiteral(n) || ts.isTemplateLiteralToken(n)) literalEnds.set(n.getStart(), n.end);
+  });
+  const comments: Comment[] = [];
+  const scanner = ts.createScanner(false, src.sf.languageVariant, src.text);
+  for (let kind = scanner.scan(); kind !== ts.SyntaxKind.EndOfFile; kind = scanner.scan()) {
+    const pos = scanner.getTokenStart();
+    const literalEnd = literalEnds.get(pos);
+    if (literalEnd !== undefined) scanner.resetTokenState(literalEnd);
+    if (kind !== ts.SyntaxKind.SingleLineCommentTrivia && kind !== ts.SyntaxKind.MultiLineCommentTrivia) continue;
+    const start = lineOf(src.sf, pos);
+    const lineStart = src.sf.getPositionOfLineAndCharacter(start, 0);
+    const ownLine = src.text.slice(lineStart, pos).trim() === "";
+    comments.push({ text: scanner.getTokenText(), start, end: lineOf(src.sf, scanner.getTokenEnd()), ownLine });
+  }
+  return comments;
 }
 
 const commentBody = (text: string) =>
@@ -298,8 +302,10 @@ function checkComments(src: Source, inSrc: boolean): void {
   if (problems.length) report("comments/density-and-tags", src.rel, problems.join("; "));
 }
 
-const isExported = (n: ts.Node) =>
-  ts.canHaveModifiers(n) && (ts.getModifiers(n) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+const isExported = (n: ts.InterfaceDeclaration | ts.TypeAliasDeclaration) =>
+  n.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+
+const propertyName = (p: ts.ObjectLiteralElementLike) => (ts.isSpreadAssignment(p) ? undefined : p.name.getText());
 
 /** The name of a render* function, method, or function-valued property/variable, else null. */
 function renderName(n: ts.Node): string | null {
@@ -323,11 +329,11 @@ function checkMcpSecurity(srcFiles: Source[], get: (rel: string) => Source | und
         const arg = n.arguments[0];
         const options =
           arg && ts.isObjectLiteralExpression(arg)
-            ? arg.properties.find((p) => p.name?.getText() === "options")
+            ? arg.properties.find((p) => propertyName(p) === "options")
             : undefined;
         if (options && ts.isPropertyAssignment(options) && ts.isObjectLiteralExpression(options.initializer)) {
           for (const p of options.initializer.properties) {
-            if (p.name && /^["']?token["']?$/.test(p.name.getText())) {
+            if (/^["']?token["']?$/.test(propertyName(p) ?? "")) {
               report("sec/no-mcp-token-flag", rel, "parseArgs declares a --token flag");
             }
           }
@@ -337,10 +343,10 @@ function checkMcpSecurity(srcFiles: Source[], get: (rel: string) => Source | und
         ts.isPropertyAssignment(n) &&
         /^["']?token["']?$/.test(n.name.getText()) &&
         ts.isObjectLiteralExpression(n.initializer) &&
-        n.initializer.properties.some((p) => p.name?.getText() === "type");
+        n.initializer.properties.some((p) => propertyName(p) === "type");
       if (flagSpec) report("sec/no-mcp-token-flag", rel, "parseArgs declares a --token flag");
       const exported = (ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) && isExported(n);
-      if (exported && some(n, (m) => ts.isPropertySignature(m) && m.name.getText() === "token")) {
+      if (exported && some(n, (m) => ts.isPropertySignatureDeclaration(m) && m.name.getText() === "token")) {
         report("sec/no-mcp-token-flag", rel, `exported ${n.name.text} has a token property`);
       }
     });
@@ -374,7 +380,7 @@ function checkMcpSecurity(srcFiles: Source[], get: (rel: string) => Source | und
         n,
         (x) =>
           (ts.isIdentifier(x) && /^(token|randomToken)$/.test(x.text)) ||
-          (ts.isStringLiteralLike(x) && /^REX_PACK_MCP_TOKEN$/.test(x.text)),
+          (ts.isStringLiteralLikeNode(x) && /^REX_PACK_MCP_TOKEN$/.test(x.text)),
       );
       if (leaks) report("sec/mcp-env-scrub", "src/mcp/service.ts", `${name} references a token value`);
     });
@@ -397,7 +403,7 @@ function checkMcpSecurity(srcFiles: Source[], get: (rel: string) => Source | und
         ((ts.isPropertyAssignment(n.parent) && n.parent.name.getText() === "ctx") ||
           (ts.isVariableDeclaration(n.parent) && n.parent.name.getText() === "ctx"));
       if (!isCtx) return;
-      const cwd = n.properties.find((p) => p.name?.getText() === "cwd");
+      const cwd = n.properties.find((p) => propertyName(p) === "cwd");
       if (cwd && ts.isPropertyAssignment(cwd) && cwd.initializer.kind === ts.SyntaxKind.NullKeyword) nullCwd++;
       else
         report(
@@ -475,7 +481,7 @@ async function checkMcpSkillSync(get: (rel: string) => Source | undefined, tests
       const arg = n.arguments[0];
       if (callee === "registerTool" && arg && ts.isStringLiteral(arg)) registered.add(arg.text);
       if (callee === "defineTool" && arg && ts.isObjectLiteralExpression(arg)) {
-        const name = arg.properties.find((p) => p.name?.getText() === "name");
+        const name = arg.properties.find((p) => propertyName(p) === "name");
         if (name && ts.isPropertyAssignment(name) && ts.isStringLiteral(name.initializer)) {
           registered.add(name.initializer.text);
         }
@@ -627,8 +633,7 @@ function settle(): number {
   return actual.size ? 1 : 0;
 }
 
-const srcFiles = walkFiles(join(ROOT, "src")).map(load);
-const testFiles = walkFiles(join(ROOT, "test")).map(load);
+const { srcFiles, testFiles } = loadSources();
 const bySrc = new Map(srcFiles.map((s) => [s.rel, s]));
 const graph = new Map<string, Set<string>>();
 checkLayers(srcFiles, graph);

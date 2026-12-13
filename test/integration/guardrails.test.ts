@@ -46,6 +46,21 @@ const CASES: Array<{ name: string; expect: RegExp; change: Edit }> = [
     change: (root) => edit(root, "src/mcp/cli.ts", '"token-file": { type: "string" },', 'token: { type: "string" },'),
   },
   {
+    name: "an exported token property",
+    expect: /error sec\/no-mcp-token-flag src\/mcp\/cli\.ts: exported Options has a token property/,
+    change: (root) => appendFileSync(join(root, "src/mcp/cli.ts"), "\nexport interface Options { token: string }\n"),
+  },
+  {
+    name: "real comments among regex and template literals",
+    expect: /error comments\/no-historical-tags test\/zz-comments\.ts: 2 comments/,
+    change: (root) =>
+      writeFileSync(
+        join(root, "test/zz-comments.ts"),
+        `const pattern = /[//] Round 1/; /* Round 2 */
+const value = \`head \${fn(/* Round 3 */)} // Round 4\`;`,
+      ),
+  },
+  {
     name: "a tool missing from README.md",
     expect: /error sync\/mcp-skill-tools README\.md: does not document tools: prune/,
     change: (root) => edit(root, "README.md", "`prune`", "prune"),
@@ -137,21 +152,23 @@ function copyRepo(root: string): void {
   symlinkSync(join(REPO, "node_modules"), join(root, "node_modules"), "dir");
 }
 
-test("guardrails pass on a clean copy and catch each injected violation", async (t) => {
+// Each guardrail process starts its own native TypeScript service.
+test("guardrails pass on a clean copy and catch each injected violation", { concurrency: 2 }, async (t) => {
   const clean = tempDir(t, "rex-pack-guardrails-");
   copyRepo(clean);
-  const cases = CASES.map((c) => {
-    const root = tempDir(t, "rex-pack-guardrails-");
-    copyRepo(root);
-    c.change(root);
-    return { ...c, root };
-  });
-  const [baseline, ...results] = await Promise.all([guardrails(clean), ...cases.map((c) => guardrails(c.root))]);
-  assert.equal(baseline?.code, 0, baseline?.output);
-  assert.match(baseline?.output ?? "", /, 0 errors/);
-  for (const [i, c] of cases.entries()) {
-    const result = results[i];
-    assert.equal(result?.code, 1, `${c.name}: expected a failure\n${result?.output}`);
-    assert.match(result?.output ?? "", c.expect, c.name);
-  }
+  const baseline = await guardrails(clean);
+  assert.equal(baseline.code, 0, baseline.output);
+  assert.match(baseline.output, /, 0 errors/);
+  await Promise.all(
+    CASES.map((c) =>
+      t.test(c.name, async (t) => {
+        const root = tempDir(t, "rex-pack-guardrails-");
+        copyRepo(root);
+        c.change(root);
+        const result = await guardrails(root);
+        assert.equal(result.code, 1, `expected a failure\n${result.output}`);
+        assert.match(result.output, c.expect);
+      }),
+    ),
+  );
 });
