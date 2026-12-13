@@ -2,12 +2,14 @@
 // the real consumer (src/rex.ts, the pinned Claude Agent SDK, the built `rex-pack mcp`).
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
+import { Socket } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { query, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { TOOL_NAMES } from "../../src/mcp/tools.ts";
 import { cliRex, type HttpRexSessionState, inspectSession, sessionRex, verifyBlock } from "../../src/rex.ts";
+import { run } from "../../src/sys/rex-command.ts";
 import { fakeClaudeCli } from "../helpers/fake-claude-cli.ts";
 import { fakeRexCli } from "../helpers/fake-rex-cli.ts";
 import { DIST_CLI, REPO, startHttpMcp, startStdioMcp, tempDir } from "../helpers/mcp-harness.ts";
@@ -19,6 +21,18 @@ async function until(check: () => boolean | Promise<boolean>, what: string): Pro
   }
   assert.fail(`timed out waiting for ${what}`);
 }
+
+test("Rex probes send EOF without an empty write and still fail on broken payload writes", async (t) => {
+  // Model a child closing stdin just before a write, regardless of OS scheduling.
+  const end = Socket.prototype.end;
+  t.mock.method(Socket.prototype, "end", function (this: Socket, chunk?: string) {
+    if (typeof chunk === "string") this.emit("error", Object.assign(new Error("broken pipe"), { code: "EPIPE" }));
+    return end.call(this);
+  });
+  const proc = { rexBin: "/bin/cat", timeoutMs: 2000 };
+  assert.equal((await run([], "", proc)).code, 0);
+  assert.notEqual((await run([], "payload", proc)).code, 0);
+});
 
 test("fake rex runs a real pane process that cliRex can type into, watch, and close", async (t) => {
   const fake = fakeRexCli(t);
