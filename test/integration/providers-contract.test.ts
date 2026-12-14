@@ -845,6 +845,7 @@ for (const reason of ["no_check_in_session", "no_verdict"] as const) {
     assert.equal(refused?.failure?.code, "auto_mode_unchecked");
     assert.equal(refused?.failure?.retryable, false);
     assert.match(refused?.failure?.message ?? "", /did not run/);
+    assert.match(refused?.failure?.message ?? "", /--approvals ask/);
     // The session survives: the refusal ends one turn, not the worker.
     assert.equal(next?.status, "completed", JSON.stringify(next));
   });
