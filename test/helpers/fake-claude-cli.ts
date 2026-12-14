@@ -30,7 +30,7 @@ export interface FakeClaudeTurn {
   /** Exit the process with this code instead of answering. */
   exitCode?: number;
   /** End the turn as SDK 0.3.337+ does when auto mode refused a call because its safety check could not run. */
-  autoModeUnchecked?: "no_check_in_session" | "no_verdict";
+  autoModeUnchecked?: "no_check_in_session" | "no_verdict" | "nobody_to_ask";
 }
 
 export interface FakeClaudeScript {

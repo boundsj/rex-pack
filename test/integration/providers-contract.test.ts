@@ -831,8 +831,12 @@ test("claude: ANTHROPIC_* and CLAUDE_CODE_* credentials in the parent env never 
   assert.ok(launch.env.includes("CLAUDE_CONFIG_DIR"), "the worker's config folder is set");
 });
 
-for (const reason of ["no_check_in_session", "no_verdict"] as const) {
-  test(`claude: an auto-mode turn whose safety check could not run (${reason}) fails clearly`, opts, async (t) => {
+for (const [reason, explanation] of [
+  ["no_check_in_session", /does not run in this session/],
+  ["no_verdict", /gave no verdict/],
+  ["nobody_to_ask", /nobody was available to approve/],
+] as const) {
+  test(`claude: an unchecked tool refusal (${reason}) fails clearly`, opts, async (t) => {
     const turns = [{ text: "tried", autoModeUnchecked: reason }, { text: "still here" }];
     const scenario = claudeScenario("unchecked", { turns }, { prompts: ["unchecked", "next"] });
     const h = harness(t, "claude", scenario);
@@ -846,6 +850,7 @@ for (const reason of ["no_check_in_session", "no_verdict"] as const) {
     assert.equal(refused?.failure?.retryable, false);
     assert.match(refused?.failure?.message ?? "", /did not run/);
     assert.match(refused?.failure?.message ?? "", /--approvals ask/);
+    assert.match(refused?.failure?.message ?? "", explanation);
     // The session survives: the refusal ends one turn, not the worker.
     assert.equal(next?.status, "completed", JSON.stringify(next));
   });
