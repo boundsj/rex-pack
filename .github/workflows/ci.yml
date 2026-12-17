@@ -28,8 +28,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          check-latest: true
           cache: npm
-      - run: npm ci
+      - run: npm ci --engine-strict
       - run: npm run check
       - run: node --test --experimental-strip-types test/security-tables.test.ts test/integration/guardrails.test.ts
       - if: ${{ github.event_name == 'workflow_dispatch' && inputs.full_suite }}

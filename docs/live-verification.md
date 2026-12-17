@@ -53,7 +53,7 @@ agy pane, one Codex pane, one structured Codex turn and one structured Claude Op
 The mixed pair adds one Codex pane turn. Check plan quota and disable paid overages first.
 The harness disables rex-pack retries. It cannot enforce provider billing limits.
 
-Use a clean checkout outside `/tmp` on macOS arm64, Node 26+, `npm ci`, and signed-in
+Use a clean checkout outside `/tmp` on macOS arm64, Node 26.15.1+, `npm ci`, and signed-in
 `agy`, `codex` and `claude` on PATH. The matrix uses the CLIs' default accounts under
 HOME. It does not inherit API keys, alternate account directories or Rex settings.
 You can start it outside Rex.

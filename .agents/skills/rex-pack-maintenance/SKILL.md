@@ -6,7 +6,7 @@ description: Review rex-pack dependency alerts, Dependabot PRs, and Rex stable a
 # Maintain rex-pack
 
 Run from a rex-pack checkout. Read AGENTS.md and CONTRIBUTING.md. Any agent can
-follow this file directly. The commands assume Git, Node 26+, npm, curl and the
+follow this file directly. The commands assume Git, Node 26.15.1+, npm, curl and the
 GitHub CLI. Equivalent API clients work. Rex is optional for the local probe.
 
 Report findings by default. Keep changes, merges, publishing, live worker turns
