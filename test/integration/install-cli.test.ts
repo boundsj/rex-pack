@@ -28,12 +28,12 @@ import {
   inspectPath,
   installCli,
   LAUNCHER_MARKER,
-  MIN_NODE_MAJOR,
   renderInstallCliText,
   renderLauncher,
   runInstallCli,
   shellSingleQuote,
 } from "../../src/install-cli.ts";
+import { MIN_NODE, supportsNode } from "../../src/sys/node-version.ts";
 import { DIST_CLI, tempDir } from "../helpers/mcp-harness.ts";
 
 const REPO = dirname(dirname(DIST_CLI));
@@ -102,7 +102,33 @@ function captureIo(deps: InstallCliDeps) {
   return { io, out };
 }
 
-test("launcher template: header, marker, literal \\n, MIN_NODE_MAJOR from engines, valid sh syntax", (t) => {
+test("require a Node release with the JSON.parse fix", () => {
+  for (const version of ["24.22.1", "26.9.9", "26.14.99", "26.15.0", "26.15.1-rc.1", "26.15"]) {
+    assert.equal(supportsNode(version), false, version);
+  }
+  for (const version of ["26.15.1", "v26.15.2", "26.16.0", "27.0.0"]) {
+    assert.equal(supportsNode(version), true, version);
+  }
+});
+
+test("CLI, MCP, host and pane reject unpatched Node before handling input", (t) => {
+  const { root, env } = sandbox(t);
+  const preload = join(root, "old.cjs");
+  writeFileSync(preload, 'Object.defineProperty(process.versions, "node", { value: "26.15.0" });');
+  for (const args of [
+    [DIST_CLI, "--help"],
+    [DIST_CLI, "mcp"],
+    [join(REPO, "dist/host/main.js")],
+    [join(REPO, "dist/providers/claude-pane.js")],
+  ]) {
+    const result = run(NODE, ["--require", preload, ...args], env(""), root);
+    assert.equal(result.code, 2, result.stderr);
+    assert.match(result.stderr, /needs Node >= 26\.15\.1/);
+    assert.equal(result.stdout, "");
+  }
+});
+
+test("launcher template: header, marker, literal \\n, minimum Node from engines, valid sh syntax", (t) => {
   const { root } = sandbox(t);
   const script = renderLauncher("/opt/node/bin/node", "/opt/rex pack/dist/cli.js");
   const lines = script.split("\n");
@@ -113,10 +139,8 @@ test("launcher template: header, marker, literal \\n, MIN_NODE_MAJOR from engine
   assert.ok(!script.includes("printf '%s\n'"), "printf format must contain a literal backslash-n");
   assert.ok(script.includes("PINNED_NODE='/opt/node/bin/node'\n"));
   assert.ok(script.includes("CLI_PATH='/opt/rex pack/dist/cli.js'\n"));
-  const engines = /^>=\s*(\d+)$/.exec(PKG.engines.node);
-  assert.ok(engines, `unexpected engines.node ${PKG.engines.node}`);
-  assert.equal(MIN_NODE_MAJOR, Number(engines[1]));
-  assert.ok(script.includes(`MIN_NODE_MAJOR=${engines[1]}\n`));
+  assert.equal(PKG.engines.node, `>=${MIN_NODE}`);
+  assert.ok(script.includes(`MIN_NODE=${MIN_NODE}\n`));
   assert.ok(!/^set -[a-z]*u/m.test(script), 'set -u breaks empty "$@" on older /bin/sh');
   const file = join(root, "launcher.sh");
   writeFileSync(file, script);
@@ -257,7 +281,7 @@ function missingPinFixture(t: TestContext) {
   return { ...box, pin, binDir, launcher: result.launcherPath };
 }
 
-test("pinned Node gone + Node >= 26 on PATH: silent fallback, and install-cli self-heals the pin", (t) => {
+test("pinned Node gone + supported Node on PATH: silent fallback, and install-cli self-heals the pin", (t) => {
   const { root, env, pin, binDir, launcher } = missingPinFixture(t);
   const nodeDir = dirname(NODE);
   const help = run(launcher, ["--help"], env(nodeDir), root);
@@ -279,7 +303,7 @@ test("pinned Node gone + Node >= 26 on PATH: silent fallback, and install-cli se
   assert.equal(after.code, 0, after.stderr);
 });
 
-test("pinned Node gone + Node 20 on PATH: exit 127 naming the pin, v20, >= 26, and install-cli", (t) => {
+test("pinned Node gone + Node 20 on PATH: exit 127 naming the pin, v20, minimum, and install-cli", (t) => {
   const { root, env, pin, launcher } = missingPinFixture(t);
   const old = join(root, "old-node");
   const fake = oldNode(old);
@@ -288,7 +312,7 @@ test("pinned Node gone + Node 20 on PATH: exit 127 naming the pin, v20, >= 26, a
   assert.equal(r.stdout, "");
   assert.ok(r.stderr.includes(pin), r.stderr);
   assert.ok(r.stderr.includes(fake), r.stderr);
-  assert.match(r.stderr, /is v20 \(requires >= 26\)/);
+  assert.match(r.stderr, /is v20 \(requires >= 26\.15\.1\)/);
   assert.match(r.stderr, /install-cli/);
 });
 
@@ -301,7 +325,7 @@ test("pinned Node gone + broken mise shim on PATH: exit 127, fallback failed, in
   assert.equal(r.stdout, "");
   assert.ok(r.stderr.includes(pin), r.stderr);
   assert.match(r.stderr, /fallback 'node' \(.*mise\/shims\/node\) failed to run/);
-  assert.match(r.stderr, /install-cli \(with Node >= 26\)/);
+  assert.match(r.stderr, /install-cli \(with Node >= 26\.15\.1\)/);
   assert.ok(!r.stderr.includes("No version is set"), "probe stderr stays quiet");
 });
 
@@ -488,7 +512,7 @@ test("validation: Node < 26, missing dist/cli.js, bad flags exit 2; --help exits
   const dir = join(root, "bin");
   const old = captureIo({ env: { PATH: "" }, nodeVersion: "24.0.0", cliPath: fixturePackage(root) });
   assert.equal(await runInstallCli(["--dir", dir], old.io), 2);
-  assert.match(old.out.stderr, /needs Node >= 26, but this is v24\.0\.0/);
+  assert.match(old.out.stderr, /needs Node >= 26\.15\.1, but this is v24\.0\.0/);
   assert.equal(old.out.stdout, "");
   const missing = captureIo({ env: { PATH: "" }, cliPath: join(root, "nope", "dist", "cli.js") });
   assert.equal(await runInstallCli(["--dir", dir], missing.io), 2);

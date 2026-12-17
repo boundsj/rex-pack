@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // rex-pack CLI: launch workers, wait for them, read their results. Output is JSON unless noted.
+import "./sys/node-version.ts";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";

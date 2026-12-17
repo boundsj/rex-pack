@@ -1,3 +1,4 @@
+import "../sys/node-version.ts";
 import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";

@@ -1,3 +1,4 @@
+import "../sys/node-version.ts";
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { HostSpec } from "../protocol/host.ts";

@@ -1,13 +1,13 @@
-// `rex-pack install-cli`: write a version-independent POSIX launcher that pins a Node >= 26 binary.
+// `rex-pack install-cli`: write a version-independent POSIX launcher that pins a supported Node binary.
 import { lstatSync, mkdirSync, readFileSync, realpathSync, type Stats, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { canonicalPath, expandHome, writeFileAtomic } from "./sys/fs.ts";
+import { MIN_NODE, supportsNode } from "./sys/node-version.ts";
 import { gitRepoRoot, isExecutableFile, searchPath } from "./sys/process.ts";
 
-export const MIN_NODE_MAJOR = 26;
 export const LAUNCHER_MARKER = "# rex-pack-cli-launcher: v1";
 const MANAGED_HEADER = /^#!\/bin\/sh\r?\n# rex-pack-cli-launcher:\s*v\d+\r?\n/;
 const MAX_LAUNCHER_BYTES = 16_384;
@@ -84,7 +84,7 @@ set -e
 
 PINNED_NODE=${shellSingleQuote(nodePath)}
 CLI_PATH=${shellSingleQuote(cliPath)}
-MIN_NODE_MAJOR=${MIN_NODE_MAJOR}
+MIN_NODE=${MIN_NODE}
 
 if [ ! -f "$CLI_PATH" ]; then
   printf '%s\n' \
@@ -104,22 +104,23 @@ if [ -n "$FALLBACK_NODE" ] && [ -x "$FALLBACK_NODE" ] && [ ! -d "$FALLBACK_NODE"
     ''|*[!0-9]*)
       printf '%s\n' \
         "rex-pack: pinned Node ($PINNED_NODE) is missing, and fallback 'node' ($FALLBACK_NODE) failed to run." \
-        "Run: node \"$CLI_PATH\" install-cli (with Node >= $MIN_NODE_MAJOR)." >&2
+        "Run: node \"$CLI_PATH\" install-cli (with Node >= $MIN_NODE)." >&2
       exit 127
       ;;
   esac
-  if [ "$NODE_MAJOR" -ge "$MIN_NODE_MAJOR" ]; then
+  # Reject legacy interpreters here. The CLI checks the full version on both paths.
+  if [ "$NODE_MAJOR" -ge "${MIN_NODE.split(".")[0]}" ]; then
     exec "$FALLBACK_NODE" "$CLI_PATH" "$@"
   fi
   printf '%s\n' \
-    "rex-pack: pinned Node ($PINNED_NODE) is missing, and fallback 'node' ($FALLBACK_NODE) is v$NODE_MAJOR (requires >= $MIN_NODE_MAJOR)." \
-    "Run: node \"$CLI_PATH\" install-cli (with Node >= $MIN_NODE_MAJOR)." >&2
+    "rex-pack: pinned Node ($PINNED_NODE) is missing, and fallback 'node' ($FALLBACK_NODE) is v$NODE_MAJOR (requires >= $MIN_NODE)." \
+    "Run: node \"$CLI_PATH\" install-cli (with Node >= $MIN_NODE)." >&2
   exit 127
 fi
 
 printf '%s\n' \
   "rex-pack: pinned Node ($PINNED_NODE) is missing, and no 'node' was found on PATH." \
-  "Run: node \"$CLI_PATH\" install-cli (with Node >= $MIN_NODE_MAJOR)." >&2
+  "Run: node \"$CLI_PATH\" install-cli (with Node >= $MIN_NODE)." >&2
 exit 127
 `;
 }
@@ -235,9 +236,8 @@ function resolveCliPath(given: string | undefined): string {
 function resolveNode(deps: InstallCliDeps): { nodePath: string; nodeVersion: string } {
   const nodePath = resolve(deps.nodePath ?? process.execPath);
   const nodeVersion = deps.nodeVersion ?? process.versions.node;
-  const major = Number.parseInt(nodeVersion.replace(/^v/, ""), 10);
-  if (!(major >= MIN_NODE_MAJOR)) {
-    throw new InstallCliError(`rex-pack needs Node >= ${MIN_NODE_MAJOR}, but this is v${nodeVersion} (${nodePath})`);
+  if (!supportsNode(nodeVersion)) {
+    throw new InstallCliError(`rex-pack needs Node >= ${MIN_NODE}, but this is v${nodeVersion} (${nodePath})`);
   }
   if (!isExecutableFile(nodePath)) throw new InstallCliError(`Node binary is not an executable file: ${nodePath}`);
   return { nodePath, nodeVersion };
@@ -354,8 +354,8 @@ const INSTALL_CLI_USAGE = `rex-pack install-cli: install a rex-pack launcher tha
 
   rex-pack install-cli [--dir DIR] [--force] [--dry-run] [--json]
       Write DIR/rex-pack (default ~/.local/bin/rex-pack), a /bin/sh script that runs this checkout's
-      dist/cli.js with the Node running this command (Node >= ${MIN_NODE_MAJOR}), whatever mise, asdf, nvm, fnm,
-      volta, or nodenv select. If that Node disappears it falls back to node >= ${MIN_NODE_MAJOR} on PATH.
+      dist/cli.js with the Node running this command (Node >= ${MIN_NODE}), whatever mise, asdf, nvm, fnm,
+      volta, or nodenv select. If that Node disappears it falls back to node >= ${MIN_NODE} on PATH.
         --dir DIR    Folder for the launcher (default ~/.local/bin).
         --force      Replace an existing file or symlink that is not a rex-pack launcher.
         --dry-run    Check everything and report what would happen; write nothing.
