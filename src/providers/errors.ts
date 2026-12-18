@@ -4,7 +4,7 @@ import { RpcError, RpcTimeoutError, RpcTransportError } from "./jsonrpc.ts";
 import { parseResetTime } from "./reset-time.ts";
 import { asRecord } from "./shared.ts";
 
-export const CLAUDE_SDK_VERSION = "0.3.346";
+export const CLAUDE_SDK_VERSION = "0.3.352";
 type Class = Failure["class"];
 
 export class ProviderFailure extends Error implements Failure {
