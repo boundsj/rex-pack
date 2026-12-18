@@ -40,7 +40,7 @@ Set up rex-pack (https://github.com/boundsj/rex-pack) for me.
 
 1. Check prerequisites and tell me what's missing before installing anything:
    - macOS, and you are running inside a Rex pane: `rex whoami --json` works and REX_BLOCK is set
-   - Node 26 or newer (`node --version`) and `jq`
+   - Node 26.15.1 or newer (`node --version`) and `jq`
    - At least one worker CLI installed and signed in:
      `claude auth status`, `codex login status`, `agy models`, `grok`, `opencode auth list`, or `muse usage`
 2. Clone the repo to ~/Developer/rex-pack (or wherever I keep code), then run
