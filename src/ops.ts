@@ -314,8 +314,7 @@ export async function runJob(ctx: Ctx, launchOpts: LaunchOptions, opts: RunJobOp
 }
 
 type JobStatusResult =
-  | { kind: "live"; status: Awaited<ReturnType<typeof liveStatus>> }
-  | { kind: "events"; job_id: string; events: string };
+  { kind: "live"; status: Awaited<ReturnType<typeof liveStatus>> } | { kind: "events"; job_id: string; events: string };
 
 export async function jobStatus(ctx: Ctx, id: string, opts: { events?: boolean } = {}): Promise<JobStatusResult> {
   if (opts.events) return { kind: "events", job_id: id, events: eventTranscript(ctx, id) };

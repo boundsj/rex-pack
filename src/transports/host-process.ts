@@ -85,8 +85,7 @@ interface ResumeOpen {
 
 type Placement = Pick<ResumeOpen, "anchor" | "split" | "session" | "opened" | "signal"> & { deadline: () => number };
 type Opened =
-  | { block: string; deadline: number; result: Readiness }
-  | { block: string | null; error: ReturnType<typeof crashed> };
+  { block: string; deadline: number; result: Readiness } | { block: string | null; error: ReturnType<typeof crashed> };
 
 export class HostProcess extends HostChannel {
   async launch(job: Job, spec: LaunchSpec): Promise<LaunchOutcome> {

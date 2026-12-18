@@ -32,10 +32,7 @@ export type InstallCliAction =
   | "would-overwrite";
 
 export type InstallCliWarningCode =
-  | "path_missing"
-  | "ordered_after_version_manager"
-  | "shadowed_by_existing"
-  | "worktree_install";
+  "path_missing" | "ordered_after_version_manager" | "shadowed_by_existing" | "worktree_install";
 
 export interface InstallCliWarning {
   code: InstallCliWarningCode;
