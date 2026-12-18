@@ -46,8 +46,7 @@ export const ISO_ZONED =
   /\b(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})(?![\w:])/i;
 
 type ResetWindowResult =
-  | { ok: true; resetAtMs: number; delayMs: number }
-  | { ok: false; reason: "invalid" | "overdue" };
+  { ok: true; resetAtMs: number; delayMs: number } | { ok: false; reason: "invalid" | "overdue" };
 
 /** Accepts any future reset and any reset at most 24 hours overdue. */
 export function validateResetWindow(resetAtIso: string, nowMs: number = Date.now()): ResetWindowResult {

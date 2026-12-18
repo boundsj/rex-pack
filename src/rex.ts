@@ -321,8 +321,7 @@ type RexProbeOptions = RunOptions;
 type Missing = { status: "gone" | "unknown" };
 type BlockInspection = { status: "open"; blockId: string; sessionId: string | null; windowId: string | null } | Missing;
 type SessionInspection =
-  | { status: "open"; sessionId: string; sessionLabel: string | null; focusedBlockId: string | null }
-  | Missing;
+  { status: "open"; sessionId: string; sessionLabel: string | null; focusedBlockId: string | null } | Missing;
 
 function probeOptions({ env, timeoutMs, rexBin, signal }: RexProbeOptions): RunOptions {
   return {
