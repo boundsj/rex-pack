@@ -46,6 +46,20 @@ targeted run of the two structured workers and the Codex pane passed 21/21, incl
 HTTP and update. This covers all four workers across two runs. A single uninterrupted
 stable run remains to be verified on the release commit.
 
+### 2026-12-20 Codex pane launches
+
+On macOS arm64, Node 26.15.1 and Codex CLI 0.179.0, a focused run at `3896c16`
+used the isolated matrix harness with only the Codex pane worker. Both launch logs
+contained exactly one `--no-daemon`. Each worker returned its report and closed cleanly.
+
+| Rex CLI and server | API revision on both | Capture and submit | Checks |
+|---|---|---|---|
+| 1.0.1 | 31 | Scrollback, type, check echo, Enter | 7/7 |
+| 1.1.0-preview.1 | 57 | Active, atomic | 7/7 |
+
+These runs did not cover mixed versions, structured workers, HTTP MCP or updates.
+Automated tests cover CLIs that omit the flag or fail the help check.
+
 ## Run the compatibility matrix
 
 Get approval for **nine real turns** before you run this command. Each full pair uses one
