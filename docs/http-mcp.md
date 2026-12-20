@@ -123,7 +123,8 @@ HTTP callers do not need a pre-existing `REX_BLOCK`:
 - **Disconnects keep sessions alive:** closing or disconnecting the MCP client never kills Rex
   sessions or open worker panes. (`launch` + `wait` or `run` with `keep: true` leaves panes open;
   default `run` closes settled panes.)
-- **Worker placement:** For `launch` or `run`, supply `session` (full `session:<uuid>` or exact
+- **Worker placement:** External clients can omit both placement arguments for the on-demand
+  session. From a Rex pane, [verify the caller](../skills/rex-pack/SKILL.md) and supply `session` (full `session:<uuid>` or exact
   unique label) and `block` (full parent `block:<uuid>`). The first worker splits to the right.
   Further workers stack below it in the same window with focus unchanged. Reuse the parent ID
   for every call. Omitting `block` requires a single pane across the entire session.

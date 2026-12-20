@@ -17,19 +17,44 @@ the client resets its timer on progress and allows enough total time. Each tool 
 `send`, `resume`, `recover`, `approve`, `deny`, `answer`, `cancel`, `cleanup`, `ls`, `workers`,
 `config`, `playbooks`, `usage`, `prune`, `wt`, `stack`, plus a read-only `help` tool that returns this guide for clients without MCP resource support), so the guidance below applies with flags as arguments.
 
-**Worker placement for all playbooks.** Keep the main pane on the left and stack workers on
-the right in the same window and session. With a reliable parent, launch normally. With a
-shared backend such as Codex, never guess from focus, `rex whoami`, `REX_BLOCK` or `REX_SESSION`.
-Use the user's full session ID or exact unique label and full parent `block:<uuid>`.
-Ask for missing IDs when ambiguous. For MCP `launch` and `run`, pass `session` and `block`
-on every call. A session alone works only with one pane. Reuse the same parent across workers.
-Verify the returned worker `block_id` and parent with `rex block inspect ID --json` when
-available. Compare `session_id` and `block.window_id`, then check the right column with
-`rex session inspect SESSION --json`. Stop if placement is wrong. Only on request use
-`session` with `tab: true` instead of `block`, or `new_session: true` alone for a fresh session.
-Stdio requires a verified parent at startup and keeps ownership of the job there.
+**Worker placement for all playbooks.** Discover the calling pane automatically. Keep Rex
+identifiers internal. Never ask the user for IDs or present a pane picker.
 
-Over HTTP MCP (`rex-pack mcp --http`) the tools work without a `REX_BLOCK`: the first untargeted launch opens
+1. Outside Rex, external HTTP MCP clients omit placement for the on-demand session
+   described below. Without a target or HTTP, report that a Rex pane is needed.
+   Inside Rex, start with `REX_BLOCK`, `REX_SESSION` or `rex whoami --json` when available.
+   Respect host warnings about shared processes. For missing or uncertain context, use
+   `rex ls --json` and `rex block ls -s "$session" --json` to find candidates.
+2. Always verify the caller. Get the current session and window with
+   `rex -s "$parent" block inspect "$parent" --json` (a full block ID selects its session).
+   Match `rex block call -s "$session" -b "$parent" process` foreground PID to your agent
+   or its ancestor on the same host (walk parent PIDs with `ps`). Focus, a matching folder
+   or an open block alone cannot identify the caller. For a shared backend, even a
+   matching ancestor can serve several panes, so also check current-turn output.
+3. For shared or inconclusive ancestry, match a short, distinctive plain-text phrase
+   from a progress update you just displayed. Check only plausible agent panes.
+   Keep the phrase out of command echoes by assembling it from two pieces. When block inspect advertises
+   `size` with `rows`, test locally for a nonempty phrase in the visible rows (jq example).
+   Leave trimming and unwrapping off so blank lines and wrapped rows count.
+
+   ```sh
+   rows=$(rex block call -s "$session" -b "$parent" size | jq -er '.rows | select(type == "number" and . > 0)') &&
+     test -n "$phrase" &&
+     rex capture -s "$session" -b "$parent" | tail -n "$rows" | tr -s '[:space:]' ' ' | grep -Fq -- "$phrase"
+   ```
+
+   Never print, save or follow pane contents. Require a unique match. If needed, retry
+   with a fresh phrase. If still unresolved, stop before launching and briefly report
+   that Rex couldn't identify the calling pane.
+4. Re-inspect the matched block. With a confirmed pane-local environment, CLI and
+   stdio can omit placement. Otherwise use `--session "$session" --block "$parent"` on CLI
+   or `session` and `block` on MCP `launch` and `run` (including HTTP from a Rex pane).
+   Reuse that parent for every worker. Stdio retains its startup ownership. Check returned
+   worker blocks with `rex -s "$session" block inspect "$worker" --json` and verify with
+   `rex session inspect "$session" --json` that workers stack on the right in the parent's
+   window. Stop on mismatch. Only open a tab or separate session when requested.
+
+For external HTTP MCP clients without a Rex pane, the first untargeted launch opens
 an on-demand Rex session, and replies carry its `session_id` and `session_label`. `launch`, `run`,
 `ls`, `cleanup`, and `recover` take an optional `session` (Rex session ID or label) to target an
 existing session, and `dir` resolves against the server's configured default folder, not yours.

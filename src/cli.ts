@@ -176,7 +176,7 @@ const command = <const O extends Opts = {}>(spec: Omit<Command<O>, "run">, run: 
 const S = { type: "string" } as const;
 const B = { type: "boolean" } as const;
 
-const LOCATION = "Use a verified REX_BLOCK, --session ID_OR_LABEL --block block:UUID, or --new-session";
+const LOCATION = "Run from a Rex pane or discover the caller with Rex and pass --session and --block";
 
 function localStore() {
   const stateDir = ops.defaultStateDir();

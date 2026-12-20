@@ -383,14 +383,14 @@ async function workerSession(target: string, inspect = inspectSession): Promise<
   return { sessionId: info.sessionId, sessionLabel: info.sessionLabel };
 }
 
-const NEED_PARENT = "Specify the full parent block:<uuid> with --block (MCP: block) and --session (MCP: session)";
+const NEED_PARENT = "Verify the caller with Rex and reuse --session and --block (MCP: session and block)";
 
 async function verifiedWindow(sid: string, block: string, proc: RunOptions = {}, allowGone = false) {
   if (!BLOCK_ID.test(block)) throw new Error(NEED_PARENT);
   const info = await inspectBlock(block, proc);
   if (allowGone && info.status === "gone") return null;
   if (info.status !== "open" || info.sessionId !== sid || !info.windowId)
-    throw new Error(`Cannot verify pane in session ${sid}. ${NEED_PARENT}`);
+    throw new Error(`Cannot verify pane in the requested session. ${NEED_PARENT}`);
   return info.windowId;
 }
 
@@ -413,7 +413,7 @@ export async function workerPlacement(
       probeOptions({}),
     );
     if (list.code !== 0 || !BLOCK_ID.test(list.stdout.trim()))
-      throw new Error(`Cannot identify a sole pane in session ${target.sessionId}. ${NEED_PARENT}`);
+      throw new Error(`Cannot identify a sole pane in the requested session. ${NEED_PARENT}`);
     block = list.stdout.trim();
   }
   await verifiedWindow(target.sessionId, block);

@@ -82,10 +82,12 @@ const SessionArg = nonBlank.optional().describe("An existing Rex session ID or l
 const launchShape = (base: string) => ({
   session: nonBlank
     .optional()
-    .describe("Stack workers in this Rex session (full ID or exact label). Supply block unless it has one pane."),
+    .describe(
+      "Rex session ID or exact label. Pair with block. External HTTP clients omit both for an on-demand session.",
+    ),
   block: nonBlank
     .optional()
-    .describe("Full parent block:<uuid> in session. Reuse for all workers. Never infer from focus."),
+    .describe("Inside Rex, verify and reuse the full parent block ID. Never ask for IDs. Omit for untargeted HTTP."),
   tab: flag.describe("Open a dedicated background tab in session instead of splitting. Omit block."),
   new_session: flag.describe("Launch in a fresh Rex session instead of using a parent pane or an existing session"),
   worker: nonBlank.describe("A built-in (claude, codex, agy, grok, opencode, muse, pi) or configured worker"),
