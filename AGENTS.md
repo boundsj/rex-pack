@@ -12,6 +12,10 @@ For MCP changes, also read [docs/http-mcp.md](docs/http-mcp.md). Run the
 
 ## Workflow
 
+- When starting an interactive Codex session to run rex-pack in Rex, use `codex --no-daemon`
+  if `codex --help` lists it. This applies to the parent session. Leave worker arguments alone.
+  In a shared session, `REX_BLOCK` and `rex whoami` can identify another pane. If you can't
+  verify the caller, ask which session and pane to use before launching workers.
 - Create or enter worktrees with `rex-pack wt <name>` (or the MCP `wt` tool); they live in
   `~/.rex-pack/worktrees/<repo>/<name>` beside worker worktrees (`launch --worktree`). Clean up with
   `rex-pack wt cleanup <name>` (or `--merged`). Don't create them by hand with `git worktree add`.

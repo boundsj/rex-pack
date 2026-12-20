@@ -33,7 +33,11 @@ See [live verification](docs/live-verification.md) for tested versions and cover
 
 ## 🚀 Set it up: paste this to your agent
 
-Open your coding agent (Claude Code, Codex, or similar) **inside a Rex terminal** and paste:
+Open your coding agent **inside a Rex terminal**. If you're using Codex to launch workers,
+start it with `codex --no-daemon` when available. This gives each session its own process
+so Codex can identify the pane you started it in. See [#74](https://github.com/boundsj/rex-pack/issues/74).
+
+Paste this into your agent:
 
 ```text
 Set up rex-pack (https://github.com/boundsj/rex-pack) for me.
