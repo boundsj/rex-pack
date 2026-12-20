@@ -9,7 +9,7 @@ import type {
   ToolAnnotations,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { Approvals, validArgsValue } from "../config.ts";
+import { Approvals } from "../config.ts";
 import * as ops from "../ops.ts";
 import { ApprovalPersist } from "../protocol/session.ts";
 import { DEFAULT_PRUNE_AGE, emptyReport } from "../prune.ts";
@@ -442,8 +442,6 @@ const TOOLS: readonly ToolDef[] = [
         if (action === "unset" && v.value !== undefined) issue("unset takes no value", "value");
       }),
     run: (v, c) => {
-      if (v.action === "set" && /\.args$/.test(v.key ?? "") && !validArgsValue(v.value ?? ""))
-        throw new Error("args must be a valid JSON array of strings");
       const kv = { ...optional("key", v.key), ...optional("value", v.value) };
       const r = ops.configOp(v.action ?? "get", kv, { loadConfig: c.caller.config });
       return okResult({ path: r.path, config: maskConfig(r.config) });

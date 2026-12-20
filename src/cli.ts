@@ -11,6 +11,7 @@ import { doctor, formatDoctor } from "./doctor.ts";
 import { SKILL, skillLinks } from "./install.ts";
 import { runInstallCli } from "./install-cli.ts";
 import { type McpCliDeps, runMcp } from "./mcp/cli.ts";
+import { maskConfig } from "./mcp/format.ts";
 import { refreshService } from "./mcp/refresh.ts";
 import * as ops from "./ops.ts";
 import { runPlaybooksTui, type TuiStdin } from "./playbooks-tui.ts";
@@ -410,7 +411,8 @@ const COMMANDS: Record<string, Command> = {
     const [sub, key, ...value] = raw;
     if (sub !== undefined && sub !== "set" && sub !== "unset") throw io.usageError();
     const input = { ...(key !== undefined ? { key } : {}), ...(value.length ? { value: value.join(" ") } : {}) };
-    return io.print(ops.configOp(sub ?? "get", input, { loadConfig: io.readConfig }));
+    const { path, config } = ops.configOp(sub ?? "get", input, { loadConfig: io.readConfig });
+    return io.print({ path, config: maskConfig(config) });
   }),
   playbooks: command(
     {

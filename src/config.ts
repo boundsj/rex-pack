@@ -70,7 +70,7 @@ export function loadConfig(path = configPath()): Config {
 
 export function saveConfig(config: Config, path = configPath()): void {
   mkdirSync(dirname(path), { recursive: true });
-  writeFileAtomic(path, `${JSON.stringify(Config.parse(config), null, 2)}\n`, 0o666);
+  writeFileAtomic(path, `${JSON.stringify(Config.parse(config), null, 2)}\n`);
 }
 
 export function workerConfig(config: Config, name: string): WorkerConfig | undefined {
@@ -104,21 +104,23 @@ export function setField(config: Config, key: string, value: string | undefined)
     if (!FIELDS.includes(field)) throw new Error(`unknown field "${field}" (fields: ${FIELDS.join(", ")})`);
     if (value === undefined) delete entry[field];
     else if (field === "archiveThreads") entry[field] = booleanValue(`${name}.${field}`, value);
-    else entry[field] = field === "args" ? JSON.parse(value) : value;
+    else if (field !== "args") entry[field] = value;
+    else entry[field] = parseArgsValue(value, "args must be a valid JSON array of strings");
   }
   if (Object.keys(entry).length) workers[name] = WorkerConfig.parse(entry);
   else delete workers[name];
   return { ...config, workers };
 }
 
-/** Whether a `config set WORKER.args` value is a JSON array of strings, checked without quoting it back. */
-export function validArgsValue(value: string): boolean {
+function parseArgsValue(value: string, message: string): string[] {
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(value);
-    return Array.isArray(parsed) && parsed.every((item) => typeof item === "string");
+    parsed = JSON.parse(value);
   } catch {
-    return false;
+    throw new Error(message);
   }
+  if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) throw new Error(message);
+  return parsed;
 }
 
 function setStackField(config: Config, rest: string[], value: string | undefined): Config {
@@ -134,8 +136,7 @@ function setStackField(config: Config, rest: string[], value: string | undefined
   const entry: Record<string, unknown> = { ...config.stack };
   if (value === undefined) delete entry[field];
   else if (field !== "diffArgs") entry[field] = value;
-  else if (validArgsValue(value)) entry[field] = JSON.parse(value);
-  else throw new Error("stack.diffArgs must be a JSON array of strings");
+  else entry[field] = parseArgsValue(value, "stack.diffArgs must be a JSON array of strings");
   if (!Object.keys(entry).length) return next;
   const parsed = StackConfig.safeParse(entry);
   if (!parsed.success) throw new Error(`stack.${field}: ${z.prettifyError(parsed.error)}`);

@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -375,6 +376,29 @@ test("explicit new-session and normal parent split remain separate choices", asy
   assert.equal(Object.keys(w.rex.read().sessions).length, 2);
   assert.equal((await w.cli(["cancel", fresh.id], "")).code, 0);
   assert.equal(w.block(fresh.block_id)?.closed, true);
+});
+
+test("config keeps arguments private on creation, replacement and display", async (t) => {
+  const w = world(t);
+  const args = ["--token", "worker-private", "--verbose"];
+  const diffArgs = ["--api-key=stack-private"];
+  const first = await w.cli(["config", "set", "fast.args", JSON.stringify(args)]);
+  assert.equal(first.code, 0, first.stderr);
+  assert.deepEqual(first.json.config.workers.fast.args, ["--token", "***", "--verbose"]);
+  assert.equal(statSync(w.config).mode & 0o777, 0o600);
+  chmodSync(w.config, 0o644);
+  for (const command of [["set", "stack.diffArgs", JSON.stringify(diffArgs)], [], ["unset", "fast.model"]]) {
+    const result = await w.cli(["config", ...command]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.doesNotMatch(result.stdout + result.stderr, /worker-private|stack-private/);
+    assert.deepEqual(result.json.config.workers.fast.args, ["--token", "***", "--verbose"]);
+    assert.deepEqual(result.json.config.stack.diffArgs, ["--api-key=***"]);
+    assert.equal(statSync(w.config).mode & 0o777, 0o600);
+  }
+  const bad = await w.cli(["config", "set", "fast.args", "worker-private"]);
+  assert.equal(bad.code, 2);
+  assert.doesNotMatch(bad.stderr, /worker-private/);
+  assert.deepEqual(JSON.parse(readFileSync(w.config, "utf8")), { workers: { fast: { args } }, stack: { diffArgs } });
 });
 
 test("workers and config set/unset read and write the config file", async (t) => {
