@@ -1,9 +1,9 @@
 import {
+  checkLauncher,
   installation,
   type PathCheck,
   pathNode,
   ROOT,
-  refreshLauncher,
   type ServiceCheck,
   skillLinks,
   staleBuild,
@@ -18,11 +18,22 @@ function inspectInstall(env: NodeJS.ProcessEnv, service: ServiceCheck) {
   try {
     const info = installation(env);
     const { method, version, root, onPath } = info;
-    const git = method === "git" || method === "npm-link";
+    const git = method === "git" || method === "git-worktree" || method === "npm-link";
     const head = git ? gitRevParse(ROOT, ["--short", "HEAD"]).stdout?.trim() : null;
     const commit = head && /^[a-f0-9]{4,64}$/.test(head) ? head : null;
     const node = pathNode(env);
-    const checks: PathCheck[] = [refreshLauncher(info, node ?? process.execPath, false)];
+    if (method === "git-worktree") {
+      const checks: PathCheck[] = [
+        {
+          path: root,
+          status: "linked worktree (development only)",
+          fix: "Run rex-pack doctor from your permanent installation to check its launcher, service and skills.",
+        },
+      ];
+      if (staleBuild()) checks.push({ path: "dist/", status: "stale", fix: "npm run build" });
+      return { method, version, root, commit, node, checks };
+    }
+    const checks: PathCheck[] = [checkLauncher(info, node ?? process.execPath)];
     if (!node)
       checks.push({ path: "node", status: "no supported Node on PATH", fix: "Upgrade Node and check node --version." });
     if (!onPath || canonicalPath(onPath) !== canonicalPath(checks[0]!.path))

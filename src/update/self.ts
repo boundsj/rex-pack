@@ -1,13 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { lstatSync } from "node:fs";
-import { join } from "node:path";
-import { CLI, installation, pathNode, ROOT, refreshLauncher, type ServiceCheck, updateEnv } from "../install.ts";
+import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { CLI, checkLauncher, installation, pathNode, ROOT, type ServiceCheck, updateEnv } from "../install.ts";
 import { MIN_NODE } from "../sys/node-version.ts";
 import { isExecutableFile } from "../sys/process.ts";
 import { singleLine } from "../ui/format.ts";
 
+export const WARNING = "Warning: rex-pack updates replace files in place. Let active workers finish before updating.";
 const RESTART =
-  "Let active workers finish. Restart long-lived workers and MCP servers and reload the MCP service when ready. Nothing was restarted.";
+  "Restart long-lived workers and MCP servers and reload the MCP service when ready. Nothing was restarted.";
 
 function execute(env: NodeJS.ProcessEnv, command: string, args: string[], check = false) {
   const result = spawnSync(command, args, {
@@ -64,10 +66,10 @@ function updateCheckout(env: NodeJS.ProcessEnv) {
 
 export function updateSelf(env: NodeJS.ProcessEnv, service: ServiceCheck, dryRun: boolean) {
   const before = installation(env);
-  const { method, managed, main, prefix } = before;
+  const { method, managed, prefix } = before;
   if (method === "npm-link")
     throw new Error("npm link is for development only. Use npm run install-cli in a dedicated checkout.");
-  if (method !== "npm-global" && (method !== "git" || !main))
+  if (method !== "npm-global" && method !== "git")
     throw new Error("Use a global npm install or a dedicated Git checkout, not a worktree or local dependency.");
   if (!managed) throw new Error("No matching launcher for this installation. Run rex-pack doctor.");
   const node = pathNode(env);
@@ -91,7 +93,18 @@ export function updateSelf(env: NodeJS.ProcessEnv, service: ServiceCheck, dryRun
   const after = installation(env);
   if (!isExecutableFile(CLI) || !after.managed || after.method !== method || before.launcher !== after.launcher)
     throw new Error("Installation changed or incomplete. Run rex-pack doctor before retrying.");
-  const launcher = refreshLauncher(after, node, !dryRun);
+  const launcher = checkLauncher(after, node);
+  if (method === "git" && !dryRun) {
+    if (!isDeepStrictEqual(before.snapshot, after.snapshot))
+      throw new Error("Launcher changed during update. Run rex-pack doctor.");
+    try {
+      execute(clean, node, [CLI, "install-cli", "--dir", dirname(after.launcher)]);
+    } catch {
+      throw new Error(`Launcher refresh failed. Inspect ${after.launcher} and run npm run install-cli from ${ROOT}.`);
+    }
+    launcher.status = "refreshed";
+    delete launcher.fix;
+  }
   const mcp = service(env, node, !dryRun);
   return {
     method,
@@ -103,6 +116,7 @@ export function updateSelf(env: NodeJS.ProcessEnv, service: ServiceCheck, dryRun
     action,
     launcher,
     service: mcp,
+    warning: WARNING,
     restart: RESTART,
   };
 }

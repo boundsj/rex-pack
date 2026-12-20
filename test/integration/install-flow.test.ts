@@ -7,13 +7,14 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { type TestContext, test } from "node:test";
-import { renderLauncher } from "../../src/install-cli.ts";
+import { renderLauncher, shellSingleQuote } from "../../src/install-cli.ts";
 import { refreshService } from "../../src/mcp/refresh.ts";
 import { installService } from "../../src/mcp/service.ts";
 import { REPO, tempDir } from "../helpers/mcp-harness.ts";
@@ -74,7 +75,11 @@ ${script}
     `case "$*" in
 --version) echo 12 ;;
 *"$FAIL"*) [ -z "$FAIL" ] || { echo secret >&2; exit 1; } ;;
-esac`,
+esac
+if [ "$*" = "--prefix $PWD run build" ]; then
+  if [ -f "$HOME/new-template" ]; then /bin/cp "$HOME/new-template" dist/install-cli.js; fi
+  if [ -f "$HOME/new-launcher" ]; then /bin/cp "$HOME/new-launcher" "$HOME/.local/bin/rex-pack"; fi
+fi`,
   );
   mock(
     "git",
@@ -137,6 +142,8 @@ test("only explicit standalone local updates may change the verified global npm 
   const dry = run([...update, "--dry-run", "--json"]);
   assert.equal(dry.status, 0, dry.stderr);
   assert.equal(JSON.parse(dry.stdout).method, "npm-global");
+  assert.match(JSON.parse(dry.stdout).warning, /in place.*Let active workers finish/);
+  assert.match(dry.stderr, /Let active workers finish/);
   assert.doesNotMatch(log(), /install/);
   const result = run([...yes, "--local"]);
   assert.equal(result.status, 0, result.stderr);
@@ -164,6 +171,7 @@ test("update through a missing pin rebuilds the clean checkout and repairs only 
   env.FAIL = "run build";
   const failed = run(yes, launcher);
   assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /Let active workers finish[\s\S]*npm run build failed/);
   assert.match(failed.stderr, /npm run build failed.*npm ci && npm run install-cli/);
   assert.equal(readFileSync(service.servicePath, "utf8"), service.serviceFile);
   delete env.FAIL;
@@ -176,6 +184,7 @@ test("update through a missing pin rebuilds the clean checkout and repairs only 
   assert.equal(readFileSync(launcher, "utf8"), renderLauncher(process.execPath, cli));
   assert.ok(readFileSync(service.servicePath, "utf8").includes(process.execPath));
   assert.ok(!existsSync(service.tokenFile));
+  assert.match(result.stdout, /rex-pack mcp service status/);
 });
 
 test("no mutation on nested, linked, dirty, wrong origin, replaced launcher or missing npm", (t) => {
@@ -226,7 +235,14 @@ for (const platform of ["darwin", "linux"] as const)
     const refresh = (cli = cliPath) => refreshService({}, current, true, { platform, homeDir, cliPath: cli });
     assert.equal(refresh("other").status, "conflict");
     assert.equal(readFileSync(path, "utf8"), text);
-    assert.equal(refresh().status, "refreshed");
+    const refreshed = refresh();
+    assert.equal(refreshed.status, "refreshed");
+    assert.match(
+      refreshed.fix!,
+      platform === "darwin"
+        ? /launchctl bootout .* && launchctl bootstrap .*dev\.bounds\.rex-pack\.mcp\.plist/
+        : /systemctl --user daemon-reload && systemctl --user restart rex-pack-mcp.service/,
+    );
     assert.equal(readFileSync(path, "utf8"), text.replaceAll(dirname(old), dirname(current)));
     assert.equal(refresh().status, "current");
     writeFileSync(path, `${text}extra`);
@@ -238,3 +254,69 @@ for (const platform of ["darwin", "linux"] as const)
     assert.equal(refresh().status, "conflict");
     assert.equal(readFileSync(path, "utf8"), text);
   });
+
+test("Git updates use the rebuilt install-cli even with a current pin and a custom directory", (t) => {
+  const { home, root, cli, launcher, env, run } = fixture(t);
+  const custom = join(home, "custom bin");
+  mkdirSync(custom);
+  renameSync(launcher, join(custom, "rex-pack"));
+  const original = renderLauncher(process.execPath, cli);
+  writeFileSync(join(custom, "rex-pack"), original);
+  env.PATH = `${custom}:${env.PATH}`;
+  const next = readFileSync(join(root, "dist/install-cli.js"), "utf8").replace(
+    "Safe to overwrite",
+    "New template, safe to overwrite",
+  );
+  writeFileSync(join(home, "new-template"), next);
+  const result = run([...yes, "--json"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).launcher.status, "refreshed");
+  assert.match(result.stderr, /Let active workers finish/);
+  assert.equal(
+    readFileSync(join(custom, "rex-pack"), "utf8"),
+    original.replace("Safe to overwrite", "New template, safe to overwrite"),
+  );
+  assert.ok(!existsSync(launcher));
+});
+
+test("a launcher replaced during the build is preserved even if generated for this checkout", (t) => {
+  const { home, cli, launcher, run } = fixture(t);
+  const replacement = renderLauncher(join(home, "another", "node"), cli);
+  writeFileSync(join(home, "new-launcher"), replacement);
+  const result = run(yes);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Launcher changed/);
+  assert.equal(readFileSync(launcher, "utf8"), replacement);
+});
+
+test("only the exact earlier major-version launcher is migrated", (t) => {
+  const { cli, old, launcher, run, log } = fixture(t);
+  const prior = readFileSync(join(REPO, "test/fixtures/launcher-node-major.sh"), "utf8")
+    .replace("@NODE@", () => shellSingleQuote(old))
+    .replace("@CLI@", () => shellSingleQuote(cli));
+  writeFileSync(launcher, `${prior}# customized\n`);
+  assert.equal(run(yes).status, 1);
+  assert.equal(log(), "");
+  writeFileSync(launcher, prior);
+  const result = run(yes, launcher);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(launcher, "utf8"), renderLauncher(process.execPath, cli));
+});
+
+test("doctor treats a linked worktree as development without proposing global replacements", async (t) => {
+  const { root, home, launcher, old, run } = fixture(t);
+  const gitdir = join(home, "main/.git/worktrees/dev");
+  mkdirSync(dirname(gitdir), { recursive: true });
+  renameSync(join(root, ".git"), gitdir);
+  writeFileSync(join(gitdir, "commondir"), "../..\n");
+  writeFileSync(join(gitdir, "gitdir"), join(root, ".git"));
+  writeFileSync(join(root, ".git"), `gitdir: ${gitdir}\n`);
+  writeFileSync(launcher, renderLauncher(old, join(home, "main/dist/cli.js")));
+  await serviceFile(home, join(home, "main/dist/cli.js"), old, process.platform);
+  const result = run(["doctor", "--json"]);
+  assert.equal(result.status, 1);
+  assert.equal(JSON.parse(result.stdout).install.method, "git-worktree");
+  assert.match(result.stdout, /development only/);
+  assert.doesNotMatch(result.stdout, /install-cli|install-skill|service install|update --only/);
+  assert.equal(run(yes).status, 1);
+});

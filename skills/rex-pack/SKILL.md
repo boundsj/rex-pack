@@ -508,7 +508,8 @@ Job files live in `~/.local/state/rex-pack/jobs/<id>/` (`brief.md`, `result.md`,
 ## Update rex-pack itself
 
 For rex-pack itself, run `$RP doctor` and `$RP update --only rex-pack --dry-run --json`.
-This target runs alone on the local machine. After the user approves the plan, run
+This target runs alone on the local machine. Let active workers finish before replacing files.
+After the user approves the plan, run
 `$RP update --only rex-pack --yes --json`. Report any path conflicts and restart instructions.
 Use `$RP install-skill` to link the bundled skill. Leave existing skills in place.
 
