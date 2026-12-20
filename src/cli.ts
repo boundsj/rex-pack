@@ -11,6 +11,7 @@ import { doctor, formatDoctor } from "./doctor.ts";
 import { runInstallCli } from "./install-cli.ts";
 import { type McpCliDeps, runMcp } from "./mcp/cli.ts";
 import * as ops from "./ops.ts";
+import { runPlaybooksTui, type TuiStdin } from "./playbooks-tui.ts";
 import { ApprovalPersist } from "./protocol/session.ts";
 import { DEFAULT_PRUNE_AGE } from "./prune.ts";
 import { cliRex, inspectBlock, sessionRex, workerPlacement } from "./rex.ts";
@@ -95,7 +96,11 @@ const HELP_DOC: HelpDoc = {
       title: "Config, Playbooks & MCP",
       entries: [
         cmd("config", "[set W.FIELD VAL | unset W[.FIELD]]", "Show or edit worker and retry defaults."),
-        cmd("playbooks", undefined, "List saved playbooks and which ones win here."),
+        cmd(
+          "playbooks",
+          "[--json] [--no-color] [--ascii]",
+          "Browse saved playbooks in a TUI (JSON when piped or --json).",
+        ),
         cmd("playbook", "remove NAME [--global]", "Delete the winning (or global) playbook."),
         cmd("mcp", "[--http | service <install|status>]", "Serve MCP over stdio or HTTP (`rex-pack mcp --help`)."),
       ],
@@ -127,6 +132,7 @@ function formatUsage(
 
 interface CliDeps {
   ctx?: () => ops.Ctx;
+  stdin?: TuiStdin;
   stdout?: LiveDisplayStream;
   stderr?: { write(chunk: string): unknown };
   usage?: typeof usage;
@@ -400,10 +406,28 @@ const COMMANDS: Record<string, Command> = {
     const input = { ...(key !== undefined ? { key } : {}), ...(value.length ? { value: value.join(" ") } : {}) };
     return io.print(ops.configOp(sub ?? "get", input, { loadConfig: io.readConfig }));
   }),
-  playbooks: command({ ...LOCAL, usage: "playbooks", options: {}, positionals: true }, (io, { positionals }) => {
-    if (positionals.length) throw io.usageError();
-    return io.print(ops.playbooksOp("list", playbookOpts(io)));
-  }),
+  playbooks: command(
+    {
+      ...LOCAL,
+      usage: "playbooks [--json] [--no-color] [--ascii]",
+      options: { json: B, "no-color": B, ascii: B },
+      positionals: true,
+    },
+    async (io, { values, positionals }) => {
+      if (positionals.length) throw io.usageError();
+      const listing = ops.playbooksOp("list", playbookOpts(io));
+      const stdin: TuiStdin = io.deps.stdin ?? process.stdin;
+      if (values.json || !io.stdout.isTTY || !stdin.isTTY) return io.print(listing);
+      return await runPlaybooksTui({
+        listing,
+        config: io.readConfig(),
+        stdin,
+        stdout: io.stdout,
+        env: io.deps.env,
+        flags: { noColor: values["no-color"], ascii: values.ascii },
+      });
+    },
+  ),
   playbook: command(
     { ...LOCAL, usage: "playbook remove NAME [--global]", options: { global: B }, positionals: true },
     (io, { values, positionals: [sub, name, ...extra] }) => {
