@@ -144,20 +144,27 @@ function raw(port: number, head: string[], body = "", ms = 5_000): Promise<{ sta
   return new Promise((resolve, reject) => {
     const socket = tcp(port, "127.0.0.1");
     let data = "";
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
     const timer = setTimeout(() => {
       socket.destroy();
-      reject(new Error(`no reply within ${ms}ms: ${data}`));
+      finish(() => reject(new Error(`no reply within ${ms}ms: ${data}`)));
     }, ms);
     socket.setEncoding("utf8").on("data", (chunk: string) => {
       data += chunk;
       const status = /^HTTP\/1\.1 (\d{3})/.exec(data)?.[1];
       if (status && data.includes("\r\n\r\n")) {
-        clearTimeout(timer);
+        finish(() => resolve({ status: Number(status), text: data }));
         socket.destroy();
-        resolve({ status: Number(status), text: data });
       }
     });
-    socket.on("error", reject);
+    socket.on("error", (error) => finish(() => reject(error)));
+    socket.on("close", () => finish(() => reject(new Error(`connection closed: ${data}`))));
     socket.write(`${head.join("\r\n")}\r\n\r\n${body}`);
   });
 }
@@ -386,28 +393,87 @@ test("a DELETEd MCP session drains its calls and leaves Rex alone; SIGTERM drain
   const server = await w.serve();
   const port = Number(new URL(server.url).port);
   const first = await client(server.url);
+  t.after(() => first.close().catch(() => undefined));
   const job = (await first.ok("launch", { worker: "claude", task: "Take your time.", trust: true })).job;
   const pending = first.call("wait", { jobs: [job.id], timeout: "60s" }).catch((error: Error) => error);
   await sleep(300);
   const started = Date.now();
   await first.transport.terminateSession();
   assert.ok(Date.now() - started < 2_000, "DELETE answers without waiting for the drain");
-  await Promise.race([pending, sleep(3_000)]);
+  await Promise.race([pending, sleep(3_000, undefined, { ref: false })]);
   assert.equal(w.rex.read().blocks[job.block_id]?.closed, false, "the worker pane stays open");
 
   const second = await client(server.url);
+  t.after(() => second.close().catch(() => undefined));
   assert.equal((await second.ok("status", { job: job.id })).job.id, job.id, "the job belongs to any HTTP caller");
   const waiting = second.call("wait", { jobs: [job.id], timeout: "60s" });
   await sleep(300);
   const exited = once(server.child, "exit") as Promise<[number | null, NodeJS.Signals | null]>;
   server.child.kill("SIGTERM");
-  const during = await raw(port, ["GET /mcp HTTP/1.1", `Host: 127.0.0.1:${port}`]).catch(() => null);
-  if (during) assert.equal(during.status, 503, "shutting down");
-  const reply = await Promise.race([waiting.catch((error: Error) => error), sleep(10_000).then(() => "hung")]);
+  await until(
+    async () => {
+      const during = await raw(port, ["GET /mcp HTTP/1.1", `Host: 127.0.0.1:${port}`], "", 1_000).catch(() => null);
+      if (!during || during.status === 503) return true;
+      assert.equal(during.status, 401, `expected 401 before SIGTERM or 503 while shutting down, got ${during.status}`);
+      return undefined;
+    },
+    "503 or connection close after SIGTERM",
+    10_000,
+  );
+  const reply = await Promise.race([waiting.catch((error: Error) => error), sleep(10_000, "hung", { ref: false })]);
   assert.notEqual(reply, "hung", "the in-flight wait settled during the drain");
   const [code, signal] = await exited;
   assert.deepEqual({ code, signal }, { code: 0, signal: null }, server.stderr());
   assert.equal(w.rex.read().blocks[job.block_id]?.closed, false, "shutdown never closes a worker pane");
+});
+
+test("closing an HTTP server answers unauthenticated GET /mcp with 503 before 401 while draining", async (t) => {
+  const dir = tempDir(t, "rex-pack-http-shutdown-");
+  const entered = Promise.withResolvers<void>();
+  const aborted = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const usage = ((_config: unknown, o: { signal: AbortSignal }) => {
+    entered.resolve();
+    if (o.signal.aborted) aborted.resolve();
+    else o.signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+    return release.promise.then(() => {
+      throw new Error("aborted");
+    });
+  }) as never;
+  const http = await startMcpHttpServer(
+    { port: 0, defaultDir: dir, sweepIntervalMs: 3_600_000 },
+    { env: { REX_PACK_MCP_TOKEN: TOKEN }, loadConfig: () => ({}), usage },
+  );
+  t.after(async () => {
+    release.resolve();
+    await http.close();
+  });
+
+  const before = await raw(http.port, ["GET /mcp HTTP/1.1", `Host: 127.0.0.1:${http.port}`]);
+  assert.equal(before.status, 401, "unauthenticated GET requires bearer auth before shutdown");
+
+  const c = await client(http.url);
+  t.after(() => c.close().catch(() => undefined));
+  const inFlight = c.call("usage").catch((error: Error) => error);
+  await entered.promise;
+
+  let closed = false;
+  const closing = http.close().then(() => {
+    closed = true;
+  });
+  await aborted.promise;
+  assert.equal(closed, false, "shutdown waits for the in-flight call to drain");
+
+  const during = await fetch(http.url);
+  assert.equal(during.status, 503, "shutting down takes precedence over bearer auth (401)");
+  const body = (await during.json()) as { error?: { message?: string } };
+  assert.match(body.error?.message ?? "", /shutting down/i);
+  assert.equal(closed, false, "shutdown is still waiting while the in-flight call is gated");
+
+  release.resolve();
+  await closing;
+  assert.equal(closed, true, "shutdown finishes once the in-flight call releases");
+  await inFlight;
 });
 
 test("idle sessions expire, the least recently used idle one makes room, and all-busy is a 503", async (t) => {
