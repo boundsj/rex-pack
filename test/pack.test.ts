@@ -36,6 +36,7 @@ test("packed CLI and host work before and after installing the optional Claude S
   for (const entry of ["src", "libexec", "extensions", "skills", "package.json", "tsconfig.json"]) {
     cpSync(join(repo, entry), join(build, entry), { recursive: true });
   }
+  for (const file of ["CHANGELOG.md", "docs/install.md"]) cpSync(join(repo, file), join(build, file));
   symlinkSync(join(repo, "node_modules"), join(build, "node_modules"), "dir");
   const env = {
     HOME: root,
@@ -78,6 +79,11 @@ printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstPa
   const run = (command: string, args: string[]) =>
     execFileSync(command, args, { env, encoding: "utf8", timeout: 10_000 });
   assert.equal(run(process.execPath, [hostMain, "--version"]).trim(), version);
+  assert.ok(readFileSync(join(install, "docs/install.md"), "utf8").includes("rex-pack install-skill"));
+  run(cli, ["install-skill"]);
+  for (const dir of [".agents", ".claude"]) {
+    assert.equal(realpathSync(join(root, dir, "skills/rex-pack/SKILL.md")), join(install, "skills/rex-pack/SKILL.md"));
+  }
   const check = () => {
     const output = run(cli, ["workers", "--check"]);
     assert.doesNotMatch(output, /fixture@example\.invalid/);

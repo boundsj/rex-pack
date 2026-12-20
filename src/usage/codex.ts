@@ -1,6 +1,7 @@
 import { tmpdir } from "node:os";
 import { delimiter, dirname } from "node:path";
 import { JsonRpc, RpcError } from "../providers/jsonrpc.ts";
+import { PACKAGE_VERSION } from "../providers/shared.ts";
 import { type SupervisedChild, spawnSupervised } from "../sys/process.ts";
 import { abortion, asRecord, safeLabel, type UsageSource, unknownReading, WindowList, windowNames } from "./types.ts";
 
@@ -120,7 +121,7 @@ export const codexUsage: UsageSource = async (account, ctx) => {
     rpc = server;
     const call = (method: string, params: unknown) =>
       Promise.race([server.call(method, params, ctx.timeoutMs), exited, aborted.promise]);
-    await call("initialize", { clientInfo: { name: "rex-pack", version: "0.1.0" } });
+    await call("initialize", { clientInfo: { name: "rex-pack", version: PACKAGE_VERSION } });
     server.notify("initialized");
     const accountRead = await call("account/read", { refreshToken: false });
     const early = earlyReason(asRecord(accountRead) ?? {});
