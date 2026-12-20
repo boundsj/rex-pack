@@ -8,8 +8,10 @@ import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
 import { z } from "zod";
 import { Approvals, loadConfig } from "./config.ts";
 import { doctor, formatDoctor } from "./doctor.ts";
+import { SKILL, skillLinks } from "./install.ts";
 import { runInstallCli } from "./install-cli.ts";
 import { type McpCliDeps, runMcp } from "./mcp/cli.ts";
+import { refreshService } from "./mcp/refresh.ts";
 import * as ops from "./ops.ts";
 import { runPlaybooksTui, type TuiStdin } from "./playbooks-tui.ts";
 import { ApprovalPersist } from "./protocol/session.ts";
@@ -86,9 +88,11 @@ const HELP_DOC: HelpDoc = {
         cmd("wt", "NAME [--from REF] [--no-cd] [-- CMD...]", "Enter or create a git worktree (`rex-pack wt --help`)."),
         cmd("wt", "list | cleanup [NAME] | init zsh", "List, clean up, or install zsh auto-cd."),
         cmd("stack", "init | add | status | list", "Stacked PRs, one worktree per step (`rex-pack stack --help`)."),
-        cmd("doctor", "[--json]", "Check Rex versions and pane features without starting a server."),
+        cmd("doctor", "[--json]", "Check the installation, Rex versions and pane features."),
         cmd("usage", "[WORKER...] [--json] [--no-color]", "Remaining quota per worker (5-hour, weekly, model)."),
         cmd("update", "[--local | --hosts LIST] [--dry-run] [--yes]", "Update agent CLIs and Rex Server."),
+        cmd("update", "--only rex-pack (--yes | --dry-run) [--json]", "Update this local rex-pack installation."),
+        cmd("install-skill", "[--dry-run] [--json]", "Link the bundled skill for agents and Claude."),
         cmd("install-cli", "[--dir DIR] [--force] [--dry-run] [--json]", "Install a Node-pinned rex-pack launcher."),
       ],
     },
@@ -390,7 +394,7 @@ const JOBS = { positionals: true, needsRexBlock: true } as const;
 
 const COMMANDS: Record<string, Command> = {
   doctor: command({ ...LOCAL, options: { json: B } }, async (io, { values }) => {
-    const report = await doctor(io.deps.env);
+    const report = await doctor(io.deps.env, refreshService);
     if (values.json) io.print(report);
     else io.stdout.write(`${formatDoctor(report)}\n`);
     return report.cli && report.server ? 0 : 1;
@@ -399,7 +403,9 @@ const COMMANDS: Record<string, Command> = {
     io.print(await ops.inspectWorkers(io.readConfig(), { check: values.check === true })),
   ),
   usage: command(LOCAL, (io, _, raw) => runUsage(io, raw)),
-  update: command(LOCAL, (io, _, raw) => runUpdate(raw, { ...io, env: io.deps.env, update: io.deps.update })),
+  update: command(LOCAL, (io, _, raw) =>
+    runUpdate(raw, { ...io, service: refreshService, env: io.deps.env, update: io.deps.update }),
+  ),
   config: command({ ...LOCAL, usage: "config [set WORKER.FIELD VALUE | unset WORKER[.FIELD]]" }, (io, _, raw) => {
     const [sub, key, ...value] = raw;
     if (sub !== undefined && sub !== "set" && sub !== "unset") throw io.usageError();
@@ -510,6 +516,21 @@ const COMMANDS: Record<string, Command> = {
     runStack(raw, { stdout: io.stdout, stderr: io.stderr, cwd: io.deps.cwd, env: io.deps.env }),
   ),
   mcp: command(LOCAL, (io, _, raw) => runMcp(raw, { ...io, env: io.deps.env, mcp: io.deps.mcp })),
+  "install-skill": command(
+    { ...LOCAL, options: { "dry-run": B, json: B, help: { ...B, short: "h" } } },
+    (io, { values }) => {
+      if (values.help) {
+        io.stdout.write(
+          "rex-pack install-skill [--dry-run] [--json]\nLink the bundled skill in ~/.agents/skills and ~/.claude/skills without overwriting existing skills.\n",
+        );
+        return 0;
+      }
+      const links = skillLinks(io.deps.env ?? process.env, true, !!values["dry-run"]);
+      if (values.json) io.print({ source: SKILL, links });
+      else for (const l of links) io.stdout.write(`${l.path}  ${l.status} ${l.fix ?? ""}\n`);
+      return links.some((l) => l.fix) ? 1 : 0;
+    },
+  ),
   "install-cli": command(LOCAL, (io, _, raw) =>
     runInstallCli(raw, { stdout: io.stdout, stderr: io.stderr, env: io.deps.env, cwd: io.deps.cwd }),
   ),

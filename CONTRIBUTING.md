@@ -3,7 +3,10 @@
 ## 🧭 Quick start
 
 Use Node 26.15.1 or later. Earlier Node 26 builds have a [critical JSON.parse vulnerability](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability).
-After upgrading, rerun `npm run install-cli` if you use the pinned launcher. Restart existing workers and MCP servers with the patched runtime.
+For a dedicated install, follow the [update instructions](README.md#updating-rex-pack).
+For development, use `npm run build` and `node dist/cli.js` from your worktree. If you use
+`npm link`, repeat it after switching Node versions. Keep linked development builds separate
+from the install you use to run workers.
 
 Run `npm ci` from the repository root, then follow the checks for your platform.
 

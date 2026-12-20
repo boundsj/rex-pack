@@ -13,7 +13,7 @@ export { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PATH, DEFAULT_HTTP_PORT, isLoopbackHost
 export const LAUNCHD_LABEL = "dev.bounds.rex-pack.mcp";
 export const SYSTEMD_UNIT_NAME = "rex-pack-mcp.service";
 const NEVER_ENV = new Set(["REX_BLOCK", "REX_SESSION", "REX_PACK_MCP_TOKEN", "REX_PACK_MCP_TOKEN_FILE"]);
-const PASSTHROUGH_ENV = [
+export const PASSTHROUGH_ENV = [
   "XDG_CONFIG_HOME",
   "XDG_STATE_HOME",
   "REX_PACK_CONFIG",
@@ -43,7 +43,7 @@ export interface ServiceSpec {
 const safeEnv = (env: Record<string, string>) => Object.entries(env).filter(([k]) => !NEVER_ENV.has(k));
 const XML: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" };
 const xmlEscape = (s: string) => s.replace(/[&<>"']/g, (c) => XML[c] ?? c);
-const xmlUnescape = (s: string) =>
+export const xmlUnescape = (s: string) =>
   s.replace(/&(lt|gt|quot|apos|amp);/g, (m) => Object.keys(XML).find((c) => XML[c] === m) ?? m);
 function clean(value: string, what: string): string {
   if (auth.hasControlChar(value))
@@ -341,7 +341,7 @@ const PLATFORMS: Record<
   },
 };
 
-function platformOf(depsIn: Partial<ServiceDeps>) {
+export function platformOf(depsIn: Partial<ServiceDeps>) {
   const deps = { ...defaultServiceDeps(), ...depsIn };
   if (deps.platform !== "darwin" && deps.platform !== "linux") {
     throw new ServiceError(
