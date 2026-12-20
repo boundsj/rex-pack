@@ -57,5 +57,13 @@ export function refreshService(
   const dirs = environment.PATH.split(delimiter).map((dir) => (dir === dirname(pin) ? dirname(node) : dir));
   environment.PATH = [...new Set([...dirs, dirname(node)])].join(delimiter);
   writeFileAtomic(path, adapter.render(spec), stat.mode & 0o777);
-  return { path, status: "refreshed" };
+  const reload =
+    platform === "darwin"
+      ? 'Run launchctl bootout "gui/$(id -u)/dev.bounds.rex-pack.mcp" && launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/dev.bounds.rex-pack.mcp.plist".'
+      : "Run systemctl --user daemon-reload && systemctl --user restart rex-pack-mcp.service.";
+  return {
+    path,
+    status: "refreshed",
+    fix: `After workers finish, reload the service. ${reload} Check rex-pack mcp service status.`,
+  };
 }

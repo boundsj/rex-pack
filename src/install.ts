@@ -3,8 +3,8 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { renderLauncher } from "./install-cli.ts";
-import { canonicalPath, isFile, writeFileAtomic } from "./sys/fs.ts";
-import { supportsNode } from "./sys/node-version.ts";
+import { canonicalPath, isFile } from "./sys/fs.ts";
+import { MIN_NODE, supportsNode } from "./sys/node-version.ts";
 import { cleanGitEnv, gitRepoRoot, isExecutableFile, resolveCommand, searchPath } from "./sys/process.ts";
 
 export const ROOT = resolve(import.meta.dirname, "..");
@@ -53,13 +53,29 @@ export function packageVersion() {
   return manifest.version as string;
 }
 
-function launcherPin(path: string): string | undefined {
+// Only the generated body changed when the major-version check became a full version check.
+function legacyLauncher(current: string) {
+  const offset = current.indexOf(`\nMIN_NODE=${MIN_NODE}\n`);
+  return (
+    current.slice(0, offset) +
+    current
+      .slice(offset)
+      .replace(`MIN_NODE=${MIN_NODE}`, "MIN_NODE_MAJOR=26")
+      .replaceAll("$MIN_NODE", "$MIN_NODE_MAJOR")
+      .replace("  # Reject legacy interpreters here. The CLI checks the full version on both paths.\n", "")
+      .replace(`-ge "${MIN_NODE.split(".")[0]}"`, '-ge "$MIN_NODE_MAJOR"')
+  );
+}
+
+function readLauncher(path: string) {
   const stat = entry(path);
-  if (!stat?.isFile() || stat.size > 16384) return;
+  if (!stat?.isFile() || stat.size > 16384 || stat.nlink !== 1) return;
   const script = readFileSync(path, "utf8");
   const pin = /^PINNED_NODE='(.*)'$/m.exec(script)?.[1]?.replaceAll("'\\''", "'");
-  if (pin && isAbsolute(pin) && script === renderLauncher(pin, CLI)) return pin;
-  return undefined;
+  if (!pin || !isAbsolute(pin)) return;
+  const current = renderLauncher(pin, CLI);
+  if (script !== current && script !== legacyLauncher(current)) return;
+  return { pin, legacy: script !== current, ino: stat.ino, dev: stat.dev, mode: stat.mode, ctime: stat.ctimeMs };
 }
 
 function globalLink(path: string) {
@@ -75,18 +91,27 @@ export function installation(env: NodeJS.ProcessEnv) {
   const git = !npmLayout && gitRepoRoot(ROOT);
   const gitRoot = git && git.checkout === ROOT;
   const fallback = join(home(env), ".local/bin/rex-pack");
-  const launcher = npmLayout ? npmBin : onPath && launcherPin(onPath) ? onPath : fallback;
-  const pin = launcherPin(launcher);
+  const launcher = npmLayout ? npmBin : onPath && readLauncher(onPath) ? onPath : fallback;
+  const snapshot = npmLayout ? undefined : readLauncher(launcher);
   const linked = onPath && globalLink(onPath);
-  const method = npmLayout ? "npm-global" : linked ? "npm-link" : gitRoot ? "git" : "unknown";
-  const managed = npmLayout ? globalLink(npmBin) : !!pin;
-  return { method, version, root: ROOT, prefix, launcher, pin, managed, onPath, main: gitRoot && git.main === ROOT };
+  const worktree = gitRoot && git.main !== ROOT;
+  const method = npmLayout
+    ? "npm-global"
+    : worktree
+      ? "git-worktree"
+      : linked
+        ? "npm-link"
+        : gitRoot
+          ? "git"
+          : "unknown";
+  const managed = npmLayout ? globalLink(npmBin) : !!snapshot;
+  return { method, version, root: ROOT, prefix, launcher, snapshot, managed, onPath };
 }
 
 export type Installation = ReturnType<typeof installation>;
 
-export function refreshLauncher(install: Installation, node: string, apply: boolean): PathCheck {
-  const { launcher: path, pin, managed, method } = install;
+export function checkLauncher(install: Installation, node: string): PathCheck {
+  const { launcher: path, snapshot, managed, method } = install;
   if (method === "npm-link")
     return {
       path: install.onPath!,
@@ -100,12 +125,8 @@ export function refreshLauncher(install: Installation, node: string, apply: bool
         : "Inspect the launcher and run npm run install-cli in the checkout.";
     return { path, status: entry(path) ? "conflict" : "missing", fix };
   }
-  if (pin && (pin !== node || !isExecutableFile(path))) {
-    if (!apply) return { path, status: "stale", fix: UPDATE };
-    if (launcherPin(path) !== pin) throw new Error("Launcher changed during update. Run rex-pack doctor.");
-    writeFileAtomic(path, renderLauncher(node, CLI), 0o755);
-    return { path, status: "refreshed" };
-  }
+  if (snapshot && (snapshot.legacy || snapshot.pin !== node || !isExecutableFile(path)))
+    return { path, status: "stale", fix: UPDATE };
   return { path, status: "current" };
 }
 

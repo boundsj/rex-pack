@@ -46,51 +46,14 @@ Set up rex-pack (https://github.com/boundsj/rex-pack) for me.
 2. Clone the repo to ~/Developer/rex-pack (or wherever I keep code), then run
    `npm ci && npm run install-cli`. Check that ~/.local/bin is on my PATH and
    `command -v rex-pack` points to the launcher you just installed.
-3. Run `rex-pack install-skill` and `rex-pack doctor`. Tell me if anything points to another copy.
+3. Install the skill for all my agents with `rex-pack install-skill`. Run `rex-pack doctor`.
 4. Run `rex-pack workers --check` and report which workers are installed and signed in.
 5. Ask me before running a live test job, since it uses that worker's quota.
 ```
 
 That's it. Start a fresh agent session (skills load at startup) and try orchestration.
 
-### Set it up yourself
-
-Use Node 26.15.1 or newer and put `~/.local/bin` on your PATH. Pick one install.
-
-**From GitHub** (available now), keep a clean checkout on `main` for rex-pack.
-
-```sh
-git clone https://github.com/boundsj/rex-pack.git ~/Developer/rex-pack
-cd ~/Developer/rex-pack
-npm ci && npm run install-cli
-```
-
-**From npm** (after the first release), use a prefix you can keep when you change Node versions.
-
-```sh
-npm install -g --prefix ~/.local rex-pack
-```
-
-Already using `npm link`? With the Node version you linked under, check `npm ls -g --depth=0`
-and run `npm unlink -g rex-pack` to remove the development link. If your checkout is clean
-and tracks `origin/main`, run `git pull --ff-only && npm ci && npm run install-cli` there
-instead of cloning again.
-
-Finish either install with these checks.
-
-```sh
-rex-pack install-skill
-rex-pack doctor
-rex-pack workers --check
-```
-
-The skill links in `~/.agents/skills` and `~/.claude/skills` follow your install. If you already
-have a skill named `rex-pack`, the command leaves it alone. Start a fresh agent session to load it.
-
-If you use Claude, check `sdkInstalled`. The npm package leaves the Claude Agent SDK optional.
-Follow the install command in the worker error or use `rex-pack config set claude.transport pane`.
-
-[Update or uninstall rex-pack](#updating-rex-pack).
+[Install from GitHub or npm, update, or uninstall](docs/install.md)
 
 ## 🦕 Then just ask
 
@@ -361,33 +324,6 @@ Never hardcode a `REX_BLOCK` value: it has to be the pane the agent is actually 
   keychain and local sockets (Codex as the parent, for example), or when you want typed inputs and
   results. The CLI and skill keep working the same way alongside it.
 
-## Updating rex-pack
-
-Run the same command for either install, including after you upgrade Node. Make sure
-`node --version` shows 26.15.1 or newer and npm is on your PATH.
-
-```sh
-rex-pack update --only rex-pack --yes
-```
-
-Use `--dry-run` in place of `--yes` to see the plan first. This updates just this machine.
-It uses the same npm prefix you installed into, or fast-forwards your Git checkout and rebuilds
-the launcher. Run `rex-pack doctor` to see which copy you're using and how to fix stale paths.
-
-Let workers finish, then start fresh sessions to pick up the new code and skill. Restart any
-MCP servers you run. For the [HTTP service](docs/http-mcp.md#quick-start-background-service),
-the update refreshes paths on disk and leaves the running service alone.
-
-### Uninstalling rex-pack
-
-If you installed the HTTP service, run `rex-pack mcp service uninstall` first. Check the links
-with `ls -l ~/.agents/skills/rex-pack ~/.claude/skills/rex-pack`. Use `unlink` on each symlink
-that points to the copy you're removing. Keep any skills you installed separately.
-
-- **npm** — Run `npm uninstall -g --prefix ~/.local rex-pack` (use your original prefix).
-- **GitHub** — Remove the generated `~/.local/bin/rex-pack` launcher. Once you've checked
-  the checkout for work you want to keep, you can delete the checkout too.
-
 ## ⬆️ Keeping the pack up to date
 
 `rex-pack update` updates the agent CLIs (`claude`, `codex`, `agy`, `pi`, `grok`, `muse`) and Rex
@@ -396,6 +332,7 @@ installed (its own updater, mise, npm, Homebrew, or the official Rex release arc
 the plan and asks before changing anything.
 
 ```sh
+rex-pack update --only rex-pack --yes    # rex-pack itself, on this machine, after workers finish
 rex-pack update                          # every reachable host; shows the plan, then asks
 rex-pack update --local                  # this machine only
 rex-pack update --hosts afk,mini         # only these hosts

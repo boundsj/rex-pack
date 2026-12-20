@@ -12,13 +12,20 @@ worktrees, SQLite job store, host Unix sockets, and local Rex Server.
 
 ## Quick start (background service)
 
-Use Node 26.15.1 or later. After upgrading Node, run `rex-pack update --only rex-pack --yes`
+Use Node 26.15.1 or later. After upgrading Node, let workers finish and run `rex-pack update --only rex-pack --yes`
 with the new Node on your PATH. This refreshes the matching service file without restarting it.
-When your workers are done, log out and back in on macOS. On Linux, run
-`systemctl --user daemon-reload && systemctl --user restart rex-pack-mcp.service`.
+To load the new Node and build on macOS, reload the
+service from your login shell.
+
+```sh
+launchctl bootout "gui/$(id -u)/dev.bounds.rex-pack.mcp" &&
+  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/dev.bounds.rex-pack.mcp.plist"
+```
+
+On Linux, run `systemctl --user daemon-reload && systemctl --user restart rex-pack-mcp.service`.
 Check `rex-pack mcp service status`. Restart foreground servers and reconnect clients.
 
-[Install rex-pack](../README.md#set-it-up-yourself) on the machine you want to expose, then install the per-user background
+[Install rex-pack](install.md) on the machine you want to expose, then install the per-user background
 service from your normal login shell (so it captures your `PATH` with `node`, `rex`, and your
 worker CLIs):
 

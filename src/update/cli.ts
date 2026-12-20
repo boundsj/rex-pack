@@ -15,7 +15,7 @@ import {
   planUpdates,
   type RexRestartConfirmRequest,
 } from "./runner.ts";
-import { formatSelf, updateSelf } from "./self.ts";
+import { formatSelf, updateSelf, WARNING } from "./self.ts";
 import { redactHostText, replaceUnsafeText, toPublicUpdatePlan, toPublicUpdateReport, UpdateError } from "./types.ts";
 
 interface PromptOptions {
@@ -104,6 +104,7 @@ function parseUpdate(args: string[], io: UpdateIo, fail: (message: string, code?
       return fail("rex-pack updates are local only. Use --only rex-pack alone with --yes or --dry-run.");
     if (!yes && !dryRun) return fail("--only rex-pack requires --yes or --dry-run");
     try {
+      io.stderr.write(`${WARNING}\n`);
       const result = updateSelf(io.env ?? process.env, io.service, dryRun);
       io.stdout.write(`${values.json ? JSON.stringify(result, null, 2) : formatSelf(result)}\n`);
       return 0;
