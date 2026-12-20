@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="rex-pack: one agent in Rex leading a pack of Claude, Codex, and Neon workers" width="100%">
+  <img src="https://raw.githubusercontent.com/boundsj/rex-pack/main/docs/banner.svg" alt="rex-pack: one agent in Rex leading a pack of Claude, Codex, and Neon workers" width="100%">
 </p>
 
 # rex-pack 🦖
@@ -8,7 +8,7 @@
 [Rex](https://www.superlogical.com/rex), delegate to other agents in their own harnesses including **Claude Code**, **Codex**, **Google Neon**, **Grok**, **OpenCode**, **Muse**, and more. Each worker gets its own Rex pane and runs in parallel on its own existing sign-in. Their results are folded into the main conversation automatically. All with the Rex setup, agent harnesses, and subscriptions you already use.
 
 <p align="center">
-  <img src="docs/pack.gif" alt="Your agent launches Claude, Codex, and Muse workers in panes beside it. Each reports its status to Rex, and their reports come back to your agent." width="100%">
+  <img src="https://raw.githubusercontent.com/boundsj/rex-pack/main/docs/pack.gif" alt="Your agent launches Claude, Codex, and Muse workers in panes beside it. Each reports its status to Rex, and their reports come back to your agent." width="100%">
 </p>
 
 > [!NOTE]
@@ -29,7 +29,7 @@ support them, rex-pack reads just the active screen and can paste a prompt and p
 one request. Preview is optional.
 
 Run `rex-pack doctor` to see your CLI and server versions and which pane controls are available.
-See [live verification](docs/live-verification.md) for tested versions and coverage.
+See [live verification](https://github.com/boundsj/rex-pack/blob/main/docs/live-verification.md) for tested versions and coverage.
 
 ## 🚀 Set it up: paste this to your agent
 
@@ -47,9 +47,10 @@ Set up rex-pack (https://github.com/boundsj/rex-pack) for me.
    - Node 26.15.1 or newer (`node --version`) and `jq`
    - At least one worker CLI installed and signed in:
      `claude auth status`, `codex login status`, `agy models`, `grok`, `opencode auth list`, or `muse usage`
-2. Clone the repo to ~/Developer/rex-pack (or wherever I keep code), then run
-   `npm ci && npm run install-cli`. Check that ~/.local/bin is on my PATH and
-   `command -v rex-pack` points to the launcher you just installed.
+2. Check for an existing install with `command -v rex-pack`. For a new install, once
+   rex-pack is available on npm, run `npm install -g --prefix ~/.local rex-pack`.
+   Check that ~/.local/bin is on my PATH and `command -v rex-pack` finds that copy.
+   For a Git checkout or migration, follow https://github.com/boundsj/rex-pack/blob/main/docs/install.md.
 3. Install the skill for all my agents with `rex-pack install-skill`. Run `rex-pack doctor`.
 4. Run `rex-pack workers --check` and report which workers are installed and signed in.
 5. Ask me before running a live test job, since it uses that worker's quota.
@@ -57,7 +58,7 @@ Set up rex-pack (https://github.com/boundsj/rex-pack) for me.
 
 That's it. Start a fresh agent session (skills load at startup) and try orchestration.
 
-[Install from GitHub or npm, update, or uninstall](docs/install.md)
+[Install from GitHub or npm, update, or uninstall](https://github.com/boundsj/rex-pack/blob/main/docs/install.md)
 
 ## 🦕 Then just ask
 
@@ -141,7 +142,7 @@ rex-pack playbook remove orchestrate  # delete one (--global for the global one)
 ## 🌳 Worktrees & stacked PRs: one place for people and workers
 
 <p align="center">
-  <img src="docs/worktrees.gif" alt="Your agent stays in main while each stacked PR step and wt branch gets its own worktree under ~/.rex-pack/worktrees/. Review any step in rexdiff beside your pane, then restack and submit chained draft PRs." width="100%">
+  <img src="https://raw.githubusercontent.com/boundsj/rex-pack/main/docs/worktrees.gif" alt="Your agent stays in main while each stacked PR step and wt branch gets its own worktree under ~/.rex-pack/worktrees/. Review any step in rexdiff beside your pane, then restack and submit chained draft PRs." width="100%">
 </p>
 
 `rex-pack wt` keeps every git worktree in one place: `~/.rex-pack/worktrees/<repo>/<name>`, where
@@ -193,7 +194,7 @@ errors, and "turn finished" all arrive as data. The pane still shows a live tran
 watch.
 
 <p align="center">
-  <img src="docs/transports.gif" alt="A rex-pack host in the worker pane talks to Claude through the Agent SDK, Codex through app-server, Muse through MSP, and Grok and OpenCode through ACP. Agents without a structured mode, agy and Pi, are driven through their app in a pane." width="100%">
+  <img src="https://raw.githubusercontent.com/boundsj/rex-pack/main/docs/transports.gif" alt="A rex-pack host in the worker pane talks to Claude through the Agent SDK, Codex through app-server, Muse through MSP, and Grok and OpenCode through ACP. Agents without a structured mode, agy and Pi, are driven through their app in a pane." width="100%">
 </p>
 
 - **Claude, Codex, and Muse** have their own protocols, and rex-pack uses them: the Claude Agent
@@ -207,13 +208,13 @@ watch.
 - **Pi** doesn't have a mode rex-pack uses yet, so rex-pack types into its app in a pane and follows
   its Rex status.
 
-More detail: [how it works](docs/how-it-works.md) and
-[which protocol each agent uses, and why](docs/protocols.md).
+More detail: [how it works](https://github.com/boundsj/rex-pack/blob/main/docs/how-it-works.md) and
+[which protocol each agent uses, and why](https://github.com/boundsj/rex-pack/blob/main/docs/protocols.md).
 
 ## 🛡️ Approvals and guard rails
 
 <p align="center">
-  <img src="docs/approvals.gif" alt="A worker's routine commands are approved by the agent's own reviewer. An escalated command appears as an approval box in the worker's pane, and the user types y." width="100%">
+  <img src="https://raw.githubusercontent.com/boundsj/rex-pack/main/docs/approvals.gif" alt="A worker's routine commands are approved by the agent's own reviewer. An escalated command appears as an approval box in the worker's pane, and the user types y." width="100%">
 </p>
 
 - **Auto by default, never bypass.** Workers run in their agent's own automatic mode: Claude's
@@ -320,7 +321,7 @@ Never hardcode a `REX_BLOCK` value: it has to be the pane the agent is actually 
 - **Remote clients over HTTP.** Run `rex-pack mcp --http` (or `rex-pack mcp service install` for a
   macOS `launchd` / Linux `systemd --user` background service behind `tailscale serve`) to expose
   the server over Streamable HTTP with bearer auth and lazy on-demand Rex sessions. See
-  [docs/http-mcp.md](docs/http-mcp.md) for the full setup guide.
+  [docs/http-mcp.md](https://github.com/boundsj/rex-pack/blob/main/docs/http-mcp.md) for the full setup guide.
 - **Long waits stay alive.** `wait`, `run`, and `resume` send a progress notification every 15
   seconds when the client asks for progress, keeping long calls alive past shorter request timeouts
   when the client resets its timeout on progress and allows enough total time.
@@ -354,17 +355,17 @@ with `--yes` it is skipped unless you also pass `--force-rex-restart`. Exit code
 
 ## 🤝 Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture, extension recipes, guardrails, and how to
+See [CONTRIBUTING.md](https://github.com/boundsj/rex-pack/blob/main/CONTRIBUTING.md) for the architecture, extension recipes, guardrails, and how to
 run the checks.
 
 ## Credits
 
 rex-pack's orchestration model borrows from [T3 Code](https://github.com/pingdotgg/t3code), and its
 pane handling from [rex-orchestrator](https://github.com/mkltxo/rex-orchestrator). The animations
-are generated by [`docs/animations/render.mjs`](docs/animations/render.mjs).
+are generated by [`docs/animations/render.mjs`](https://github.com/boundsj/rex-pack/blob/main/docs/animations/render.mjs).
 
 ## License
 
-[MIT](LICENSE).
+[MIT](https://github.com/boundsj/rex-pack/blob/main/LICENSE).
 
 Rex is a product of Superlogical. rex-pack is independent and unaffiliated.

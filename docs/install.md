@@ -3,6 +3,14 @@
 You'll need [Rex](https://www.superlogical.com/rex), `jq` and at least one signed-in worker CLI.
 Use Node 26.15.1 or newer and put `~/.local/bin` on your PATH. Pick one install.
 
+## From npm
+
+After the first npm release, use a prefix you can keep when you change Node versions.
+
+```sh
+npm install -g --prefix ~/.local rex-pack
+```
+
 ## From GitHub
 
 Keep a clean checkout on `main` for rex-pack.
@@ -18,17 +26,10 @@ and run `npm unlink -g rex-pack` to remove the development link. If your checkou
 and tracks `origin/main`, run `git pull --ff-only && npm ci && npm run install-cli` there
 instead of cloning again.
 
-## From npm (after the first release)
-
-Use a prefix you can keep when you change Node versions.
-
-```sh
-npm install -g --prefix ~/.local rex-pack
-```
-
 ## Finish either install
 
 ```sh
+command -v rex-pack
 rex-pack install-skill
 rex-pack doctor
 rex-pack workers --check
@@ -37,10 +38,12 @@ rex-pack workers --check
 The skill links in `~/.agents/skills` and `~/.claude/skills` follow your install. If you already
 have a skill named `rex-pack`, the command leaves it alone. Start a fresh agent session to load it.
 
-If you use Claude, check `sdkInstalled`. The npm package leaves the Claude Agent SDK optional.
-Follow the install command in the worker error or use `rex-pack config set claude.transport pane`.
+### Claude workers
 
-[Update or uninstall rex-pack](#updating-rex-pack).
+The npm package leaves the Claude Agent SDK optional. Check `sdkInstalled` under
+`claude` in `rex-pack workers --check`. If it is false, use the install command in the
+Claude worker error to add the matching SDK next to rex-pack. To use Claude in a pane
+instead, run `rex-pack config set claude.transport pane`.
 
 ## Updating rex-pack
 
@@ -53,15 +56,19 @@ rex-pack update --only rex-pack --yes
 ```
 
 Use `--dry-run` in place of `--yes` to see the plan first. This updates just this machine.
-It uses the same npm prefix you installed into, or fast-forwards your Git checkout and rebuilds
-the launcher. Git updates require a clean, dedicated clone of `boundsj/rex-pack` on `main`
-tracking `origin/main`. If the build fails after Git advances, run `npm ci && npm run install-cli`
-from that checkout and retry the update.
+It installs `rex-pack@latest` into the same npm prefix, or fast-forwards your Git checkout and
+rebuilds the launcher. Git updates require a clean, dedicated clone of `boundsj/rex-pack` on
+`main` tracking `origin/main`. If the build fails after Git advances, run
+`npm ci && npm run install-cli` from that checkout and retry the update.
+
+An npm update or reinstall can remove the optional Claude Agent SDK. Run
+`rex-pack workers --check` again and [restore Claude support](#claude-workers) if needed.
 
 Run `rex-pack doctor` to see which copy you're using and how to fix stale paths.
 
 Start fresh sessions to pick up the new code and skill. Restart any
-MCP servers you run. For the [HTTP service](http-mcp.md#quick-start-background-service),
+MCP servers you run. For the
+[HTTP service](https://github.com/boundsj/rex-pack/blob/main/docs/http-mcp.md#quick-start-background-service),
 the update refreshes paths on disk and leaves the running service alone.
 
 ## Uninstalling rex-pack
