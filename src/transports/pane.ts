@@ -96,7 +96,9 @@ export class PaneTransport {
     }
     const args = worker.args(job.job_dir);
     const executable = spec.located ?? worker.command;
-    const preflight = providerFor(worker.adapter.name)?.panePreflight;
+    const descriptor = providerFor(worker.adapter.name);
+    if (descriptor?.paneDefaults) args.unshift(...(await descriptor.paneDefaults(executable, args)));
+    const preflight = descriptor?.panePreflight;
     const preflightDir = preflight
       ? mkdtempSync(join(dirname(job.job_dir), `.${worker.adapter.name}-preflight-`))
       : null;

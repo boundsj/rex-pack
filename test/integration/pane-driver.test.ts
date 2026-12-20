@@ -29,12 +29,15 @@ import { spawnSync } from "node:child_process";
 import { basename, join } from "node:path";
 const cfg = JSON.parse(process.argv[2]);
 const args = process.argv.slice(3);
-if (args[0] === "auth") {
+if (args[0] === "--help") {
+  process.stdout.write(cfg.help ?? "");
+  process.exit(cfg.helpExit ?? 0);
+} else if (args[0] === "auth") {
   process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", subscriptionType: "max" }));
   process.exit(0);
 }
 const log = (ev) => appendFileSync(cfg.log, JSON.stringify({ at: Date.now(), ...ev }) + "\n");
-log({ ev: "start", apiKey: "ANTHROPIC_API_KEY" in process.env });
+log({ ev: "start", args, apiKey: "ANTHROPIC_API_KEY" in process.env });
 const jobDir = args[args.indexOf("--add-dir") + 1];
 const out = (s) => process.stdout.write(s);
 const status = (rec) => spawnSync("rex", ["fake", "set-status", "-b", process.env.REX_BLOCK], {
@@ -96,6 +99,8 @@ process.stdin.on("data", (d) => {
 `;
 
 interface PaneCfg {
+  help?: string;
+  helpExit?: number;
   footerDelayMs?: number;
   /** The folder the trust dialog names; "workdir" means the job's own. */
   trustDir?: string;
@@ -155,14 +160,19 @@ function rig(t: TestContext) {
     new PaneTransport(rexFor(env), realClock, gate.isStopped, () => gate.dispatch);
   const transport = transportFor();
   let n = 0;
-  const newJob = (provider: "agy" | "claude", cfg: PaneCfg = {}) => {
+  const newJob = (provider: "agy" | "claude" | "codex", cfg: PaneCfg = {}) => {
     const id = `job${++n}`;
     const [workdir, jobDir] = [join(root, `${id}-work`), join(root, "jobs", id)];
     mkdirSync(workdir, { recursive: true });
     mkdirSync(jobDir, { recursive: true });
     const log = join(root, `${id}.log`);
     const trustDir = cfg.trustDir === "workdir" ? workdir : cfg.trustDir;
-    const config = JSON.stringify({ ...cfg, trustDir, log, app: provider === "agy" ? "antigravity" : "claude-code" });
+    const config = JSON.stringify({
+      ...cfg,
+      trustDir,
+      log,
+      app: provider === "agy" ? "antigravity" : provider === "codex" ? "codex" : "claude-code",
+    });
     const bin = join(root, `${id}-cli`);
     const q = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
     writeFileSync(bin, `#!/bin/sh\nexec ${q(process.execPath)} ${q(script)} ${q(config)} "$@"\n`, { mode: 0o755 });
@@ -510,6 +520,25 @@ suite("pane driver", { concurrency: 4 }, () => {
     const submit = j.events().find((e) => e.ev === "submit");
     assert.equal(submit?.text, "report");
     assert.ok(submit.at >= footer.at);
+  });
+
+  test("Codex pane launches use a private process only when the selected CLI advertises it", async (t) => {
+    const r = rig(t);
+    const help = "Options:\n      --no-daemon   Run without the shared server\n";
+    const cases = [
+      { cfg: { help }, saved: [], defaults: ["--no-daemon"] },
+      { cfg: { help: "  --no-daemon-extra\n" }, saved: [], defaults: [] },
+      { cfg: { help, helpExit: 1 }, saved: [], defaults: [] },
+      { cfg: { help }, saved: ["--no-daemon"], defaults: [] },
+      { cfg: { help }, saved: ["--remote=ws://localhost"], defaults: [] },
+      { cfg: { help }, saved: ["--", "--no-daemon"], defaults: ["--no-daemon"] },
+    ];
+    for (const { cfg, saved, defaults } of cases) {
+      const j = r.newJob("codex", cfg);
+      const worker = resolveWorker("custom", { workers: { custom: { use: "codex", transport: "pane", args: saved } } });
+      assert.equal((await r.launch(j, { worker })).ok, true);
+      assert.deepEqual(j.events().find((e) => e.ev === "start")?.args, [...defaults, ...worker.args(j.job.job_dir)]);
+    }
   });
 
   test("pane fallback checks project code before opening agy with ask-first approvals", async (t) => {

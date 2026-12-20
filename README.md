@@ -203,6 +203,11 @@ watch.
 - **Pi** doesn't have a mode rex-pack uses yet, so rex-pack types into its app in a pane and follows
   its Rex status.
 
+If you start Codex yourself in Rex, use `codex --no-daemon` when available. This keeps
+Codex tied to its own pane when several sessions are open. rex-pack adds the flag for
+local Codex pane workers when their CLI lists it in `codex --help`. The default
+structured transport still uses `codex app-server`.
+
 More detail: [how it works](docs/how-it-works.md) and
 [which protocol each agent uses, and why](docs/protocols.md).
 

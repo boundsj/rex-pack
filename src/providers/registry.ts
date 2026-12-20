@@ -35,6 +35,7 @@ export interface ProviderDescriptor {
   extraForbiddenStateRoots(): string[];
   /** Host environment variables removed before the provider starts. */
   scrubHostEnv(key: string): boolean;
+  paneDefaults?(command: string, args: string[]): Promise<string[]>;
   /** Wraps a pane launch in a check that refuses sign-in the worker must not use. */
   panePreflight?(command: string, args: string[], report: string, speed?: string | null): PaneCommand;
   /** Whether the CLI is signed in, without starting a turn. */
@@ -163,6 +164,14 @@ export const PROVIDERS = {
     // Codex workspace-write also grants the temporary folders.
     extraForbiddenStateRoots: () => ["/tmp", tmpdir()],
     scrubHostEnv: keepEnv,
+    async paneDefaults(command, args) {
+      for (const arg of args) {
+        if (arg === "--") break;
+        if (/^--(?:no-daemon|remote|cloud)(?:=|$)/.test(arg)) return [];
+      }
+      const help = await probe(command, ["--help"], 2_000);
+      return help?.code === 0 && /^[ \t]*--no-daemon(?:\s|$)/m.test(help.stdout) ? ["--no-daemon"] : [];
+    },
     checkAuth: cliAuth(["login", "status"], 5_000, signedOutWhen(/^Not logged in\.?$/im)),
     createSession: createCodexSession,
   },
