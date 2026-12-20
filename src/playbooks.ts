@@ -23,9 +23,9 @@ const PlaybookFront = z.strictObject({
 type FrontMap = { [key: string]: FrontValue };
 type FrontValue = string | null | FrontMap;
 /** A role as written: a field-level error keeps the role listed with its raw value. */
-type PlaybookRole = { worker: string; model?: FrontValue; effort?: FrontValue; speed?: FrontValue };
-type PlaybookScope = "global" | "project";
-type PlaybookEntry = {
+export type PlaybookRole = { worker: string; model?: FrontValue; effort?: FrontValue; speed?: FrontValue };
+export type PlaybookScope = "global" | "project";
+export type PlaybookEntry = {
   name: string;
   scope: PlaybookScope | null;
   repo: string | null;
