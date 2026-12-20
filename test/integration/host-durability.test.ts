@@ -1262,6 +1262,11 @@ test("PTY: a question with a secret answer, then an approval with y; the secret 
   await until(() => (f.screen().includes("y to approve") ? true : undefined));
   assert.ok(!f.screen().slice(before).includes(secret), "the secret was echoed");
   await f.rex.type("pane-1", "y\r");
+  await until(
+    () => ofType(f.events(), "request.resolved").find((event) => event.by === "pane" && event.outcome === "approve"),
+    8000,
+    "pane approval to resolve",
+  );
   assert.equal((await f.wait(row)).status, "done");
   assert.equal(f.report(1), `${JSON.stringify({ q1: "teal", q2: secret })},approve`);
   const resolved = ofType(f.events(), "request.resolved");
@@ -1322,6 +1327,14 @@ test("PTY: advertised persist scopes accept s/a in the pane and reject them when
   await f.rex.type("pane-1", "s\r");
   await until(() => (f.screen().includes("Use y or n for the displayed request.") ? true : undefined));
   await f.rex.type("pane-1", "y\r");
+  await until(
+    () =>
+      ofType(f.events(), "request.resolved").find(
+        (event) => event.by === "pane" && event.outcome === "approve" && event.persist === undefined,
+      ),
+    8000,
+    "pane approval to resolve",
+  );
   assert.equal((await f.wait(row)).status, "done");
   assert.equal(f.report(1), "approve:session,approve:always,approve");
   const resolved = ofType(f.events(), "request.resolved");
