@@ -179,8 +179,13 @@ right. Later workers stack below the newest open worker in the same window and s
 Workers moved to other windows are skipped. Replacing a worker in place keeps its position.
 This applies to every playbook. With a reliable Rex parent, omit placement flags.
 
-For a shared backend such as Codex, ask for the intended session and full parent block ID.
-Reuse both for each worker. Focus, `rex whoami` and inherited IDs can belong to another pane.
+The agent follows the [placement checks](../skills/rex-pack/SKILL.md) before launching.
+It checks Rex's location hints against the foreground process and its own ancestry.
+Shared backends also match fresh output from the current turn, since they can inherit
+another live pane's environment. This check belongs to the agent that can see the turn.
+The CLI and stdio startup checks only establish that the inherited pane is open. If no unique match
+exists, stop without opening anything. Keep IDs internal and reuse the verified pair
+for each explicitly targeted worker.
 
 ```sh
 rex-pack launch --session "$session" --block "$parent" -w claude -t "Review the diff"

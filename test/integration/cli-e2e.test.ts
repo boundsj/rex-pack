@@ -182,6 +182,7 @@ test("session splits stack across concurrent CLI calls without adopting the targ
   const ambiguous = await w.cli([...launch, "--worktree"], target.blockId);
   assert.equal(ambiguous.code, 2);
   assert.match(ambiguous.stderr, /--block/);
+  assert.ok(!ambiguous.stderr.includes(target.sessionId));
   assert.equal(w.git("branch", "--list", "rex-pack/*"), "");
   const args = [...launch, "--block", target.blockId];
   const pair = await Promise.all([w.cli(args), w.cli(args)]);
@@ -212,6 +213,18 @@ test("session splits stack across concurrent CLI calls without adopting the targ
   assert.equal((await w.cli(["wait", first.json.id, "--timeout", "20s"], "")).code, 0);
   assert.match((await w.cli(["result", first.json.id], "")).stdout, /PANE REPORT/);
   assert.equal(w.block(target.blockId)?.closed, false);
+});
+
+test("missing or stale caller context stops before launch without suggesting a new session", async (t) => {
+  const w = world(t);
+  w.paneWorker("p");
+  for (const parent of ["", "block:00000000-0000-4000-8000-999999999999"]) {
+    const result = await w.cli(["launch", "-w", "p", "-t", "x"], parent);
+    assert.equal(result.code, 2);
+    assert.match(result.stderr, /--session and --block/);
+    assert.doesNotMatch(result.stderr, /block:|--new-session/);
+  }
+  assert.equal(existsSync(join(w.state, "jobs")), false);
 });
 
 test("ordinary launches split right of the parent when its only worker moved windows", async (t) => {
