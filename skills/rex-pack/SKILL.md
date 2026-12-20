@@ -505,6 +505,13 @@ Job files live in `~/.local/state/rex-pack/jobs/<id>/` (`brief.md`, `result.md`,
 `launch.log`); metadata is in `jobs.sqlite` beside them. Settings are in
 `~/.config/rex-pack/config.json` (`$RP config` shows it). Playbooks are in `~/.config/rex-pack/playbooks/`.
 
+## Update rex-pack itself
+
+For rex-pack itself, run `$RP doctor` and `$RP update --only rex-pack --dry-run --json`.
+This target runs alone on the local machine. After the user approves the plan, run
+`$RP update --only rex-pack --yes --json`. Report any path conflicts and restart instructions.
+Use `$RP install-skill` to link the bundled skill. Leave existing skills in place.
+
 ## Update the agent CLIs
 
 When the user asks to update the agent CLIs or Rex Server (here or across their Rex hosts), use

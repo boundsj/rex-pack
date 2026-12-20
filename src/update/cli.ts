@@ -1,6 +1,7 @@
 // `rex-pack update`: plan, confirm, run, and report. Works with or without REX_BLOCK.
 import { parseArgs } from "node:util";
 import type { Config, loadConfig } from "../config.ts";
+import type { ServiceCheck } from "../install.ts";
 import { durationMs } from "../ops.ts";
 import { redactSecrets } from "../secrets.ts";
 import { parseOnlyFilter, resolveConfiguredTargets } from "./adapters.ts";
@@ -14,6 +15,7 @@ import {
   planUpdates,
   type RexRestartConfirmRequest,
 } from "./runner.ts";
+import { formatSelf, updateSelf } from "./self.ts";
 import { redactHostText, replaceUnsafeText, toPublicUpdatePlan, toPublicUpdateReport, UpdateError } from "./types.ts";
 
 interface PromptOptions {
@@ -28,6 +30,7 @@ export interface UpdateCliDeps {
   now?: () => number;
 }
 interface UpdateIo {
+  service: ServiceCheck;
   stdout: LiveDisplayStream;
   stderr: { write(chunk: string): unknown };
   readConfig: typeof loadConfig;
@@ -89,6 +92,25 @@ function parseUpdate(args: string[], io: UpdateIo, fail: (message: string, code?
     return fail(error instanceof Error ? error.message : "invalid arguments");
   }
   const [dryRun, yes] = [values["dry-run"] === true, values.yes === true];
+  if (values.only?.some((list) => list.split(",").some((name) => name.trim().toLowerCase() === "rex-pack"))) {
+    if (
+      values.only.length !== 1 ||
+      values.only[0]?.trim().toLowerCase() !== "rex-pack" ||
+      values.hosts ||
+      values.force ||
+      values["force-rex-restart"] ||
+      values.timeout !== undefined
+    )
+      return fail("rex-pack updates are local only. Use --only rex-pack alone with --yes or --dry-run.");
+    if (!yes && !dryRun) return fail("--only rex-pack requires --yes or --dry-run");
+    try {
+      const result = updateSelf(io.env ?? process.env, io.service, dryRun);
+      io.stdout.write(`${values.json ? JSON.stringify(result, null, 2) : formatSelf(result)}\n`);
+      return 0;
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : "rex-pack update failed", 1);
+    }
+  }
   if (values.local && values.hosts !== undefined) return fail("--local and --hosts can't be used together");
   if (values["force-rex-restart"] && !yes) return fail("--force-rex-restart requires --yes");
   if (values.json && !yes && !dryRun) return fail("--json requires --yes or --dry-run");

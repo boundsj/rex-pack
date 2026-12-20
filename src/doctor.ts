@@ -1,7 +1,52 @@
+import {
+  installation,
+  type PathCheck,
+  pathNode,
+  ROOT,
+  refreshLauncher,
+  type ServiceCheck,
+  skillLinks,
+  staleBuild,
+} from "./install.ts";
 import { canSubmit, INPUT_API } from "./protocol/terminal.ts";
+import { canonicalPath } from "./sys/fs.ts";
+import { gitRevParse } from "./sys/process.ts";
 import { probeTerminal, rexVersions } from "./sys/rex-command.ts";
+import { singleLine } from "./ui/format.ts";
 
-export async function doctor(env: NodeJS.ProcessEnv = process.env) {
+function inspectInstall(env: NodeJS.ProcessEnv, service: ServiceCheck) {
+  try {
+    const info = installation(env);
+    const { method, version, root, onPath } = info;
+    const git = method === "git" || method === "npm-link";
+    const head = git ? gitRevParse(ROOT, ["--short", "HEAD"]).stdout?.trim() : null;
+    const commit = head && /^[a-f0-9]{4,64}$/.test(head) ? head : null;
+    const node = pathNode(env);
+    const checks: PathCheck[] = [refreshLauncher(info, node ?? process.execPath, false)];
+    if (!node)
+      checks.push({ path: "node", status: "no supported Node on PATH", fix: "Upgrade Node and check node --version." });
+    if (!onPath || canonicalPath(onPath) !== canonicalPath(checks[0]!.path))
+      checks.push({
+        path: onPath ?? "rex-pack",
+        status: onPath ? "shadows installation" : "missing from PATH",
+        fix: "Put the launcher directory first on PATH and run rex-pack doctor.",
+      });
+    if (git && staleBuild()) checks.push({ path: "dist/", status: "stale", fix: "npm run build" });
+    checks.push(service(env, node ?? process.execPath, false), ...skillLinks(env));
+    return { method, version, root, commit, node, checks };
+  } catch {
+    return {
+      method: "unknown",
+      root: ROOT,
+      version: null,
+      commit: null,
+      node: null,
+      checks: [{ path: ROOT, status: "inspection failed", fix: "Check permissions and reinstall rex-pack." }],
+    };
+  }
+}
+
+export async function doctor(env: NodeJS.ProcessEnv = process.env, service: ServiceCheck) {
   const opts = { env, timeoutMs: 5000 };
   const { cli, server } = await rexVersions(opts);
   const [format, input] = server
@@ -10,6 +55,7 @@ export async function doctor(env: NodeJS.ProcessEnv = process.env) {
   return {
     cli,
     server,
+    install: inspectInstall(env, service),
     capabilities: { activeArea: format ?? null, input: input ?? null },
     pane: server
       ? {
@@ -22,7 +68,7 @@ export async function doctor(env: NodeJS.ProcessEnv = process.env) {
 
 export type DoctorReport = Awaited<ReturnType<typeof doctor>>;
 
-export function formatDoctor({ cli, server, capabilities, pane }: DoctorReport): string {
+export function formatDoctor({ cli, server, capabilities, pane, install }: DoctorReport): string {
   const describe = (info: DoctorReport["cli"]) => (info ? `${info.version} (API ${info.apiRevision})` : "unavailable");
   const lines = [`Rex CLI       ${describe(cli)}`, `Rex Server    ${describe(server)}`];
   if (!cli) lines.push("Check that rex version --json --autostart=false works on your PATH.");
@@ -41,5 +87,9 @@ export function formatDoctor({ cli, server, capabilities, pane }: DoctorReport):
     else if (pane.submit !== "atomic")
       lines.push("Compatible fallback. Atomic submission needs both active-screen reads and terminal input.");
   }
+  lines.push(
+    singleLine(`rex-pack      ${install.method} ${install.version ?? ""} ${install.commit ?? ""} ${install.root}`),
+  );
+  for (const check of install.checks) lines.push(singleLine(`  ${check.path}  ${check.status} ${check.fix ?? ""}`));
   return lines.join("\n");
 }

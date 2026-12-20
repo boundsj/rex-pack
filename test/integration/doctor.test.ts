@@ -40,7 +40,9 @@ test("doctor follows the server schemas across CLI versions and never starts a s
   fake.clearCalls();
   const result = run(fake);
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), {
+  const { install, ...rex } = JSON.parse(result.stdout);
+  assert.ok(install.version);
+  assert.deepEqual(rex, {
     cli: { version: "1.0.2-preview.3", apiRevision: 41 },
     server: { version: "1.0.2-preview.3", apiRevision: 41 },
     capabilities: { activeArea: true, input: true },
