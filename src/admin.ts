@@ -10,25 +10,19 @@ import {
   playbooksDir,
   removePlaybook,
 } from "./playbooks.ts";
+import { loadClaudeSdk, missingClaudeSdk } from "./providers/claude-sdk.ts";
 import { providerFor } from "./providers/registry.ts";
 import { emptyReport, type PruneReport, prune } from "./prune.ts";
 import { cliRex } from "./rex.ts";
 import { Store } from "./store.ts";
-import { listWorkers, onPath, pinCommand, resolveCommand, resolveWorker, type Worker } from "./workers.ts";
-
-/** Whether the optional Claude Agent SDK can be imported. */
-export function sdkInstalled(): boolean {
-  try {
-    import.meta.resolve("@anthropic-ai/claude-agent-sdk");
-    return true;
-  } catch {
-    return false;
-  }
-}
+import { CLAUDE_WORKER, listWorkers, onPath, resolveCommand, resolveWorker, type Worker } from "./workers.ts";
 
 export interface WorkerCheck {
   status: string;
+  transport?: Worker["transport"];
+  ready?: boolean;
   sdkInstalled?: boolean;
+  fix?: string;
 }
 
 /** Probe whether a worker is signed in without a turn; a relative command resolves from `cwd`. */
@@ -38,12 +32,23 @@ export async function checkWorker(
 ): Promise<WorkerCheck | null> {
   const provider = providerFor(worker.adapter.name);
   if (!provider) return null;
-  const sdk = worker.adapter.name === "claude" ? { sdkInstalled: sdkInstalled() } : {};
-  const installed = opts.installed ?? onPath(worker.command, opts.cwd);
-  if (!installed) return { status: "not_installed", ...sdk };
+  const claude = worker.adapter.name === "claude";
   // The probe runs from a scratch folder: run the very file the lookup from `cwd` found.
-  const command = resolveCommand(worker.command, opts.cwd) ?? pinCommand(worker.command, opts.cwd);
-  return { status: await provider.checkAuth(command, opts.timeoutMs), ...sdk };
+  const command = opts.installed === false ? undefined : resolveCommand(worker.command, opts.cwd);
+  const missingCli = claude && command === CLAUDE_WORKER && !onPath("claude", opts.cwd);
+  const status = command && !missingCli ? await provider.checkAuth(command, opts.timeoutMs) : "not_installed";
+  if (!claude) return { status };
+  const { transport } = worker;
+  const signedIn = status === "signed_in";
+  if (transport === "pane") return { status, transport, ready: signedIn };
+  const sdkInstalled = !!(await loadClaudeSdk());
+  return {
+    status,
+    transport,
+    ready: signedIn && sdkInstalled,
+    sdkInstalled,
+    ...(sdkInstalled ? {} : { fix: missingClaudeSdk(worker.name).message }),
+  };
 }
 
 export type WorkerSummary = ReturnType<typeof listWorkers>[number];
@@ -56,13 +61,13 @@ export async function inspectWorkers(
   const workers = listWorkers(config, opts.cwd !== undefined ? { cwd: opts.cwd } : {});
   if (!opts.check) return workers;
   return await Promise.all(
-    workers.map(async (worker) => ({
-      ...worker,
-      check: await checkWorker(resolveWorker(worker.name, config), {
+    workers.map(async (worker) => {
+      const check = await checkWorker(resolveWorker(worker.name, config), {
         installed: worker.installed,
         ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
-      }),
-    })),
+      });
+      return { ...worker, installed: worker.installed && check?.status !== "not_installed", check };
+    }),
   );
 }
 

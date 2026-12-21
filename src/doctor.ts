@@ -1,3 +1,5 @@
+import { checkWorker } from "./admin.ts";
+import { loadConfig } from "./config.ts";
 import {
   checkLauncher,
   installation,
@@ -13,6 +15,7 @@ import { canonicalPath } from "./sys/fs.ts";
 import { gitRevParse } from "./sys/process.ts";
 import { probeTerminal, rexVersions } from "./sys/rex-command.ts";
 import { singleLine } from "./ui/format.ts";
+import { resolveWorker } from "./workers.ts";
 
 function inspectInstall(env: NodeJS.ProcessEnv, service: ServiceCheck) {
   try {
@@ -57,15 +60,34 @@ function inspectInstall(env: NodeJS.ProcessEnv, service: ServiceCheck) {
   }
 }
 
-export async function doctor(env: NodeJS.ProcessEnv = process.env, service: ServiceCheck) {
+async function inspectClaude(readConfig: typeof loadConfig) {
+  try {
+    const config = readConfig();
+    const names = new Set(["claude", ...Object.keys(config.workers ?? {})]);
+    const workers = [...names].flatMap((name) => {
+      try {
+        const worker = resolveWorker(name, config);
+        return worker.adapter.name === "claude" ? [worker] : [];
+      } catch {
+        return [];
+      }
+    });
+    return await Promise.all(workers.map(async (worker) => ({ name: worker.name, ...(await checkWorker(worker)) })));
+  } catch {
+    return null;
+  }
+}
+
+export async function doctor(env: NodeJS.ProcessEnv = process.env, service: ServiceCheck, readConfig = loadConfig) {
   const opts = { env, timeoutMs: 5000 };
-  const { cli, server } = await rexVersions(opts);
+  const [{ cli, server }, claude] = await Promise.all([rexVersions(opts), inspectClaude(readConfig)]);
   const [format, input] = server
     ? await Promise.all([probeTerminal("format", opts), probeTerminal("input", opts)])
     : [];
   return {
     cli,
     server,
+    claude,
     install: inspectInstall(env, service),
     capabilities: { activeArea: format ?? null, input: input ?? null },
     pane: server
@@ -79,7 +101,7 @@ export async function doctor(env: NodeJS.ProcessEnv = process.env, service: Serv
 
 export type DoctorReport = Awaited<ReturnType<typeof doctor>>;
 
-export function formatDoctor({ cli, server, capabilities, pane, install }: DoctorReport): string {
+export function formatDoctor({ cli, server, capabilities, pane, install, claude }: DoctorReport): string {
   const describe = (info: DoctorReport["cli"]) => (info ? `${info.version} (API ${info.apiRevision})` : "unavailable");
   const lines = [`Rex CLI       ${describe(cli)}`, `Rex Server    ${describe(server)}`];
   if (!cli) lines.push("Check that rex version --json --autostart=false works on your PATH.");
@@ -102,5 +124,13 @@ export function formatDoctor({ cli, server, capabilities, pane, install }: Docto
     singleLine(`rex-pack      ${install.method} ${install.version ?? ""} ${install.commit ?? ""} ${install.root}`),
   );
   for (const check of install.checks) lines.push(singleLine(`  ${check.path}  ${check.status} ${check.fix ?? ""}`));
+  if (!claude) lines.push("Claude        Could not check workers. Check the rex-pack config.");
+  for (const worker of claude ?? []) {
+    const sdk = worker.sdkInstalled === undefined ? "" : worker.sdkInstalled ? ", SDK loaded" : ", SDK unavailable";
+    lines.push(
+      `Claude        ${singleLine(worker.name)}  auth ${worker.status}, ${worker.transport}${sdk}, ${worker.ready ? "ready" : "not ready"}`,
+    );
+    if (worker.fix) lines.push(`  ${worker.fix}`);
+  }
   return lines.join("\n");
 }

@@ -48,12 +48,6 @@ function common(error: unknown, label: string): Failure | undefined {
   return undefined;
 }
 
-export function missingClaudeSdk(root: string): Failure {
-  const install = `npm install --prefix ${root} --omit=optional --no-save @anthropic-ai/claude-agent-sdk@${CLAUDE_SDK_VERSION}`;
-  const message = `Claude structured mode needs @anthropic-ai/claude-agent-sdk. Install it next to rex-pack: \`${install}\`. Or run Claude in a pane: \`rex-pack config set claude.transport pane\`.`;
-  return fail("not_installed", message, "claude_sdk_import");
-}
-
 /** `text` is the result or assistant error text, used only to recognize an oversized request. */
 type Fields = Record<"code" | "text", string> & Record<"status" | "rejectedResetAt", number> & { transport: boolean };
 type ClaudeFailureInput = Partial<Fields>;

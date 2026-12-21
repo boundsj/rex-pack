@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1
+
+- npm installs the pinned Claude Agent SDK on fresh installs and updates. Claude workers
+  use your signed-in CLI. See the [install guide](docs/install.md#claude-workers) for disk usage.
+- `rex-pack doctor` and `rex-pack workers --check` distinguish Claude sign-in from
+  readiness and suggest a repair when the structured worker cannot load the SDK.
+
 ## 1.0.0
 
 First npm release. Install the CLI with `npm install -g --prefix ~/.local rex-pack`,

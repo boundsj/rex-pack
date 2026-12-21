@@ -812,6 +812,28 @@ for (const source of ["query", "loadQuery"] as const) {
   });
 }
 
+test("claude: SDK failure gives a checkout repair and quotes the actual worker's pane command", opts, async (t) => {
+  const scenario = claudeScenario("missing-sdk", {}, { spec: { worker: "opus $(false)" } });
+  const h = harness(
+    t,
+    "claude",
+    scenario,
+    (spec, hooks) =>
+      new ClaudeSession(spec, hooks, {
+        loadQuery: async () => {
+          throw new Error("sensitive-output");
+        },
+      }),
+  );
+  await assert.rejects(h.session.open(), {
+    class: "not_installed",
+    code: "claude_sdk_import",
+    retryable: false,
+    message: /^(?!.*sensitive-output).*npm ci && npm run build.*rex-pack config set 'opus \$\(false\)\.transport' pane/,
+  });
+  assert.deepEqual(h.installed.claude?.launches(), []);
+});
+
 test("claude: ANTHROPIC_* and CLAUDE_CODE_* credentials in the parent env never reach the CLI", opts, async (t) => {
   setEnv(t, "ANTHROPIC_API_KEY", "sk-ant-contract-fixture");
   setEnv(t, "ANTHROPIC_AUTH_TOKEN", "contract-fixture");

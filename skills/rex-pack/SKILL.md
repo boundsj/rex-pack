@@ -79,7 +79,9 @@ was inconclusive. Check the connection before recommending an upgrade.
 `workers` lists built-in and saved workers, whether each CLI is installed, and its model.
 `neon` and `gemini` mean `agy`. Use `$RP workers --check` to check Claude, Codex, agy, Grok, and
 Muse sign-in without sending a prompt; OpenCode reports `unverified` because ACP auth does not prove
-provider credentials.
+provider credentials. For Claude, check `check.ready` for the selected transport before
+reporting success. A signed-in CLI can still have a missing or broken SDK. Follow
+the repair in `check.fix` if present, then check again.
 
 Before a big parallel run, check headroom with `$RP usage --json` (it reads only what each CLI
 reports and never starts a turn). For the worker and model you plan to use, look at fresh

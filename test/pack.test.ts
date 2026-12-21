@@ -23,8 +23,9 @@ import { socketFor } from "../src/host/state.ts";
 import { TOOL_NAMES } from "../src/mcp/tools.ts";
 import { HostSpec } from "../src/protocol/host.ts";
 import { CLAUDE_SDK_VERSION } from "../src/providers/errors.ts";
+import { fakeClaudeCli, PLAN_AUTH_STATUS } from "./helpers/fake-claude-cli.ts";
 
-test("packed CLI and host work before and after installing the optional Claude SDK", async (t) => {
+test("global package supports structured Claude after install and reinstall and diagnoses a broken SDK", async (t) => {
   const repo = fileURLToPath(new URL("../", import.meta.url));
   const root = mkdtempSync(join(realpathSync(tmpdir()), "rex-pack-package-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -40,7 +41,7 @@ test("packed CLI and host work before and after installing the optional Claude S
   symlinkSync(join(repo, "node_modules"), join(build, "node_modules"), "dir");
   const env = {
     HOME: root,
-    PATH: `${bin}:${process.env.PATH}`,
+    PATH: `${bin}:${prefix}/bin:/usr/bin:/bin`,
     CLAUDE_CONFIG_DIR: configHome,
     REX_PACK_CONFIG: join(root, "config.json"),
     npm_config_cache: join(process.env.HOME!, ".npm"),
@@ -50,34 +51,35 @@ test("packed CLI and host work before and after installing the optional Claude S
     npm_config_prefer_offline: "true",
   };
   writeFileSync(env.REX_PACK_CONFIG, JSON.stringify({ workers: { codex: { command: join(bin, "absent-codex") } } }));
+  const fake = fakeClaudeCli(t, { authStatus: { ...PLAN_AUTH_STATUS, email: "fixture@example.invalid" } });
+  symlinkSync(process.execPath, join(bin, "node"));
+  symlinkSync(fake.path, join(bin, "claude"));
   writeFileSync(
-    join(bin, "claude"),
+    join(bin, "rex"),
     `#!/bin/sh
-[ "$*" = "auth status --json" ] || exit 2
-printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max","email":"fixture@example.invalid"}'
+echo '{"rex_version":"1.0.1","api_revision":31}'
 `,
     { mode: 0o700 },
   );
   const npm = (cwd: string, args: string[]) =>
-    execFileSync("npm", args, { cwd, env, encoding: "utf8", timeout: 30_000 });
+    execFileSync("npm", args, { cwd, env: { ...env, PATH: process.env.PATH }, encoding: "utf8", timeout: 180_000 });
   npm(build, ["run", "build"]);
   const [{ filename }] = JSON.parse(npm(build, ["pack", "--json", "--pack-destination", root]));
-  npm(root, [
-    "install",
-    "--prefix",
-    prefix,
-    "--omit=optional",
-    "--omit=peer",
-    "--ignore-scripts",
-    join(root, filename),
-  ]);
-
-  const install = join(prefix, "node_modules", "rex-pack");
-  const cli = join(prefix, "node_modules", ".bin", "rex-pack");
+  const installPackage = (...flags: string[]) =>
+    npm(root, ["install", "-g", "--prefix", prefix, ...flags, join(root, filename)]);
+  installPackage();
+  const install = join(prefix, "lib/node_modules/rex-pack");
+  const cli = join(prefix, "bin/rex-pack");
+  const sdkName = "@anthropic-ai/claude-agent-sdk";
+  const sdkDir = join(install, "node_modules", sdkName);
+  assert.equal(
+    JSON.parse(readFileSync(join(install, "package.json"), "utf8")).dependencies[sdkName],
+    CLAUDE_SDK_VERSION,
+  );
   const hostMain = join(install, "dist", "host", "main.js");
   const version = JSON.parse(readFileSync(join(repo, "package.json"), "utf8")).version;
   const run = (command: string, args: string[]) =>
-    execFileSync(command, args, { env, encoding: "utf8", timeout: 10_000 });
+    execFileSync(command, args, { cwd: root, env, encoding: "utf8", timeout: 10_000 });
   assert.equal(run(process.execPath, [hostMain, "--version"]).trim(), version);
   assert.ok(readFileSync(join(install, "docs/install.md"), "utf8").includes("rex-pack install-skill"));
   run(cli, ["install-skill"]);
@@ -89,8 +91,6 @@ printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstPa
     assert.doesNotMatch(output, /fixture@example\.invalid/);
     return JSON.parse(output).find((worker: { name: string }) => worker.name === "claude").check;
   };
-  assert.deepEqual(check(), { status: "signed_in", sdkInstalled: false });
-  await checkInstalledMcp(root, cli, install, env);
 
   const jobId = "pack-fixture";
   const stateDir = join(root, "state");
@@ -106,7 +106,7 @@ printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstPa
     jobDir,
     workdir,
     provider: "claude",
-    command: join(bin, "claude"),
+    command: join(install, "libexec/claude-worker"),
     model: null,
     effort: null,
     configHome,
@@ -117,6 +117,56 @@ printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstPa
   const specFile = join(hostDir, "spec.json");
   writeFileSync(specFile, JSON.stringify(spec));
   writeFileSync(join(hostDir, "token"), "f".repeat(64));
+  const prompt = (text: string) => {
+    assert.equal(JSON.parse(readFileSync(join(sdkDir, "package.json"), "utf8")).version, CLAUDE_SDK_VERSION);
+    assert.deepEqual(check(), { status: "signed_in", transport: "structured", sdkInstalled: true, ready: true });
+    run(process.execPath, [
+      "--input-type=module",
+      "-e",
+      `
+      import { ClaudeSession } from "./prefix/lib/node_modules/rex-pack/dist/providers/claude.js";
+      const done = Promise.withResolvers();
+      const session = new ClaudeSession(${JSON.stringify(spec)}, {
+        emit(event) { if(event.type === "turn.ended") done.resolve(); }
+      });
+      try {
+        await session.open();
+        await session.startTurn(1, ${JSON.stringify(text)}, crypto.randomUUID());
+        await done.promise;
+      } finally { await session.close(); }
+    `,
+    ]);
+    assert.ok(fake.received().some((frame) => frame.type === "user" && JSON.stringify(frame).includes(text)));
+  };
+  prompt("fresh-install");
+  installPackage("--ignore-scripts");
+  prompt("after-reinstall");
+
+  const broken = () => {
+    const result = check();
+    assert.equal(result.status, "signed_in");
+    assert.equal(result.sdkInstalled, false);
+    assert.equal(result.ready, false);
+    assert.match(result.fix, /claude.transport pane/);
+    assert.ok(result.fix.includes(CLAUDE_SDK_VERSION));
+    assert.ok(result.fix.includes(`npm install -g --prefix ${prefix} rex-pack@${version}`));
+    assert.match(run(cli, ["doctor"]), /claude.transport pane/);
+    assert.match(run(cli, ["doctor", "--json"]), /claude.transport pane/);
+  };
+  const manifest = join(sdkDir, "package.json");
+  const original = readFileSync(manifest, "utf8");
+  writeFileSync(manifest, JSON.stringify({ ...JSON.parse(original), version: "0.0.0" }));
+  broken();
+  writeFileSync(manifest, original);
+  writeFileSync(join(sdkDir, "sdk.mjs"), 'throw new Error("broken import");');
+  broken();
+  rmSync(sdkDir, { recursive: true });
+  broken();
+  run(cli, ["config", "set", "claude.transport", "pane"]);
+  assert.deepEqual(check(), { status: "signed_in", transport: "pane", ready: true });
+  assert.doesNotMatch(run(cli, ["doctor"]), /claude.transport pane|claude-agent-sdk/);
+  run(cli, ["config", "unset", "claude.transport"]);
+  await checkInstalledMcp(root, cli, install, env);
   const host = spawn(process.execPath, [hostMain, "--spec", specFile], { env, cwd: workdir });
   const exited = once(host, "exit");
   host.stdout.resume();
@@ -136,13 +186,13 @@ printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstPa
     assert.ok(startup, stderr);
     assert.equal(startup.failure.class, "not_installed");
     assert.equal(startup.failure.code, "claude_sdk_import");
-    const sdk = `@anthropic-ai/claude-agent-sdk@${CLAUDE_SDK_VERSION}`;
-    assert.ok(startup.failure.message.includes(`npm install --prefix ${install} --omit=optional --no-save ${sdk}`));
+    assert.ok(startup.failure.message.includes(CLAUDE_SDK_VERSION));
+    assert.match(startup.failure.message, /claude.transport pane/);
     // The host may already have shut down after session.failed; a closed pipe is not a failure.
     host.stdin.on("error", () => undefined);
     host.stdin.write("\n");
-    npm(root, ["install", "--prefix", install, "--omit=optional", "--no-save", sdk]);
-    assert.deepEqual(check(), { status: "signed_in", sdkInstalled: true });
+    installPackage("--ignore-scripts");
+    assert.equal(check().ready, true);
   } finally {
     if (host.exitCode === null && host.signalCode === null) host.kill("SIGTERM");
     await exited;
@@ -151,7 +201,7 @@ printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstPa
 });
 
 /**
- * The installed `rex-pack mcp`, without the optional Claude SDK: a fake `rex` confirms the pane, so
+ * The installed `rex-pack mcp`, with the Claude SDK removed: a fake `rex` confirms the pane, so
  * the server serves every tool in TOOL_NAMES, and both the skill resource and the `help` tool return
  * the packed skill file. The server then exits by itself on stdin EOF.
  */
