@@ -5,7 +5,7 @@ Use Node 26.15.1 or newer and put `~/.local/bin` on your PATH. Pick one install.
 
 ## From npm
 
-After the first npm release, use a prefix you can keep when you change Node versions.
+Use a prefix you can keep when you change Node versions.
 
 ```sh
 npm install -g --prefix ~/.local rex-pack
@@ -40,10 +40,18 @@ have a skill named `rex-pack`, the command leaves it alone. Start a fresh agent 
 
 ### Claude workers
 
-The npm package leaves the Claude Agent SDK optional. Check `sdkInstalled` under
-`claude` in `rex-pack workers --check`. If it is false, use the install command in the
-Claude worker error to add the matching SDK next to rex-pack. To use Claude in a pane
-instead, run `rex-pack config set claude.transport pane`.
+Since 1.0.1, npm installs the matching Claude Agent SDK automatically. rex-pack
+uses your existing Claude Code CLI and its plan sign-in. Run `rex-pack doctor`
+and `rex-pack workers --check` before reporting success. For Claude, `check.status`
+describes sign-in. Look for `check.ready: true` for the selected transport.
+
+If the SDK is missing or broken, follow the suggested repair and check again.
+To use a pane instead, run `rex-pack config set claude.transport pane`.
+Pane workers do not need the SDK.
+
+On Apple Silicon, npm 11.21.3 installs about 368 MiB more than 1.0.0.
+That includes a 317 MiB platform binary that rex-pack does not run. In our
+global install tests npm included that binary even with `--omit=optional`.
 
 ## Updating rex-pack
 
@@ -61,8 +69,8 @@ rebuilds the launcher. Git updates require a clean, dedicated clone of `boundsj/
 `main` tracking `origin/main`. If the build fails after Git advances, run
 `npm ci && npm run install-cli` from that checkout and retry the update.
 
-An npm update or reinstall can remove the optional Claude Agent SDK. Run
-`rex-pack workers --check` again and [restore Claude support](#claude-workers) if needed.
+After updating or reinstalling, run `rex-pack workers --check` to verify
+[Claude readiness](#claude-workers).
 
 Run `rex-pack doctor` to see which copy you're using and how to fix stale paths.
 

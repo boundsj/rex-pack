@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Options, SDKMessage, SDKUserMessage, SpawnedProcess, SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
 import { claudeEnvironment } from "../providers/claude-auth.ts";
+import { claudeSdkRepair, loadClaudeSdk } from "../providers/claude-sdk.ts";
 import { type SupervisedChild, spawnSupervised } from "../sys/process.ts";
 import { abortion, asRecord, safeLabel, type UsageSource, unknownReading, WindowList } from "./types.ts";
 
@@ -18,8 +19,7 @@ type QueryParams = { prompt: AsyncIterable<SDKUserMessage>; options: Options };
 type ClaudeQueryLoader = (params: QueryParams) => ClaudeUsageQuery;
 type ClaudeUsageDeps = { loadQuery?: () => Promise<ClaudeQueryLoader | null> };
 
-const defaultLoadQuery = () =>
-  import("@anthropic-ai/claude-agent-sdk").then((sdk) => sdk.query as unknown as ClaudeQueryLoader);
+const defaultLoadQuery = async () => (await loadClaudeSdk())?.query as ClaudeQueryLoader | undefined;
 /** The SDK's ApiKeySource members that mean an API key (not "oauth" or "none"). */
 const API_KEY_SOURCES = "ANTHROPIC_API_KEY|apiKeyHelper|/login managed key|user|project|org|temporary".split("|");
 
@@ -112,7 +112,7 @@ function createClaudeUsage(deps: ClaudeUsageDeps = {}): UsageSource {
     if (account.command === null) return unknown("Claude isn't installed.");
     if (ctx.signal.aborted) return unknown("couldn't read usage.");
     const sdkQuery = await loadQuery().catch(() => null);
-    if (!sdkQuery) return unknown("install @anthropic-ai/claude-agent-sdk to read Claude usage.");
+    if (!sdkQuery) return unknown(claudeSdkRepair());
     const tempDir = mkdtempSync(join(tmpdir(), "rex-usage-claude-"));
     const abortController = new AbortController();
     const aborted = abortion(ctx.signal);

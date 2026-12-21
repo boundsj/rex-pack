@@ -38,9 +38,9 @@ and continue independent checks.
   scripts, runtime requirements and permissions. Flag breaking changes
   separately, including changes to provider protocols or MCP behavior.
 - Review Claude SDK bumps separately, including 0.x minor releases. Block a
-  merge unless the exact `@anthropic-ai/claude-agent-sdk` versions in
-  `devDependencies` and `peerDependencies` match `CLAUDE_SDK_VERSION` in
-  src/providers/errors.ts. Check the lockfile and the optional peer flag too.
+  merge unless the exact `@anthropic-ai/claude-agent-sdk` version in
+  `dependencies` matches `CLAUDE_SDK_VERSION` in src/providers/errors.ts
+  and the lockfile. Verify the global install with `npm run test:pack`.
 - Before recommending a merge, verify that exact head in isolation without
   credentials or access to user sessions. Inspect changes before executing
   code. Use a disposable sandbox with no personal home directory mounted.

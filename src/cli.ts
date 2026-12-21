@@ -42,7 +42,7 @@ const HELP_DOC: HelpDoc = {
       title: "Workers",
       note: "launch/run: stack right of parent. --session ID_OR_LABEL [--block block:UUID | --tab] or --new-session",
       entries: [
-        cmd("workers", "[--check]", "List workers and models (--check probes sign-in)."),
+        cmd("workers", "[--check]", "List workers and models (--check probes sign-in and Claude readiness)."),
         cmd(
           "launch",
           "-w WORKER (-t TASK | -f FILE) [flags]",
@@ -89,7 +89,7 @@ const HELP_DOC: HelpDoc = {
         cmd("wt", "NAME [--from REF] [--no-cd] [-- CMD...]", "Enter or create a git worktree (`rex-pack wt --help`)."),
         cmd("wt", "list | cleanup [NAME] | init zsh", "List, clean up, or install zsh auto-cd."),
         cmd("stack", "init | add | status | list", "Stacked PRs, one worktree per step (`rex-pack stack --help`)."),
-        cmd("doctor", "[--json]", "Check the installation, Rex versions and pane features."),
+        cmd("doctor", "[--json]", "Check the installation, Rex versions, pane features and Claude readiness."),
         cmd("usage", "[WORKER...] [--json] [--no-color]", "Remaining quota per worker (5-hour, weekly, model)."),
         cmd("update", "[--local | --hosts LIST] [--dry-run] [--yes]", "Update agent CLIs and Rex Server."),
         cmd("update", "--only rex-pack (--yes | --dry-run) [--json]", "Update this local rex-pack installation."),
@@ -395,7 +395,7 @@ const JOBS = { positionals: true, needsRexBlock: true } as const;
 
 const COMMANDS: Record<string, Command> = {
   doctor: command({ ...LOCAL, options: { json: B } }, async (io, { values }) => {
-    const report = await doctor(io.deps.env, refreshService);
+    const report = await doctor(io.deps.env, refreshService, io.readConfig);
     if (values.json) io.print(report);
     else io.stdout.write(`${formatDoctor(report)}\n`);
     return report.cli && report.server ? 0 : 1;

@@ -47,12 +47,14 @@ Set up rex-pack (https://github.com/boundsj/rex-pack) for me.
    - Node 26.15.1 or newer (`node --version`) and `jq`
    - At least one worker CLI installed and signed in:
      `claude auth status`, `codex login status`, `agy models`, `grok`, `opencode auth list`, or `muse usage`
-2. Check for an existing install with `command -v rex-pack`. For a new install, once
-   rex-pack is available on npm, run `npm install -g --prefix ~/.local rex-pack`.
+2. Check for an existing install with `command -v rex-pack`. For a new install,
+   run `npm install -g --prefix ~/.local rex-pack`.
    Check that ~/.local/bin is on my PATH and `command -v rex-pack` finds that copy.
    For a Git checkout or migration, follow https://github.com/boundsj/rex-pack/blob/main/docs/install.md.
 3. Install the skill for all my agents with `rex-pack install-skill`. Run `rex-pack doctor`.
 4. Run `rex-pack workers --check` and report which workers are installed and signed in.
+   For Claude, verify check.ready for the selected transport. If false, report the
+   problem and any suggested fix before calling setup complete.
 5. Ask me before running a live test job, since it uses that worker's quota.
 ```
 

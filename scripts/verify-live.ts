@@ -158,7 +158,7 @@ async function preflight(): Promise<void> {
         assert(
           worker?.installed &&
             worker.check?.status === "signed_in" &&
-            (name !== "opus" || worker.check.sdkInstalled === true),
+            ((name !== "opus" && name !== "claude") || worker.check.ready === true),
           `${name} not ready`,
         );
       }

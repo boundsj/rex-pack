@@ -1,7 +1,5 @@
 import { spawn } from "node:child_process";
 import { randomUUID, type UUID } from "node:crypto";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import type * as Sdk from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import type { HostSpec } from "../protocol/host.ts";
@@ -10,8 +8,9 @@ import { type Failure, SteerRefused, sanitizeToolOptionalFields } from "../proto
 import { type GroupIdentity, processInfo, reapGroup } from "../sys/process.ts";
 import { checkClaudeAccount, claudeAccountFingerprint, claudeEnvironment } from "./claude-auth.ts";
 import * as frames from "./claude-frames.ts";
+import { loadClaudeSdk, missingClaudeSdk } from "./claude-sdk.ts";
 import { assertClaudeWritableSettings, checkLoadedClaudeSettings } from "./claude-settings.ts";
-import { classifyClaudeFailure, missingClaudeSdk, ProviderFailure } from "./errors.ts";
+import { classifyClaudeFailure, ProviderFailure } from "./errors.ts";
 import { allowsClaudeReportWrite, asRecord, logReportWrite } from "./shared.ts";
 
 type QueryParams = { prompt: AsyncIterable<Sdk.SDKUserMessage>; options: Sdk.Options };
@@ -37,7 +36,6 @@ type Result = Extract<Sdk.SDKMessage, { type: "result" }>;
 type Running = ReturnType<ClaudeQuery>;
 type Ending = "completed" | "failed" | "interrupted";
 
-const ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 const commandUuid = z.guid();
 const cancelled: Sdk.PermissionResult = { behavior: "deny", message: "cancelled", interrupt: true };
@@ -129,13 +127,13 @@ export class ClaudeSession implements P.ProviderSession {
     const load =
       this.deps.loadQuery ??
       (async () => {
-        const sdk = await import("@anthropic-ai/claude-agent-sdk");
-        this.archiveSession ??= sdk.archiveSession;
-        return sdk.query;
+        const sdk = await loadClaudeSdk();
+        this.archiveSession ??= sdk?.archiveSession;
+        return sdk?.query;
       });
     const loaded = this.deps.query ? undefined : Promise.resolve().then(load);
     const sdkQuery = this.deps.query ?? (await loaded?.catch(() => undefined));
-    if (!sdkQuery) throw new ProviderFailure(missingClaudeSdk(ROOT));
+    if (!sdkQuery) throw new ProviderFailure(missingClaudeSdk(this.spec.worker));
     try {
       return await this.launch(sdkQuery, sdkEffort);
     } catch (error) {
@@ -378,9 +376,7 @@ export class ClaudeSession implements P.ProviderSession {
     const unknown = (detail: string): P.TurnInspection => ({ state: "unknown", detail });
     const sessionId = this.spec.resume?.nativeSessionId ?? this.identified ?? this.sessionId;
     if (!sessionId) return unknown("Claude session ID is not known");
-    const sdk = () => import("@anthropic-ai/claude-agent-sdk").then((module) => module.getSessionMessages);
-    const own = this.deps.getSessionMessages;
-    const read = own ?? (await sdk().catch(() => null));
+    const read = this.deps.getSessionMessages ?? (await loadClaudeSdk())?.getSessionMessages;
     if (read === undefined) return unknown("this Claude SDK cannot read session transcripts");
     const reading = read && Promise.resolve().then(() => read(sessionId, { dir: this.spec.workdir }));
     const messages = await reading?.catch(() => null);
