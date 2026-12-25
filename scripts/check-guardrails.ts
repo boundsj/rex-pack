@@ -5,8 +5,8 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import * as ts from "typescript/unstable/ast";
-import { API } from "typescript/unstable/sync";
+import * as ts from "typescript/ast";
+import { API } from "typescript/sync";
 
 const ROOT = resolve(process.env.REX_PACK_GUARDRAILS_ROOT ?? fileURLToPath(new URL("..", import.meta.url)));
 const REGISTRY = "src/providers/registry.ts";
@@ -43,7 +43,7 @@ function loadSources() {
   const tests = walkFiles(join(ROOT, "test"));
   const api = new API({ cwd: ROOT });
   try {
-    const snapshot = api.updateSnapshot({ openFiles: [...src, ...tests] });
+    const snapshot = api.createSnapshot({ openFiles: [...src, ...tests] });
     const load = (path: string): Source => {
       const sf = snapshot.getDefaultProjectForFile(path)?.program.getSourceFile(path);
       if (!sf) throw new Error(`TypeScript did not load ${path}`);
