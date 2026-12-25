@@ -25,7 +25,8 @@ installs the bundled plugin and reloads Rex configuration. Verify `config.layout
 with `rex-pack config` and `nativeBoard: true` with `rex-pack doctor --json`.
 If support is missing, explain the pane fallback. Preserve local plugin edits.
 New structured launches share a board on the right. Use `rex-pack ls` to refresh
-active jobs before reporting completion.
+active jobs before reporting completion. Explicit CLI `--session` launches have
+separate ownership. For those jobs filter `rex-pack ls --all` by the returned job IDs.
 Give each worker a short task label (CLI -l or MCP label), e.g. “Audit layout”.
 When a task requires user input, prefer a single structured question with distinct
 choices. A possible question is ordinary text. Reply with send, never approve it.

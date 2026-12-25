@@ -18,6 +18,12 @@ a conversational reply reached the running Codex turn as steering and appeared
 in its saved report. Codex produced ordinary text, so this did not verify a
 structured question from a signed-in provider.
 
+The repeat test used the native board over a remote Rex connection to a Mac running
+the same preview. Selecting Purple sent a steer to Codex, which saved the choice in
+its report. For these explicitly targeted CLI launches, `rex-pack ls --all` alone
+advanced all three structured jobs from running at event sequence 4 to done at
+sequences 14, 14 and 15. A direct SQLite read confirmed persistence before cleanup.
+
 ## Single-pane board · 2026-12-24
 
 macOS arm64, isolated 1.1.0-preview.4 CLI and server (API 69), private Unix socket,
