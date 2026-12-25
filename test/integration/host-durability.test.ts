@@ -1712,3 +1712,46 @@ test("stop records: other names hash behind _ without meeting a plain ID, and an
   writeStopIntent(state, "job-1", intent);
   assert.deepEqual(readStopIntent(state, "job-1"), intent);
 });
+
+test("PTY: board answers stay bound to the displayed request and never become another approval", async (t) => {
+  if (!HAS_PTY) return t.skip("Python 3 PTY unavailable");
+  const question = {
+    nativeId: "ask",
+    method: "item/tool/requestUserInput",
+    kind: "question",
+    blocking: true,
+    title: "Settings",
+    questions: [{ id: "q", text: "Colour choice?", secret: false }],
+  };
+  const approval = {
+    nativeId: "cmd",
+    method: "fake/command",
+    kind: "command",
+    blocking: true,
+    title: "Run command",
+    command: "pwd",
+  };
+  const f = hostJob(
+    t,
+    { turns: [{ requests: [question, approval], report: "{answers}" }] },
+    { terminal: true, cols: 100 },
+  );
+  assert.equal((await f.launch()).ok, true, f.screen());
+  const row = await f.send();
+  await until(() => (f.screen().includes("Colour choice?") ? true : undefined));
+  const first = ofType(f.events(), "request.opened")[0]!.request;
+  await f.rex.type("pane-1", `/pack-answer ${first.id} ${first.seq} "lime"\r`);
+  await until(() => (f.screen().includes("y to approve") ? true : undefined));
+  const second = ofType(f.events(), "request.opened")[1]!.request;
+  await f.rex.type("pane-1", `/pack-answer ${second.id} ${first.seq} "allow"\r`);
+  await until(() => (f.screen().includes("no longer displayed") ? true : undefined));
+  await f.rex.type("pane-1", `/pack-answer ${second.id} ${second.seq} "deny"\r`);
+  assert.equal((await f.wait(row)).status, "done");
+  assert.deepEqual(
+    ofType(f.events(), "request.resolved").map((e) => [e.by, e.outcome]),
+    [
+      ["pane", "answer"],
+      ["pane", "deny"],
+    ],
+  );
+});

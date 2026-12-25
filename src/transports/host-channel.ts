@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { openConsolidated } from "../console/open.ts";
 import {
   type ControlOperation,
   callControl,
@@ -321,7 +322,7 @@ export class HostChannel {
     const entry = this.options.hostEntrypoint ?? DEFAULT_HOST_ENTRYPOINT;
     const args = [...(entry.endsWith(".ts") ? ["--experimental-strip-types"] : []), entry, "--spec", specFile];
     const where = session ? { session } : {};
-    return this.rex.open({
+    const pane = {
       dir,
       label: job.label,
       command: process.execPath,
@@ -332,7 +333,8 @@ export class HostChannel {
       workerParent: job.worker_parent,
       resume: epoch > 1,
       ...where,
-    });
+    };
+    return openConsolidated(this.rex, this.stateDir, job, pane, epoch, this.options.consolidated === true);
   }
 
   /** Poll an epoch until its provider is ready, it fails, its pane or host is gone (throws), or time runs out. */

@@ -430,7 +430,7 @@ const TOOLS: readonly ToolDef[] = [
     name: "config",
     title: "Show or change config",
     description:
-      "Show the config (get), save one setting (set WORKER.FIELD or stack.FIELD to value), or remove one (unset WORKER[.FIELD] or stack[.FIELD]).",
+      "Get, set or unset a setting. Keys include WORKER.FIELD, stack.FIELD and layout (panes by default, consolidated for experimental Rex custom blocks).",
     input: () =>
       strict({ action: z.enum(["get", "set", "unset"]).optional(), key: str, value: str }).superRefine((v, ctx) => {
         const action = v.action ?? "get";

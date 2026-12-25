@@ -44,8 +44,8 @@ function run(fake: ReturnType<typeof fakeRexCli>, json = true) {
 test("doctor follows the server schemas across CLI versions and never starts a server", (t) => {
   const fake = fakeRexCli(t, { force: [cli, server, format, input] });
   const mixed = JSON.parse(run(fake).stdout);
-  assert.deepEqual(mixed.capabilities, { activeArea: true, input: true });
-  assert.deepEqual(mixed.pane, { capture: "active", submit: "type-echo-enter" });
+  assert.deepEqual(mixed.capabilities, { activeArea: true, input: true, layout: null });
+  assert.deepEqual(mixed.pane, { capture: "active", submit: "type-echo-enter", placement: "split" });
   assert.match(run(fake, false).stdout, /API 35/);
   fake.update((w) => {
     w.force = [identity(["version"], "1.0.2-preview.3", 41), server, format, input];
@@ -61,10 +61,11 @@ test("doctor follows the server schemas across CLI versions and never starts a s
   assert.deepEqual(rex, {
     cli: { version: "1.0.2-preview.3", apiRevision: 41 },
     server: { version: "1.0.2-preview.3", apiRevision: 41 },
-    capabilities: { activeArea: true, input: true },
-    pane: { capture: "active", submit: "atomic" },
+    nativeBoard: false,
+    capabilities: { activeArea: true, input: true, layout: null },
+    pane: { capture: "active", submit: "atomic", placement: "split" },
   });
-  assert.equal(fake.calls().length, 4);
+  assert.equal(fake.calls().length, 9);
   for (const { args } of fake.calls()) assert.ok(args.includes("--autostart=false"));
   assert.match(run(fake, false).stdout, /Atomic paste and Enter/);
 });
@@ -76,8 +77,8 @@ test("doctor reports the legacy path and distinguishes failed discovery from a m
   assert.equal(result.status, 0);
   assert.match(run(fake, false).stdout, /Compatible fallback/);
   const report = JSON.parse(result.stdout);
-  assert.deepEqual(report.capabilities, { activeArea: false, input: false });
-  assert.deepEqual(report.pane, { capture: "scrollback", submit: "type-echo-enter" });
+  assert.deepEqual(report.capabilities, { activeArea: false, input: false, layout: null });
+  assert.deepEqual(report.pane, { capture: "scrollback", submit: "type-echo-enter", placement: "split" });
   fake.update((w) => {
     w.force = [cli, server, input];
   });
@@ -87,16 +88,16 @@ test("doctor reports the legacy path and distinguishes failed discovery from a m
   });
   assert.match(run(fake, false).stdout, /could not be confirmed/);
   const partial = JSON.parse(run(fake).stdout);
-  assert.deepEqual(partial.capabilities, { activeArea: true, input: null });
-  assert.deepEqual(partial.pane, { capture: "active", submit: "type-echo-enter" });
+  assert.deepEqual(partial.capabilities, { activeArea: true, input: null, layout: null });
+  assert.deepEqual(partial.pane, { capture: "active", submit: "type-echo-enter", placement: "split" });
   fake.update((w) => {
     w.force = [cli, server, method("format", { area: {} }), method("input", { parts: {} })];
   });
-  assert.deepEqual(JSON.parse(run(fake).stdout).capabilities, { activeArea: false, input: false });
+  assert.deepEqual(JSON.parse(run(fake).stdout).capabilities, { activeArea: false, input: false, layout: null });
   fake.update((w) => {
     w.force = [cli, server, { ...format, stdout: input.stdout }, { ...missing, stderr: "unknown target" }];
   });
-  assert.deepEqual(JSON.parse(run(fake).stdout).capabilities, { activeArea: null, input: null });
+  assert.deepEqual(JSON.parse(run(fake).stdout).capabilities, { activeArea: null, input: null, layout: null });
 });
 
 test("doctor exits 1 without leaking raw output when server or CLI is unavailable", (t) => {

@@ -5,7 +5,7 @@
 # rex-pack 🦖
 
 **Orchestrate subagents, in Rex.** From the coding agent you're already talking to in
-[Rex](https://www.superlogical.com/rex), delegate to other agents in their own harnesses including **Claude Code**, **Codex**, **Google Neon**, **Grok**, **OpenCode**, **Muse**, and more. Each worker gets its own Rex pane and runs in parallel on its own existing sign-in. Their results are folded into the main conversation automatically. All with the Rex setup, agent harnesses, and subscriptions you already use.
+[Rex](https://www.superlogical.com/rex), delegate to other agents in their own harnesses including **Claude Code**, **Codex**, **Google Neon**, **Grok**, **OpenCode**, **Muse**, and more. By default each worker gets its own Rex pane and runs in parallel on its own existing sign-in. Their results are folded into the main conversation automatically. All with the Rex setup, agent harnesses, and subscriptions you already use.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/boundsj/rex-pack/main/docs/pack.gif" alt="Your agent launches Claude, Codex, and Muse workers in panes beside it. Each reports its status to Rex, and their reports come back to your agent." width="100%">
@@ -14,6 +14,51 @@
 > [!NOTE]
 > rex-pack is an independent project. It is not made by, affiliated with, or endorsed by
 > Superlogical, the makers of Rex.
+
+## Native worker board (experimental)
+
+By default, each worker opens in its own pane. Opt in to keep typing in your
+current pane while structured workers share one board in a split on the right.
+
+**This integration is experimental and tracks Rex’s custom blocks API.** We tested
+the Lua block on Rex Server 1.1.0-preview.4 through a terminal relay. Native GUI
+verification is still pending. rex-pack checks the capabilities advertised by the
+CLI and server, so check again after Rex updates.
+
+On the machine that owns the Rex session, use the plugin and CLI from the same
+rex-pack build. From a source checkout, run `npm ci` and `npm run build`, then
+use `node dist/cli.js` in place of `rex-pack` below.
+
+1. Copy this package's `extensions/pack` folder to `~/.config/rex/pack` alongside
+   `init.lua`. Keep any existing module of that name intact.
+2. Add `rex.plugin { name = "pack", module = "pack" }` to Rex's `init.lua`.
+   Run `rex config check`, `rex config reload`, then `rex-pack doctor`. Look for
+   **Native board  Available**.
+3. Opt in with `rex-pack config set layout consolidated`. Switch back with
+   `rex-pack config set layout panes`. Run `rex-pack config` to verify the saved
+   layout. This setting applies to new launches. Before switching back to an older
+   rex-pack that predates this setting, run `rex-pack config unset layout` with
+   the new CLI.
+
+You can also ask your agent to “check native board support and enable consolidated
+mode for rex-pack.” If using stdio MCP, start it from the same build as the CLI.
+
+If the block, placement APIs or board service are unavailable before a launch,
+rex-pack opens the worker in a normal pane. If a launch receipt is lost, check the
+session before retrying. The worker may already be running. Explicit tabs, new
+sessions, pane transport and HTTP MCP keep their normal placement.
+
+The first structured launch starts a board and a detached service in the parent session.
+The service reads local worker event logs and updates the block. Use **↑/↓** to choose
+a worker and **Enter** to open it. Press **Enter** again to answer a question, review
+a command, or send a follow-up. Type `allow` or `deny` to decide a request. **Esc**
+returns to the list. Secret, multi-part or incomplete requests require the original
+worker terminal. Press **o** to show or hide it. Closing the board leaves workers
+running. Use `rex-pack console` from the parent to reopen it.
+
+For an offline trial in a built checkout, run `npm run demo:console` in a Rex terminal
+with the plugin installed. Five real worker hosts use a scripted provider with isolated
+settings. The package check is simulated. Press Enter in the launching pane to finish.
 
 ## Platform support
 

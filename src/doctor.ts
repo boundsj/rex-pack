@@ -10,10 +10,12 @@ import {
   skillLinks,
   staleBuild,
 } from "./install.ts";
+import { canPlace, LAYOUT_API } from "./protocol/layout.ts";
 import { canSubmit, INPUT_API } from "./protocol/terminal.ts";
 import { canonicalPath } from "./sys/fs.ts";
 import { gitRevParse } from "./sys/process.ts";
 import { probeTerminal, rexVersions } from "./sys/rex-command.ts";
+import { probeBoard, probeLayout } from "./sys/rex-layout.ts";
 import { singleLine } from "./ui/format.ts";
 import { resolveWorker } from "./workers.ts";
 
@@ -81,19 +83,26 @@ async function inspectClaude(readConfig: typeof loadConfig) {
 export async function doctor(env: NodeJS.ProcessEnv = process.env, service: ServiceCheck, readConfig = loadConfig) {
   const opts = { env, timeoutMs: 5000 };
   const [{ cli, server }, claude] = await Promise.all([rexVersions(opts), inspectClaude(readConfig)]);
-  const [format, input] = server
-    ? await Promise.all([probeTerminal("format", opts), probeTerminal("input", opts)])
+  const [format, input, layout, board] = server
+    ? await Promise.all([
+        probeTerminal("format", opts),
+        probeTerminal("input", opts),
+        probeLayout(opts),
+        probeBoard(opts),
+      ])
     : [];
   return {
     cli,
     server,
     claude,
     install: inspectInstall(env, service),
-    capabilities: { activeArea: format ?? null, input: input ?? null },
+    nativeBoard: !!board && canPlace(layout, { cli, server }),
+    capabilities: { activeArea: format ?? null, input: input ?? null, layout: layout ?? null },
     pane: server
       ? {
           capture: format ? "active" : "scrollback",
           submit: canSubmit(format, input, { cli, server }) ? "atomic" : "type-echo-enter",
+          placement: canPlace(layout, { cli, server }) ? ("detached" as const) : ("split" as const),
         }
       : null,
   };
@@ -101,7 +110,14 @@ export async function doctor(env: NodeJS.ProcessEnv = process.env, service: Serv
 
 export type DoctorReport = Awaited<ReturnType<typeof doctor>>;
 
-export function formatDoctor({ cli, server, capabilities, pane, install, claude }: DoctorReport): string {
+function hiddenPanes(layout: boolean | null, placement: "detached" | "split"): string {
+  if (placement === "detached") return "Supported";
+  if (layout === null) return "Could not check. Workers open in splits";
+  if (!layout) return "Not supported by this Rex Server. Workers open in splits";
+  return `Need API ${LAYOUT_API} or later on both the CLI and server. Workers open in splits`;
+}
+
+export function formatDoctor({ nativeBoard, cli, server, capabilities, pane, install, claude }: DoctorReport): string {
   const describe = (info: DoctorReport["cli"]) => (info ? `${info.version} (API ${info.apiRevision})` : "unavailable");
   const lines = [`Rex CLI       ${describe(cli)}`, `Rex Server    ${describe(server)}`];
   if (!cli) lines.push("Check that rex version --json --autostart=false works on your PATH.");
@@ -119,6 +135,8 @@ export function formatDoctor({ cli, server, capabilities, pane, install, claude 
       );
     else if (pane.submit !== "atomic")
       lines.push("Compatible fallback. Atomic submission needs both active-screen reads and terminal input.");
+    lines.push(`Native board  ${nativeBoard ? "Available" : "Unavailable · consolidated falls back to panes"}`);
+    lines.push(`Hidden panes  ${hiddenPanes(capabilities.layout, pane.placement)}`);
   }
   lines.push(
     singleLine(`rex-pack      ${install.method} ${install.version ?? ""} ${install.commit ?? ""} ${install.root}`),

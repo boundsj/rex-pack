@@ -524,7 +524,7 @@ async function place(c: SessionCtx, o: OpenPane): Promise<{ block: string; sid: 
   // Split next to a sibling pane, but only one in this call's session.
   if (sid && o.anchor.startsWith("block:")) {
     const anchor = await inspectBlock(o.anchor, c.probe);
-    if (anchor.status === "open" && anchor.sessionId === sid) {
+    if (anchor.status === "open" && anchor.windowId && anchor.sessionId === sid) {
       const split = ["split", "-s", sid, "-b", o.anchor, "--split", o.split ?? "right", ...paneArgs(o)];
       return { block: firstBlockId(await ok(split, undefined, c.proc), "split"), sid };
     }

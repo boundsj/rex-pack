@@ -41,7 +41,9 @@ const StackConfig = z.strictObject({
   diffArgs: z.array(z.string()).optional(),
 });
 
+const Layout = z.enum(["panes", "consolidated"]);
 export const Config = z.strictObject({
+  layout: Layout.optional(),
   workers: z.record(z.string(), WorkerConfig).optional(),
   retry: RetryConfig.optional(),
   mcp: McpConfig.optional(),
@@ -79,6 +81,10 @@ export function workerConfig(config: Config, name: string): WorkerConfig | undef
 
 /** Apply `NAME.FIELD VALUE`, or remove it when value is undefined. `retry.FIELD` sets the global default. */
 export function setField(config: Config, key: string, value: string | undefined): Config {
+  if (key === "layout") {
+    const { layout: _, ...rest } = config;
+    return value === undefined ? rest : { ...rest, layout: Layout.parse(value) };
+  }
   const parts = key.split(".");
   if (parts[0] === "stack") return setStackField(config, parts.slice(1), value);
   // Only the global retry keys are reserved: any other `retry.FIELD` names a worker called "retry".

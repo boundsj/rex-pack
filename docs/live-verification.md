@@ -3,6 +3,42 @@
 `npm test` uses scripted fakes. The live suite uses the real Rex Server and signed-in CLIs.
 It never runs in CI.
 
+## Single-pane board · 2026-12-24
+
+macOS arm64, isolated 1.1.0-preview.4 CLI and server (API 69), private Unix socket,
+scripted Codex app-server. From a single terminal in Rex.app 1.0.1, a relay forwarded
+keys to the Lua block and displayed its VT output. Five structured jobs shared one board.
+The question accepted a label, the command review reached the provider as a denial, and
+a follow-up produced another report. All workers stayed detached. A PTY regression test
+also checked rejection of a stale sequence. No signed-in turns or native preview GUI tested.
+
+## Native board · 2026-12-23
+
+macOS arm64, isolated Unix sockets and state, scripted Codex app-server, structured
+host transport. Matching CLI and server 1.1.0-preview.4 (API 69) advertised the
+Lua block. Four launches shared a board and a detached service. We verified keyboard
+navigation, terminal reveal and hide, denial from the worker terminal, report rendering
+and a follow-up from the board. A local terminal relay displayed the preview block
+in Rex.app 1.0.1. Matching stable CLI and server 1.0.1 (API 31) with consolidated
+enabled and no plugin opened a single visible worker alongside the parent.
+A stable CLI could query a sample block on the preview server. These checks do not
+cover a full mixed-version launch, a native preview GUI, signed-in turns, remote
+servers, crash recovery, or the final 1.1.0 release.
+
+## Earlier terminal viewer prototype · 2026-12-22
+
+macOS arm64, local Rex CLI 1.0.1 API 31 and server 1.0.1 API 31. In the worker-console
+worktree, four structured Codex hosts used a local scripted app-server. The first launch
+opened a console and three parallel launches reused it. Session inventory showed all four
+workers detached. Enter showed the pending request. Reveal and hide preserved the terminal.
+Quitting the viewer left the four blocks running. Reopening showed the current turn state.
+A denial in the revealed worker reached the scripted provider and the console showed the
+saved report. Demo cleanup removed the blocks. The placement probe also confirmed process
+continuity and survival after the last window closed in a scratch session.
+
+This is a demo receipt. Signed-in detached turns, preview Rex, remote servers, disconnects
+and takeover during a reveal still need verification before release.
+
 ## Rex compatibility
 
 Use the stable channel. Newer terminal features are optional. Run `rex-pack doctor` from
