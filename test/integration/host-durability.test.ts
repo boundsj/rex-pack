@@ -48,6 +48,7 @@ import {
   writeStopIntent,
 } from "../../src/host/state.ts";
 import { recover } from "../../src/jobs.ts";
+import { listJobs } from "../../src/ops.ts";
 import { HOST_PROTOCOL_VERSION, type LogEvent } from "../../src/protocol/host.ts";
 import { evaluateResume } from "../../src/resume.ts";
 import type { OpenPane, Rex } from "../../src/rex.ts";
@@ -367,6 +368,24 @@ function hostJob(t: TestContext, script: unknown, options: FixtureOptions = {}) 
     report: (turn: number) => readFileSync(transport.reportPath(job, turn), "utf8"),
   };
 }
+
+test("ls refreshes a finished structured job before status or result and persists the new sequence", async (t) => {
+  const f = hostJob(t, { turns: [{ report: "Finished" }] });
+  assert.ok((await f.launch()).ok);
+  const row = await f.send();
+  const store = new Store(join(f.state, "jobs.sqlite"));
+  t.after(() => store.close());
+  store.insert(row);
+  const ctx = { store, rex: f.rex, stateDir: f.state, parentBlock: "parent", config: {} };
+  assert.equal((await f.wait(row)).status, "done");
+  assert.equal(store.get(row.id).status, "running");
+  assert.deepEqual(await listJobs({ ...ctx, parentBlock: "other" }), []);
+  assert.equal(store.get(row.id).status, "running");
+  const [fresh] = await listJobs(ctx);
+  assert.equal(fresh?.status, "done");
+  assert.ok(store.get(row.id).event_seq > row.event_seq);
+  assert.deepEqual(fresh, store.get(row.id));
+});
 
 test("built host: --version, refused specs, and both default entrypoints exist", async (t) => {
   assert.ok(existsSync(DIST_HOST), "run npm run build first");

@@ -92,3 +92,28 @@ export function supportsBoard(value: unknown): boolean {
     })
   );
 }
+
+function localMethod(name: string) {
+  return z.object({
+    local: z.literal(true),
+    invoke: z.object({ method: z.literal(name) }),
+    input_schema: z.object({
+      type: z.literal("object"),
+      properties: z.record(z.string(), z.unknown()).optional(),
+      required: z.array(z.string()).default([]),
+    }),
+  });
+}
+
+export function pluginHost(value: unknown) {
+  const schema = localMethod("server.plugin_restart").safeParse(value).data?.input_schema;
+  return (
+    !!schema &&
+    schema.required.every((k) => k === "name") &&
+    z.object({ type: z.literal("string") }).safeParse(schema.properties?.name).success
+  );
+}
+
+export function configReload(value: unknown) {
+  return localMethod("server.config_reload").safeParse(value).data?.input_schema.required.length === 0;
+}

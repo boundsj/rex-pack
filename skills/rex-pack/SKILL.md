@@ -18,12 +18,14 @@ the client resets its timer on progress and allows enough total time. Each tool 
 `config`, `playbooks`, `usage`, `prune`, `wt`, `stack`, plus a read-only `help` tool that returns this guide for clients without MCP resource support), so the guidance below applies with flags as arguments.
 
 **Experimental consolidated mode (opt in on request).** Each worker gets a pane by
-default. On the Rex session host, check `rex-pack doctor --json` for `nativeBoard: true`.
-If unavailable, explain the pane fallback and check the README’s custom block setup
-for `extensions/pack`. When available, run `rex-pack config set layout consolidated`
+default. On the Rex session host, run `rex-pack config set layout consolidated`
 or use the stdio MCP `config` tool with
-`{"action":"set","key":"layout","value":"consolidated"}`. Verify `config.layout`
-with `rex-pack config`. New structured launches share a board on the right.
+`{"action":"set","key":"layout","value":"consolidated"}`. On supported servers this
+installs the bundled plugin and reloads Rex configuration. Verify `config.layout`
+with `rex-pack config` and `nativeBoard: true` with `rex-pack doctor --json`.
+If support is missing, explain the pane fallback. Preserve local plugin edits.
+New structured launches share a board on the right. Use `rex-pack ls` to refresh
+active jobs before reporting completion.
 Give each worker a short task label (CLI -l or MCP label), e.g. “Audit layout”.
 When a task requires user input, prefer a single structured question with distinct
 choices. A possible question is ordinary text. Reply with send, never approve it.

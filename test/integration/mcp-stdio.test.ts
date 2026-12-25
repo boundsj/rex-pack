@@ -679,9 +679,16 @@ test("result, result keep, and cleanup settle a finished turn no wait has seen",
     return existsSync(path) && readFileSync(path, "utf8").includes('"type":"turn.ended"') ? true : undefined;
   };
   for (const job of [read, kept, cleaned]) await until(() => ended(job.id), `${job.id} turn end`);
-  /** The row as SQLite holds it: `ls` never reconciles. */
-  const rowOf = async (id: string) => (await s.ok("ls", { all: true })).jobs.find((j: Json) => j.id === id);
-  for (const job of [read, kept, cleaned]) assert.equal((await rowOf(job.id)).status, "running");
+  // Read directly to avoid reconciling through ls before the operation under test.
+  const rowOf = (id: string) => {
+    const store = Store.readOnly(join(w.state, "jobs.sqlite"));
+    try {
+      return store.get(id);
+    } finally {
+      store.close();
+    }
+  };
+  for (const job of [read, kept, cleaned]) assert.equal(rowOf(job.id).status, "running");
 
   const r = await s.call("result", { job: read.id });
   assert.notEqual(r.isError, true, textOf(r));
@@ -701,9 +708,15 @@ test("result, result keep, and cleanup settle a finished turn no wait has seen",
   const c = await s.ok("cleanup", { jobs: [cleaned.id] });
   assert.equal(c.incomplete, false, JSON.stringify(c));
   assert.equal(w.rex.read().blocks[cleaned.block_id]?.closed, true);
-  const row = await rowOf(cleaned.id);
+  const row = rowOf(cleaned.id);
   assert.equal(row.status, "done", "a finished turn is not recorded as cancelled");
   assert.equal(row.block_id, null);
+  const listed = await launch();
+  await until(() => ended(listed.id), "listed turn end");
+  assert.equal(rowOf(listed.id).status, "running");
+  const fresh = (await s.ok("ls", { all: true })).jobs.find((j: Json) => j.id === listed.id);
+  assert.equal(fresh.status, "done");
+  assert.equal(rowOf(listed.id).event_seq, fresh.event_seq);
 });
 
 // Answers `gh auth status` and `gh pr view BRANCH --json ...` from prs.json beside it.

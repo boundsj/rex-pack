@@ -21,24 +21,32 @@ By default, each worker opens in its own pane. Opt in to keep typing in your
 current pane while structured workers share one board in a split on the right.
 
 **This integration is experimental and tracks Rex’s custom blocks API.** We tested
-the Lua block on Rex Server 1.1.0-preview.4 through a terminal relay. Native GUI
-verification is still pending. rex-pack checks the capabilities advertised by the
-CLI and server, so check again after Rex updates.
+the board on Rex Server 1.1.0-preview.4 with Claude, Codex and AGY. rex-pack checks
+the capabilities advertised by the CLI and server. Check again after Rex updates.
 
-On the machine that owns the Rex session, use the plugin and CLI from the same
-rex-pack build. From a source checkout, run `npm ci` and `npm run build`, then
-use `node dist/cli.js` in place of `rex-pack` below.
+On the machine running the Rex session, use these commands from the same build.
+From a source checkout, run `npm ci` and `npm run build` first and substitute
+`node dist/cli.js` for `rex-pack`.
 
-1. Copy this package's `extensions/pack` folder to `~/.config/rex/pack` alongside
-   `init.lua`. Keep any existing module of that name intact.
-2. Add `rex.plugin { name = "pack", module = "pack" }` to Rex's `init.lua`.
-   Run `rex config check`, `rex config reload`, then `rex-pack doctor`. Look for
-   **Native board  Available**.
-3. Opt in with `rex-pack config set layout consolidated`. Switch back with
-   `rex-pack config set layout panes`. Run `rex-pack config` to verify the saved
-   layout. This setting applies to new launches. Before switching back to an older
-   rex-pack that predates this setting, run `rex-pack config unset layout` with
-   the new CLI.
+```sh
+rex-pack config set layout consolidated
+rex-pack doctor
+```
+
+Look for **Native board  Available**. The opt-in command installs the bundled Lua
+module at `~/.config/rex/pack/init.lua`, registers it in Rex’s `init.lua`, checks
+the configuration and reloads it without restarting the server. npm installation
+alone leaves Rex untouched. Rerun the opt-in command after upgrading to refresh
+a managed copy. rex-pack preserves local edits and reports conflicting modules.
+For custom paths, install `extensions/pack` alongside your Rex config, add
+`rex.plugin { name = "pack", module = "pack" }` once, then run `rex config check`
+and `rex config reload`.
+
+On unsupported servers the preference is saved and workers use ordinary panes.
+Rerun the opt-in command after updating Rex. Switch back with
+`rex-pack config set layout panes`. This affects new launches and leaves the
+plugin installed. Before downgrading to a build without this setting, run
+`rex-pack config unset layout` with the new CLI.
 
 You can also ask your agent to “check native board support and enable consolidated
 mode for rex-pack.” If using stdio MCP, start it from the same build as the CLI.

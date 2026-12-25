@@ -28,8 +28,9 @@ For MCP changes, also read [docs/http-mcp.md](docs/http-mcp.md). Run the
 
 Keep pane-per-worker as the default. When asked to enable consolidated mode, follow
 [the custom block setup](README.md#native-worker-board-experimental) on the Rex
-server host. Check `rex-pack doctor --json` for `nativeBoard: true`, run
-`rex-pack config set layout consolidated`, then verify with `rex-pack config`.
+server host. Run `rex-pack config set layout consolidated` to install the bundled Lua
+plugin and reload Rex configuration on a compatible server. Verify `nativeBoard: true`
+with `rex-pack doctor --json` and the saved layout with `rex-pack config`.
 Use `rex-pack config unset layout` to restore the default. If support is missing,
 report the pane fallback and leave the server running.
 

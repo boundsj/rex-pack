@@ -3,6 +3,21 @@
 `npm test` uses scripted fakes. The live suite uses the real Rex Server and signed-in CLIs.
 It never runs in CI.
 
+## Board opt-in and live replies · 2026-12-25
+
+macOS arm64, isolated Unix sockets and private config directories. Matching CLI and
+server 1.0.1 (API 31) saved the layout preference without modifying Rex. Matching
+1.1.0-preview.4 (API 69) installed the plugin alongside existing settings and in an
+empty configuration. A second opt-in left one registration. Doctor reported the
+board available only on preview. Mixed versions and remote configuration writes
+were not tested.
+
+With matching preview CLI and server on the test Mac, three signed-in structured
+workers (Claude, AGY and Codex) shared a native board. The tester confirmed that
+a conversational reply reached the running Codex turn as steering and appeared
+in its saved report. Codex produced ordinary text, so this did not verify a
+structured question from a signed-in provider.
+
 ## Single-pane board · 2026-12-24
 
 macOS arm64, isolated 1.1.0-preview.4 CLI and server (API 69), private Unix socket,
