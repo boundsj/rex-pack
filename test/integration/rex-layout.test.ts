@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { type TestContext, test } from "node:test";
+import { setupBoard } from "../../src/console/install.ts";
 import { doctor, formatDoctor } from "../../src/doctor.ts";
 import {
   hideBlock,
@@ -253,4 +256,99 @@ test("native board needs compatible layout, flavor and exchange schema on the se
     w.force = [identity(["version"], 30), versions[1]!, ...methods, reply(["block", "types"], board(["data"]))];
   });
   assert.equal(await nativeSupported(opts), false);
+});
+
+test("opt-in checks plugin support, registers once, preserves edits and rolls back invalid configuration", async (t) => {
+  const local = (name: string, properties = {}, required: string[] = []) =>
+    reply(["api", "describe", name], {
+      local: true,
+      invoke: { method: name },
+      input_schema: { type: "object", properties, required },
+    });
+  const reload = local("server.config_reload");
+  const plugin = local("server.plugin_restart", { name: { type: "string" } }, ["name"]);
+  const { fake, opts } = rex(t, []);
+  const root = join(fake.dir, "config");
+  const dir = join(root, "rex");
+  const init = join(dir, "init.lua"),
+    file = join(dir, "pack", "init.lua");
+  const env = { ...opts.env, XDG_CONFIG_HOME: root, REX_SERVER: "" };
+  const options = { ...opts, env };
+  const empty = reply(["block", "types"], { creators: [] });
+  const support = [...versions, ...methods, plugin, reload, empty];
+  const board = reply(["block", "types"], {
+    creators: [
+      {
+        name: "dev.rexpack",
+        flavors: [{ flavor: "dev.rexpack.board", ui: ["terminal"] }],
+        api: {
+          methods: {
+            health: {},
+            exchange: { input_schema: { properties: { data: { type: "string" } }, required: ["data"] } },
+          },
+        },
+      },
+    ],
+  });
+  const check = (registered: boolean) =>
+    reply(["config", "check"], {
+      path: init,
+      plugins_incomplete: false,
+      plugins: registered ? [{ name: "pack", enabled: true, module: "pack", module_file: file }] : [],
+    });
+  const force = (...commands: Reply[]) =>
+    fake.update((w) => {
+      w.force = commands;
+    });
+  for (const partial of [
+    missing("x"),
+    local("server.config_reload", {}, ["token"]),
+    reply(["api", "describe", "server.config_reload"], "{"),
+  ]) {
+    force(...versions, ...methods, plugin, partial, empty);
+    assert.match(await setupBoard(options), /unavailable/);
+    assert.equal(existsSync(dir), false);
+  }
+  force(...versions, ...methods, plugin, reload, reply(["block", "types"], "bad json"));
+  assert.match(await setupBoard(options), /unavailable/);
+  assert.equal(existsSync(dir), false);
+  mkdirSync(dir, { recursive: true });
+  const original = "-- my key bindings\n";
+  writeFileSync(init, original);
+  force(...support, check(false));
+  await assert.rejects(setupBoard(options), /could not resolve/);
+  assert.equal(readFileSync(init, "utf8"), original);
+  assert.equal(existsSync(file), false);
+  // Provide realistic changing config and block inventories across the reload.
+  const wrapper = join(fake.dir, "wrapper");
+  writeFileSync(
+    wrapper,
+    `#!/bin/sh
+if [ "$1 $2" = "config check" ]; then
+  if grep -q rex.plugin "${init}"; then echo '${check(true).stdout}'; else echo '${check(false).stdout}'; fi
+elif [ "$1 $2" = "config reload" ]; then
+  echo reload >> "${fake.dir}/reloads"
+  if [ "$REJECT" = yes ]; then exit 1; fi
+  touch "${fake.dir}/loaded"
+elif [ "$1 $2" = "block types" ] && [ -f "${fake.dir}/loaded" ]; then
+  echo '${board.stdout}'
+else
+  exec "${fake.rexBin}" "$@"
+fi
+`,
+    { mode: 0o700 },
+  );
+  const real = { ...options, rexBin: wrapper };
+  await assert.rejects(setupBoard({ ...real, env: { ...env, REJECT: "yes" } }), /reload unconfirmed/);
+  assert.equal(readFileSync(init, "utf8"), original);
+  assert.equal(existsSync(file), false);
+  assert.equal(await setupBoard(real), "Available");
+  assert.equal(await setupBoard(real), "Available");
+  assert.equal(readFileSync(join(fake.dir, "reloads"), "utf8"), "reload\nreload\n");
+  assert.ok(readFileSync(init, "utf8").startsWith(original));
+  assert.equal(readFileSync(init, "utf8").match(/rex\.plugin/g)?.length, 1);
+  assert.match(readFileSync(file, "utf8"), /dev\.rexpack\.board/);
+  writeFileSync(file, "-- user changes");
+  await assert.rejects(setupBoard(real), /Preserved/);
+  assert.equal(readFileSync(file, "utf8"), "-- user changes");
 });

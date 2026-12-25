@@ -408,9 +408,7 @@ const TOOLS: readonly ToolDef[] = [
       }),
     run: (v, c) =>
       inSession(c.caller, v.session, async ({ ctx, target }) => {
-        const jobs = target
-          ? ctx.store.list().filter((j) => ctx.owns?.(j))
-          : ops.listJobs(ctx, { all: v.all === true });
+        const jobs = await ops.listJobs(ctx, { owned: !!target, all: v.all === true });
         return okResult({ jobs, ...sessionFields(target ?? c.caller.http?.activeSession()) });
       }),
   }),
@@ -430,7 +428,7 @@ const TOOLS: readonly ToolDef[] = [
     name: "config",
     title: "Show or change config",
     description:
-      "Get, set or unset a setting. Keys include WORKER.FIELD, stack.FIELD and layout (panes by default, consolidated for experimental Rex custom blocks).",
+      "Get, set or unset a setting. Keys include WORKER.FIELD, stack.FIELD and layout (panes by default, consolidated installs the experimental Lua plugin and reloads Rex config locally).",
     input: () =>
       strict({ action: z.enum(["get", "set", "unset"]).optional(), key: str, value: str }).superRefine((v, ctx) => {
         const action = v.action ?? "get";
@@ -441,10 +439,13 @@ const TOOLS: readonly ToolDef[] = [
         if (action === "set" && v.value === undefined) issue("set needs a value", "value");
         if (action === "unset" && v.value !== undefined) issue("unset takes no value", "value");
       }),
-    run: (v, c) => {
+    run: async (v, c) => {
       const kv = { ...optional("key", v.key), ...optional("value", v.value) };
-      const r = ops.configOp(v.action ?? "get", kv, { loadConfig: c.caller.config });
-      return okResult({ path: r.path, config: maskConfig(r.config) });
+      const { config, ...info } = await ops.configOp(v.action ?? "get", kv, {
+        loadConfig: c.caller.config,
+        http: !!c.caller.http,
+      });
+      return okResult({ ...info, config: maskConfig(config) });
     },
   }),
   defineTool({

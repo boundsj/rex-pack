@@ -47,6 +47,7 @@ export interface Transport {
   unsentGone(ctx: Ctx, job: Job): Promise<string | null>;
   wait(job: Job, o: { timeoutMs: number; stallAfterMs?: number; signal?: AbortSignal }): Promise<TurnOutcome>;
   settle(ctx: Ctx, job: Job, outcome: TurnOutcome, pinned: boolean): Promise<ObservedJob>;
+  listed?(ctx: Ctx, job: Job): Promise<Job>;
   status(ctx: Ctx, job: Job): Promise<JobLiveStatus>;
   request(job: Job, requestId: string): PendingRequest;
   respond(job: Job, requestId: string, d: Decision, seq: number): Promise<PendingRequest>;

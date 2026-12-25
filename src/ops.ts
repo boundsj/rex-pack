@@ -16,7 +16,14 @@ import {
   resume,
   wait,
 } from "./jobs.ts";
-import { type Ctx, durationMs, type LaunchOptions, type ObservedJob, type ResumeResult } from "./lifecycle.ts";
+import {
+  type Ctx,
+  durationMs,
+  type LaunchOptions,
+  nonTerminal,
+  type ObservedJob,
+  type ResumeResult,
+} from "./lifecycle.ts";
 import type { ApprovalPersist, Decision } from "./protocol/session.ts";
 import { pruneHint } from "./prune.ts";
 import { MalformedReplyError, safeMessageOf } from "./rex.ts";
@@ -31,8 +38,23 @@ export const cancelJob = (ctx: Ctx, id: string): Promise<Job> => cancel(ctx, id)
 export const sendJob = (ctx: Ctx, id: string, text: string): Promise<Job & { steered?: true }> =>
   followUp(ctx, id, text);
 export const recoverJobs = (ctx: Ctx) => recover(ctx);
-export const listJobs = (ctx: Ctx, opts: { all?: boolean } = {}): Job[] =>
-  ctx.store.list(opts.all ? undefined : ctx.parentBlock);
+export async function listJobs(ctx: Ctx, opts: { all?: boolean; owned?: boolean } = {}): Promise<Job[]> {
+  const rows = opts.owned
+    ? ctx.store.list().filter((j) => ctx.owns?.(j))
+    : ctx.store.list(opts.all ? undefined : ctx.parentBlock);
+  // Bound concurrent host probes even for large --all histories. Keep the last known
+  // row when a single host or event log is unavailable.
+  const active = rows.flatMap((job, i) => (nonTerminal.some((status) => status === job.status) ? [i] : []));
+  async function refresh() {
+    for (let i = active.pop(); i !== undefined; i = active.pop()) {
+      const job = rows[i]!;
+      const transport = transportFor(job, ctx);
+      if (transport.listed) rows[i] = await transport.listed(ctx, job).catch(() => job);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(active.length, 6) }, refresh));
+  return rows;
+}
 
 type Outcome = "done" | "blocked" | "waiting" | "stalled" | "running" | "failed";
 

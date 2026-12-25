@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Opt in to the experimental Rex custom block with `rex-pack config set layout consolidated`.
+  Compatible local servers get automatic plugin setup. Pane-per-worker remains the default.
+- Inspect workers, pick answers and reply to conversational questions in one right split.
+- CLI and MCP `ls` refresh active structured workers and save completed turn results.
+
 ## 1.0.1
 
 - npm installs the pinned Claude Agent SDK on fresh installs and updates. Claude workers

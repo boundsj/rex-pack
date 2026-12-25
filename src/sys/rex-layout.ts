@@ -101,12 +101,19 @@ export async function hideBlock(session: string, block: string, opts: RunOptions
   await change("detach_block", { session_id: session, block_id: block }, {}, opts);
 }
 
-export async function probeBoard(opts: RunOptions = {}) {
+export async function boardAvailability(opts: RunOptions = {}) {
   const r = await run(["block", "types", "--json", "--autostart=false"], undefined, {
     timeoutMs: READ_TIMEOUT_MS,
     ...opts,
   });
-  return r.code === 0 && layout.supportsBoard(parse(r.stdout));
+  const data = parse(r.stdout);
+  if (r.code !== 0 || !data || typeof data !== "object" || !("creators" in data) || !Array.isArray(data.creators))
+    return undefined;
+  return layout.supportsBoard(data);
+}
+
+export async function probeBoard(opts: RunOptions = {}) {
+  return (await boardAvailability(opts)) === true;
 }
 export async function nativeSupported(opts: RunOptions = {}) {
   return (await layoutSupported(opts)) && probeBoard(opts);
@@ -140,4 +147,16 @@ export async function boardCall(session: string, id: string, data?: object): Pro
   );
   if (r.code !== 0) throw new Error(reason(r));
   return parse(r.stdout);
+}
+
+// A local plugin host and a zero-argument reload are both needed for automatic setup.
+// The config checker still has to resolve our actual Lua module before any reload.
+export async function probeBoardSetup(opts: RunOptions = {}) {
+  const env = opts.env ?? process.env;
+  if (env.REX_SERVER && !env.REX_SERVER.startsWith("unix:")) return false;
+  const [plugin, reload] = await Promise.all([
+    probeMethod("server.plugin_restart", layout.pluginHost, opts),
+    probeMethod("server.config_reload", layout.configReload, opts),
+  ]);
+  return plugin === true && reload === true;
 }

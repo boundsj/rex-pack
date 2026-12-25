@@ -10,6 +10,11 @@ worktrees, SQLite job store, host Unix sockets, and local Rex Server.
 
 ---
 
+HTTP launches keep their existing placement. Use the local CLI or stdio MCP on the
+Rex host to enable the experimental board. The HTTP config tool can save the preference
+but does not edit or reload Rex configuration. Session-scoped `ls` refreshes only the
+jobs in the selected session.
+
 ## Quick start (background service)
 
 Use Node 26.15.1 or later. After upgrading Node, let workers finish and run `rex-pack update --only rex-pack --yes`

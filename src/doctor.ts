@@ -15,7 +15,7 @@ import { canSubmit, INPUT_API } from "./protocol/terminal.ts";
 import { canonicalPath } from "./sys/fs.ts";
 import { gitRevParse } from "./sys/process.ts";
 import { probeTerminal, rexVersions } from "./sys/rex-command.ts";
-import { probeBoard, probeLayout } from "./sys/rex-layout.ts";
+import { probeBoard, probeBoardSetup, probeLayout } from "./sys/rex-layout.ts";
 import { singleLine } from "./ui/format.ts";
 import { resolveWorker } from "./workers.ts";
 
@@ -96,6 +96,7 @@ export async function doctor(env: NodeJS.ProcessEnv = process.env, service: Serv
     server,
     claude,
     install: inspectInstall(env, service),
+    boardSetup: canPlace(layout, { cli, server }) && (await probeBoardSetup(opts)),
     nativeBoard: !!board && canPlace(layout, { cli, server }),
     capabilities: { activeArea: format ?? null, input: input ?? null, layout: layout ?? null },
     pane: server
@@ -117,7 +118,16 @@ function hiddenPanes(layout: boolean | null, placement: "detached" | "split"): s
   return `Need API ${LAYOUT_API} or later on both the CLI and server. Workers open in splits`;
 }
 
-export function formatDoctor({ nativeBoard, cli, server, capabilities, pane, install, claude }: DoctorReport): string {
+export function formatDoctor({
+  boardSetup,
+  nativeBoard,
+  cli,
+  server,
+  capabilities,
+  pane,
+  install,
+  claude,
+}: DoctorReport): string {
   const describe = (info: DoctorReport["cli"]) => (info ? `${info.version} (API ${info.apiRevision})` : "unavailable");
   const lines = [`Rex CLI       ${describe(cli)}`, `Rex Server    ${describe(server)}`];
   if (!cli) lines.push("Check that rex version --json --autostart=false works on your PATH.");
@@ -136,6 +146,7 @@ export function formatDoctor({ nativeBoard, cli, server, capabilities, pane, ins
     else if (pane.submit !== "atomic")
       lines.push("Compatible fallback. Atomic submission needs both active-screen reads and terminal input.");
     lines.push(`Native board  ${nativeBoard ? "Available" : "Unavailable · consolidated falls back to panes"}`);
+    if (boardSetup && !nativeBoard) lines.push("Enable board  rex-pack config set layout consolidated");
     lines.push(`Hidden panes  ${hiddenPanes(capabilities.layout, pane.placement)}`);
   }
   lines.push(

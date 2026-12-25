@@ -61,6 +61,7 @@ test("doctor follows the server schemas across CLI versions and never starts a s
   assert.deepEqual(rex, {
     cli: { version: "1.0.2-preview.3", apiRevision: 41 },
     server: { version: "1.0.2-preview.3", apiRevision: 41 },
+    boardSetup: false,
     nativeBoard: false,
     capabilities: { activeArea: true, input: true, layout: null },
     pane: { capture: "active", submit: "atomic", placement: "split" },

@@ -314,6 +314,18 @@ export class HostTransport extends HostProcess {
     return { ...current, requests: current.status === outcome.status ? (outcome.requests ?? []) : [] };
   }
 
+  /** Settle only the tracked turn. Listing must never adopt a newer turn typed in the worker pane. */
+  async listed(ctx: Ctx, job: Job): Promise<Job> {
+    const row = this.reconcile(ctx, job, { launch: true });
+    if (!isActive(row.status)) return row;
+    const live = await this.live(row);
+    if (live.outcome && settled.includes(live.outcome.status)) {
+      await this.settle(ctx, row, live.outcome, false);
+      return ctx.store.get(row.id);
+    }
+    return observeLive(ctx, row, live).job;
+  }
+
   async status(ctx: Ctx, job: Job) {
     const row = this.reconcile(ctx, job, { launch: true });
     const pane = await this.live(row);

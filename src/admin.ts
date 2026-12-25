@@ -2,6 +2,7 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, configPath, loadConfig, saveConfig, setField } from "./config.ts";
+import { setupBoard } from "./console/install.ts";
 import { type Ctx, stateRoot } from "./lifecycle.ts";
 import {
   listPlaybooks,
@@ -72,11 +73,11 @@ export async function inspectWorkers(
 }
 
 /** Show the config, or set or unset one field and save it. */
-export function configOp(
+export async function configOp(
   action: "get" | "set" | "unset",
   opts: { key?: string; value?: string } = {},
-  deps: { loadConfig?: typeof loadConfig } = {},
-): { path: string; config: Config } {
+  deps: { loadConfig?: typeof loadConfig; http?: boolean } = {},
+): Promise<{ path: string; config: Config; board?: string }> {
   const readConfig = deps.loadConfig ?? loadConfig;
   if (action === "get") return { path: configPath(), config: readConfig() };
   if (
@@ -86,9 +87,16 @@ export function configOp(
   ) {
     throw new Error("usage: rex-pack config [set KEY VALUE | unset KEY]");
   }
+  let board: string | undefined;
+  if (action === "set" && opts.key === "layout" && opts.value === "consolidated") {
+    readConfig(); // Reject invalid settings before changing Rex. Re-read after the async setup.
+    board = deps.http
+      ? "HTTP keeps normal placement. Run the opt-in command on the Rex host for local workers."
+      : await setupBoard();
+  }
   const next = setField(readConfig(), opts.key, action === "set" ? opts.value : undefined);
   saveConfig(next);
-  return { path: configPath(), config: next };
+  return { path: configPath(), config: next, ...(board ? { board } : {}) };
 }
 
 export interface PlaybooksOpOptions {

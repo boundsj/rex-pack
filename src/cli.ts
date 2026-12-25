@@ -405,12 +405,12 @@ const COMMANDS: Record<string, Command> = {
   update: command(LOCAL, (io, _, raw) =>
     runUpdate(raw, { ...io, service: refreshService, env: io.deps.env, update: io.deps.update }),
   ),
-  config: command({ ...LOCAL, usage: "config [set KEY VALUE | unset KEY]" }, (io, _, raw) => {
+  config: command({ ...LOCAL, usage: "config [set KEY VALUE | unset KEY]" }, async (io, _, raw) => {
     const [sub, key, ...value] = raw;
     if (sub !== undefined && sub !== "set" && sub !== "unset") throw io.usageError();
     const input = { ...(key !== undefined ? { key } : {}), ...(value.length ? { value: value.join(" ") } : {}) };
-    const { path, config } = ops.configOp(sub ?? "get", input, { loadConfig: io.readConfig });
-    return io.print({ path, config: maskConfig(config) });
+    const { config, ...info } = await ops.configOp(sub ?? "get", input, { loadConfig: io.readConfig });
+    return io.print({ ...info, config: maskConfig(config) });
   }),
   playbooks: command(
     {
@@ -537,8 +537,8 @@ const COMMANDS: Record<string, Command> = {
   "install-cli": command(LOCAL, (io, _, raw) =>
     runInstallCli(raw, { stdout: io.stdout, stderr: io.stderr, env: io.deps.env, cwd: io.deps.cwd }),
   ),
-  ls: command({ needsRexBlock: true }, (io, _, raw) =>
-    io.print(ops.listJobs(io.ctx(), { all: raw.includes("--all") })),
+  ls: command({ needsRexBlock: true }, async (io, _, raw) =>
+    io.print(await ops.listJobs(io.ctx(), { all: raw.includes("--all") })),
   ),
   help: command({ ...LOCAL, aliases: ["-h", "--help"] }, (io) => {
     io.stdout.write(`${formatUsage(io.deps.env, io.stdout)}\n`);
