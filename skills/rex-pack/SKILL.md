@@ -24,6 +24,9 @@ for `extensions/pack`. When available, run `rex-pack config set layout consolida
 or use the stdio MCP `config` tool with
 `{"action":"set","key":"layout","value":"consolidated"}`. Verify `config.layout`
 with `rex-pack config`. New structured launches share a board on the right.
+Give each worker a short task label (CLI -l or MCP label), e.g. “Audit layout”.
+When a task requires user input, prefer a single structured question with distinct
+choices. A possible question is ordinary text. Reply with send, never approve it.
 Use `rex-pack config unset layout` to restore the default before downgrading.
 
 **Worker placement for all playbooks.** Discover the calling pane automatically. Keep Rex

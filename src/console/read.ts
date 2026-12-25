@@ -9,7 +9,10 @@ import type { Job } from "../store.ts";
 import { endedStatus, requestsFrom } from "../transports/host-channel.ts";
 import { encodeGrantText, formatDuration, singleLine } from "../ui/format.ts";
 
-type Content = Pick<ConsoleRow, "request" | "activity" | "detail" | "status" | "attention" | "age">;
+type Content = Pick<
+  ConsoleRow,
+  "possibleQuestion" | "request" | "activity" | "detail" | "status" | "attention" | "age"
+>;
 const age = (start: string, end?: string | null) =>
   formatDuration(Math.max(0, (end ? Date.parse(end) : Date.now()) - Date.parse(start)));
 function row(job: Job, status: string, activity: string, detail: string[], duration: string): Content {
@@ -22,6 +25,24 @@ function row(job: Job, status: string, activity: string, detail: string[], durat
       job.held_for_inspection ||
       ["Review", "Question", "blocked", "error", "no_result", "exited", "Stale"].includes(status),
   };
+}
+
+// A message can suggest a reply, but never creates a request or an approval.
+export function likelyQuestion(text: string): boolean {
+  const s = text.trim();
+  return (
+    s.length <= 500 &&
+    (/^question:\s*\S/i.test(s) ||
+      (/^(?:which|what|where|when|how|would|could|can|do|are|should|will|is)\b[^?\n]{1,240}\?(?:\s*(?:[-*•]|\d+[.)])\s+.+)*$/im.test(
+        s,
+      ) &&
+        /\b(?:you|your|we|should I|shall I)\b/i.test(s)))
+  );
+}
+
+export function boardLabel(job: Job): string {
+  const worker = job.worker_name || job.provider;
+  return job.label === job.id ? `${worker} · ${job.id.slice(-6)}` : job.label;
 }
 
 export function project(job: Job, events: LogEvent[], dir: string): Content {
@@ -44,12 +65,19 @@ export function project(job: Job, events: LogEvent[], dir: string): Content {
   const detail = [...info, "", "Recent activity · newest first", ...history];
   const elapsed = age(accepted?.at ?? job.sent_at ?? job.created_at, ended?.at ?? job.finished_at);
   if (job.status === "cancelled") return row(job, "cancelled", "Stopped", detail, elapsed);
+  const latest = turn.findLast((e) =>
+    ["message", "tool", "request.opened", "request.resolved", "turn.steered"].includes(e.type),
+  );
+  const question = latest?.type === "message" && likelyQuestion(latest.text) ? singleLine(latest.text) : undefined;
   if (ended) {
     const report = ended.report ? readFileSync(snapshotPath(dir, ended.turn), "utf8").slice(0, 64000) : "";
     const summary = report ? "Report ready" : (ended.failure?.message ?? "No report saved");
+    const status = endedStatus(ended);
+    if (question && !report && status === "no_result")
+      return { ...row(job, status, question, detail, elapsed), possibleQuestion: true };
     return row(
       job,
-      endedStatus(ended),
+      status,
       summary,
       report ? [`Report · turn ${ended.turn}`, ...report.split("\n"), "", ...detail] : detail,
       elapsed,
@@ -75,8 +103,21 @@ export function project(job: Job, events: LogEvent[], dir: string): Content {
       prompt.length <= 30 &&
       prompt.every((v) => v.length <= 500 && singleLine(sanitizeText(v)) === v) &&
       (next.kind !== "question" || (questions.length === 1 && !questions[0]?.secret));
+    const options = questions[0]?.options ?? [];
+    const selectable =
+      inline &&
+      next.kind === "question" &&
+      options.length > 0 &&
+      new Set(options).size === options.length &&
+      options.every((s) => s.trim() && encodeGrantText(s) === s);
     return {
-      request: { id: next.id, seq: next.seq, inline, lines: prompt.length },
+      request: {
+        id: next.id,
+        seq: next.seq,
+        inline,
+        lines: prompt.length,
+        ...(selectable ? { choices: options.length } : {}),
+      },
       ...row(job, title, next.command ?? next.title, [...prompt, "", ...detail], elapsed),
     };
   }
@@ -93,6 +134,8 @@ export function project(job: Job, events: LogEvent[], dir: string): Content {
     : accepted?.type === "turn.accepted"
       ? "running"
       : job.status;
+  if (question && status === "running" && !job.held_for_inspection)
+    return { ...row(job, status, question, detail, elapsed), possibleQuestion: true };
   return row(job, status, activity, detail, elapsed);
 }
 
@@ -127,7 +170,8 @@ export function reader(state: string) {
 
 export interface ConsoleRow {
   epoch?: number | null;
-  request?: { id: string; seq: number; inline: boolean; lines: number };
+  possibleQuestion?: boolean;
+  request?: { id: string; seq: number; inline: boolean; lines: number; choices?: number };
   id: string;
   label: string;
   model: string;

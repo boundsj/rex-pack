@@ -61,12 +61,15 @@ export interface Transport {
   inspectForPrune(ctx: Ctx, job: Job, at: number): PruneInspection;
 }
 
+export const consolidatedMode = (ctx: Ctx) =>
+  ctx.config.layout === "consolidated" && ctx.cwd !== null && !ctx.rex.workerTab;
+
 const TRANSPORTS = {
   pane: (ctx: Ctx) => PaneTransport.for(ctx),
   host: (ctx: Ctx) =>
     new HostTransport(ctx.rex, ctx.stateDir, {
       ...ctx.hostOptions,
-      consolidated: ctx.config.layout === "consolidated" && ctx.cwd !== null && !ctx.rex.workerTab,
+      consolidated: consolidatedMode(ctx),
     }),
 } satisfies Record<Job["transport"], (ctx: Ctx) => Transport>;
 

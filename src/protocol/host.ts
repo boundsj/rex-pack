@@ -71,6 +71,7 @@ export const HostSpec = z.strictObject({
     .strictObject({ usageLimits: z.boolean(), afterInterruption: z.boolean() })
     .default({ usageLimits: true, afterInterruption: true }),
   // Older specs use the default for providers that support archiving.
+  boardQuestions: z.literal(true).exactOptional(),
   archiveThreads: z.boolean().default(true),
   // The launching job: a replacement host rechecks its stop record before handing on a continuation.
   parentJobId: optId,

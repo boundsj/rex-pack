@@ -4,7 +4,7 @@ import type { HostSpec } from "../protocol/host.ts";
 import type * as Session from "../protocol/session.ts";
 import { Failure, STEER_DEADLINE_MS, SteerRefused, sanitizeToolOptionalFields } from "../protocol/session.ts";
 import { UNSAFE_NAME_RE } from "../ui/format.ts";
-import { type ApprovalMethod, isApprovalMethod, mcpElicitation, planRequest } from "./codex-requests.ts";
+import { type ApprovalMethod, isApprovalMethod, mcpElicitation, planRequest, threadConfig } from "./codex-requests.ts";
 import { classifyCodexError } from "./errors.ts";
 import { RpcError, type RpcId, RpcTransportError } from "./jsonrpc.ts";
 import { parseResetTime } from "./reset-time.ts";
@@ -184,7 +184,7 @@ class CodexSession implements Session.ProviderSession {
     const target = resume ? { threadId: resume.nativeSessionId } : {};
     const model = this.spec.model === null ? {} : { model: this.spec.model };
     const tier = this.requestedSpeed !== null ? { serviceTier: this.requestedSpeed } : {};
-    const config = { "sandbox_workspace_write.network_access": false };
+    const config = threadConfig(this.spec.boardQuestions);
     const policy = { approvalPolicy: "on-request", approvalsReviewer, sandbox: "workspace-write", config };
     const params = { ...target, cwd: this.spec.workdir, ...model, ...policy, ...tier };
     const started = await this.call(z.unknown(), method, params);

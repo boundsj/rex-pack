@@ -13,7 +13,7 @@ import { writeFileAtomic } from "../sys/fs.ts";
 import { boardCall, hideBlock, layoutSupported, placement, placements, revealBlock } from "../sys/rex-layout.ts";
 import { singleLine } from "../ui/format.ts";
 import { managedPath, viewerPath } from "./open.ts";
-import { type ConsoleRow, reader } from "./read.ts";
+import { boardLabel, type ConsoleRow, reader } from "./read.ts";
 
 function source(store: Store, state: string, parent: string, session: string, viewer: string) {
   const readJob = reader(state);
@@ -37,7 +37,7 @@ function source(store: Store, state: string, parent: string, session: string, vi
       return {
         id: job.id,
         epoch: job.host_epoch,
-        label: job.label,
+        label: boardLabel(job),
         model: job.model,
         ...content,
         placement: where,
