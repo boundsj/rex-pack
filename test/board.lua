@@ -64,10 +64,12 @@ assert(not sync())
 frame.height = 24
 row.request, row.status, row.attention = nil, "running", false
 row.possibleQuestion, row.activity = true, "Which color?"
+row.suggestions = { "Teal", "Orange", "Violet" }
 sync()
 draw()
 assert(frame[9]:find("Possible question"))
 key("enter")
-assert(sync().action == "reply")
+local reply = sync()
+assert(reply.action == "reply" and reply.text == "Teal" and not reply.seq)
 key("escape")
 assert(frame[3]:find("0 waiting") and frame[9]:find("Possible question"))

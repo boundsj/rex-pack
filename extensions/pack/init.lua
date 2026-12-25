@@ -128,6 +128,13 @@ function Board.keys:enter()
     self.notice = "Scroll down to read the complete request first."
     return
   end
+  if self.menu and not r.request and r.suggestions then
+    local reply = r.suggestions[self.choice or 1]
+    if reply then
+      queue(self, r, "reply", reply)
+      return
+    end
+  end
   if self.menu and r.request and r.request.choices == self.menu then
     local pick = self.choice or 1
     if pick <= self.menu then
@@ -164,7 +171,9 @@ Board.methods.workers = {
     for _, r in ipairs(b.rows or {}) do
       table.insert(
         result,
-        { id = r.id, label = r.label, status = r.status, selected = r.id == b.state.id }
+        { id = r.id, label = r.label, status = r.status, selected = r.id == b.state.id,
+          possible_question = r.possibleQuestion or false,
+          choices = r.request and r.request.choices or (r.suggestions and #r.suggestions) or 0 }
       )
     end
     return { workers = result }
@@ -200,7 +209,8 @@ Board.methods.exchange = {
       change(b, b.rows[1] and b.rows[1].id)
     elseif
       old
-      and ((old.request and old.request.seq) ~= (r.request and r.request.seq) or old.epoch ~= r.epoch)
+      and ((old.request and old.request.seq) ~= (r.request and r.request.seq)
+        or old.epoch ~= r.epoch or (old.suggestions and old.activity ~= r.activity))
     then
       b.choice, b.menu = nil, nil
       b.offset = 0
@@ -347,6 +357,19 @@ local function inspector(b, f, w, h, r)
   end
   local page = math.max(1, h - 11)
   b.menu = nil
+  local function picker(options, start, n)
+    local count = #lines
+    for i = 1, n + 1 do
+      local label = i > n and "Write a reply…" or options[start + i]
+      local active = i == (b.choice or 1)
+      add((active and " › " or "   ") .. label, active and candy or nil)
+    end
+    if #lines <= page and #lines == count + n + 1 then
+      b.menu = n
+    else
+      lines = {}
+    end
+  end
   if r.request then
     local n = r.request.choices
     if n and not needsTerminal(r) then
@@ -355,17 +378,7 @@ local function inspector(b, f, w, h, r)
       for i = 1, start do
         add(r.detail[i], i == 1 and bold or nil)
       end
-      local count = #lines
-      for i = 1, n + 1 do
-        local label = i > n and "Write a reply…" or r.detail[start + i]
-        local active = i == (b.choice or 1)
-        add((active and " › " or "   ") .. label, active and candy or nil)
-      end
-      if #lines <= page and #lines == count + n + 1 then
-        b.menu = n
-      else
-        lines = {}
-      end
+      picker(r.detail, start, n)
     end
     for i = 1, b.menu and 0 or r.request.lines do
       add(r.detail[i] or "", i == 1 and bold or nil)
@@ -386,12 +399,23 @@ local function inspector(b, f, w, h, r)
       add(r.activity)
     end
   else
-    if r.possibleQuestion then
-      add("Possible question · " .. r.status, lilac)
+    local function summary()
+      if r.possibleQuestion then
+        add("Possible question · " .. r.status, lilac)
+      end
+      add(r.activity, bold)
     end
-    add(r.activity, bold)
-    add("Recent activity", lilac)
-    history()
+    summary()
+    if r.suggestions and not needsTerminal(r) then
+      picker(r.suggestions, 0, #r.suggestions)
+      if not b.menu then
+        summary()
+      end
+    end
+    if not b.menu then
+      add("Recent activity", lilac)
+      history()
+    end
   end
   b.limit = math.max(0, #lines - page)
   b.reviewUntil = r.request and b.limit or 0

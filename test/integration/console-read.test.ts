@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { loadConfig, saveConfig, setField } from "../../src/config.ts";
-import { boardLabel, likelyQuestion, reader } from "../../src/console/read.ts";
+import { boardLabel, likelyQuestion, reader, suggestedReplies } from "../../src/console/read.ts";
 import { Job } from "../../src/store.ts";
 
 test("the saved layout is independent of worker transport and can be reset", (t) => {
@@ -76,6 +76,9 @@ test("passive console observes live requests and completed reports ahead of the 
   assert.equal(likelyQuestion("Question: Choose a color"), true);
   log({ type: "message", nativeTurnId: "demo", text });
   assert.equal(read(job).possibleQuestion, true);
+  assert.deepEqual(read(job).suggestions, ["Teal", "Orange", "Violet"]);
+  assert.equal(suggestedReplies("Which?\n- One\n- One"), undefined);
+  assert.equal(suggestedReplies("Which?\n- One\n- Two\nMore context"), undefined);
   assert.equal(read(job).attention, false);
   assert.equal(read(job).status, "running");
   assert.equal(read(job).request, undefined);
