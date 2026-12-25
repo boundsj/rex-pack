@@ -53,7 +53,8 @@ The service reads local worker event logs and updates the block. Use **↑/↓**
 a worker and **Enter** to open it. For a single question with choices that fit in the
 pane, select an option or **Write a reply** with **↑/↓** and press **Enter** to send.
 **Possible question** flags conversational text. Use **Enter** in that worker’s
-detail view to reply. This hint never authorizes a command or marks a worker blocked.
+detail view to reply. Short bulleted choices can be sent as ordinary messages.
+This hint never authorizes a command or marks a worker blocked.
 Consolidated Codex threads request the experimental default-mode input tool without
 changing global Codex settings. Use `-l "Audit layout"` to name a task.
 

@@ -11,7 +11,7 @@ import { encodeGrantText, formatDuration, singleLine } from "../ui/format.ts";
 
 type Content = Pick<
   ConsoleRow,
-  "possibleQuestion" | "request" | "activity" | "detail" | "status" | "attention" | "age"
+  "suggestions" | "possibleQuestion" | "request" | "activity" | "detail" | "status" | "attention" | "age"
 >;
 const age = (start: string, end?: string | null) =>
   formatDuration(Math.max(0, (end ? Date.parse(end) : Date.now()) - Date.parse(start)));
@@ -38,6 +38,23 @@ export function likelyQuestion(text: string): boolean {
       ) &&
         /\b(?:you|your|we|should I|shall I)\b/i.test(s)))
   );
+}
+
+// Only offer short, intact bullet lists. These are ordinary messages, never decisions.
+export function suggestedReplies(text: string): string[] | undefined {
+  const [title, ...lines] = text
+    .trim()
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!title?.endsWith("?") || lines.length < 2 || lines.length > 6) return;
+  const choices = lines.map((line) => /^(?:[-*•]|\d+[.)])\s+(.{1,60})$/u.exec(line)?.[1] ?? "");
+  if (
+    new Set(choices).size !== choices.length ||
+    choices.some((s) => !s || singleLine(sanitizeText(s)) !== s || encodeGrantText(s) !== s)
+  )
+    return;
+  return choices;
 }
 
 export function boardLabel(job: Job): string {
@@ -69,12 +86,14 @@ export function project(job: Job, events: LogEvent[], dir: string): Content {
     ["message", "tool", "request.opened", "request.resolved", "turn.steered"].includes(e.type),
   );
   const question = latest?.type === "message" && likelyQuestion(latest.text) ? singleLine(latest.text) : undefined;
+  const suggestions = question && latest?.type === "message" ? suggestedReplies(latest.text) : undefined;
+  const hint = { possibleQuestion: true, ...(suggestions ? { suggestions } : {}) };
   if (ended) {
     const report = ended.report ? readFileSync(snapshotPath(dir, ended.turn), "utf8").slice(0, 64000) : "";
     const summary = report ? "Report ready" : (ended.failure?.message ?? "No report saved");
     const status = endedStatus(ended);
     if (question && !report && status === "no_result")
-      return { ...row(job, status, question, detail, elapsed), possibleQuestion: true };
+      return { ...row(job, status, question, detail, elapsed), ...hint };
     return row(
       job,
       status,
@@ -135,7 +154,7 @@ export function project(job: Job, events: LogEvent[], dir: string): Content {
       ? "running"
       : job.status;
   if (question && status === "running" && !job.held_for_inspection)
-    return { ...row(job, status, question, detail, elapsed), possibleQuestion: true };
+    return { ...row(job, status, question, detail, elapsed), ...hint };
   return row(job, status, activity, detail, elapsed);
 }
 
@@ -171,6 +190,7 @@ export function reader(state: string) {
 export interface ConsoleRow {
   epoch?: number | null;
   possibleQuestion?: boolean;
+  suggestions?: string[];
   request?: { id: string; seq: number; inline: boolean; lines: number; choices?: number };
   id: string;
   label: string;
