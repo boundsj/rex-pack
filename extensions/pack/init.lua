@@ -36,13 +36,16 @@ local function selected(b)
   return nil, 0
 end
 local function change(b, id)
+  b.choice, b.menu = nil, nil
   b.state.id = id
   b.offset = 0
   b.notice = nil
 end
 local function move(b, n)
   b.notice = nil
-  if b.detail then
+  if b.detail and b.menu then
+    b.choice = math.max(1, math.min(b.menu + 1, (b.choice or 1) + n))
+  elseif b.detail then
     b.offset = math.max(0, math.min(b.limit or 0, (b.offset or 0) + n))
   else
     local _, i = selected(b)
@@ -61,6 +64,7 @@ end
 Board.keys.j = Board.keys.down
 Board.keys.k = Board.keys.up
 function Board.keys:escape()
+  self.choice, self.menu = nil, nil
   self.detail = false
   self.offset = 0
   self.notice = nil
@@ -100,6 +104,9 @@ local function action(r)
   if r.request then
     return r.status == "Question" and "Answer" or "Decide"
   end
+  if r.possibleQuestion then
+    return "Reply"
+  end
   return r.status == "done" and "Follow up" or "Message"
 end
 function Board.keys:enter()
@@ -120,6 +127,13 @@ function Board.keys:enter()
   if r.request and (self.offset or 0) < (self.reviewUntil or 0) then
     self.notice = "Scroll down to read the complete request first."
     return
+  end
+  if self.menu and r.request and r.request.choices == self.menu then
+    local pick = self.choice or 1
+    if pick <= self.menu then
+      queue(self, r, "answer", r.detail[r.request.lines - self.menu + pick])
+      return
+    end
   end
   local decision = r.request and r.status ~= "Question"
   local prompt = decision and "Type allow or deny" or action(r)
@@ -188,6 +202,7 @@ Board.methods.exchange = {
       old
       and ((old.request and old.request.seq) ~= (r.request and r.request.seq) or old.epoch ~= r.epoch)
     then
+      b.choice, b.menu = nil, nil
       b.offset = 0
     end
     if v.notice ~= "" then
@@ -209,6 +224,9 @@ local function state(r)
   if r.request then
     return r.status == "Question" and "◆ Question" or "◆ Approval", pink
   end
+  if r.possibleQuestion then
+    return "? Possible", lilac
+  end
   if r.attention then
     return "◆ " .. r.status, pink
   end
@@ -229,7 +247,7 @@ local function header(f, w, r, i, n, rows)
   if not r and w >= 58 then
     local needs, done = 0, 0
     for _, row in ipairs(rows or {}) do
-      if row.attention then
+      if row.attention and not row.possibleQuestion then
         needs = needs + 1
       elseif row.status == "done" then
         done = done + 1
@@ -264,12 +282,14 @@ local function controls(f, w, b, r)
   if b.detail and r then
     hint("Esc", "Back")
     hint("Enter", action(r))
-    if (b.limit or 0) > 0 then
+    if b.menu then
+      hint("↑↓", "Choose")
+    elseif (b.limit or 0) > 0 then
       hint("↑↓", "Scroll")
     end
   else
     hint("↑↓", "Move")
-    hint("Enter", "Open")
+    hint("Enter", r.possibleQuestion and "Open question" or "Open")
   end
 end
 local function roster(b, f, w, h, index)
@@ -292,6 +312,9 @@ local function roster(b, f, w, h, index)
     end
     if step == 2 then
       local activity = r.request and r.status == "Question" and r.detail[2] or r.activity
+      if r.possibleQuestion then
+        activity = "Possible question · " .. activity
+      end
       f:print(6, y + 1, muted(clip(activity or r.activity, w - 9)))
     end
     y = y + step
@@ -322,8 +345,29 @@ local function inspector(b, f, w, h, r)
       end
     end
   end
+  local page = math.max(1, h - 11)
+  b.menu = nil
   if r.request then
-    for i = 1, r.request.lines or 0 do
+    local n = r.request.choices
+    if n and not needsTerminal(r) then
+      local start = r.request.lines - n
+      -- Only use a picker if the full question and every option fit together.
+      for i = 1, start do
+        add(r.detail[i], i == 1 and bold or nil)
+      end
+      local count = #lines
+      for i = 1, n + 1 do
+        local label = i > n and "Write a reply…" or r.detail[start + i]
+        local active = i == (b.choice or 1)
+        add((active and " › " or "   ") .. label, active and candy or nil)
+      end
+      if #lines <= page and #lines == count + n + 1 then
+        b.menu = n
+      else
+        lines = {}
+      end
+    end
+    for i = 1, b.menu and 0 or r.request.lines do
       add(r.detail[i] or "", i == 1 and bold or nil)
     end
     if needsTerminal(r) then
@@ -342,11 +386,13 @@ local function inspector(b, f, w, h, r)
       add(r.activity)
     end
   else
+    if r.possibleQuestion then
+      add("Possible question · " .. r.status, lilac)
+    end
     add(r.activity, bold)
     add("Recent activity", lilac)
     history()
   end
-  local page = math.max(1, h - 11)
   b.limit = math.max(0, #lines - page)
   b.reviewUntil = r.request and b.limit or 0
   b.offset = math.min(b.offset or 0, b.limit)

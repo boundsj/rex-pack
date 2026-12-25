@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { loadConfig, saveConfig, setField } from "../../src/config.ts";
-import { reader } from "../../src/console/read.ts";
+import { boardLabel, likelyQuestion, reader } from "../../src/console/read.ts";
 import { Job } from "../../src/store.ts";
 
 test("the saved layout is independent of worker transport and can be reset", (t) => {
@@ -42,6 +42,8 @@ test("passive console observes live requests and completed reports ahead of the 
     sent_at: at,
     finished_at: null,
   });
+  assert.equal(boardLabel(job), "task");
+  assert.equal(boardLabel({ ...job, label: job.id }), "codex · job");
   const events: unknown[] = [];
   const log = (value: object) => {
     events.push({ ...value, seq: events.length + 1, at });
@@ -69,6 +71,41 @@ test("passive console observes live requests and completed reports ahead of the 
   assert.equal(read(job).model, "served");
   log({ type: "request.resolved", id: "r1", outcome: "deny", by: "pane" });
   assert.equal(read(job).attention, false);
+  const text = "Which color do you prefer for the test summary?\n- Teal\n- Orange\n- Violet";
+  assert.equal(likelyQuestion("Does the library work?"), false);
+  assert.equal(likelyQuestion("Question: Choose a color"), true);
+  log({ type: "message", nativeTurnId: "demo", text });
+  assert.equal(read(job).possibleQuestion, true);
+  assert.equal(read(job).attention, false);
+  assert.equal(read(job).status, "running");
+  assert.equal(read(job).request, undefined);
+  log({ type: "turn.steered", turn: 1, nativeTurnId: "demo", commandId: "steer" });
+  assert.equal(read(job).possibleQuestion, undefined);
+  const prompt = {
+    id: "r2",
+    seq: 7,
+    turn: 1,
+    nativeTurnId: "demo",
+    nativeId: "ask",
+    method: "ask",
+    kind: "question",
+    blocking: true,
+    title: "Choose",
+  };
+  const q = { id: "color", text: "Which color?", secret: false, options: ["Teal", "Orange", "Violet"] };
+  for (const [options, secret] of [
+    [q.options, false],
+    [["A", "A"], false],
+    [q.options, true],
+  ] as const) {
+    log({ type: "request.opened", request: { ...prompt, questions: [{ ...q, options, secret }] } });
+    const row = read(job);
+    assert.equal(row.status, "Question");
+    assert.equal(row.request?.choices, options === q.options && !secret ? 3 : undefined);
+    assert.equal(row.request?.inline, !secret);
+    assert.equal(row.possibleQuestion, undefined);
+    log({ type: "request.resolved", id: "r2", outcome: "answer", by: "pane" });
+  }
   writeFileSync(join(dir, "turns", "1", "result.md"), "Demo complete");
   log({ type: "turn.ended", turn: 1, status: "completed", report: { mtime: Date.now(), sha256: "0".repeat(64) } });
   assert.equal(read(job).status, "done");

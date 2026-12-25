@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { briefPath } from "./jobfiles.ts";
+import { briefPath, renderBrief } from "./jobfiles.ts";
 import {
   type Ctx,
   durationMs,
@@ -23,7 +23,6 @@ import {
   type ResumeResult,
   ResumeRun,
   recordStop,
-  renderBrief,
   type SentJob,
   settled,
   stopRequested,
@@ -34,7 +33,7 @@ import type { ResumeDecision } from "./resume.ts";
 import { paneState } from "./rex.ts";
 import type { Job, JobStatus } from "./store.ts";
 import { LockWaitEnded } from "./sys/locks.ts";
-import { type Transport, transportFor, transportForWorker } from "./transport.ts";
+import { consolidatedMode, type Transport, transportFor, transportForWorker } from "./transport.ts";
 import { pinCommand, resolveCommand, resolveWorker } from "./workers.ts";
 import {
   createWorktree,
@@ -64,7 +63,20 @@ export async function launch(ctx: Ctx, opts: LaunchOptions): Promise<Job> {
   const wt = opts.worktree ? createWorktree(startDir, id, worktreesRoot()) : null;
   const workdir = wt ? worktreeTarget(wt.path, wt.origin, startDir) : startDir;
   const job = newJob(ctx, worker, t, { ...opts, workdir }, id, wt);
-  writeFileSync(briefPath(job), renderBrief(opts.task, job, t.sharedReport));
+  const board = t.name === "host" && consolidatedMode(ctx);
+  if (board && !opts.label) {
+    // Keep arbitrary prompt text out of pane titles.
+    const role =
+      /\b(audit|review|research|test|inspect|count|summarize|implement|fix|debug|compare|ask|verify|check|document|explore|build|design|analyze)\b/i.exec(
+        opts.task,
+      )?.[1];
+    if (role)
+      job.label =
+        worker.name +
+        " · " +
+        (role.toLowerCase() === "ask" ? "Question" : role[0]!.toUpperCase() + role.slice(1).toLowerCase());
+  }
+  writeFileSync(briefPath(job), renderBrief(opts.task, job, t.sharedReport, board));
   ctx.store.insert(job);
   opts.created?.(job.id);
   const release = await layoutLock(ctx);

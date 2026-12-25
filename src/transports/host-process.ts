@@ -137,6 +137,7 @@ export class HostProcess extends HostChannel {
         ...(job.branch ? { branch: job.branch } : {}),
         ...(job.parent_job_id ? { parentJobId: job.parent_job_id } : {}),
         retry: worker.retry,
+        ...(this.options.consolidated ? { boardQuestions: true } : {}),
         archiveThreads: worker.archiveThreads,
         epoch: 1,
       });

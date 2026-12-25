@@ -1341,6 +1341,13 @@ for (const [method, spec] of [
   ["thread/start", {}],
   ["thread/resume", resumeSpec],
 ] as const) {
+  test(`codex: ${method} enables structured input only for board workers`, opts, async (t) => {
+    const h = harness(t, "codex", { name: "immediate", prompts: [], spec: { ...spec, boardQuestions: true } });
+    await h.session.open();
+    const params = wireFrames(h).find((frame) => frame.method === method)?.params;
+    assert.deepEqual(params?.config, { ...networkOff, "features.default_mode_request_user_input": true });
+  });
+
   test(`codex: ${method} refuses automatic review when ask is requested`, opts, async (t) => {
     const codex = { thread: { approvalsReviewer: "auto_review" } };
     const h = harness(t, "codex", { name: "immediate", prompts: [], approvals: "ask", codex, spec });

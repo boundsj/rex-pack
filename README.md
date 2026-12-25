@@ -50,7 +50,14 @@ sessions, pane transport and HTTP MCP keep their normal placement.
 
 The first structured launch starts a board and a detached service in the parent session.
 The service reads local worker event logs and updates the block. Use **↑/↓** to choose
-a worker and **Enter** to open it. Press **Enter** again to answer a question, review
+a worker and **Enter** to open it. For a single question with choices that fit in the
+pane, select an option or **Write a reply** with **↑/↓** and press **Enter** to send.
+**Possible question** flags conversational text. Use **Enter** in that worker’s
+detail view to reply. This hint never authorizes a command or marks a worker blocked.
+Consolidated Codex threads request the experimental default-mode input tool without
+changing global Codex settings. Use `-l "Audit layout"` to name a task.
+
+Press **Enter** in the detail view to answer a free-text question, review
 a command, or send a follow-up. Type `allow` or `deny` to decide a request. **Esc**
 returns to the list. Secret, multi-part or incomplete requests require the original
 worker terminal. Press **o** to show or hide it. Closing the board leaves workers

@@ -2,6 +2,13 @@
 import { z } from "zod";
 import type { ApprovalPersist, Decision, RequestDraft } from "../protocol/session.ts";
 
+export function threadConfig(boardQuestions = false) {
+  return {
+    "sandbox_workspace_write.network_access": false,
+    ...(boardQuestions ? { "features.default_mode_request_user_input": true } : {}),
+  };
+}
+
 const text = z.string();
 const optionalText = text.nullish();
 const object = z.record(text, z.unknown());

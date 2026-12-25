@@ -487,52 +487,6 @@ export function defaultStateDir(): string {
   return realpathSync(base);
 }
 
-export function renderBrief(
-  task: string,
-  job: Pick<Job, "id" | "workdir" | "job_dir" | "branch">,
-  includeModelLine: boolean,
-) {
-  const modelInstruction = includeModelLine
-    ? ` Start the report with
-a line \`Model: <your exact model ID>\` (the model you are actually running on).`
-    : "";
-  const place = job.branch
-    ? `- This directory is in a git worktree made for you alone, on branch \`${job.branch}\`. When you are
-  done, commit all your changes on that branch (do not push, merge, or switch branches). The
-  requesting agent combines your commits.`
-    : `- Other agents may be working in this directory at the same time. Change only the files your task
-  covers, and if a file you need looks like it is changing under you, say so in your report.
-- Leave git state alone unless the task says otherwise: no commit, stash, reset, checkout, branch
-  switch, or rebase. The requesting agent reviews and integrates your changes.`;
-  return `# rex-pack task ${job.id}
-
-You are a worker launched by another coding agent through rex-pack. Do the task below in
-\`${job.workdir}\`, then write your report.
-
-## Task
-
-${task.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd()}
-
-## Report (required)
-
-When you are finished, or if you cannot finish, write your complete final report as Markdown to
-this exact absolute path:
-
-    ${resultPath(job)}
-
-Put everything the requesting agent needs in that file: the answer or summary of what you did,
-files you changed, commands you ran and their outcomes, and anything left unresolved. The file
-is the only thing returned to the requester; your terminal screen is not.${modelInstruction}
-
-## Rules
-
-- Stay within the task and the directory above. Do not touch other repositories.
-${place}
-- Do not rename the Rex session or tab.
-- Write the report file last, then end your turn without asking follow-up questions.
-`;
-}
-
 /** Milliseconds from "540s", "9m", "30d", or a plain number of seconds. */
 export function durationMs(d: string): number {
   const m = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)?$/.exec(d.trim());
