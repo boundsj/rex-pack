@@ -84,7 +84,7 @@ export function configOp(
     !opts.key ||
     (action === "set" ? opts.value === undefined : opts.value !== undefined)
   ) {
-    throw new Error("usage: rex-pack config [set WORKER.FIELD VALUE | unset WORKER[.FIELD]]");
+    throw new Error("usage: rex-pack config [set KEY VALUE | unset KEY]");
   }
   const next = setField(readConfig(), opts.key, action === "set" ? opts.value : undefined);
   saveConfig(next);

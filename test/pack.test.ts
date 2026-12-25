@@ -82,6 +82,14 @@ echo '{"rex_version":"1.0.1","api_revision":31}'
     execFileSync(command, args, { cwd: root, env, encoding: "utf8", timeout: 10_000 });
   assert.equal(run(process.execPath, [hostMain, "--version"]).trim(), version);
   assert.ok(readFileSync(join(install, "docs/install.md"), "utf8").includes("rex-pack install-skill"));
+  assert.match(readFileSync(join(install, "extensions/pack/init.lua"), "utf8"), /dev\.rexpack\.board/);
+  assert.match(readFileSync(join(install, "skills/rex-pack/SKILL.md"), "utf8"), /config set layout consolidated/);
+  const layout = () => JSON.parse(run(cli, ["config"])).config.layout;
+  assert.equal(layout(), undefined);
+  run(cli, ["config", "set", "layout", "consolidated"]);
+  assert.equal(layout(), "consolidated");
+  run(cli, ["config", "unset", "layout"]);
+  assert.equal(layout(), undefined);
   run(cli, ["install-skill"]);
   for (const dir of [".agents", ".claude"]) {
     assert.equal(realpathSync(join(root, dir, "skills/rex-pack/SKILL.md")), join(install, "skills/rex-pack/SKILL.md"));

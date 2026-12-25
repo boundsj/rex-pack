@@ -19,6 +19,7 @@ export type Clock = { now(): number; sleep(ms: number): Promise<void> };
 export interface HostOptions {
   cliDecisions?: (provider: HostSpec["provider"]) => boolean;
   sendBudgetMs?: number;
+  consolidated?: boolean;
   /** The script a host pane runs; defaults to this build's host/main.js (main.ts when run from source). */
   hostEntrypoint?: string;
 }

@@ -17,6 +17,15 @@ the client resets its timer on progress and allows enough total time. Each tool 
 `send`, `resume`, `recover`, `approve`, `deny`, `answer`, `cancel`, `cleanup`, `ls`, `workers`,
 `config`, `playbooks`, `usage`, `prune`, `wt`, `stack`, plus a read-only `help` tool that returns this guide for clients without MCP resource support), so the guidance below applies with flags as arguments.
 
+**Experimental consolidated mode (opt in on request).** Each worker gets a pane by
+default. On the Rex session host, check `rex-pack doctor --json` for `nativeBoard: true`.
+If unavailable, explain the pane fallback and check the README’s custom block setup
+for `extensions/pack`. When available, run `rex-pack config set layout consolidated`
+or use the stdio MCP `config` tool with
+`{"action":"set","key":"layout","value":"consolidated"}`. Verify `config.layout`
+with `rex-pack config`. New structured launches share a board on the right.
+Use `rex-pack config unset layout` to restore the default before downgrading.
+
 **Worker placement for all playbooks.** Discover the calling pane automatically. Keep Rex
 identifiers internal. Never ask the user for IDs or present a pane picker.
 
@@ -52,7 +61,10 @@ identifiers internal. Never ask the user for IDs or present a pane picker.
    Reuse that parent for every worker. Stdio retains its startup ownership. Check returned
    worker blocks with `rex -s "$session" block inspect "$worker" --json` and verify with
    `rex session inspect "$session" --json` that workers stack on the right in the parent's
-   window. Stop on mismatch. Only open a tab or separate session when requested.
+   window by default. With `layout: consolidated`, a structured worker can instead have
+   `placement: detached` in the target session with the rex-pack Workers console in the
+   parent window. Press o to show or hide a worker. Without the native block, workers open in ordinary panes.
+   Stop on mismatch. Only open a tab or separate session when requested.
 
 For external HTTP MCP clients without a Rex pane, the first untargeted launch opens
 an on-demand Rex session, and replies carry its `session_id` and `session_label`. `launch`, `run`,

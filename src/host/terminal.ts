@@ -317,6 +317,23 @@ export class Terminal {
 
   private dispatchLine(line: string, bound: PendingRequest | null) {
     const { host } = this;
+    // A human typed this in the board. Bind the line to the displayed request
+    // even if the provider withdrew it while input was in flight.
+    if (line.startsWith("/pack-answer ")) {
+      const match = /^\/pack-answer (r[0-9]+) (\d+) (.+)$/.exec(line);
+      if (!match || !bound || bound.id !== match[1] || bound.seq !== Number(match[2]) || this.shown !== bound)
+        throw new Error("The selected request is no longer displayed.");
+      const answer: unknown = JSON.parse(match[3]!);
+      if (typeof answer !== "string" || !answer.trim()) throw new Error("Invalid board answer");
+      if (bound.kind === "question") {
+        const question = bound.questions?.[0];
+        if (!question || question.secret || bound.questions?.length !== 1)
+          throw new Error("Answer this question directly in the terminal.");
+        return host.decide(bound.id, bound.seq, { kind: "answer", answers: { [question.id]: answer } }, "pane");
+      }
+      if (answer !== "allow" && answer !== "deny") throw new Error("Type allow or deny");
+      return host.decide(bound.id, bound.seq, { kind: answer === "allow" ? "approve" : "deny" }, "pane");
+    }
     const trimmed = line.trim();
     if (bound?.kind === "question" && bound.questions?.length) {
       const visible = host.visibleRequests().some((request) => request.id === bound.id);

@@ -24,6 +24,15 @@ For MCP changes, also read [docs/http-mcp.md](docs/http-mcp.md). Run the
 - Use `.agent-artifacts/<branch-or-task>/` at the repo root as a git-ignored scratchpad for notes,
   experiments, logs, and screenshots. Never commit it; move anything worth keeping into the repo.
 
+## Experimental worker board
+
+Keep pane-per-worker as the default. When asked to enable consolidated mode, follow
+[the custom block setup](README.md#native-worker-board-experimental) on the Rex
+server host. Check `rex-pack doctor --json` for `nativeBoard: true`, run
+`rex-pack config set layout consolidated`, then verify with `rex-pack config`.
+Use `rex-pack config unset layout` to restore the default. If support is missing,
+report the pane fallback and leave the server running.
+
 ## Rex compatibility
 
 - Support the current stable Rex Server. For new Rex APIs, check the advertised method and

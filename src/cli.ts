@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
 import { z } from "zod";
 import { Approvals, loadConfig } from "./config.ts";
+import { consoleCommand } from "./console/open.ts";
 import { doctor, formatDoctor } from "./doctor.ts";
 import { SKILL, skillLinks } from "./install.ts";
 import { runInstallCli } from "./install-cli.ts";
@@ -40,14 +41,11 @@ const HELP_DOC: HelpDoc = {
   sections: [
     {
       title: "Workers",
-      note: "launch/run: stack right of parent. --session ID_OR_LABEL [--block block:UUID | --tab] or --new-session",
+      note: "launch/run: stack right of parent by default. --session ID_OR_LABEL [--block block:UUID | --tab] or --new-session",
       entries: [
+        cmd("console", "[--session SESSION --block PARENT]", "Open or locate the shared worker console."),
         cmd("workers", "[--check]", "List workers and models (--check probes sign-in and Claude readiness)."),
-        cmd(
-          "launch",
-          "-w WORKER (-t TASK | -f FILE) [flags]",
-          "Open a worker pane, print job JSON (-d, -m, -e, --worktree, --trust).",
-        ),
+        cmd("launch", "-w WORKER (-t TASK | -f FILE) [flags]", "Start a worker and print job JSON."),
         cmd("run", "-w WORKER (-t TASK | -f FILE) [--keep]", "Launch, wait, print report, close pane."),
         cmd(
           "wait",
@@ -100,7 +98,7 @@ const HELP_DOC: HelpDoc = {
     {
       title: "Config, Playbooks & MCP",
       entries: [
-        cmd("config", "[set W.FIELD VAL | unset W[.FIELD]]", "Show or edit worker and retry defaults."),
+        cmd("config", "[set KEY VALUE | unset KEY]", "Set layout panes|consolidated, worker and retry defaults."),
         cmd(
           "playbooks",
           "[--json] [--no-color] [--ascii]",
@@ -407,7 +405,7 @@ const COMMANDS: Record<string, Command> = {
   update: command(LOCAL, (io, _, raw) =>
     runUpdate(raw, { ...io, service: refreshService, env: io.deps.env, update: io.deps.update }),
   ),
-  config: command({ ...LOCAL, usage: "config [set WORKER.FIELD VALUE | unset WORKER[.FIELD]]" }, (io, _, raw) => {
+  config: command({ ...LOCAL, usage: "config [set KEY VALUE | unset KEY]" }, (io, _, raw) => {
     const [sub, key, ...value] = raw;
     if (sub !== undefined && sub !== "set" && sub !== "unset") throw io.usageError();
     const input = { ...(key !== undefined ? { key } : {}), ...(value.length ? { value: value.join(" ") } : {}) };
@@ -442,6 +440,9 @@ const COMMANDS: Record<string, Command> = {
       if (sub !== "remove" || !name || extra.length) throw io.usageError();
       return io.print(ops.playbooksOp("remove", { ...playbookOpts(io), name, global: values.global === true }));
     },
+  ),
+  console: command({ ...LOCAL, options: { session: S, block: S } }, async (io, { values }) =>
+    io.print(await consoleCommand(values.session, values.block)),
   ),
   launch,
   run,

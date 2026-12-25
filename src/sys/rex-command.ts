@@ -45,8 +45,11 @@ export function run(args: string[], input?: string, opts: RunOptions = {}): Prom
 }
 
 /** Missing methods are distinct from transport failures. Only confirmed support enables a fast path. */
-export async function probeTerminal(method: terminal.TerminalMethod, opts: RunOptions): Promise<boolean | undefined> {
-  const name = terminal.methodName(method);
+export async function probeMethod(
+  name: string,
+  supports: (reply: unknown) => boolean | undefined,
+  opts: RunOptions,
+): Promise<boolean | undefined> {
   const r = await run(["api", "describe", name, "--json", "--autostart=false"], undefined, {
     timeoutMs: 5000,
     ...opts,
@@ -54,11 +57,14 @@ export async function probeTerminal(method: terminal.TerminalMethod, opts: RunOp
   if (r.code === 3 && r.stderr.includes(`API method "${name}" not found`)) return false;
   if (r.code !== 0) return undefined;
   try {
-    return terminal.supports(method, JSON.parse(r.stdout));
+    return supports(JSON.parse(r.stdout));
   } catch {
     return undefined;
   }
 }
+
+export const probeTerminal = (method: terminal.TerminalMethod, opts: RunOptions): Promise<boolean | undefined> =>
+  probeMethod(terminal.methodName(method), (reply) => terminal.supports(method, reply), opts);
 
 const version = z.object({
   rex_version: z

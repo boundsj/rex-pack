@@ -63,7 +63,11 @@ export interface Transport {
 
 const TRANSPORTS = {
   pane: (ctx: Ctx) => PaneTransport.for(ctx),
-  host: (ctx: Ctx) => new HostTransport(ctx.rex, ctx.stateDir, ctx.hostOptions),
+  host: (ctx: Ctx) =>
+    new HostTransport(ctx.rex, ctx.stateDir, {
+      ...ctx.hostOptions,
+      consolidated: ctx.config.layout === "consolidated" && ctx.cwd !== null && !ctx.rex.workerTab,
+    }),
 } satisfies Record<Job["transport"], (ctx: Ctx) => Transport>;
 
 const JOB_TRANSPORT = { structured: "host", pane: "pane" } as const satisfies Record<
