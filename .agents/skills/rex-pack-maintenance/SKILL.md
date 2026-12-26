@@ -47,7 +47,9 @@ and continue independent checks.
   With permission, the repo's CI workflow can run on a reviewed branch with
   `full_suite: true`. Confirm the run SHA matches the PR head.
   Run `npm ci`, `npm run check`, `npm test` and `npm run test:pack` in
-  order. The default CI gate covers only part of this. If unsafe or unavailable,
+  order. The default CI gate covers only part of this. Eligible Dependabot
+  auto-merge runs `npm test` and `npm run test:pack` on the PR head before
+  arming; still verify hand-reviewed heads in isolation. If unsafe or unavailable,
   report the missing checks. Compare failures and skips with the base. Keep
   the first failure, investigate timing issues and rerun affected cases.
 
