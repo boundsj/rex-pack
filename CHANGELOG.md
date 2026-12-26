@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
 - Opt in to the experimental Rex custom block with `rex-pack config set layout consolidated`.
   Compatible local servers get automatic plugin setup. Pane-per-worker remains the default.
