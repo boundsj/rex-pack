@@ -17,8 +17,14 @@ the client resets its timer on progress and allows enough total time. Each tool 
 `send`, `resume`, `recover`, `approve`, `deny`, `answer`, `cancel`, `cleanup`, `ls`, `workers`,
 `config`, `playbooks`, `usage`, `prune`, `wt`, `stack`, plus a read-only `help` tool that returns this guide for clients without MCP resource support), so the guidance below applies with flags as arguments.
 
-**Experimental consolidated mode (opt in on request).** Each worker gets a pane by
-default. On the Rex session host, run `rex-pack config set layout consolidated`
+## Consolidated worker board (experimental)
+
+> [!IMPORTANT]
+> Each worker gets a pane by default. Enable the shared board only on request.
+> It uses [Rex custom blocks](https://www.superlogical.com/rex/changelog#server-1.1.0-preview.2)
+> and changes the host’s Lua configuration.
+
+On the Rex session host, run `rex-pack config set layout consolidated`
 or use the stdio MCP `config` tool with
 `{"action":"set","key":"layout","value":"consolidated"}`. On supported servers this
 installs the bundled plugin and reloads Rex configuration. Verify `config.layout`
@@ -30,9 +36,12 @@ separate ownership. For those jobs filter `rex-pack ls --all` by the returned jo
 Give each worker a short task label (CLI -l or MCP label), e.g. “Audit layout”.
 When a task requires user input, prefer a single structured question with distinct
 choices. A possible question is ordinary text. Reply with send, never approve it.
-Use `rex-pack config unset layout` to restore the default before downgrading.
+Switch back with `rex-pack config set layout panes`. Before downgrading, remove the
+setting with `rex-pack config unset layout`.
 
-**Worker placement for all playbooks.** Discover the calling pane automatically. Keep Rex
+## Worker placement for all playbooks
+
+Discover the calling pane automatically. Keep Rex
 identifiers internal. Never ask the user for IDs or present a pane picker.
 
 1. Outside Rex, external HTTP MCP clients omit placement for the on-demand session

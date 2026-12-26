@@ -24,14 +24,19 @@ For MCP changes, also read [docs/http-mcp.md](docs/http-mcp.md). Run the
 - Use `.agent-artifacts/<branch-or-task>/` at the repo root as a git-ignored scratchpad for notes,
   experiments, logs, and screenshots. Never commit it; move anything worth keeping into the repo.
 
-## Experimental worker board
+## Consolidated worker board (experimental)
 
-Keep pane-per-worker as the default. When asked to enable consolidated mode, follow
+> [!IMPORTANT]
+> Keep pane-per-worker as the default. Enable consolidated mode only when requested.
+> This uses [Rex custom blocks](https://www.superlogical.com/rex/changelog#server-1.1.0-preview.2)
+> and changes the host’s Lua configuration.
+
+Follow
 [the custom block setup](README.md#native-worker-board-experimental) on the Rex
 server host. Run `rex-pack config set layout consolidated` to install the bundled Lua
 plugin and reload Rex configuration on a compatible server. Verify `nativeBoard: true`
 with `rex-pack doctor --json` and the saved layout with `rex-pack config`.
-Use `rex-pack config unset layout` to restore the default. If support is missing,
+Use `rex-pack config set layout panes` to switch back and `rex-pack config unset layout` before a downgrade. If support is missing,
 report the pane fallback and leave the server running.
 
 ## Rex compatibility

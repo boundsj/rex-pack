@@ -17,44 +17,56 @@
 
 ## Native worker board (experimental)
 
-By default, each worker opens in its own pane. Opt in to keep typing in your
-current pane while structured workers share one board in a split on the right.
+> [!TIP]
+> **New in rex-pack 1.1.0**. Keep typing in your current pane while structured
+> workers share a single board on the right. Ask your agent to “enable consolidated
+> mode for rex-pack” or run the commands below. Each worker still gets its own pane
+> by default.
 
-**This integration is experimental and tracks Rex’s custom blocks API.** We tested
-the board on Rex Server 1.1.0-preview.4 with Claude, Codex and AGY. rex-pack checks
-the capabilities advertised by the CLI and server. Check again after Rex updates.
+The board uses [Rex’s experimental Lua custom blocks](https://www.superlogical.com/rex/changelog#server-1.1.0-preview.2).
+The bundled plugin registers a [block](https://www.superlogical.com/rex/docs/what-is-rex#sessions-windows-and-blocks)
+with `rex.block_type` and draws the worker list, details and reply controls with
+`rex.tui`. Workers run in the background, so opening a worker and going back to
+the list keeps you in the same pane.
 
-On the machine running the Rex session, use these commands from the same build.
-From a source checkout, run `npm ci` and `npm run build` first and substitute
-`node dist/cli.js` for `rex-pack`.
+### Enable consolidated mode
+
+Run these commands on the machine hosting your Rex session.
 
 ```sh
 rex-pack config set layout consolidated
 rex-pack doctor
 ```
 
-Look for **Native board  Available**. The opt-in command installs the bundled Lua
-module at `~/.config/rex/pack/init.lua`, registers it in Rex’s `init.lua`, checks
-the configuration and reloads it without restarting the server. npm installation
-alone leaves Rex untouched. Rerun the opt-in command after upgrading to refresh
-a managed copy. rex-pack preserves local edits and reports conflicting modules.
-For custom paths, install `extensions/pack` alongside your Rex config, add
+Look for **Native board  Available**. We tested Rex Server `1.1.0-preview.4`
+with Claude, Codex and AGY. rex-pack checks the capabilities of your Rex CLI
+and server. If the board is unavailable, new workers open in ordinary panes.
+Rerun the opt-in command after updating Rex.
+
+The command installs the bundled Lua module at `~/.config/rex/pack/init.lua`,
+registers it in Rex’s `init.lua`, checks the configuration and reloads it without
+restarting the server. Installing the npm package alone leaves Rex untouched.
+Rerun the command after upgrading rex-pack to refresh a managed copy. Local edits
+are preserved. Switch back with `rex-pack config set layout panes`. This affects
+new launches and leaves the plugin installed.
+
+<details>
+<summary>Source checkouts, custom configuration and compatibility</summary>
+
+From a checkout run `npm ci` and `npm run build`, then substitute `node dist/cli.js`
+for `rex-pack`. Start stdio MCP from the same build. For custom paths, install
+`extensions/pack` alongside your Rex config, add
 `rex.plugin { name = "pack", module = "pack" }` once, then run `rex config check`
 and `rex config reload`.
 
-On unsupported servers the preference is saved and workers use ordinary panes.
-Rerun the opt-in command after updating Rex. Switch back with
-`rex-pack config set layout panes`. This affects new launches and leaves the
-plugin installed. Before downgrading to a build without this setting, run
-`rex-pack config unset layout` with the new CLI.
+Explicit tabs, new sessions, pane transport and HTTP MCP keep their normal placement.
+If a launch receipt is lost, check the session before retrying. The worker may
+already be running. Before downgrading to a build without the layout setting,
+run `rex-pack config unset layout` with the new CLI.
 
-You can also ask your agent to “check native board support and enable consolidated
-mode for rex-pack.” If using stdio MCP, start it from the same build as the CLI.
+</details>
 
-If the block, placement APIs or board service are unavailable before a launch,
-rex-pack opens the worker in a normal pane. If a launch receipt is lost, check the
-session before retrying. The worker may already be running. Explicit tabs, new
-sessions, pane transport and HTTP MCP keep their normal placement.
+### Navigate the board
 
 The first structured launch starts a board and a detached service in the parent session.
 The service reads local worker event logs and updates the block. Use **↑/↓** to choose
