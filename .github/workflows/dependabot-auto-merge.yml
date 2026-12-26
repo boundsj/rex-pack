@@ -1,8 +1,11 @@
 name: Dependabot auto-merge
 
 # Arms GitHub auto-merge for low-risk Dependabot PRs. GitHub then merges only after
-# the required checks on main pass. Everything this rule does not match stays open
-# for the weekly maintenance review (see .agents/skills/rex-pack-maintenance/SKILL.md).
+# the required checks on main pass. The required check is the Ubuntu fast gate, which
+# does not run `npm test` or `npm run test:pack`. Eligible updates therefore run that
+# full suite on the PR head here, and auto-merge is armed only after it passes.
+# Everything this rule does not match stays open for the weekly maintenance review
+# (see .agents/skills/rex-pack-maintenance/SKILL.md).
 #
 # Auto-merged: npm minor and patch updates, including indirect security fixes.
 # Left for review: majors, @anthropic-ai/claude-agent-sdk (0.x, and the install hint in
@@ -14,16 +17,23 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
-  auto-merge:
+  decide:
+    name: decide eligibility
     # Only PRs that Dependabot opened and last pushed to. A human push to the branch
     # runs this as that person and is skipped.
     if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+      pull-requests: read
+    outputs:
+      eligible: ${{ steps.rule.outputs.eligible }}
     steps:
       - id: meta
         uses: dependabot/fetch-metadata@v3
@@ -56,8 +66,37 @@ jobs:
             echo "eligible=true" >> "$GITHUB_OUTPUT"
           fi
 
+  full-suite:
+    name: full suite (ubuntu)
+    needs: decide
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' && needs.decide.outputs.eligible == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26.15.1
+          cache: npm
+      - run: npm ci --engine-strict
+      - run: npm test && npm run test:pack
+
+  auto-merge:
+    name: auto-merge
+    needs: [decide, full-suite]
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' && needs.decide.outputs.eligible == 'true' && needs.full-suite.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
       - name: Require CI to gate merges into main
-        if: steps.rule.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -78,7 +117,6 @@ jobs:
           fi
 
       - name: Arm auto-merge
-        if: steps.rule.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}

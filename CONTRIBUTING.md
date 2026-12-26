@@ -173,6 +173,8 @@ checks that it fails with the right rule and file.
 [GitHub Actions](.github/workflows/ci.yml) runs the required fast Ubuntu checks on pull requests
 and pushes to `main`. You can also run the full Linux suite manually with `workflow_dispatch`
 and `full_suite: true`. CI does not run macOS or live tests.
+[Dependabot auto-merge](.github/workflows/dependabot-auto-merge.yml) runs `npm test` and
+`npm run test:pack` on an eligible pull request head before arming auto-merge.
 
 Use [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). Report the platform,
 checks run, failures and any missing macOS or live verification.
