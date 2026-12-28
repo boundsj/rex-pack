@@ -176,13 +176,20 @@ export function hasProjectHooks(provider: ProviderId, workdir: string, configHom
 
 type WorkerSettings = Pick<HostSpec, "provider" | "workdir" | "configDirEnv" | "configHome">;
 
+const resolveConfigDir = (provider: ProviderId, value: string) => {
+  const { expandConfigDirHome }: ProviderDescriptor = PROVIDERS[provider];
+  return resolve(expandConfigDirHome ? expandHome(value) : value);
+};
+
 const configHomeFor = (provider: ProviderId, configDirEnv: string | null) =>
-  resolve(configDirEnv ? expandHome(configDirEnv) : join(homedir(), PROVIDERS[provider].configDirectory));
+  configDirEnv
+    ? resolveConfigDir(provider, configDirEnv)
+    : resolve(join(homedir(), PROVIDERS[provider].configDirectory));
 
 export function workerSettings(provider: ProviderId, workdir: string): WorkerSettings {
   const { configDirEnv: variable }: ProviderDescriptor = PROVIDERS[provider];
   const configDir = variable ? process.env[variable] : undefined;
-  const configDirEnv = configDir ? resolve(expandHome(configDir)) : (configDir ?? null);
+  const configDirEnv = configDir ? resolveConfigDir(provider, configDir) : (configDir ?? null);
   const configHome = configHomeFor(provider, configDirEnv);
   return { provider, workdir, configDirEnv, configHome };
 }

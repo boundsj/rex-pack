@@ -19,11 +19,11 @@ const stateSchema = z.looseObject({
   model: z.looseObject({ id, provider: z.string().optional() }).nullable().optional(),
   thinkingLevel: z.string().optional(),
 });
-const MIN_PI_VERSION = [0, 80, 4] as const;
+const MIN_PI_VERSION = [1, 1, 0] as const;
 const MIN_PI_VERSION_LABEL = MIN_PI_VERSION.join(".");
 const promptAckSchema = z.looseObject({ disposition: z.enum(["started", "queued", "handled"]) });
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
-const VERSION_LINE = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+][^\s]*)?$/;
+const VERSION_LINE = /^v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const MAX_PROBE_BYTES = 64 * 1024;
 const LABEL = "Pi";
 
@@ -148,7 +148,7 @@ export class PiSession implements ProviderSession {
     } catch (error) {
       if (this.active !== turn) return;
       this.proc?.closeAfterFault();
-      throw classifyPiError(error);
+      throw new ProviderFailure(classifyPiError(error));
     }
     if (this.active !== turn || !this.proc?.usable) return;
     try {
@@ -156,7 +156,7 @@ export class PiSession implements ProviderSession {
     } catch (error) {
       if (this.active !== turn) return;
       this.proc?.closeAfterFault();
-      throw classifyPiError(error);
+      throw new ProviderFailure(classifyPiError(error));
     }
   }
 
@@ -450,10 +450,10 @@ function unverifiablePiVersion(): ProviderFailure {
   });
 }
 
-function unsupportedPiVersion(major: number, minor: number, patch: number): ProviderFailure {
+function unsupportedPiVersion(version: string): ProviderFailure {
   return new ProviderFailure({
     class: "provider",
-    message: `Pi ${major}.${minor}.${patch} is too old for structured RPC (need >= ${MIN_PI_VERSION_LABEL} for --no-approve and agent_settled). Update Pi or run \`rex-pack config set pi.transport pane\`.`,
+    message: `Pi ${version} is too old for structured RPC (need >= ${MIN_PI_VERSION_LABEL} for --no-approve and native RPC). Update Pi or run \`rex-pack config set pi.transport pane\`.`,
     code: "pi_unsupported_version",
     retryable: false,
   });
@@ -461,25 +461,26 @@ function unsupportedPiVersion(major: number, minor: number, patch: number): Prov
 
 type Version = readonly [number, number, number];
 
-function isVersionAtLeast(version: Version, min: Version): boolean {
+function isVersionAtLeast(version: Version, prerelease: boolean, min: Version): boolean {
   for (let i = 0; i < min.length; i++) {
     if (version[i]! !== min[i]!) return version[i]! > min[i]!;
   }
-  return true;
+  return !prerelease;
 }
 
 function checkPiVersionOutput(stdout: Buffer[]): ProviderFailure | undefined {
-  const line = Buffer.concat(stdout)
+  const lines = Buffer.concat(stdout)
     .toString("utf8")
     .split(/\r?\n/)
     .map((entry) => entry.trim())
-    .find((entry) => entry.length > 0);
-  const match = line ? VERSION_LINE.exec(line) : null;
+    .filter((entry) => entry.length > 0);
+  const match = lines.length === 1 ? VERSION_LINE.exec(lines[0]!) : null;
   if (!match) return unverifiablePiVersion();
   const [major, minor, patch] = [Number(match[1]), Number(match[2]), Number(match[3])];
-  return isVersionAtLeast([major, minor, patch], MIN_PI_VERSION)
+  const prerelease = match[4] ?? "";
+  return isVersionAtLeast([major, minor, patch], prerelease.length > 0, MIN_PI_VERSION)
     ? undefined
-    : unsupportedPiVersion(major, minor, patch);
+    : unsupportedPiVersion(`${major}.${minor}.${patch}${prerelease}`);
 }
 
 function errorMessage(value: unknown, fallback: string): string {

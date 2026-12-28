@@ -26,6 +26,8 @@ export interface ProviderDescriptor {
   label: string;
   /** The variable that moves the CLI's config folder; the host sets or clears it to match the worker. */
   configDirEnv?: string;
+  /** Whether the CLI expands a leading `~` in `configDirEnv`. */
+  expandConfigDirHome?: boolean;
   /** The CLI's config folder under the home folder. */
   configDirectory: string;
   /** "none" for an agent that never asks whether a folder is trusted, so there is nothing to record. */
@@ -221,6 +223,7 @@ export const PROVIDERS = {
   pi: {
     label: PROVIDER_LABELS.pi,
     configDirEnv: "PI_CODING_AGENT_DIR",
+    expandConfigDirHome: true,
     configDirectory: ".pi/agent",
     folderTrust: "none",
     cliDecisions: false,

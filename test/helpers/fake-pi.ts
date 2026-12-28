@@ -6,15 +6,15 @@ import { createInterface } from "node:readline";
 
 const [scenario = "turn", report] = process.argv.slice(2);
 if (process.argv.includes("--version")) {
-  if (scenario === "old-version") {
-    process.stdout.write("0.78.0\n");
-    process.exit(0);
-  }
-  if (scenario === "unknown-version") {
-    process.stdout.write("pi dev-build\n");
-    process.exit(0);
-  }
-  process.stdout.write("1.12.0\n");
+  const versionOutput: Record<string, string> = {
+    "old-version": "0.78.0\n",
+    "pre-110-version": "1.0.9\n",
+    "prerelease-min-version": "1.1.0-rc.1\n",
+    "min-version": "1.1.0\n",
+    "multiline-version": "1.12.0\nextra output\n",
+    "unknown-version": "pi dev-build\n",
+  };
+  process.stdout.write(versionOutput[scenario] ?? "1.12.0\n");
   process.exit(0);
 }
 const sessionId = "pi-fake-session";

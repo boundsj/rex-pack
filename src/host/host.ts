@@ -487,7 +487,7 @@ class Host {
   readonly ctrlC = (): void => {
     this.ui.interrupted();
     const turn = this.active;
-    const report = (error: unknown) => this.ui.commit(`${safeText(String(error))}\n`);
+    const report = (error: unknown) => this.ui.commit(`${safeText(failureOf(error, "provider").message)}\n`);
     if (!turn && this.retry.waiting) {
       try {
         this.retry.end(this.retry.waiting, "interrupted");

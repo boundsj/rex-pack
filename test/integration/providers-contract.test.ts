@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, join } from "node:path";
+import { basename, delimiter, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { type TestContext, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -2024,8 +2024,14 @@ test("pi: interrupt clears the queue before aborting (the fake aborts without a 
   assert.equal(end.status, "interrupted", JSON.stringify(end));
 });
 
-for (const scenario of ["old-version", "unknown-version"] as const) {
-  test(`pi: ${scenario} fails open with pi_unsupported_version before spawning`, opts, async (t) => {
+for (const scenario of [
+  "old-version",
+  "pre-110-version",
+  "prerelease-min-version",
+  "multiline-version",
+  "unknown-version",
+] as const) {
+  test(`pi: ${scenario} fails closed with pi_unsupported_version before spawning`, opts, async (t) => {
     const h = harness(t, "pi", { name: scenario, prompts: [] });
     await assert.rejects(h.session.open(), {
       code: "pi_unsupported_version",
@@ -2037,6 +2043,11 @@ for (const scenario of ["old-version", "unknown-version"] as const) {
     );
   });
 }
+
+test("pi: stable 1.1.0 minimum version is accepted", opts, async (t) => {
+  const h = harness(t, "pi", { name: "min-version", prompts: [] });
+  assert.equal((await h.session.open()).model, "fake-model");
+});
 
 test("pi: --version preflight probe runs in tmpdir rather than workdir", opts, async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-contract-pi-probe-")));
@@ -2114,6 +2125,19 @@ test("pi: PI_CODING_AGENT_DIR handles home-relative, absolute, and unset values"
   }
 });
 
+test("claude: tilde CLAUDE_CONFIG_DIR agrees between workerSettings and claudePaneCommand", opts, (t) => {
+  setEnv(t, "CLAUDE_CONFIG_DIR", "~/review-profile");
+  const d = dirs(t, "claude");
+  const settings = workerSettings("claude", d.workdir);
+  const expected = resolve("~/review-profile");
+  assert.equal(settings.configDirEnv, expected);
+  assert.equal(settings.configHome, expected);
+  const pane = PROVIDERS.claude.panePreflight!("claude", [], join(d.root, "report.json"));
+  const entryIndex = pane.args.findIndex((arg) => arg.includes("claude-pane."));
+  assert.ok(entryIndex >= 0, "pane preflight includes claude-pane entry");
+  assert.equal(JSON.parse(pane.args[entryIndex + 1]!), settings.configDirEnv);
+});
+
 for (const [scenario, expectedText] of [
   ["retry-recover", "recovered after retry"],
   ["overflow-recover", "recovered after compaction"],
@@ -2136,7 +2160,12 @@ test("pi: interrupt retires the session without aborting when clear_queue fails"
   const h = harness(t, "pi", { name: "clear-queue-fail", prompts: ["slow"] });
   await h.session.open();
   await startLive(h, { name: "clear-queue-fail", prompts: ["slow"] });
-  await assert.rejects(h.session.interrupt());
+  await assert.rejects(h.session.interrupt(), (error: unknown) => {
+    assert.ok(error instanceof Error, "interrupt failure is an Error instance");
+    assert.doesNotMatch(String(error), /\[object Object\]/);
+    assert.match(error.message, /queue busy/);
+    return true;
+  });
   assert.equal(h.session.isUsable?.() ?? false, false);
   const exited = await until(() => h.events.find((e) => e.type === "exited"), "exited event");
   assert.notEqual(exited.code, 67);
@@ -2151,7 +2180,12 @@ test("pi: interrupt retires the session as transport without aborting when clear
   );
   await h.session.open();
   await startLive(h, { name: "clear-queue-timeout", prompts: ["slow"] });
-  await assert.rejects(h.session.interrupt(), { class: "transport" });
+  await assert.rejects(h.session.interrupt(), (error: unknown) => {
+    assert.ok(error instanceof Error, "interrupt timeout is an Error instance");
+    assert.equal((error as { class?: unknown }).class, "transport");
+    assert.doesNotMatch(String(error), /\[object Object\]/);
+    return true;
+  });
   assert.equal(h.session.isUsable?.() ?? false, false);
   const exited = await until(() => h.events.find((e) => e.type === "exited"), "exited event");
   assert.notEqual(exited.code, 67);
