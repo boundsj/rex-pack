@@ -3,6 +3,21 @@
 `npm test` uses scripted fakes. The live suite uses the real Rex Server and signed-in CLIs.
 It never runs in CI.
 
+## Pi native RPC and Claude live check · 2026-12-28
+
+macOS arm64, Node v26.15.1, clean checkout at `37fe33b` (PR #104). Matching Rex CLI and
+server 1.1.0-preview.4 (API 69) with `layout: consolidated` (`boardSetup: true`,
+`nativeBoard: true`, active capture, atomic submit, detached placement). Ran
+`REX_PACK_LIVE=1 npm run test:live -- --workers pi-inkling,claude` from a placed parent
+pane: 10 passed, 0 failed (`doctor`, `rex whoami`, `workers --check`, `usage`, plus
+`run`, `result` pane closure, and `cleanup` for both workers). Both `pi-inkling` (Pi
+`1.6.0`, structured native RPC) and `claude` ran on `transport: "host"`, produced
+reports, closed their panes, and cleaned up cleanly.
+
+Not covered in this run: `pi.transport: pane` fallback, `pi` on PATH (tested via the
+`pi-inkling` alias), stable Rex 1.0.1, `--http-mcp`, `--update-dry-run`, and the full
+compatibility matrix.
+
 ## Board opt-in and live replies · 2026-12-25
 
 macOS arm64, isolated Unix sockets and private config directories. Matching CLI and
