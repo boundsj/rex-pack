@@ -142,6 +142,27 @@ const ACP_LIMIT = /usage[_ -]?limit|rate[_ -]?limit|(?:allowance|quota) (?:is |h
 const ACP_SIGN_IN =
   /auth(?:entication|orization)?[._ -]?(?:is[._ -]?)?(?:required|failed)|not (?:logged|signed) in|unauthenticated|unauthorized|invalid api key|no api key|missing api key|api key (?:is )?(?:invalid|missing|not (?:set|configured|provided))|missing credential/i;
 
+export class PiCommandError extends Error {}
+
+const PI_LIMIT = /usage[_ -]?limit|rate[_ -]?limit|quota|\b429\b/i;
+const PI_SIGN_IN =
+  /not logged in|sign in|unauthorized|invalid api key|no api key|authentication required|authentication failed|run \/login/i;
+const PI_MODEL =
+  /model .*not found|model .*ambiguous across providers|unknown model|no models?(?: configured| available)|model .*unavailable|no model selected|unknown provider/i;
+const PI_OVERLOADED = /overloaded|\b529\b|server is busy/i;
+
+/** Pi reports failures as command errors, assistant stop reasons, and retry finals; all are message text. */
+export function classifyPiError(error: unknown): Failure {
+  const known = common(error, "Pi");
+  if (known) return known;
+  const message = error instanceof Error ? error.message : "Pi failed";
+  if (PI_LIMIT.test(message)) return usageLimit(message, null);
+  if (PI_SIGN_IN.test(message)) return fail("sign_in", "Pi sign-in is required. Run pi auth login.", null);
+  if (PI_MODEL.test(message)) return fail("model_unavailable", message, null);
+  if (PI_OVERLOADED.test(message)) return fail("overloaded", message, null, true);
+  return fail("provider", message, null);
+}
+
 export function classifyAcp(error: unknown, fallback: Class = "provider", signInHint?: string): Failure {
   const known = common(error, "ACP agent");
   if (known) return known;

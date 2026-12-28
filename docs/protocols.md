@@ -17,7 +17,7 @@ when it has neither.**
 | `grok` | ACP | `grok agent stdio` |
 | `opencode` | ACP | `opencode acp` |
 | `agy` | ACP | `agy acp` |
-| `pi` | Pane, with a Rex status extension | `pi` |
+| `pi` | Pi's native RPC protocol (LF-delimited JSON) | `pi --mode rpc` |
 
 ## ACP
 
@@ -134,10 +134,32 @@ To keep finished sessions unarchived, run `rex-pack config set claude.archiveThr
 `rex-pack config set codex.archiveThreads false`. Variants with `use: "claude"` or `use: "codex"`
 inherit that worker's setting unless they set their own `archiveThreads`.
 
+## Pi uses its native RPC protocol
+
+Pi runs as `pi --mode rpc`: LF-delimited JSON commands on stdin, responses and session events on
+stdout. rex-pack correlates commands by string id, maps `message_update`/`message_end` to text and
+message events, `tool_execution_*` to tool events, and `agent_settled` to the end of the turn. A
+prompt whose disposition is `handled` ends the turn at once instead of waiting for a run that never
+starts. Blocking extension dialogs are cancelled so an extension cannot deadlock a headless worker.
+
+Model and thinking validation follow Pi's own semantics: `--model` is a case-insensitive pattern
+(with an optional `:thinking` suffix) that Pi resolves fuzzily, and thinking levels are clamped to
+what the model supports, so rex-pack accepts what Pi applied rather than demanding an exact match.
+A model Pi cannot resolve makes Pi exit before replying; that exit surfaces as `model_unavailable`.
+
+Current capability gaps: Pi steering and post-crash turn inspection are not wired up,
+so a structured Pi job that crashes mid-turn is held rather than resumed, and no model list is
+advertised. Pi keeps its own auto-retry enabled: the host only runs auto-retry for Claude and Codex,
+so there is no double retry, but a Pi usage-limit failure ends the job even though its classification
+marks it retryable.
+
+Pi has no folder sandbox or approval prompts, so it advertises `approvals: false` and rex-pack
+refuses `approvals: ask`. Project-local Pi resources are suppressed with `--no-approve` unless the
+launch passed `--trust-hooks`. The pane app (with the Rex status extension) remains available via
+`rex-pack config set pi.transport pane`.
+
 ## The pane path
 
-Pi runs its normal app in a Rex pane. rex-pack types the brief with `rex send` and reads
-the agent's Rex program status to know when the turn is over and whether it's waiting on you. It
-works, but it knows less: an error is whatever the screen says, and a blocked worker means you look
-at its pane. Any structured worker that has a pane form (including `agy`) can be put on this path
-with `rex-pack config set WORKER.transport pane`.
+Any structured worker that has a pane form can be put on this path with
+`rex-pack config set WORKER.transport pane`. Pane workers know less: an error is whatever the
+screen says, and a blocked worker means you look at its pane.

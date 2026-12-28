@@ -16,6 +16,7 @@ import {
 import { claudePaneCommand } from "./claude-pane.ts";
 import { createCodexSession } from "./codex.ts";
 import { MuseSession } from "./muse.ts";
+import { PiSession } from "./pi.ts";
 import { asRecord, hasAgyProjectConfig } from "./shared.ts";
 
 export type AuthStatus = "signed_in" | "signed_out" | "unverified";
@@ -216,6 +217,18 @@ export const PROVIDERS = {
     // Neither ACP authenticate nor a saved connection proves OpenCode will accept a turn.
     checkAuth: async () => "unverified",
     createSession: (spec, hooks) => new AcpSession(spec, hooks, opencodeAcp),
+  },
+  pi: {
+    label: PROVIDER_LABELS.pi,
+    configDirEnv: "PI_CODING_AGENT_DIR",
+    configDirectory: ".pi/agent",
+    folderTrust: "none",
+    cliDecisions: false,
+    extraForbiddenStateRoots: noRoots,
+    scrubHostEnv: keepEnv,
+    // Pi can run local models with no sign-in, so a credential probe proves nothing.
+    checkAuth: async () => "unverified",
+    createSession: (spec, hooks) => new PiSession(spec, hooks),
   },
   muse: {
     label: PROVIDER_LABELS.muse,

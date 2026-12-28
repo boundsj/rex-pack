@@ -22,6 +22,7 @@ import { type TestContext, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { reader } from "../../src/console/read.ts";
 import { type Approvals, PROVIDER_IDS, type ProviderId } from "../../src/protocol/common.ts";
 import type { HostSpec } from "../../src/protocol/host.ts";
 import {
@@ -33,7 +34,9 @@ import {
   SteerRefused,
 } from "../../src/protocol/session.ts";
 import { ClaudeSession } from "../../src/providers/claude.ts";
+import { JsonlProcess } from "../../src/providers/jsonl-process.ts";
 import { JsonRpc, RpcError, RpcTimeoutError, RpcTransportError } from "../../src/providers/jsonrpc.ts";
+import { PiSession } from "../../src/providers/pi.ts";
 import {
   type AuthStatus,
   agyAcp,
@@ -56,6 +59,7 @@ const CLAUDE_WORKER = here("../../libexec/claude-worker");
 const FAKE_CODEX = here("../helpers/fake-codex.ts");
 const FAKE_MUSE = here("../helpers/fake-muse.ts");
 const FAKE_ACP = here("../helpers/fake-acp.ts");
+const FAKE_PI = here("../helpers/fake-pi.ts");
 
 type TurnEnd = Extract<SessionEvent, { type: "turn.ended" }>;
 type Spawned = Extract<SessionEvent, { type: "spawned" }>;
@@ -143,6 +147,8 @@ interface ProviderFake {
   /** A turn that raises approval requests. */
   approval: Scenario;
   denySkip?: string;
+  /** Set when the provider never raises approval requests at all. */
+  approvalSkip?: string;
   /** A turn that stays live until interrupted or closed. */
   blocking: Scenario;
   interruptSkip?: string;
@@ -298,6 +304,18 @@ function acpInstall(provider: "agy" | "grok" | "opencode") {
   };
 }
 
+function piInstall(_t: TestContext, d: Dirs, scenario: Scenario): Installed {
+  const args = [process.execPath, FAKE_PI, scenario.name].map(quote).join(" ");
+  return {
+    spec: { command: script(join(d.root, "pi"), [`exec ${args} "$@"`]) },
+    verdicts: () => [],
+  };
+}
+
+/** Pi session with a short prompt budget, so timeout behaviour is observable in tests. */
+const piSlowSession: ProviderDescriptor["createSession"] = (spec, hooks) =>
+  new PiSession(spec, hooks, { promptMs: 500 });
+
 const codexCommand = {
   id: 21,
   method: "item/commandExecution/requestApproval",
@@ -370,6 +388,15 @@ const FAKES: Record<ProviderId, ProviderFake> = {
     crash: "kill",
     auth: { scenario: { name: "passive", prompts: [] }, expect: "unverified" },
   },
+  pi: {
+    install: piInstall,
+    turn: { name: "turn", prompts: ["hello"] },
+    approval: { name: "turn", prompts: ["hello"] },
+    approvalSkip: "Pi RPC mode has no approval requests; extensions cannot deadlock the headless worker",
+    blocking: { name: "blocking", prompts: ["slow"] },
+    crash: { name: "exit", prompts: ["exit"] },
+    auth: { scenario: { name: "passive", prompts: [] }, expect: "unverified" },
+  },
   muse: {
     install: museInstall,
     turn: { name: "report", prompts: ["report"] },
@@ -430,6 +457,7 @@ for (const id of PROVIDER_IDS) {
       `${id}: an approval request is routed through hooks.request and its ${verdict} reaches the fake`,
       opts,
       async (t) => {
+        if (fake.approvalSkip) return t.skip(fake.approvalSkip);
         if (verdict === "deny" && fake.denySkip) return t.skip(fake.denySkip);
         const h = harness(t, id, fake.approval);
         await h.session.open();
@@ -735,6 +763,78 @@ test("RpcProcess runs onExited and fails pending calls on an unexpected exit", o
   await c.proc.close();
   assert.equal(c.exitedCalls(), 1, "onExited runs once");
   assert.equal(alive(-spawned.pgid), false);
+});
+
+// A JSONL child that emits one raw stdout chunk per scenario and reads nothing.
+const JSONL_CHILD = `
+const { spawn } = require("node:child_process");
+const [mode] = process.argv.slice(1);
+if (mode === "exit") {
+  // A descendant holds stdout open while the leader exits, the case that used to hang pending callers.
+  // The timer must stay ref'd so the descendant truly holds stdout until the group teardown kills it.
+  spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { stdio: "inherit" });
+  process.exit(7);
+}
+if (mode === "splitUtf8") {
+  const full = Buffer.from(JSON.stringify({ type: "response", id: "3", text: "\\u00e9\\u4e2d" }) + "\\n", "utf8");
+  // Split inside the multibyte character so the second chunk starts mid-codepoint.
+  process.stdout.write(full.subarray(0, full.length - 5));
+  setTimeout(() => process.stdout.write(full.subarray(full.length - 5)), 30);
+} else if (mode === "crlf") {
+  process.stdout.write('{"type":"response","id":"1","data":{}}\\r\\n');
+} else {
+  process.stdout.write(JSON.stringify({ type: "response", id: "2", text: "a\\u2028b" }) + "\\n");
+}
+process.stdin.resume();
+`;
+
+function jsonlChild(t: TestContext, mode: string) {
+  const records: unknown[] = [];
+  const faults: Error[] = [];
+  const proc = new JsonlProcess({
+    label: "Fixture jsonl",
+    command: process.execPath,
+    args: ["-e", JSONL_CHILD, mode],
+    cwd: tmpdir(),
+    env: { PATH: process.env.PATH ?? "" },
+    emit: () => undefined,
+    record: (value) => records.push(value),
+    onFault: (error) => faults.push(error),
+  });
+  t.after(() => proc.close().catch(() => undefined));
+  return { proc, records, faults };
+}
+
+test("JsonlProcess splits records on LF only: CRLF and U+2028 inside strings survive", opts, async (t) => {
+  const crlf = jsonlChild(t, "crlf");
+  await until(() => crlf.records.length === 1, "the CRLF-terminated record");
+  assert.deepEqual(crlf.records[0], { type: "response", id: "1", data: {} });
+  assert.deepEqual(crlf.faults, []);
+
+  const sep = jsonlChild(t, "lineSeparator");
+  await until(() => sep.records.length === 1, "the U+2028 record");
+  assert.deepEqual(sep.records[0], { type: "response", id: "2", text: "a\u2028b" });
+  assert.deepEqual(sep.faults, [], "U+2028 must not split a record");
+});
+
+test("JsonlProcess reassembles records split across chunks mid-codepoint", opts, async (t) => {
+  const c = jsonlChild(t, "splitUtf8");
+  await until(() => c.records.length === 1, "the reassembled record");
+  assert.deepEqual(c.records[0], { type: "response", id: "3", text: "\u00e9\u4e2d" });
+  assert.deepEqual(c.faults, []);
+});
+
+test("JsonlProcess rejects pending callers when the child exits, even with descendants on stdout", opts, async (t) => {
+  const c = jsonlChild(t, "exit");
+  await sleep(100);
+  // The child wrote nothing and exited; onFault must have run exactly once so pending callers never hang.
+  await until(() => c.faults.length > 0, "the exit fault");
+  // The descendant still holds stdout for seconds: give a spurious second fault (e.g. stdout closing
+  // later through the old path) a window to land, then require exactly one notification.
+  await sleep(200);
+  assert.equal(c.faults.length, 1, `onFault ran ${c.faults.length} times`);
+  assert.equal(c.proc.exited, true);
+  assert.equal(c.proc.usable, false);
 });
 
 // Provider-specific security perimeter and protocol edges, each against its real fake as a child process.
@@ -1797,3 +1897,298 @@ test(
     assert.equal(await transport.stop(job), "closed");
   },
 );
+
+test("pi: a handled prompt ends the turn at once instead of waiting for agent_settled", opts, async (t) => {
+  const h = harness(t, "pi", { name: "handled", prompts: ["/slash"] });
+  await h.session.open();
+  const { ends } = await run(h, { name: "handled", prompts: ["/slash"] });
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.ok(
+    h.events.some((e) => e.type === "notice" && /handled the input/.test(e.text)),
+    "a notice records the handled disposition",
+  );
+});
+
+test("pi: extension dialogs are cancelled so an extension cannot deadlock the worker", opts, async (t) => {
+  const h = harness(t, "pi", { name: "dialog", prompts: ["ask"] });
+  await h.session.open();
+  const { ends } = await run(h, { name: "dialog", prompts: ["ask"] });
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.ok(h.events.some((e) => e.type === "notice" && /Cancelled a Pi extension dialog/.test(e.text)));
+});
+
+test("pi: tool events carry kind, duration and failure status", opts, async (t) => {
+  const h = harness(t, "pi", { name: "tools", prompts: ["tools"] });
+  await h.session.open();
+  const { ends } = await run(h, { name: "tools", prompts: ["tools"] });
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  const toolEvents = h.events.filter((e) => e.type === "tool");
+  assert.equal(toolEvents.length, 4);
+  const [start, end, , failedEnd] = toolEvents as Extract<SessionEvent, { type: "tool" }>[];
+  assert.equal(start.status, "started");
+  assert.equal(start.kind, "run");
+  assert.equal(end.status, "completed");
+  assert.equal(end.durationMs, 12);
+  assert.equal(failedEnd.status, "failed");
+});
+
+test("pi: a usage-limit failure ends the turn as failed, classified retryable", opts, async (t) => {
+  const h = harness(t, "pi", { name: "retry-fail", prompts: ["limit"] });
+  await h.session.open();
+  const { ends } = await run(h, { name: "retry-fail", prompts: ["limit"] });
+  assert.equal(ends[0]?.status, "failed", JSON.stringify(ends[0]));
+  assert.equal(ends[0]?.failure?.class, "usage_limit", JSON.stringify(ends[0]?.failure));
+  assert.equal(ends[0]?.failure?.retryable, true);
+});
+
+test("pi: a bogus model that makes Pi exit before replying fails as model_unavailable", opts, async (t) => {
+  const h = harness(t, "pi", { name: "wrong-model", prompts: [], spec: { model: "bogus-model" } });
+  await assert.rejects(h.session.open(), { class: "model_unavailable" });
+});
+
+for (const scenario of ["ambiguous-model", "no-models", "unknown-provider"] as const) {
+  test(`pi: a real Pi startup failure (${scenario}) fails as model_unavailable`, opts, async (t) => {
+    const h = harness(t, "pi", { name: scenario, prompts: [] });
+    await assert.rejects(h.session.open(), { class: "model_unavailable" });
+  });
+}
+
+test("pi: a fuzzy model pattern Pi resolves is accepted", opts, async (t) => {
+  const h = harness(t, "pi", { name: "turn", prompts: [], spec: { model: "FAKE-model" } });
+  const ready = await h.session.open();
+  assert.equal(ready.model, "fake-model");
+});
+
+test("pi: a model pattern with a :thinking suffix is accepted", opts, async (t) => {
+  const h = harness(t, "pi", { name: "turn", prompts: [], spec: { model: "fake/fake-model:low" } });
+  const ready = await h.session.open();
+  assert.equal(ready.model, "fake-model");
+});
+
+test("pi: every thinking level suffix (off..max) is stripped before validation", opts, async (t) => {
+  for (const suffix of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+    const h = harness(t, "pi", { name: "turn", prompts: [], spec: { model: `fake-model:${suffix}` } });
+    const ready = await h.session.open();
+    assert.equal(ready.model, "fake-model", `suffix ${suffix}`);
+    await h.session.close();
+  }
+});
+
+test("pi: a thinking level Pi clamps is reported as effective instead of failing open", opts, async (t) => {
+  const h = harness(t, "pi", { name: "clamped-thinking", prompts: [], effort: "xhigh" });
+  const ready = await h.session.open();
+  assert.deepEqual(ready.effective, { thinkingLevel: "high", model: ready.effective?.model });
+});
+
+test("pi: a queued prompt runs normally and ends completed", opts, async (t) => {
+  const h = harness(t, "pi", { name: "queued", prompts: ["later"] });
+  await h.session.open();
+  const { ends } = await run(h, { name: "queued", prompts: ["later"] });
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+});
+
+test("pi: a failed prompt reply rejects the turn without killing the session", opts, async (t) => {
+  const h = harness(t, "pi", { name: "prompt-failure", prompts: ["boom"] });
+  await h.session.open();
+  await assert.rejects(h.start("boom"), { message: /provider exploded/ });
+  assert.equal(h.session.isUsable?.() ?? false, true, "a command failure leaves the session usable");
+});
+
+test("pi: sequential turns run on one session", opts, async (t) => {
+  const h = harness(t, "pi", { name: "turn", prompts: ["one", "two"] });
+  await h.session.open();
+  const { ends } = await run(h, { name: "turn", prompts: ["one", "two"] });
+  assert.equal(ends.length, 2);
+  assert.deepEqual(
+    ends.map((e) => e?.status),
+    ["completed", "completed"],
+  );
+});
+
+test("pi: an empty errorMessage still yields a non-empty failure", opts, async (t) => {
+  const h = harness(t, "pi", { name: "empty-error", prompts: ["x"] });
+  await h.session.open();
+  const { ends } = await run(h, { name: "empty-error", prompts: ["x"] });
+  assert.equal(ends[0]?.status, "failed");
+  assert.ok(ends[0]?.failure?.message.trim(), "failure text is not empty");
+});
+
+test("pi: interrupt clears the queue before aborting (the fake aborts without a cleared queue)", opts, async (t) => {
+  const h = harness(t, "pi", { name: "blocking", prompts: ["slow"] });
+  await h.session.open();
+  const turn = await startLive(h, { name: "blocking", prompts: ["slow"] });
+  await h.session.interrupt();
+  const end = await until(() => h.ended(turn), "turn.ended after interrupt");
+  assert.equal(end.status, "interrupted", JSON.stringify(end));
+});
+
+test("pi: a slow prompt times out as transport and retires the session", { timeout: 20_000 }, async (t) => {
+  const h = harness(t, "pi", { name: "silent", prompts: ["never"] }, piSlowSession);
+  await h.session.open();
+  await assert.rejects(h.start("never"), { class: "transport" });
+  await until(() => !h.session.isUsable?.(), "the session to be retired");
+  await assert.rejects(h.start("again"), { class: "transport" });
+});
+
+test("pi: leader exit with a descendant holding stdout still rejects pending calls", opts, async (t) => {
+  const h = harness(t, "pi", { name: "descendant", prompts: ["hang"] });
+  await h.session.open();
+  await assert.rejects(h.start("hang"), { class: "transport" });
+  await until(() => h.events.some((e) => e.type === "exited"), "the exited event");
+});
+
+test("pi: a confirm dialog is cancelled and a notify record gets no response", opts, async (t) => {
+  const h = harness(t, "pi", { name: "dialogs", prompts: ["ask"] });
+  await h.session.open();
+  const { ends } = await run(h, { name: "dialogs", prompts: ["ask"] });
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.ok(h.events.some((e) => e.type === "notice" && /confirm/.test(e.text)));
+});
+
+test(
+  "pi: spawn pins --mode rpc, a session dir under hostDir, and --no-approve unless hooks are trusted",
+  opts,
+  async (t) => {
+    for (const [trustHooks, expectNoApprove] of [
+      [false, true],
+      [true, false],
+    ] as const) {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), `rex-pack-contract-pi-`)));
+      t.after(() => rmSync(root, { recursive: true, force: true }));
+      const argvLog = join(root, "argv.txt");
+      const wrapper = script(join(root, "pi"), [
+        `printf '%s\\n' "$@" > ${quote(argvLog)}`,
+        `exec ${[process.execPath, FAKE_PI, "turn"].map(quote).join(" ")} "$@"`,
+      ]);
+      const h = harness(t, "pi", {
+        name: "turn",
+        prompts: ["hello"],
+        spec: {
+          command: wrapper,
+          hostDir: root,
+          trust: { folder: true, hooks: trustHooks, explicitHooks: trustHooks, reason: "contract" },
+        },
+      });
+      await h.session.open();
+      const args = readFileSync(argvLog, "utf8").trim().split("\n");
+      assert.equal(args[0], "--mode");
+      assert.equal(args[1], "rpc");
+      const dirIndex = args.indexOf("--session-dir");
+      assert.ok(dirIndex > 0);
+      assert.equal(args[dirIndex + 1], join(root, "pi-sessions"));
+      assert.equal(args.includes("--no-approve"), expectNoApprove);
+      await h.session.close();
+    }
+  },
+);
+
+test("pi: a structured host job runs through the real host loop and renders a board row", opts, async (t) => {
+  const repoRoot = here("../..");
+  const artifactsDir = join(repoRoot, ".agent-artifacts");
+  const artifactsExisted = existsSync(artifactsDir);
+  mkdirSync(artifactsDir, { recursive: true });
+  const state = realpathSync(mkdtempSync(join(artifactsDir, "pi-host-")));
+  const workRoot = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-pi-host-")));
+  const workdir = join(workRoot, "work");
+  const id = `pi-${randomUUID().slice(0, 8)}`;
+  const jobDir = join(state, "jobs", id);
+  const report = join(jobDir, "result.md");
+  mkdirSync(workdir, { recursive: true });
+  mkdirSync(jobDir, { recursive: true });
+
+  const piBin = script(join(workRoot, "pi"), [
+    `exec ${[process.execPath, FAKE_PI, "turn", report].map(quote).join(" ")} "$@"`,
+  ]);
+
+  const panes = new Map<string, { child: ChildProcessWithoutNullStreams; listed: boolean }>();
+  let openedCount = 0;
+  const rex: Rex = {
+    async open(o: OpenPane) {
+      openedCount++;
+      const block = `pane-${openedCount}`;
+      const child = spawn(o.command, o.args, { cwd: o.dir, env: { PATH: process.env.PATH ?? "" } });
+      panes.set(block, { child, listed: true });
+      return block;
+    },
+    status: async () => null,
+    alive: async (block) => {
+      const child = panes.get(block)?.child;
+      return !!child && child.exitCode === null && child.signalCode === null;
+    },
+    screen: async () => "",
+    type: async () => undefined,
+    key: async () => undefined,
+    close: async (block) => {
+      const pane = panes.get(block);
+      if (!pane) return;
+      pane.listed = false;
+      if (pane.child.exitCode === null && pane.child.signalCode === null) pane.child.kill("SIGHUP");
+    },
+    exists: async (block) => panes.get(block)?.listed ?? false,
+    lookup: async (block) => (panes.get(block)?.listed ? "open" : "gone"),
+    changed: async () => undefined,
+  };
+  const transport = new HostTransport(rex, state);
+  const job = Job.parse({
+    id,
+    job_dir: jobDir,
+    workdir,
+    label: id,
+    provider: "pi",
+    parent_block: "parent",
+    block_id: null,
+    model: "cli-default",
+    status: "launching",
+    detail: null,
+    created_at: new Date().toISOString(),
+    sent_at: null,
+    finished_at: null,
+    transport: "host",
+  });
+  t.after(async () => {
+    await transport.stop(job).catch(() => undefined);
+    for (const { child } of panes.values()) {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+    rmSync(state, { recursive: true, force: true });
+    rmSync(workRoot, { recursive: true, force: true });
+    if (!artifactsExisted) {
+      try {
+        rmdirSync(artifactsDir);
+      } catch {
+        // Another test or process may have created an entry concurrently.
+      }
+    }
+  });
+
+  const worker = resolveWorker("pi", { workers: { pi: { command: piBin } } });
+  assert.equal(worker.transport, "structured");
+  const launched = await transport.launch(job, {
+    worker,
+    trust: true,
+    trustHooks: false,
+    timeoutMs: 20_000,
+    anchor: "parent",
+    split: "right",
+    opened: (block) => {
+      job.block_id = block;
+    },
+  });
+  assert.equal(launched.ok, true, JSON.stringify(launched));
+  assert.equal(openedCount, 1, "the host runs in one pane");
+
+  const commandId = randomUUID();
+  const { turn } = await transport.send(job, "do the thing", commandId);
+  const outcome = await transport.wait(
+    { ...job, turn, status: "running", command_id: commandId },
+    { timeoutMs: 20_000 },
+  );
+  assert.equal(outcome.status, "done", JSON.stringify(outcome));
+  assert.equal(readFileSync(report, "utf8"), "Pi report ok: do the thing\n");
+
+  const read = reader(state);
+  const row = read({ ...job, status: "done", turn });
+  assert.equal(row.status, "done");
+  assert.ok(row.detail.join("\n").includes("Pi report ok"), JSON.stringify(row.detail));
+});

@@ -608,6 +608,13 @@ const TRUST: Record<ProviderId, TrustRow> = {
     trusted: [],
     parentTrusted: [],
   },
+  // Pi records no trust and has no hooks file; neither a saved config nor project files may count.
+  pi: {
+    save: toml("projects", 'trust_level = "trusted"'),
+    hook: touch(".pi", "extensions"),
+    trusted: [],
+    parentTrusted: [],
+  },
   muse: {
     save: json("trust.json", { decision: "trusted" }),
     hook: touch(".muse", "hooks.json"),
@@ -660,7 +667,11 @@ test("trust: every provider has a saved-trust and project-hook policy that match
     mkdirSync(project);
     assert.equal(hasProjectHooks(provider, project, home), false, `${provider} without hooks`);
     row.hook(project);
-    assert.equal(hasProjectHooks(provider, project, home), provider !== "opencode", `${provider} with hooks`);
+    assert.equal(
+      hasProjectHooks(provider, project, home),
+      !["opencode", "pi"].includes(provider),
+      `${provider} with hooks`,
+    );
   }
 });
 

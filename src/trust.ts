@@ -131,6 +131,8 @@ const POLICIES: Record<ProviderId, TrustPolicy> = {
   },
   // SAFETY: OpenCode saves no folder trust; project config is suppressed at launch unless hooks were trusted.
   opencode: { keys: (workdir) => [workdir], saved: () => false, hooks: () => false },
+  // SAFETY: Pi saves no folder trust and has no hooks file; --no-approve suppresses project resources.
+  pi: { keys: (workdir) => [workdir], saved: () => false, hooks: () => false },
   // Muse doesn't extend a repository's trust to its worktrees; rex-pack does for the parent agent's own.
   muse: {
     keys: (workdir, roots, inParent) => [workdir, ...repo(roots, inParent)],

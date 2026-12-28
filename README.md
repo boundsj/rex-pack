@@ -157,7 +157,7 @@ them kept apart? Add "each in its own worktree" to your request.
 | `grok` | Grok Build | ACP |
 | `opencode` | OpenCode | ACP (`opencode acp`) |
 | `agy` (or `neon`) | Antigravity: Google Neon and other Gemini models | ACP (`agy acp`) |
-| `pi` | Pi, with any model it's set up for, local ones included | its app, in a pane |
+| `pi` | Pi, with any model it's set up for, local ones included | its native RPC mode (`pi --mode rpc`) |
 
 **OpenCode** runs structured-only through `opencode acp`. Pick one of its `provider/model` IDs
 with `-m`; effort follows the model. Its own permission rules apply and `--approvals ask` is
@@ -269,7 +269,7 @@ errors, and "turn finished" all arrive as data. The pane still shows a live tran
 watch.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/boundsj/rex-pack/main/docs/transports.gif" alt="A rex-pack host in the worker pane talks to Claude through the Agent SDK, Codex through app-server, Muse through MSP, and Grok and OpenCode through ACP. Agents without a structured mode, agy and Pi, are driven through their app in a pane." width="100%">
+  <img src="https://raw.githubusercontent.com/boundsj/rex-pack/main/docs/transports.gif" alt="A rex-pack host in the worker pane talks to Claude through the Agent SDK, Codex through app-server, Muse through MSP, Grok and OpenCode through ACP, and Pi through its native RPC mode. Panes remain available for structured workers and for agents driven through their app." width="100%">
 </p>
 
 - **Claude, Codex, and Muse** have their own protocols, and rex-pack uses them: the Claude Agent
@@ -280,8 +280,10 @@ watch.
   both, uses its own MSP: through ACP, Muse's reasoning effort can't be set. OpenCode is driven
   only through ACP (`opencode acp`); rex-pack has no OpenCode pane mode. `agy` defaults to `agy acp`
   and keeps its pane mode available via `rex-pack config set agy.transport pane`.
-- **Pi** doesn't have a mode rex-pack uses yet, so rex-pack types into its app in a pane and follows
-  its Rex status.
+- **Pi** runs through its native RPC mode (`pi --mode rpc`), so structured Pi jobs appear on the
+  consolidated board like every other host worker. The pane app stays available via
+  `rex-pack config set pi.transport pane`. Pi has no approval prompts, so `--approvals ask` is
+  refused, and extension dialogs are cancelled rather than blocking a headless worker.
 
 More detail: [how it works](https://github.com/boundsj/rex-pack/blob/main/docs/how-it-works.md) and
 [which protocol each agent uses, and why](https://github.com/boundsj/rex-pack/blob/main/docs/protocols.md).

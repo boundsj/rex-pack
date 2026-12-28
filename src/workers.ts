@@ -174,6 +174,7 @@ const specs: Record<string, Spec> = {
   opencode: { label: "OpenCode", structured: "opencode", structuredOnly: true, modelFlag: "-m", neverAsks: true },
   pi: {
     label: "Pi (any model Pi is set up for, local ones included)",
+    structured: "pi",
     modelFlag: "--model",
     effortArgs: (effort) => ["--thinking", effort],
     // SAFETY: Pi has no folder sandbox or approval prompts, and acts with the user's full permissions.
