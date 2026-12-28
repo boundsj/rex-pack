@@ -15,7 +15,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { type TestContext, test } from "node:test";
@@ -51,6 +51,7 @@ import type { OpenPane, Rex } from "../../src/rex.ts";
 import { Job } from "../../src/store.ts";
 import { processInfo } from "../../src/sys/process.ts";
 import { HostTransport } from "../../src/transports/host.ts";
+import { workerSettings } from "../../src/trust.ts";
 import { listWorkers, resolveWorker } from "../../src/workers.ts";
 import { type FakeClaudeScript, fakeClaudeCli, PLAN_AUTH_STATUS } from "../helpers/fake-claude-cli.ts";
 
@@ -2022,6 +2023,166 @@ test("pi: interrupt clears the queue before aborting (the fake aborts without a 
   const end = await until(() => h.ended(turn), "turn.ended after interrupt");
   assert.equal(end.status, "interrupted", JSON.stringify(end));
 });
+
+for (const scenario of ["old-version", "unknown-version"] as const) {
+  test(`pi: ${scenario} fails open with pi_unsupported_version before spawning`, opts, async (t) => {
+    const h = harness(t, "pi", { name: scenario, prompts: [] });
+    await assert.rejects(h.session.open(), {
+      code: "pi_unsupported_version",
+      message: /Update Pi|rex-pack config set pi\.transport pane/,
+    });
+    assert.equal(
+      h.events.some((e) => e.type === "spawned"),
+      false,
+    );
+  });
+}
+
+test("pi: --version preflight probe runs in tmpdir rather than workdir", opts, async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-contract-pi-probe-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwdLog = join(root, "probe-cwd.txt");
+  const wrapper = script(join(root, "pi"), [
+    `if [ "$1" = "--version" ]; then pwd > ${quote(cwdLog)}; fi`,
+    `exec ${[process.execPath, FAKE_PI, "turn"].map(quote).join(" ")} "$@"`,
+  ]);
+  const h = harness(t, "pi", { name: "turn", prompts: [], spec: { command: wrapper } });
+  await h.session.open();
+  const probeCwd = realpathSync(readFileSync(cwdLog, "utf8").trim());
+  assert.equal(probeCwd, realpathSync(tmpdir()));
+  assert.notEqual(probeCwd, realpathSync(h.dirs.workdir));
+});
+
+for (const scenario of [
+  "malformed-prompt-success",
+  "malformed-prompt-command",
+  "malformed-prompt-disposition",
+] as const) {
+  test(`pi: ${scenario} rejects as transport and retires the session`, opts, async (t) => {
+    const h = harness(t, "pi", { name: scenario, prompts: ["x"] });
+    await h.session.open();
+    await assert.rejects(h.start("x"), { class: "transport" });
+    assert.equal(h.session.isUsable?.() ?? false, false);
+  });
+}
+
+test("pi: PI_CODING_AGENT_DIR handles home-relative, absolute, and unset values", opts, async (t) => {
+  const base = dirs(t, "pi");
+  const absPath = join(base.root, "abs-pi");
+  const homeProfile = join(homedir(), "review-profile");
+  const cases = [
+    {
+      label: "home-relative",
+      env: "~/review-profile",
+      expectConfigDirEnv: homeProfile,
+      expectConfigHome: homeProfile,
+    },
+    {
+      label: "absolute",
+      env: absPath,
+      expectConfigDirEnv: absPath,
+      expectConfigHome: absPath,
+    },
+    {
+      label: "unset",
+      env: undefined,
+      expectConfigDirEnv: null,
+      expectConfigHome: join(homedir(), ".pi/agent"),
+    },
+  ] as const;
+
+  for (const c of cases) {
+    setEnv(t, "PI_CODING_AGENT_DIR", c.env);
+    const d = dirs(t, "pi");
+    const settings = workerSettings("pi", d.workdir);
+    assert.equal(settings.configDirEnv, c.expectConfigDirEnv, `${c.label} configDirEnv`);
+    assert.equal(settings.configHome, c.expectConfigHome, `${c.label} configHome`);
+    const h = harness(t, "pi", {
+      name: "turn",
+      prompts: [],
+      spec: { workdir: d.workdir, configDirEnv: settings.configDirEnv, configHome: settings.configHome },
+    });
+    const env = recordEnv(h);
+    await h.session.open();
+    await h.session.close();
+    const lines = env();
+    if (c.expectConfigDirEnv === null) {
+      assert.ok(!lines.some((line) => line.startsWith("PI_CODING_AGENT_DIR=")), `${c.label} env omitted`);
+    } else {
+      assert.ok(lines.includes(`PI_CODING_AGENT_DIR=${c.expectConfigDirEnv}`), `${c.label} env set`);
+    }
+  }
+});
+
+for (const [scenario, expectedText] of [
+  ["retry-recover", "recovered after retry"],
+  ["overflow-recover", "recovered after compaction"],
+] as const) {
+  test(`pi: ${scenario} clears transient error and completes with assistant message`, opts, async (t) => {
+    const h = harness(t, "pi", { name: scenario, prompts: ["recover"] });
+    await h.session.open();
+    const { ends } = await run(h, { name: scenario, prompts: ["recover"] });
+    assert.equal(ends.length, 1);
+    assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+    assert.equal(ends[0]?.failure, undefined);
+    assert.ok(
+      h.events.some((e) => e.type === "message" && e.text.includes(expectedText)),
+      `expected assistant message containing ${JSON.stringify(expectedText)}`,
+    );
+  });
+}
+
+test("pi: interrupt retires the session without aborting when clear_queue fails", opts, async (t) => {
+  const h = harness(t, "pi", { name: "clear-queue-fail", prompts: ["slow"] });
+  await h.session.open();
+  await startLive(h, { name: "clear-queue-fail", prompts: ["slow"] });
+  await assert.rejects(h.session.interrupt());
+  assert.equal(h.session.isUsable?.() ?? false, false);
+  const exited = await until(() => h.events.find((e) => e.type === "exited"), "exited event");
+  assert.notEqual(exited.code, 67);
+});
+
+test("pi: interrupt retires the session as transport without aborting when clear_queue times out", opts, async (t) => {
+  const h = harness(
+    t,
+    "pi",
+    { name: "clear-queue-timeout", prompts: ["slow"] },
+    (spec, hooks) => new PiSession(spec, hooks, { clearQueueMs: 150 }),
+  );
+  await h.session.open();
+  await startLive(h, { name: "clear-queue-timeout", prompts: ["slow"] });
+  await assert.rejects(h.session.interrupt(), { class: "transport" });
+  assert.equal(h.session.isUsable?.() ?? false, false);
+  const exited = await until(() => h.events.find((e) => e.type === "exited"), "exited event");
+  assert.notEqual(exited.code, 67);
+});
+
+test("pi: interrupt skips abort when the turn settles before clear_queue replies", opts, async (t) => {
+  const h = harness(t, "pi", { name: "clear-queue-late", prompts: ["slow"] });
+  await h.session.open();
+  const turn = await startLive(h, { name: "clear-queue-late", prompts: ["slow"] });
+  await h.session.interrupt();
+  const end = await until(() => h.ended(turn), "turn.ended after late clear_queue");
+  assert.equal(end.status, "completed", JSON.stringify(end));
+  assert.equal(h.session.isUsable?.(), true);
+});
+
+test(
+  "pi: fuzzy model matching accepts provider/substring:thinking and display name, and rejects no-model-selected",
+  opts,
+  async (t) => {
+    const sub = harness(t, "pi", { name: "turn", prompts: [], spec: { model: "fake/model:high" } });
+    assert.equal((await sub.session.open()).model, "fake-model");
+    await sub.session.close();
+
+    const display = harness(t, "pi", { name: "turn", prompts: [], spec: { model: "Fake Model" } });
+    assert.equal((await display.session.open()).model, "fake-model");
+    await display.session.close();
+
+    const missing = harness(t, "pi", { name: "no-model-selected", prompts: [], spec: { model: "fake-model" } });
+    await assert.rejects(missing.session.open(), { class: "model_unavailable" });
+  },
+);
 
 test("pi: a slow prompt times out as transport and retires the session", { timeout: 20_000 }, async (t) => {
   const h = harness(t, "pi", { name: "silent", prompts: ["never"] }, piSlowSession);

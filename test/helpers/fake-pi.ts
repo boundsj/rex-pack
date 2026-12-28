@@ -5,6 +5,18 @@ import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const [scenario = "turn", report] = process.argv.slice(2);
+if (process.argv.includes("--version")) {
+  if (scenario === "old-version") {
+    process.stdout.write("0.78.0\n");
+    process.exit(0);
+  }
+  if (scenario === "unknown-version") {
+    process.stdout.write("pi dev-build\n");
+    process.exit(0);
+  }
+  process.stdout.write("1.12.0\n");
+  process.exit(0);
+}
 const sessionId = "pi-fake-session";
 const model = { id: "fake-model", provider: "fake", name: "Fake Model" };
 
@@ -69,7 +81,15 @@ for await (const line of createInterface({ input: process.stdin })) {
   const command = JSON.parse(line) as { id?: string; type?: string; message?: string };
   switch (command.type) {
     case "get_state":
-      reply(command.id ?? "", "get_state", scenario === "clamped-thinking" ? state("high") : state());
+      reply(
+        command.id ?? "",
+        "get_state",
+        scenario === "no-model-selected"
+          ? { sessionId, model: null, thinkingLevel: "medium", isStreaming: false }
+          : scenario === "clamped-thinking"
+            ? state("high")
+            : state(),
+      );
       break;
     case "prompt": {
       const id = command.id ?? "";
@@ -86,6 +106,18 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ id, type: "response", command: "prompt", success: false, error: "provider exploded" });
         break;
       }
+      if (scenario === "malformed-prompt-success") {
+        send({ id, type: "response", command: "prompt", data: { disposition: "started" } });
+        break;
+      }
+      if (scenario === "malformed-prompt-command") {
+        send({ id, type: "response", command: "get_state", success: true, data: { disposition: "started" } });
+        break;
+      }
+      if (scenario === "malformed-prompt-disposition") {
+        send({ id, type: "response", command: "prompt", success: true, data: {} });
+        break;
+      }
       if (scenario === "silent") break;
       if (scenario === "descendant") {
         // A descendant keeps stdout open while the leader exits, leaving the prompt pending.
@@ -99,7 +131,12 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ type: "agent_start" });
         process.exit(19);
       }
-      if (scenario === "blocking") {
+      if (
+        scenario === "blocking" ||
+        scenario === "clear-queue-fail" ||
+        scenario === "clear-queue-timeout" ||
+        scenario === "clear-queue-late"
+      ) {
         blocking = true;
         send({ type: "agent_start" });
         send({
@@ -155,6 +192,57 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ type: "agent_settled", aborted: false });
         break;
       }
+      if (scenario === "retry-recover") {
+        send({ type: "agent_start" });
+        send({
+          type: "message_end",
+          message: { role: "assistant", content: [], stopReason: "error", errorMessage: "429 rate limited" },
+        });
+        send({
+          type: "auto_retry_start",
+          attempt: 1,
+          maxAttempts: 2,
+          delayMs: 0,
+          errorMessage: "429 rate limited",
+        });
+        send({ type: "auto_retry_end", success: true, attempt: 1 });
+        send({
+          type: "message_update",
+          usage: {},
+          assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "recovered after retry" },
+        });
+        send({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "recovered after retry" }],
+            stopReason: "stop",
+          },
+        });
+        send({ type: "agent_end", messages: [], willRetry: false });
+        send({ type: "agent_settled", aborted: false });
+        break;
+      }
+      if (scenario === "overflow-recover") {
+        send({ type: "agent_start" });
+        send({
+          type: "message_end",
+          message: { role: "assistant", content: [], stopReason: "error", errorMessage: "context_length_exceeded" },
+        });
+        send({ type: "auto_compaction_start", reason: "overflow" });
+        send({ type: "auto_compaction_end", aborted: false, willRetry: true });
+        send({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "recovered after compaction" }],
+            stopReason: "stop",
+          },
+        });
+        send({ type: "agent_end", messages: [], willRetry: false });
+        send({ type: "agent_settled", aborted: false });
+        break;
+      }
       if (scenario === "empty-error") {
         send({ type: "agent_start" });
         send({
@@ -169,9 +257,24 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     case "clear_queue":
       sawClearQueue = true;
+      if (scenario === "clear-queue-fail") {
+        send({ id: command.id ?? "", type: "response", command: "clear_queue", success: false, error: "queue busy" });
+        break;
+      }
+      if (scenario === "clear-queue-timeout") {
+        break;
+      }
+      if (scenario === "clear-queue-late") {
+        blocking = false;
+        send({ type: "agent_settled", aborted: false });
+        setTimeout(() => reply(command.id ?? "", "clear_queue", { steering: [], followUp: [] }), 30).unref();
+        break;
+      }
       reply(command.id ?? "", "clear_queue", { steering: [], followUp: [] });
       break;
     case "abort":
+      if (scenario === "clear-queue-fail" || scenario === "clear-queue-timeout") process.exit(67);
+      if (scenario === "clear-queue-late") process.exit(68);
       // The provider must clear the queue before aborting; abort would keep consuming queued messages.
       if (!sawClearQueue) process.exit(66);
       reply(command.id ?? "", "abort");

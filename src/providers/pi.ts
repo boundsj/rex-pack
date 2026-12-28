@@ -1,5 +1,7 @@
 // Pi's native RPC protocol: LF-delimited JSON records on stdin/stdout, correlated by an optional string id.
 
+import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
@@ -17,16 +19,25 @@ const stateSchema = z.looseObject({
   model: z.looseObject({ id, provider: z.string().optional() }).nullable().optional(),
   thinkingLevel: z.string().optional(),
 });
-const dispositionSchema = z.looseObject({ disposition: z.enum(["started", "queued", "handled"]).optional() });
+const MIN_PI_VERSION = [0, 80, 4] as const;
+const MIN_PI_VERSION_LABEL = MIN_PI_VERSION.join(".");
+const promptAckSchema = z.looseObject({ disposition: z.enum(["started", "queued", "handled"]) });
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
-const THINKING_SUFFIX = /:(?:off|minimal|low|medium|high|xhigh|max)$/i;
+const VERSION_LINE = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+][^\s]*)?$/;
+const MAX_PROBE_BYTES = 64 * 1024;
 const LABEL = "Pi";
 
 interface PiTimings {
+  /** Pre-startup `--version` probe budget. */
+  probeMs?: number;
   /** get_state budget; the host allows 60s for open, so stay below it. */
   openMs?: number;
   /** Prompt budget; compaction, auth and extension preflight can outrun a short one. */
   promptMs?: number;
+  /** clear_queue budget; stay well inside the host's 5s interrupt budget. */
+  clearQueueMs?: number;
+  /** abort budget after clear_queue succeeds. */
+  abortMs?: number;
 }
 
 type Rec = { type?: unknown; [key: string]: unknown };
@@ -44,25 +55,36 @@ export class PiSession implements ProviderSession {
   readonly capabilities = { approvals: false, questions: false, interrupt: true, modelList: "none" } as const;
   private readonly spec: HostSpec;
   private readonly hooks: SessionHooks;
-  private readonly timings: { openMs: number; promptMs: number };
+  private readonly timings: Required<PiTimings>;
   private proc: JsonlProcess | undefined;
+  private opened = false;
   private closed = false;
+  private abortProbe: (() => void) | undefined;
   private sessionId: string | undefined;
   private active: Turn | undefined;
   private nextId = 0;
   private readonly pending = new Map<
     string,
-    { resolve: (value: unknown) => void; reject: (error: Error) => void; timer?: NodeJS.Timeout }
+    { command: string; resolve: (value: unknown) => void; reject: (error: Error) => void; timer?: NodeJS.Timeout }
   >();
 
   constructor(spec: HostSpec, hooks: SessionHooks, timings: PiTimings = {}) {
     this.spec = spec;
     this.hooks = hooks;
-    this.timings = { openMs: timings.openMs ?? 30_000, promptMs: timings.promptMs ?? 60_000 };
+    this.timings = {
+      probeMs: timings.probeMs ?? 5_000,
+      openMs: timings.openMs ?? 30_000,
+      promptMs: timings.promptMs ?? 60_000,
+      clearQueueMs: timings.clearQueueMs ?? 2_000,
+      abortMs: timings.abortMs ?? 2_500,
+    };
   }
 
   async open() {
-    if (this.proc || this.closed) throw transportFailure("Pi session can only be opened once");
+    if (this.opened || this.proc || this.closed) throw transportFailure("Pi session can only be opened once");
+    this.opened = true;
+    await this.probeVersion();
+    if (this.closed) throw transportFailure(`${LABEL} closed`);
     const proc = this.spawn();
     this.proc = proc;
     try {
@@ -100,8 +122,13 @@ export class PiSession implements ProviderSession {
       });
     this.active = { nativeTurnId: commandId };
     try {
-      const data = await this.call("prompt", { message: text }, this.timings.promptMs);
-      if (dispositionSchema.safeParse(data).data?.disposition === "handled") this.handled();
+      const ack = checked(
+        promptAckSchema,
+        await this.call("prompt", { message: text }, this.timings.promptMs),
+        "prompt",
+        LABEL,
+      );
+      if (ack.disposition === "handled") this.handled();
       return { nativeTurnId: commandId, effective: {}, confirmed: true };
     } catch (error) {
       this.active = undefined;
@@ -113,20 +140,114 @@ export class PiSession implements ProviderSession {
   }
 
   async interrupt(): Promise<void> {
-    if (!this.proc?.usable) return;
-    // SAFETY: abort continues queued messages, so the queue is cleared before the abort is sent.
-    await this.call("clear_queue", {}, 5_000).catch(() => undefined);
-    await this.call("abort", {}, 10_000).catch(() => undefined);
+    const turn = this.active;
+    if (!this.proc?.usable || !turn) return;
+    // SAFETY: abort continues queued messages, so clear_queue must succeed for this still-active turn first.
+    try {
+      await this.call("clear_queue", {}, this.timings.clearQueueMs);
+    } catch (error) {
+      if (this.active !== turn) return;
+      this.proc?.closeAfterFault();
+      throw classifyPiError(error);
+    }
+    if (this.active !== turn || !this.proc?.usable) return;
+    try {
+      await this.call("abort", {}, this.timings.abortMs);
+    } catch (error) {
+      if (this.active !== turn) return;
+      this.proc?.closeAfterFault();
+      throw classifyPiError(error);
+    }
   }
 
   close(): Promise<void> {
     this.closed = true;
+    this.abortProbe?.();
     this.failPending(new RpcTransportError(`${LABEL} closed`));
     return this.proc?.close() ?? Promise.resolve();
   }
 
   isUsable(): boolean {
     return !this.closed && !!this.proc?.usable;
+  }
+
+  private piEnv(): NodeJS.ProcessEnv {
+    const env = childEnv();
+    if (this.spec.configDirEnv === null) delete env.PI_CODING_AGENT_DIR;
+    else env.PI_CODING_AGENT_DIR = this.spec.configDirEnv;
+    return env;
+  }
+
+  private probeVersion(): Promise<void> {
+    if (this.closed) return Promise.reject(new ProviderFailure(transportFailure(`${LABEL} closed`)));
+    return new Promise((resolve, reject) => {
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(this.spec.command, ["--version"], {
+          cwd: tmpdir(),
+          env: this.piEnv(),
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (error) {
+        const enoent = (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+        reject(enoent ? new ProviderFailure(classifyPiError(error)) : unverifiablePiVersion());
+        return;
+      }
+
+      const stdout: Buffer[] = [];
+      let bytes = 0;
+      let settled = false;
+
+      const teardown = () => {
+        tryKill(child);
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+      };
+
+      const settle = (outcome: { ok: true } | { ok: false; error: ProviderFailure; kill?: boolean }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.abortProbe === abort) this.abortProbe = undefined;
+        if (!outcome.ok && outcome.kill) teardown();
+        if (outcome.ok) resolve();
+        else reject(outcome.error);
+      };
+
+      const abort = () =>
+        settle({ ok: false, error: new ProviderFailure(transportFailure(`${LABEL} closed`)), kill: true });
+      this.abortProbe = abort;
+
+      const timer = setTimeout(() => {
+        settle({ ok: false, error: unverifiablePiVersion(), kill: true });
+      }, this.timings.probeMs);
+
+      const onData = (stream: "stdout" | "stderr") => (chunk: Buffer) => {
+        if (settled) return;
+        bytes += chunk.length;
+        if (bytes > MAX_PROBE_BYTES) {
+          settle({ ok: false, error: unverifiablePiVersion(), kill: true });
+          return;
+        }
+        if (stream === "stdout") stdout.push(chunk);
+      };
+
+      child.stdout?.on("error", ignore);
+      child.stderr?.on("error", ignore);
+      child.stdout?.on("data", onData("stdout"));
+      child.stderr?.on("data", onData("stderr"));
+
+      child.once("error", (error: NodeJS.ErrnoException) => {
+        const failure = error.code === "ENOENT" ? new ProviderFailure(classifyPiError(error)) : unverifiablePiVersion();
+        settle({ ok: false, error: failure, kill: true });
+      });
+
+      child.once("close", (code) => {
+        const failure = code === 0 ? checkPiVersionOutput(stdout) : unverifiablePiVersion();
+        settle(failure ? { ok: false, error: failure } : { ok: true });
+      });
+    });
   }
 
   private spawn(): JsonlProcess {
@@ -141,7 +262,7 @@ export class PiSession implements ProviderSession {
       command,
       args,
       cwd: workdir,
-      env: childEnv(),
+      env: this.piEnv(),
       emit: (event) => this.hooks.emit(event),
       record: (value) => this.record(value),
       onFault: (error) => this.failPending(error),
@@ -155,16 +276,6 @@ export class PiSession implements ProviderSession {
     const selected = state.model;
     if (selected === undefined || selected === null)
       throw modelUnavailable(`Pi did not select the requested model ${model}`);
-    // PROTOCOL: Pi resolves --model as a case-insensitive pattern (optional ":<thinking>" suffix) and
-    // clamps thinking to the levels the model supports, so compare loosely and report what Pi applied.
-    const pattern = model.replace(THINKING_SUFFIX, "").toLowerCase();
-    const resolved = [selected.id, selected.provider ? `${selected.provider}/${selected.id}` : selected.id].map((s) =>
-      s.toLowerCase(),
-    );
-    if (!resolved.some((candidate) => candidate.includes(pattern) || pattern.includes(candidate)))
-      throw modelUnavailable(
-        `Pi resolved ${model} to ${selected.provider ? `${selected.provider}/` : ""}${selected.id}`,
-      );
   }
 
   private call(command: string, params: object = {}, timeoutMs = 15_000): Promise<unknown> {
@@ -176,7 +287,7 @@ export class PiSession implements ProviderSession {
         this.pending.delete(requestId);
         reject(new RpcTimeoutError(`${LABEL} ${command} timed out`));
       }, timeoutMs);
-      this.pending.set(requestId, { resolve, reject, timer });
+      this.pending.set(requestId, { command, resolve, reject, timer });
       proc.send({ id: requestId, type: command, ...params });
     });
   }
@@ -200,8 +311,15 @@ export class PiSession implements ProviderSession {
     if (!pending) return;
     this.pending.delete(rec.id as string);
     if (pending.timer) clearTimeout(pending.timer);
-    if (rec.success === false) pending.reject(new PiCommandError(String(rec.error ?? `${LABEL} command failed`)));
-    else pending.resolve(rec.data);
+    if (rec.command !== pending.command) {
+      pending.reject(new RpcTransportError(`Unexpected ${LABEL} response command for ${pending.command}`));
+    } else if (rec.success === false) {
+      pending.reject(new PiCommandError(String(rec.error ?? `${LABEL} command failed`)));
+    } else if (rec.success !== true) {
+      pending.reject(new RpcTransportError(`Malformed ${LABEL} response for ${pending.command}`));
+    } else {
+      pending.resolve(rec.data);
+    }
   }
 
   private uiRequest(rec: Rec): void {
@@ -228,7 +346,8 @@ export class PiSession implements ProviderSession {
         this.tool(turn, rec);
         break;
       case "auto_retry_end":
-        if (rec.success === false)
+        if (rec.success === true) delete turn.failure;
+        else if (rec.success === false)
           turn.failure = classifyPiError(new PiCommandError(errorMessage(rec.finalError, "Pi retry failed")));
         break;
       case "agent_settled":
@@ -256,6 +375,8 @@ export class PiSession implements ProviderSession {
     if (text) this.hooks.emit({ type: "message", nativeTurnId: turn.nativeTurnId, text });
     if (msg.stopReason === "error")
       turn.failure = classifyPiError(new PiCommandError(errorMessage(msg.errorMessage, "Pi reported a turn error")));
+    else if (msg.stopReason === "stop" || msg.stopReason === "toolUse" || msg.stopReason === "length")
+      delete turn.failure;
   }
 
   private tool(turn: Turn, rec: Rec): void {
@@ -308,6 +429,57 @@ export class PiSession implements ProviderSession {
     }
     this.pending.clear();
   }
+}
+
+const ignore = () => undefined;
+
+function tryKill(child: ReturnType<typeof spawn>): void {
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    return;
+  }
+}
+
+function unverifiablePiVersion(): ProviderFailure {
+  return new ProviderFailure({
+    class: "provider",
+    message: `Could not verify the installed Pi version (need >= ${MIN_PI_VERSION_LABEL} for --no-approve and native RPC). Update Pi or run \`rex-pack config set pi.transport pane\`.`,
+    code: "pi_unsupported_version",
+    retryable: false,
+  });
+}
+
+function unsupportedPiVersion(major: number, minor: number, patch: number): ProviderFailure {
+  return new ProviderFailure({
+    class: "provider",
+    message: `Pi ${major}.${minor}.${patch} is too old for structured RPC (need >= ${MIN_PI_VERSION_LABEL} for --no-approve and agent_settled). Update Pi or run \`rex-pack config set pi.transport pane\`.`,
+    code: "pi_unsupported_version",
+    retryable: false,
+  });
+}
+
+type Version = readonly [number, number, number];
+
+function isVersionAtLeast(version: Version, min: Version): boolean {
+  for (let i = 0; i < min.length; i++) {
+    if (version[i]! !== min[i]!) return version[i]! > min[i]!;
+  }
+  return true;
+}
+
+function checkPiVersionOutput(stdout: Buffer[]): ProviderFailure | undefined {
+  const line = Buffer.concat(stdout)
+    .toString("utf8")
+    .split(/\r?\n/)
+    .map((entry) => entry.trim())
+    .find((entry) => entry.length > 0);
+  const match = line ? VERSION_LINE.exec(line) : null;
+  if (!match) return unverifiablePiVersion();
+  const [major, minor, patch] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  return isVersionAtLeast([major, minor, patch], MIN_PI_VERSION)
+    ? undefined
+    : unsupportedPiVersion(major, minor, patch);
 }
 
 function errorMessage(value: unknown, fallback: string): string {

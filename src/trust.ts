@@ -6,7 +6,7 @@ import type { ProviderId } from "./protocol/common.ts";
 import type { HostSpec } from "./protocol/host.ts";
 import { PROVIDERS, type ProviderDescriptor } from "./providers/registry.ts";
 import { hasAgyProjectConfig } from "./providers/shared.ts";
-import { inside } from "./sys/fs.ts";
+import { expandHome, inside } from "./sys/fs.ts";
 import { type GitRoots, gitRepoRoot } from "./sys/process.ts";
 import { isWorktreeDir } from "./worktrees.ts";
 
@@ -177,12 +177,12 @@ export function hasProjectHooks(provider: ProviderId, workdir: string, configHom
 type WorkerSettings = Pick<HostSpec, "provider" | "workdir" | "configDirEnv" | "configHome">;
 
 const configHomeFor = (provider: ProviderId, configDirEnv: string | null) =>
-  resolve(configDirEnv || join(homedir(), PROVIDERS[provider].configDirectory));
+  resolve(configDirEnv ? expandHome(configDirEnv) : join(homedir(), PROVIDERS[provider].configDirectory));
 
 export function workerSettings(provider: ProviderId, workdir: string): WorkerSettings {
   const { configDirEnv: variable }: ProviderDescriptor = PROVIDERS[provider];
   const configDir = variable ? process.env[variable] : undefined;
-  const configDirEnv = configDir ? resolve(configDir) : (configDir ?? null);
+  const configDirEnv = configDir ? resolve(expandHome(configDir)) : (configDir ?? null);
   const configHome = configHomeFor(provider, configDirEnv);
   return { provider, workdir, configDirEnv, configHome };
 }
