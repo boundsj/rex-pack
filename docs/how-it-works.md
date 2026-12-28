@@ -28,8 +28,9 @@ pieces, all through the `rex` command:
 | `rex capture` | Includes scrollback for diagnostics. rex-pack saves the last 400 lines to `screen.txt`. This command also supplies live reads when active area support is unavailable. |
 | `rex block close` | Closes a finished worker's pane. |
 
-A worker must report its status to Rex for the pane path to work. Claude Code, Codex, agy, grok,
-and muse do it natively. rex-pack ships a small extension that adds it to Pi.
+A worker must report its status to Rex for the pane fallback path to work. Claude Code, Codex, agy,
+grok, and muse do it natively. rex-pack ships a small extension that adds it to Pi when running in
+pane mode.
 
 ## The life of a job
 
@@ -56,9 +57,10 @@ and muse do it natively. rex-pack ships a small extension that adds it to Pi.
 ![How rex-pack talks to each agent](transports.gif)
 
 **Structured.** For agents with a programmable mode, rex-pack starts a small *host* process in the
-worker's pane. The host runs the agent in that mode and talks to it over a protocol: start a turn,
-stream events, answer approval requests, end the turn. The pane shows a live transcript of what
-the worker is doing. Claude, Codex, muse, agy, grok, and OpenCode work this way.
+worker's pane (or detached behind the experimental consolidated board). The host runs the agent in
+that mode and talks to it over a protocol: start a turn, stream events, answer approval requests,
+end the turn. The pane shows a live transcript of what the worker is doing. All seven built-in
+workers—Claude, Codex, muse, agy, grok, OpenCode, and Pi (`>= 1.1.0`)—work this way by default.
 
 What you get:
 
@@ -72,16 +74,15 @@ The host writes everything to an event log, `~/.local/state/rex-pack/hosts/<id>/
 `wait` and `status` read that log, so they keep working if the host dies. The log lives outside
 every folder the worker can write to, so a worker can't rewrite its own history.
 
-**Pane.** For agents with no structured mode, rex-pack runs the agent's normal app in the pane. It
-handles folder trust when you pass `--trust`, submits the brief and follows the agent's Rex status
-until the turn is over. Before atomic submission, rex-pack checks the active screen for a dialog
-even if the worker reports idle. If it cannot confirm the screen, it leaves the prompt unsent.
-If Rex does not confirm the write, check the pane before retrying. rex-pack does not resend it.
-Pi works this way today. Any
-structured worker that has a pane form (including agy) can be switched to it with
-`rex-pack config set WORKER.transport pane`. For those workers, the same folder and project hook
-checks apply before either transport starts, including when saved arguments or ask-first approvals
-select pane mode. Folder trust alone never approves project hooks.
+**Pane (optional fallback).** Any structured worker that has a pane form (including `agy` and `pi`)
+can be switched to its normal app in a Rex pane with `rex-pack config set WORKER.transport pane`.
+rex-pack handles folder trust when you pass `--trust`, submits the brief, and follows the agent's
+Rex status until the turn is over. Before atomic submission, rex-pack checks the active screen for
+a dialog even if the worker reports idle. If it cannot confirm the screen, it leaves the prompt
+unsent. If Rex does not confirm the write, check the pane before retrying. rex-pack does not resend
+it. For those workers, the same folder and project hook checks apply before either transport
+starts, including when saved arguments or ask-first approvals select pane mode. Folder trust alone
+never approves project hooks.
 
 ## Durability and recovery
 

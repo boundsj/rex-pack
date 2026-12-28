@@ -186,10 +186,11 @@ $RP config set inkling.command ~/.local/bin/pi-inkling   # executable script; en
 $RP config set inkling.usage local                       # `$RP usage` reports "local model: no limits"
 ```
 
-Write that wrapper only with the user's OK, copying what their alias does. Claude, Codex, agy, Grok,
-OpenCode, and Muse use structured transports by default. The pane transport uses Rex status from
-supported CLIs and the bundled Pi extension. For any other agent, tell the user it isn't supported.
-Pi workers have no approval prompts and act with the user's full permissions.
+Write that wrapper only with the user's OK, copying what their alias does. All built-in workers
+(Claude, Codex, agy, Pi, Grok, OpenCode, and Muse) use structured transports by default. The
+optional pane transport uses Rex status from supported CLIs and the bundled Pi extension. For any
+other agent, tell the user it isn't supported. Pi workers have no approval prompts and act with
+the user's full permissions.
 
 ## Playbooks
 
@@ -327,8 +328,8 @@ with a symbol.
    [Usage limits and interruptions](#usage-limits-and-interruptions) for exit 12.
 
    **Stalled pane workers.** `$RP wait JOB... --stall-after 2m` (MCP `stall_after: "2m"`) also
-   returns early, with exit 13 (`outcome: "stalled"`), when a running pane worker (pi, agy in pane
-   mode) shows no meaningful screen change for that long. Spinners and elapsed timers don't count
+   returns early, with exit 13 (`outcome: "stalled"`), when a running pane worker (for example `pi`
+   or `agy` in pane mode) shows no meaningful screen change for that long. Spinners and elapsed timers don't count
    as activity. The job has `stalled: true` but stays `running`: rex-pack never cancels or closes
    it, even with `--close`. Its screen is saved to `screen.txt` in the job folder. Look at that or
    the pane, then `wait` again, ask the user to nudge it in the pane, or `cancel` it. If the step is

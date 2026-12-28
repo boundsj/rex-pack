@@ -12,8 +12,9 @@ For MCP changes, also read [docs/http-mcp.md](docs/http-mcp.md). Run the
 
 ## Workflow
 
-- When starting an interactive Codex session to run rex-pack in Rex, use `codex --no-daemon`
-  if `codex --help` lists it. This applies to the parent session. Leave worker arguments alone.
+- When starting an interactive parent session to run rex-pack in Rex, use `codex --no-daemon`
+  (if `codex --help` lists it) or `agy --no-server` so the session doesn't inherit a shared
+  daemon's stale `REX_BLOCK`. This applies to the parent session. Leave worker arguments alone.
   In a shared session, `REX_BLOCK` and `rex whoami` can identify another pane. If you can't
   verify the caller, ask which session and pane to use before launching workers.
 - Create or enter worktrees with `rex-pack wt <name>` (or the MCP `wt` tool); they live in
@@ -32,7 +33,7 @@ For MCP changes, also read [docs/http-mcp.md](docs/http-mcp.md). Run the
 > and changes the host’s Lua configuration.
 
 Follow
-[the custom block setup](README.md#native-worker-board-experimental) on the Rex
+[the consolidated worker board setup](README.md#consolidated-worker-board-experimental) on the Rex
 server host. Run `rex-pack config set layout consolidated` to install the bundled Lua
 plugin and reload Rex configuration on a compatible server. Verify `nativeBoard: true`
 with `rex-pack doctor --json` and the saved layout with `rex-pack config`.
