@@ -1,7 +1,5 @@
 // Pi's native RPC protocol: LF-delimited JSON records on stdin/stdout, correlated by an optional string id.
 
-import { spawn } from "node:child_process";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
@@ -18,6 +16,7 @@ import { classifyPiError, PiCommandError, ProviderFailure } from "./errors.ts";
 import { JsonlProcess } from "./jsonl-process.ts";
 import { RpcTimeoutError, RpcTransportError } from "./jsonrpc.ts";
 import { PiDialogSet, piDialogCancelNotice, piDialogResponse, resolvePiDialogRequest } from "./pi-dialogs.ts";
+import { probePiVersion } from "./pi-version.ts";
 import { checked, childEnv } from "./shared.ts";
 import { namedToolMeta, summarizeSafeCommand } from "./tool-summary.ts";
 
@@ -27,12 +26,17 @@ const stateSchema = z.looseObject({
   model: z.looseObject({ id, provider: z.string().optional() }).nullable().optional(),
   thinkingLevel: z.string().optional(),
 });
-const MIN_PI_VERSION = [1, 1, 0] as const;
-const MIN_PI_VERSION_LABEL = MIN_PI_VERSION.join(".");
 const promptAckSchema = z.looseObject({ disposition: z.enum(["started", "queued", "handled"]) });
-const VERSION_LINE = /^v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-const MAX_PROBE_BYTES = 64 * 1024;
 const LABEL = "Pi";
+
+export interface PiReaderOptions {
+  chatOnly: true;
+  env?: NodeJS.ProcessEnv;
+  systemPrompt?: string;
+  commandArgsPrefix?: readonly string[];
+  attestation?: { extPath: string; verify: () => boolean; cleanup: () => void };
+  onPolicyBlocked?: () => void;
+}
 
 interface PiTimings {
   /** Pre-startup `--version` probe budget. */
@@ -45,6 +49,8 @@ interface PiTimings {
   clearQueueMs?: number;
   /** abort budget after clear_queue succeeds. */
   abortMs?: number;
+  /** Reader chat-only isolation options (all tools disabled). */
+  reader?: PiReaderOptions;
 }
 
 type Rec = { type?: unknown; [key: string]: unknown };
@@ -70,10 +76,16 @@ const modelUnavailable = (message: string): Failure => ({
 
 /** A detached `pi --mode rpc` child: JSONL commands out, responses and events in. */
 export class PiSession implements ProviderSession {
-  readonly capabilities = { approvals: false, questions: true, interrupt: true, modelList: "none" } as const;
+  readonly capabilities: {
+    readonly approvals: false;
+    readonly questions: boolean;
+    readonly interrupt: true;
+    readonly modelList: "none";
+  };
   private readonly spec: HostSpec;
   private readonly hooks: SessionHooks;
-  private readonly timings: Required<PiTimings>;
+  private readonly reader: PiReaderOptions | undefined;
+  private readonly timings: Required<Omit<PiTimings, "reader">>;
   private proc: JsonlProcess | undefined;
   private opened = false;
   private closed = false;
@@ -87,6 +99,8 @@ export class PiSession implements ProviderSession {
   constructor(spec: HostSpec, hooks: SessionHooks, timings: PiTimings = {}) {
     this.spec = spec;
     this.hooks = hooks;
+    this.reader = timings.reader;
+    this.capabilities = { approvals: false, questions: !timings.reader?.chatOnly, interrupt: true, modelList: "none" };
     this.timings = {
       probeMs: timings.probeMs ?? 5_000,
       openMs: timings.openMs ?? 30_000,
@@ -105,12 +119,35 @@ export class PiSession implements ProviderSession {
     this.proc = proc;
     try {
       const state = checked(stateSchema, await this.call("get_state", {}, this.timings.openMs), "get_state", LABEL);
+      if (
+        this.reader?.chatOnly &&
+        Array.isArray((state as Rec).tools) &&
+        ((state as Rec).tools as unknown[]).length > 0
+      ) {
+        this.reader.onPolicyBlocked?.();
+        throw new ProviderFailure({
+          class: "provider",
+          message: "Pi reported active tools in chat-only Reader mode.",
+          code: "pi_tools_active",
+          retryable: false,
+        });
+      }
+      if (this.reader?.attestation && !this.reader.attestation.verify()) {
+        this.reader.onPolicyBlocked?.();
+        throw new ProviderFailure({
+          class: "provider",
+          message: "Pi did not attest zero active tools before startup.",
+          code: "pi_tools_unverified",
+          retryable: false,
+        });
+      }
       this.sessionId = state.sessionId;
       this.validate(state);
       const effective = { thinkingLevel: state.thinkingLevel ?? null, model: state.model ?? null };
       return { model: state.model?.id ?? null, account: null, nativeSessionId: state.sessionId, effective };
     } catch (error) {
       proc.closeAfterFault();
+      this.reader?.attestation?.cleanup();
       throw await this.startupFailure(error, proc);
     }
   }
@@ -129,6 +166,14 @@ export class PiSession implements ProviderSession {
 
   async startTurn(_turn: number, text: string, commandId: string) {
     if (!this.proc?.usable || !this.sessionId) throw transportFailure("Pi session is closed");
+    if (this.reader?.chatOnly && /^\s*[/!@]/.test(text)) {
+      throw new ProviderFailure({
+        class: "provider",
+        message: "Pi Reader chat-only mode rejects leading /, !, and @ commands.",
+        code: "pi_command_disallowed",
+        retryable: false,
+      });
+    }
     if (this.active)
       throw new ProviderFailure({
         class: "provider",
@@ -188,7 +233,8 @@ export class PiSession implements ProviderSession {
     this.abortProbe?.();
     this.abortDialogs();
     this.failPending(new RpcTransportError(`${LABEL} closed`));
-    return this.proc?.close() ?? Promise.resolve();
+    const done = this.proc?.close() ?? Promise.resolve();
+    return done.finally(() => this.reader?.attestation?.cleanup());
   }
 
   isUsable(): boolean {
@@ -196,6 +242,7 @@ export class PiSession implements ProviderSession {
   }
 
   private piEnv(): NodeJS.ProcessEnv {
+    if (this.reader?.env) return { ...this.reader.env };
     const env = childEnv();
     if (this.spec.configDirEnv === null) delete env.PI_CODING_AGENT_DIR;
     else env.PI_CODING_AGENT_DIR = this.spec.configDirEnv;
@@ -204,83 +251,43 @@ export class PiSession implements ProviderSession {
 
   private probeVersion(): Promise<void> {
     if (this.closed) return Promise.reject(new ProviderFailure(transportFailure(`${LABEL} closed`)));
-    return new Promise((resolve, reject) => {
-      let child: ReturnType<typeof spawn>;
-      try {
-        child = spawn(this.spec.command, ["--version"], {
-          cwd: tmpdir(),
-          env: this.piEnv(),
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-      } catch (error) {
-        const enoent = (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
-        reject(enoent ? new ProviderFailure(classifyPiError(error)) : unverifiablePiVersion());
-        return;
-      }
-
-      const stdout: Buffer[] = [];
-      let bytes = 0;
-      let settled = false;
-
-      const teardown = () => {
-        tryKill(child);
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        child.unref();
-      };
-
-      const settle = (outcome: { ok: true } | { ok: false; error: ProviderFailure; kill?: boolean }) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (this.abortProbe === abort) this.abortProbe = undefined;
-        if (!outcome.ok && outcome.kill) teardown();
-        if (outcome.ok) resolve();
-        else reject(outcome.error);
-      };
-
-      const abort = () =>
-        settle({ ok: false, error: new ProviderFailure(transportFailure(`${LABEL} closed`)), kill: true });
-      this.abortProbe = abort;
-
-      const timer = setTimeout(() => {
-        settle({ ok: false, error: unverifiablePiVersion(), kill: true });
-      }, this.timings.probeMs);
-
-      const onData = (stream: "stdout" | "stderr") => (chunk: Buffer) => {
-        if (settled) return;
-        bytes += chunk.length;
-        if (bytes > MAX_PROBE_BYTES) {
-          settle({ ok: false, error: unverifiablePiVersion(), kill: true });
-          return;
-        }
-        if (stream === "stdout") stdout.push(chunk);
-      };
-
-      child.stdout?.on("error", ignore);
-      child.stderr?.on("error", ignore);
-      child.stdout?.on("data", onData("stdout"));
-      child.stderr?.on("data", onData("stderr"));
-
-      child.once("error", (error: NodeJS.ErrnoException) => {
-        const failure = error.code === "ENOENT" ? new ProviderFailure(classifyPiError(error)) : unverifiablePiVersion();
-        settle({ ok: false, error: failure, kill: true });
-      });
-
-      child.once("close", (code) => {
-        const failure = code === 0 ? checkPiVersionOutput(stdout) : unverifiablePiVersion();
-        settle(failure ? { ok: false, error: failure } : { ok: true });
-      });
+    return probePiVersion({
+      command: this.spec.command,
+      argsPrefix: this.reader?.commandArgsPrefix,
+      env: this.piEnv(),
+      probeMs: this.timings.probeMs,
+      setAbort: (abort) => {
+        this.abortProbe = abort;
+      },
     });
   }
 
   private spawn(): JsonlProcess {
     const { command, workdir, hostDir, model, effort, trust } = this.spec;
-    const args = ["--mode", "rpc", "--session-dir", join(hostDir, "pi-sessions")];
+    const args = this.reader?.chatOnly
+      ? [
+          ...(this.reader.commandArgsPrefix ?? []),
+          "--mode",
+          "rpc",
+          "--no-tools",
+          "--exclude-tools",
+          "*",
+          "--no-mcp",
+          "--no-extensions",
+          "--no-skills",
+          "--no-prompt-templates",
+          "--no-themes",
+          "--no-context-files",
+          "--no-approve",
+          "--no-session",
+          ...(this.reader.attestation ? ["--extension", this.reader.attestation.extPath] : []),
+          ...(this.reader.systemPrompt ? ["--system-prompt", this.reader.systemPrompt] : []),
+        ]
+      : ["--mode", "rpc", "--session-dir", join(hostDir, "pi-sessions")];
     if (model !== null) args.push("--model", model);
     if (effort !== null) args.push("--thinking", effort);
     // SAFETY: project-local Pi resources are code; --no-approve suppresses them unless hooks were trusted.
-    if (!trust.explicitHooks) args.push("--no-approve");
+    if (!this.reader?.chatOnly && !trust.explicitHooks) args.push("--no-approve");
     return new JsonlProcess({
       label: LABEL,
       command,
@@ -374,6 +381,14 @@ export class PiSession implements ProviderSession {
       interrupting: turn?.interrupting === true,
     });
     if (resolved.action === "ignore") return;
+    if (this.reader?.chatOnly) {
+      const id = typeof rec.id === "string" && rec.id ? rec.id : undefined;
+      const method = typeof rec.method === "string" && rec.method ? rec.method : "unknown";
+      this.cancelDialog(id, method);
+      this.reader.onPolicyBlocked?.();
+      void this.close();
+      return;
+    }
     if (resolved.action === "duplicate" || resolved.action === "cancel") {
       if (resolved.action === "cancel") this.cancelDialog(resolved.id, resolved.method);
       // SAFETY: a second response for one id could cancel the live dialog, so only the notice is emitted.
@@ -473,6 +488,11 @@ export class PiSession implements ProviderSession {
       delete turn.failure;
   }
   private tool(turn: Turn, rec: Rec): void {
+    if (this.reader?.chatOnly) {
+      this.reader.onPolicyBlocked?.();
+      void this.close();
+      return;
+    }
     const callId = typeof rec.toolCallId === "string" ? rec.toolCallId : undefined;
     const toolName = typeof rec.toolName === "string" ? rec.toolName : undefined;
     if (!callId || !toolName) return;
@@ -523,58 +543,6 @@ export class PiSession implements ProviderSession {
     }
     this.pending.clear();
   }
-}
-
-const ignore = () => undefined;
-
-function tryKill(child: ReturnType<typeof spawn>): void {
-  try {
-    child.kill("SIGKILL");
-  } catch {
-    return;
-  }
-}
-
-function unverifiablePiVersion(): ProviderFailure {
-  return new ProviderFailure({
-    class: "provider",
-    message: `Could not verify the installed Pi version (need >= ${MIN_PI_VERSION_LABEL} for --no-approve and native RPC). Update Pi or run \`rex-pack config set pi.transport pane\`.`,
-    code: "pi_unsupported_version",
-    retryable: false,
-  });
-}
-
-function unsupportedPiVersion(version: string): ProviderFailure {
-  return new ProviderFailure({
-    class: "provider",
-    message: `Pi ${version} is too old for structured RPC (need >= ${MIN_PI_VERSION_LABEL} for --no-approve and native RPC). Update Pi or run \`rex-pack config set pi.transport pane\`.`,
-    code: "pi_unsupported_version",
-    retryable: false,
-  });
-}
-
-type Version = readonly [number, number, number];
-
-function isVersionAtLeast(version: Version, prerelease: boolean, min: Version): boolean {
-  for (let i = 0; i < min.length; i++) {
-    if (version[i]! !== min[i]!) return version[i]! > min[i]!;
-  }
-  return !prerelease;
-}
-
-function checkPiVersionOutput(stdout: Buffer[]): ProviderFailure | undefined {
-  const lines = Buffer.concat(stdout)
-    .toString("utf8")
-    .split(/\r?\n/)
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-  const match = lines.length === 1 ? VERSION_LINE.exec(lines[0]!) : null;
-  if (!match) return unverifiablePiVersion();
-  const [major, minor, patch] = [Number(match[1]), Number(match[2]), Number(match[3])];
-  const prerelease = match[4] ?? "";
-  return isVersionAtLeast([major, minor, patch], prerelease.length > 0, MIN_PI_VERSION)
-    ? undefined
-    : unsupportedPiVersion(`${major}.${minor}.${patch}${prerelease}`);
 }
 
 function errorMessage(value: unknown, fallback: string): string {

@@ -3,6 +3,160 @@
 `npm test` uses scripted fakes. The live suite uses the real Rex Server and signed-in CLIs.
 It never runs in CI.
 
+## Rexling production companion qualification (1.2.0 RC) · 2026-12-29
+
+macOS arm64, Node 26.15.1, npm 11.21.3, Rex CLI and server `1.1.0-preview.4`
+(API 69), `rxl-track2-prod` (`fdd2694`, `854ade9`, `53715e4`, unpublished).
+
+- **Full signed-in foreground service (`854ade9` unmodified package):**
+  Ran `providers: on`, `login: off`, `monitoring: off` over a local socket with
+  v1 real device challenge-response auth and temporary project folders (no user
+  projects or personal service state modified):
+  - **Claude (`2.1.358` + SDK `0.3.358`, `--safe-mode`, `--disable-slash-commands`,
+    `settingSources: []`, `skills: []`, strict builtin-only allowlist):**
+    Confirmed one approved in-project `Write`; no out-of-project file, shell
+    marker, or extra approval occurred.
+  - **Antigravity (`agy` `1.6.5`, `sandbox-exec` + `rexling-chat` `tools: []`):**
+    Non-default model rejected; plain-text reply and Stop passed.
+  - **Pi (`pi-inkling`, Pi `1.6.0`, `--no-tools --exclude-tools "*"` + zero-tools
+    extension attestation + fail-closed dialog refusal):** `/compact` returned
+    `not_sent`, then a normal plain-text reply completed and was verified by
+    matching `turnId`.
+  - **Recovery, restart, revoke, uninstall, and purge:** Recovered all replies
+    over fresh connections; earlier merged `fdd2694` verified all three
+    providers reattached after a foreground restart; revoking the test grant
+    returned `unauthorized`; `uninstall` retained history and explicit
+    `uninstall --purge-history` removed test history.
+- **Host binary trust & isolated adapter-layer qualification:**
+  - `resolveProdBinary` and `trustedRexBinary` resolved all four installed host
+    binaries (`claude` `2.1.358`, `agy` `1.6.5`, symlinked `pi-inkling`, and
+    `rex`).
+  - Isolated `/private/tmp` adapter-layer runs (zero companion service state)
+    verified Claude `Write`-only review + outside-project `PreToolUse` block,
+    Antigravity `agy-probe-*` cleanup + `session/load` replay (`history_check`,
+    `toolEvents: 0`), and Pi zero-tools attestation + matching text reply
+    (`toolEvents: 0`).
+- **Offline & packaging verification:**
+  - `npm run check` clean (`biome check .`, `tsc --noEmit`, `guardrails: 0 findings, 0 errors`).
+  - Full `npm test` (default `TMPDIR` and `PATH`): `797 passed, 0 failed, 4 skipped`.
+  - `REX_PACK_PACK_NETWORK=1 npm run test:pack`: `3 passed, 0 failed, 0 skipped`
+    (global pack, private-prefix repair, and live private-prefix registry
+    install omitting duplicate native Claude, loading SDK `query`, and keeping
+    `status` off read-only).
+  - Transactional upgrade/rollback coverage (`providers: true`, enrolled
+    devices, history, stale `planId` refusal) and Reader Pi fail-closed dialog
+    refusal verified offline. See [production qualification](production-qualification.md).
+
+## Rexling Reader Dev supervised Claude smoke · 2026-12-28 to 2026-12-29
+
+macOS arm64 test Mac and physical iPhone running Rexling Dev (`bfa4fd8`, kit
+`e3d7b6b1`). The companion ran in a disposable home with a separate private
+`0600` local Rex socket and disposable empty project directory, bridged through
+a fresh session in an existing Tailscale Rex server. Native Claude CLI `2.1.358`
+and bundled `@anthropic-ai/claude-agent-sdk` `0.3.358` ran behind the explicit
+`dev.claude_smoke` opt-in (`settingSources: []`, `skills: []`,
+`strictMcpConfig: true`, `persistSession: false`, `tools: ["Write"]`,
+`maxTurns: 3`, `maxBudgetUsd: 0.25`, 1-launch cap, 3-send cap, sanitized child
+environment using OS `USER`/`HOME` without inherited API keys or OAuth tokens).
+Production provider launch routes remain disabled.
+
+- **Explicit readiness probe (2026-12-28):** Bundled probe against native
+  Claude CLI `2.1.358` reported `signed_in`, `sdk: ready`, and 5 models in
+  275 ms with no prompt.
+- **Trust, deny, reconnect, allow, and revoke (2026-12-28):** Physical iPhone
+  passed live folder trust, `Write` denial, reconnect during pending approval,
+  explicit `Write` approval, and device revocation.
+- **Live Stop / cancellation (2026-12-29):** Physical iPhone sent one prompt,
+  stopped mid-stream near 250 of 500, and confirmed `Response stopped`
+  (requiring `interrupted` turn history). Host recorded one confirmed send,
+  `threads.cancel` `requested`, thread back to `idle` on binding 1 with no
+  active turn, and only folder approval. Enrolled keys returned from 1 to 0,
+  both temporary folders were removed, and the original 4 Rex sessions remained.
+- **Offline regressions:** `test/integration/rexling-dev-claude-smoke.test.ts`
+  (4/4) and `test/integration/rexling-mutations.test.ts` (22/22) pass with
+  `npm run check` clean (0 findings, 0 errors), covering capability gating,
+  explicit probe requirement, 1-launch / 3-send caps, pre-existing target
+  refusal (files, hardlinks, symlinks), `denied.txt` post-approval block, and
+  active-streaming `interrupted` vs `completed` history across reattach.
+
+### Remaining Ticket 8 release checks (rollout still disabled)
+
+- Publish a provenance-backed npm package and verified release manifest
+  (updates and phone-guided npm installs remain disabled until published).
+- Enable and verify the production Claude launch route (separate from the
+  Dev-only `dev.claude_smoke` harness) without weakening `getSettings()`,
+  `PreToolUse`, `ConfigChange`, or post-approval rechecks.
+- Verify personal Mac install, drain-guarded update, optional login startup,
+  and uninstall/purge end to end against the published package.
+- Run clean-commit full macOS verification
+  (`npm run check && npm test && npm run test:pack`) before opening the PR or
+  releasing.
+- Antigravity (`agy`) remains independently blocked on Ticket 9 (no verified
+  pre-execution approval guarantee under local/managed overrides).
+
+## Rexling Reader v1 (integration freeze) · 2026-12-28
+
+macOS 27.3 (26C62) arm64, Node 26.15.1, npm 11.21.3, rex-pack 1.1.0 worktree.
+Local Rex CLI and server 1.1.0-preview.4 (API 69 on both). The foreground
+companion used a disposable home. Two `rex --autostart=false forward new -s <session>
+-L <local.sock>:<reader.sock>` processes owned separate detached dial blocks in
+one new, empty labeled session. No signed-in provider turns ran.
+
+Both test devices enrolled fresh Ed25519 keys through `setup --dry-run --json`
+and `--yes --plan-id <planId>`. Each completed `hello` and `auth`, followed the
+index with `threads.follow` and received the same fake worker's `index.changed`
+events. During a worker socket reconnect, we applied the reviewed
+`setup --revoke-device phone-a` plan. The connection returned `revoked` and EOF
+219 ms from the start of apply. A new `hello` returned `unauthorized` and EOF.
+On its original subscription, phone-b received new `unavailable` and `upsert`
+events (revisions 5 and 6) and completed `threads.list`, `ping` and `status`.
+
+After `SIGKILL` and a foreground restart in the same home, the child reconnected
+to `worker.sock` with its own reconnect secret. PID 12401 and Reader ID
+`0821afb7-a369-4f9c-b073-79465d749d61` stayed the same. On a new stream, phone-b
+authenticated with a fresh nonce, listed one thread with no actions, followed
+the index again and received revisions 9 and 10. One worker grant remained.
+Both forwards exited 0. Inventory returned to 9 sessions and 27 blocks, the
+starting counts. No test label, socket, child process or disposable home remained.
+
+The local proof and log are worktree artifacts. The auth test repeats the
+scenario over Unix sockets without Rex.
+
+```sh
+npm run build
+node .agent-artifacts/rexling-companion/t4-round3-live.mjs
+node --test --experimental-strip-types test/integration/rexling-auth.test.ts
+```
+
+Rexling separately reported a four-pair local Simulator SSH matrix (across stock
+1.0.1 / API 31 and 1.1.0-preview.4 / API 69), a separate preview direct
+Tailscale HTTPS run, 762 RexKit tests, 5 fixture interop checks, and earlier
+physical iPhone receipts (predating `scopeVersion: 1`) over Tailscale HTTPS
+(two test Macs) and pinned disposable SSH (including dropped live SSH transport
+and post-restore retry revocation).
+
+Joint Ticket 4 integration freeze (2026-12-28): supported Reader routes are
+**Tailscale HTTPS (WSS) and SSH**; native `rex://pair` is deferred to RXL-42.
+Versioned device grants (`scopeVersion: 1`,
+`permissions: ["threads.read","threads.act_with_project_trust"]`) passed on both
+sides (rex-pack: 51/51 focused, 567/569 `npm test` with 2 existing skips, 1/1
+`test:pack`, `npm run check` clean; Rexling: refused rehashed widened plan and
+expanded stored grant after restart). This is an integration GO for Ticket 5
+only — no rollout, release, or live provider turns yet. The stable Rex
+recommendation stands.
+
+### Reader provider blocker · 2026-12-28
+
+An offline check on the development Mac with an empty home found that
+`agy acp --help` advertises `--sandbox`, while `agy models --help` lists only
+`-h/--help`. Running `agy models --json --help` exited 1 with
+`flags provided but not defined: -json`. Live Reader discovery remains blocked
+until a supported, read-only catalog and sign-in check is verified. A failed
+catalog probe leaves sign-in unverified. It must never start a hidden ACP
+session or fetch models as a fallback. Fake ACP tests cannot establish live
+sandbox enforcement or turn confirmation. Reader still requires an exact
+`_meta.commandId` echo and ignores a bare `session/prompt` result.
+
 ## Pi native RPC transport · 2026-12-29
 
 Linux x64, Node `v26.15.1`, commit `1129a96` (`pi-extension-dialogs`). Matching Rex CLI

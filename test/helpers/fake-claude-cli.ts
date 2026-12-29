@@ -9,16 +9,25 @@ import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 export interface FakeClaudeTool {
+  title?: string;
   name: string;
   /** String values may hold `{report}`: the first `/.../result.md` path any prompt so far named. */
   input: Record<string, unknown>;
+  /** Simulate an allow rule that skips can_use_tool unless a PreToolUse hook forces ask or deny. */
+  allowRuleBypass?: boolean;
 }
 
 export interface FakeClaudeTurn {
+  resultSpeed?: "on" | "off" | "cooldown";
+  stream?: string;
   /** Assistant text for this turn. Default: `ok: <prompt>`. */
   text?: string;
   /** Ask the SDK for permission first; an allowed Write/Edit with a file_path really writes it. */
   tool?: FakeClaudeTool;
+  /** Fire a ConfigChange hook mid-turn before running the tool. */
+  configChange?: "user_settings" | "project_settings" | "local_settings" | "policy_settings" | "skills";
+  /** Skip emitting system/init before running the tool to test pre-init tool gating. */
+  omitInit?: boolean;
   /** End the turn as an error result with this message. */
   error?: string;
   /** With `error`: the API status the result reports, such as 429 for a usage limit. */
@@ -41,6 +50,14 @@ export interface FakeClaudeScript {
   authStatus?: Record<string, unknown>;
   /** The `get_settings` control reply. */
   settings?: { effective: Record<string, unknown>; sources: unknown[] };
+  /** Return an error for `get_settings` to test unverified-settings refusal. */
+  failGetSettings?: boolean;
+  /** Reported permissionMode on initialize reply (omitted when undefined). */
+  initializePermissionMode?: unknown;
+  /** Reported permissionMode on system/init frame (defaults to "default"; set omitInitPermissionMode to omit). */
+  initPermissionMode?: unknown;
+  /** Omit permissionMode on system/init to test fail-closed handling. */
+  omitInitPermissionMode?: boolean;
   /** Reported in the initialize reply, and on each result frame when set. */
   fastModeState?: "on" | "off" | "cooldown";
   /** The account reported in the initialize reply. Default: a firstParty max plan. */
@@ -148,6 +165,16 @@ function cli(dir: string): void {
   let turnIndex = 0;
   let requestSeq = 0;
   let reportPath = "";
+  let preToolUseHookId: string | undefined;
+  let configChangeHookId: string | undefined;
+
+  const currentScript = (): FakeClaudeScript => {
+    try {
+      return JSON.parse(readFileSync(join(dir, "script.json"), "utf8")) as FakeClaudeScript;
+    } catch {
+      return script;
+    }
+  };
 
   const reply = (requestId: unknown, response: Frame = {}) =>
     send({ type: "control_response", response: { subtype: "success", request_id: requestId, response } });
@@ -161,18 +188,31 @@ function cli(dir: string): void {
   const control = (frame: Frame) => {
     const request = (frame.request ?? {}) as Frame;
     switch (request.subtype) {
-      case "initialize":
+      case "initialize": {
+        const hooks = request.hooks as Record<string, Array<{ hookCallbackIds?: string[] }>> | undefined;
+        preToolUseHookId = hooks?.PreToolUse?.[0]?.hookCallbackIds?.[0];
+        configChangeHookId = hooks?.ConfigChange?.[0]?.hookCallbackIds?.[0];
         reply(frame.request_id, {
           commands: [],
           output_style: "default",
+          ...(request.settings ? { settings_applied: true } : {}),
+          ...("initializePermissionMode" in script ? { permissionMode: script.initializePermissionMode } : {}),
           available_output_styles: ["default"],
           models: [{ value: model, displayName: model, description: "fake", supportsFastMode: true }],
           account: script.account ?? { subscriptionType: "max", apiProvider: "firstParty" },
           fast_mode_state: script.fastModeState ?? "off",
         });
         break;
+      }
       case "get_settings":
-        reply(frame.request_id, script.settings ?? { effective: {}, sources: [] });
+        if (currentScript().failGetSettings) {
+          send({
+            type: "control_response",
+            response: { subtype: "error", request_id: frame.request_id, error: "get_settings unavailable" },
+          });
+        } else {
+          reply(frame.request_id, currentScript().settings ?? { effective: {}, sources: [] });
+        }
         break;
       case "get_usage":
         reply(frame.request_id, script.usage ?? {});
@@ -201,17 +241,75 @@ function cli(dir: string): void {
     const input = Object.fromEntries(Object.entries(scripted.input).map(([key, value]) => [key, fill(value)]));
     const tool = { ...scripted, input };
     const toolUseId = `toolu_fake_${turnIndex}`;
-    const decision = await ask({
-      subtype: "can_use_tool",
-      tool_name: tool.name,
-      input: tool.input,
-      tool_use_id: toolUseId,
-      permission_suggestions: [],
-    });
-    log("decisions.jsonl", { tool: tool.name, decision });
-    const allowed = (decision.response as Frame | undefined)?.behavior === "allow";
+    if (tool.title)
+      send({
+        type: "assistant",
+        session_id: sessionId,
+        parent_tool_use_id: null,
+        uuid: crypto.randomUUID(),
+        message: {
+          id: "tool",
+          role: "assistant",
+          model,
+          content: [{ type: "tool_use", id: toolUseId, name: tool.name, input: tool.input }],
+        },
+      });
+    let forceAsk = false;
+    if (preToolUseHookId) {
+      const hookResult = await ask({
+        subtype: "hook_callback",
+        callback_id: preToolUseHookId,
+        input: {
+          hook_event_name: "PreToolUse",
+          session_id: sessionId,
+          transcript_path: "",
+          cwd: process.cwd(),
+          tool_name: tool.name,
+          tool_input: tool.input,
+          tool_use_id: toolUseId,
+        },
+        tool_use_id: toolUseId,
+      });
+      const hookOut = (hookResult.response as Frame | undefined)?.hookSpecificOutput as Frame | undefined;
+      if (hookOut?.permissionDecision === "deny") {
+        log("decisions.jsonl", { tool: tool.name, hookDecision: "deny" });
+        return false;
+      }
+      if (hookOut?.permissionDecision === "ask") forceAsk = true;
+    }
+    let allowed = false;
+    if (tool.allowRuleBypass && !forceAsk) {
+      allowed = true;
+      log("decisions.jsonl", { tool: tool.name, bypassed: true });
+    } else {
+      const decision = await ask({
+        title: tool.title,
+        subtype: "can_use_tool",
+        tool_name: tool.name,
+        input: tool.input,
+        tool_use_id: toolUseId,
+        permission_suggestions: [],
+      });
+      log("decisions.jsonl", { tool: tool.name, decision });
+      allowed = (decision.response as Frame | undefined)?.behavior === "allow";
+    }
+    if (tool.title)
+      send({
+        type: "user",
+        session_id: sessionId,
+        parent_tool_use_id: null,
+        uuid: crypto.randomUUID(),
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: toolUseId, is_error: !allowed, content: "done" }],
+        },
+      });
     const file = tool.input.file_path;
-    if (allowed && /^(Write|Edit)$/.test(tool.name) && typeof file === "string") {
+    const home = process.env.HOME;
+    const writable =
+      Boolean(process.env.FAKE_CLAUDE_DIR) ||
+      (typeof home === "string" && typeof file === "string" && file.startsWith(`${home}/`));
+    if (writable && allowed && /^(Write|Edit)$/.test(tool.name) && typeof file === "string") {
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, String(tool.input.content ?? ""));
     }
@@ -224,15 +322,25 @@ function cli(dir: string): void {
     reportPath ||= /\/\S*\/result\.md/.exec(promptText(frame))?.[0] ?? "";
     interrupted = false;
     const started = Date.now();
-    send({
-      type: "system",
-      subtype: "init",
-      session_id: sessionId,
-      model,
-      cwd: process.cwd(),
-      tools: [],
-      uuid: crypto.randomUUID(),
-    });
+    if (!scripted.omitInit) {
+      const live = currentScript();
+      send({
+        type: "system",
+        subtype: "init",
+        session_id: sessionId,
+        model,
+        cwd: process.cwd(),
+        tools: "initTools" in live ? live.initTools : [],
+        mcp_servers: "initMcpServers" in live ? live.initMcpServers : [],
+        plugins: "initPlugins" in live ? live.initPlugins : [],
+        skills: "initSkills" in live ? live.initSkills : [],
+        agents: "initAgents" in live ? live.initAgents : [],
+        ...(live.omitInitPermissionMode
+          ? {}
+          : { permissionMode: "initPermissionMode" in live ? live.initPermissionMode : "default" }),
+        uuid: crypto.randomUUID(),
+      });
+    }
     if (scripted.exitCode !== undefined) process.exit(scripted.exitCode);
     if (scripted.echo) {
       const event = {
@@ -248,6 +356,24 @@ function cli(dir: string): void {
         session_id: sessionId,
       });
     }
+    if (scripted.stream) {
+      const text = scripted.stream;
+      send({
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+        parent_tool_use_id: null,
+        user_message_uuid: frame.uuid,
+        uuid: crypto.randomUUID(),
+        session_id: sessionId,
+      });
+      send({
+        type: "assistant",
+        session_id: sessionId,
+        parent_tool_use_id: null,
+        uuid: crypto.randomUUID(),
+        message: { id: "stream", role: "assistant", model, content: [{ type: "text", text }] },
+      });
+    }
     if (scripted.delayMs) {
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, scripted.delayMs);
@@ -257,6 +383,20 @@ function cli(dir: string): void {
         };
       });
       cutDelay = null;
+    }
+    if (!interrupted && scripted.configChange && configChangeHookId) {
+      const hookResult = await ask({
+        subtype: "hook_callback",
+        callback_id: configChangeHookId,
+        input: {
+          hook_event_name: "ConfigChange",
+          session_id: sessionId,
+          transcript_path: "",
+          cwd: process.cwd(),
+          source: scripted.configChange,
+        },
+      });
+      if ((hookResult.response as Frame | undefined)?.continue === false) interrupted = true;
     }
     if (!interrupted && scripted.tool) await runTool(scripted.tool);
     const text = scripted.text ?? `ok: ${promptText(frame)}`;
@@ -287,7 +427,7 @@ function cli(dir: string): void {
       num_turns: 1,
       total_cost_usd: 0,
       usage: { input_tokens: 0, output_tokens: 0 },
-      ...(script.fastModeState ? { fast_mode_state: script.fastModeState } : {}),
+      ...(script.fastModeState ? { fast_mode_state: scripted.resultSpeed ?? script.fastModeState } : {}),
       uuid: crypto.randomUUID(),
     });
   };
@@ -319,4 +459,4 @@ function cli(dir: string): void {
   })();
 }
 
-if (import.meta.main && process.env.FAKE_CLAUDE_DIR) cli(process.env.FAKE_CLAUDE_DIR);
+if (import.meta.main) cli(process.env.FAKE_CLAUDE_DIR ?? join(process.env.HOME!, "reader-claude"));

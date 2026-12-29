@@ -1,0 +1,93 @@
+{
+  "plan": {
+    "enroll": {
+      "deviceId": "phone-1",
+      "label": "Reader phone",
+      "publicKey": "XdGr91CTA-iCYga34L-2Pg4WjYeqGDfII3cIdEY_o2o",
+      "enrolledVia": "rex_guided",
+      "scopeVersion": 1,
+      "permissions": [
+        "threads.read",
+        "threads.act_with_project_trust"
+      ],
+      "fingerprint": "SHA256:YM9j41sBq1s1fdxMOgOM7TtVgV0V0P44qg1BXwK6_F8"
+    },
+    "revoking": {
+      "deviceId": "phone-1",
+      "label": "Reader phone",
+      "publicKey": "XdGr91CTA-iCYga34L-2Pg4WjYeqGDfII3cIdEY_o2o",
+      "enrolledVia": "rex_guided",
+      "scopeVersion": 1,
+      "permissions": [
+        "threads.read",
+        "threads.act_with_project_trust"
+      ],
+      "enrolledAt": "2026-12-28T19:00:00.000Z",
+      "fingerprint": "SHA256:YM9j41sBq1s1fdxMOgOM7TtVgV0V0P44qg1BXwK6_F8"
+    }
+  },
+  "storedDevice": {
+    "deviceId": "phone-1",
+    "label": "Reader phone",
+    "publicKey": "XdGr91CTA-iCYga34L-2Pg4WjYeqGDfII3cIdEY_o2o",
+    "enrolledVia": "rex_guided",
+    "scopeVersion": 1,
+    "permissions": [
+      "threads.read",
+      "threads.act_with_project_trust"
+    ],
+    "enrolledAt": "2026-12-28T19:00:00.000Z"
+  },
+  "listDevices": {
+    "devices": [
+      {
+        "deviceId": "phone-1",
+        "label": "Reader phone",
+        "publicKey": "XdGr91CTA-iCYga34L-2Pg4WjYeqGDfII3cIdEY_o2o",
+        "enrolledVia": "rex_guided",
+        "scopeVersion": 1,
+        "permissions": [
+          "threads.read",
+          "threads.act_with_project_trust"
+        ],
+        "enrolledAt": "2026-12-28T19:00:00.000Z",
+        "fingerprint": "SHA256:YM9j41sBq1s1fdxMOgOM7TtVgV0V0P44qg1BXwK6_F8"
+      }
+    ]
+  },
+  "legacy": {
+    "storedDevice": {
+      "deviceId": "phone-1",
+      "label": "Reader phone",
+      "publicKey": "XdGr91CTA-iCYga34L-2Pg4WjYeqGDfII3cIdEY_o2o",
+      "enrolledVia": "rex_guided",
+      "enrolledAt": "2026-12-28T19:00:00.000Z"
+    },
+    "listDevices": {
+      "devices": [
+        {
+          "deviceId": "phone-1",
+          "label": "Reader phone",
+          "publicKey": "XdGr91CTA-iCYga34L-2Pg4WjYeqGDfII3cIdEY_o2o",
+          "enrolledVia": "rex_guided",
+          "enrolledAt": "2026-12-28T19:00:00.000Z",
+          "scopeVersion": null,
+          "permissions": [],
+          "fingerprint": "SHA256:YM9j41sBq1s1fdxMOgOM7TtVgV0V0P44qg1BXwK6_F8"
+        }
+      ]
+    },
+    "plan": {
+      "revoking": {
+        "deviceId": "phone-1",
+        "label": "Reader phone",
+        "publicKey": "XdGr91CTA-iCYga34L-2Pg4WjYeqGDfII3cIdEY_o2o",
+        "enrolledVia": "rex_guided",
+        "enrolledAt": "2026-12-28T19:00:00.000Z",
+        "scopeVersion": null,
+        "permissions": [],
+        "fingerprint": "SHA256:YM9j41sBq1s1fdxMOgOM7TtVgV0V0P44qg1BXwK6_F8"
+      }
+    }
+  }
+}

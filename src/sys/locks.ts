@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { canonicalPath } from "./fs.ts";
+import { processInfo, verifyIdentity } from "./process.ts";
 
 export const LOCK_REGISTRY_FILE = "locks.sqlite";
 type LockKey = { readonly registry: string; readonly name: string };
@@ -31,7 +32,7 @@ export type LockHooks = {
 type TakeOptions = { staleMs?: number; timeoutMs?: number; hooks?: LockHooks | undefined };
 type Opts = TakeOptions & { signal?: AbortSignal | undefined };
 type Inserted = { claimId: bigint; token: string };
-type Observed = LockClaim & { token: string | null };
+type Observed = LockClaim & { token: string | null; startedAt: string | null };
 type Outcome = Inserted | "lost" | "busy" | "expired";
 type Try = { key: LockKey; deadline: number; hooks?: LockHooks | undefined };
 
@@ -125,7 +126,7 @@ function* acquire(key: LockKey, staleMs: number, strict: boolean, deadline: numb
       const seen = outcome;
       outcome = "busy";
       // A row without a usable token can't be deleted exactly: it is kept like a live holder's.
-      if (seen.token !== null && Date.now() - seen.acquiredAt > staleMs && provenDead(seen.pid)) {
+      if (seen.token !== null && Date.now() - seen.acquiredAt > staleMs && provenDead(seen)) {
         yield seen;
         check();
         outcome = claim(t, strict, seen) as Outcome;
@@ -149,16 +150,17 @@ function claim(t: Try, strict: boolean, dead?: Observed): Outcome | Observed {
   let outcome: Outcome | Observed = token === null ? "busy" : "expired";
   try {
     if (token === null || performance.now() >= t.deadline) return outcome;
+    const startedAt = ownStartTime();
     const db = openRegistry(t.key, "acquire", 0)!;
     try {
       if (performance.now() >= t.deadline) return outcome;
       let missed = false;
       const swap = () => {
         missed = Number(db.prepare(DELETE_EXACT).run(t.key.name, dead!.claimId, token!).changes) !== 1;
-        return missed ? null : insert(db, t.key);
+        return missed ? null : insert(db, t.key, startedAt);
       };
       const free = () =>
-        db.prepare("SELECT 1 FROM claims WHERE lock_key = ?").get(t.key.name) ? null : insert(db, t.key);
+        db.prepare("SELECT 1 FROM claims WHERE lock_key = ?").get(t.key.name) ? null : insert(db, t.key, startedAt);
       const inserted = transaction(db, t, dead ? "handoff" : "claim", dead ? swap : free);
       outcome = inserted ?? (missed ? "lost" : "busy");
       if (!inserted && !dead) outcome = currentClaim(db, t.key) ?? "busy";
@@ -201,23 +203,36 @@ function transaction(db: DatabaseSync, t: Try, kind: Kind, work: () => Inserted 
   }
 }
 
-function insert(db: DatabaseSync, key: LockKey): Inserted {
+let cachedStart: string | null | undefined;
+function ownStartTime() {
+  if (cachedStart === undefined) {
+    try {
+      cachedStart = processInfo(process.pid)?.startedAt ?? null;
+    } catch {
+      cachedStart = null;
+    }
+  }
+  return cachedStart;
+}
+
+function insert(db: DatabaseSync, key: LockKey, startedAt: string | null): Inserted {
   const token = randomUUID();
   const sql =
-    "INSERT INTO claims (lock_key, pid, acquired_at, token) VALUES (?, ?, ?, ?) ON CONFLICT(lock_key) DO NOTHING";
-  const result = db.prepare(sql).run(key.name, process.pid, Date.now(), token);
+    "INSERT INTO claims (lock_key, pid, started_at, acquired_at, token) VALUES (?, ?, ?, ?, ?) ON CONFLICT(lock_key) DO NOTHING";
+  const result = db.prepare(sql).run(key.name, process.pid, startedAt, Date.now(), token);
   if (Number(result.changes) !== 1) throw new Error(`lock ${describe(key)} changed during its claim`);
   return { claimId: BigInt(result.lastInsertRowid), token };
 }
 
 function currentClaim(db: DatabaseSync, key: LockKey): Observed | null {
-  const statement = db.prepare("SELECT claim_id, pid, acquired_at, token FROM claims WHERE lock_key = ?");
+  const statement = db.prepare("SELECT claim_id, pid, started_at, acquired_at, token FROM claims WHERE lock_key = ?");
   statement.setReadBigInts(true);
   const row = statement.get(key.name);
   if (!row) return null;
   const { claim_id, pid, acquired_at, token } = row;
   return {
     claimId: claim_id as bigint,
+    startedAt: typeof row.started_at === "string" ? row.started_at : null,
     pid: typeof pid === "bigint" && pid > 0n && pid <= 0x7fffffffn ? Number(pid) : -1,
     acquiredAt: typeof acquired_at === "bigint" ? Number(acquired_at) : Number.NaN,
     token: typeof token === "string" && token !== "" ? token : null,
@@ -368,8 +383,12 @@ function caught(work: () => unknown): unknown {
 const closeQuietly = (db: DatabaseSync): unknown => caught(() => db.close());
 const describe = (key: LockKey): string => join(key.registry, key.name);
 const errno = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
-/** Dead only on proof: kill(pid, 0) fails with ESRCH. A live PID, EPERM, or an unusable PID keeps the claim. */
-const provenDead = (pid: number): boolean => pid > 0 && errno(caught(() => process.kill(pid, 0))) === "ESRCH";
+// Legacy and uninspectable claims retain the PID-only rule. Never reclaim on an unknown identity.
+function provenDead({ pid, startedAt }: Observed) {
+  if (pid <= 0) return false;
+  if (!startedAt) return errno(caught(() => process.kill(pid, 0))) === "ESRCH";
+  return verifyIdentity({ pid, startedAt }).liveness === "dead";
+}
 // SQLITE_BUSY (5) and SQLITE_LOCKED (6), with any extended code: another connection is mid-write.
 const isBusy = (error: unknown) => [5, 6].includes(((error as { errcode?: unknown }).errcode as number) & 0xff);
 const noTable = (error: unknown): boolean => /no such table: claims/.test(String((error as Error)?.message));

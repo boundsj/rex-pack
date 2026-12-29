@@ -4,10 +4,12 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readlinkSync,
   realpathSync,
   renameSync,
+  rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -23,7 +25,8 @@ const update = ["update", "--only", "rex-pack"];
 const yes = [...update, "--yes"];
 
 function fixture(t: TestContext, method: "git" | "npm" | "nested" = "git") {
-  const home = tempDir(t);
+  const home = mkdtempSync(join(realpathSync("/tmp"), "rxp-if-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
   const prefix = join(home, ".local");
   const bin = join(prefix, "bin");
   const root = join(

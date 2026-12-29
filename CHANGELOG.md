@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.2.0
+
+- Add native Pi RPC support (`use: pi`, Pi `>= 1.1.0`) including interactive extension dialogs
+  (`select`, `confirm`, `input`, `editor`) with timeout expiry and cancellation handling.
+- Add the optional macOS Rexling companion (`rex-pack rexling`), off by default until explicitly
+  configured: read-only pre-setup inspection (`status --json`), Mac-first and phone-guided setup
+  over authenticated Tailscale HTTPS or verified SSH, versioned device grants (`scopeVersion: 1`),
+  explicit `--providers on|off` opt-in, drain-guarded updates with rollback, and history retention
+  with explicit `--purge-history`.
+- Enforce production Reader provider boundaries: reviewed `Write`-only in-project permissions for
+  Claude (`PreToolUse` plus pre/post-approval rechecks), text-only `sandbox-exec` chat with
+  `session/load` replay for Antigravity (`agy` `1.6.5`), and text-only chat with
+  `--no-tools --exclude-tools "*"`, zero-tools extension attestation, literal-text guard, and
+  fail-closed dialog refusal for Pi (`pi-inkling` / `pi`).
+- Pin direct runtime dependencies and support a private non-`-g` npm prefix (`~/.rexling/prefix`)
+  that omits the unused optional native Claude platform binary on Apple Silicon.
+
 ## 1.1.0
 
 - Opt in to the experimental Rex custom block with `rex-pack config set layout consolidated`.

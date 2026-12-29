@@ -97,7 +97,7 @@ function layerOf(rel: string): number {
     return 1;
   }
   if (/^src\/(providers|host)\//.test(rel)) return 2;
-  if (/^src\/(mcp|stack|update|usage|wt)\//.test(rel)) return 4;
+  if (/^src\/(mcp|rexling|stack|update|usage|wt)\//.test(rel)) return 4;
   return rel === "src/cli.ts" ? 5 : 3;
 }
 

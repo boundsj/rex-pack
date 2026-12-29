@@ -3,8 +3,10 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -37,7 +39,14 @@ test("global package supports structured Claude after install and reinstall and 
   for (const entry of ["src", "libexec", "extensions", "skills", "package.json", "tsconfig.json"]) {
     cpSync(join(repo, entry), join(build, entry), { recursive: true });
   }
-  for (const file of ["CHANGELOG.md", "docs/install.md"]) cpSync(join(repo, file), join(build, file));
+  for (const file of [
+    "CHANGELOG.md",
+    "docs/install.md",
+    "docs/rexling-v1-fixtures.jsonl",
+    "docs/rexling-grant-fixtures.json",
+  ]) {
+    cpSync(join(repo, file), join(build, file));
+  }
   symlinkSync(join(repo, "node_modules"), join(build, "node_modules"), "dir");
   const env = {
     HOME: root,
@@ -69,6 +78,10 @@ echo '{"rex_version":"1.0.1","api_revision":31}'
     npm(root, ["install", "-g", "--prefix", prefix, ...flags, join(root, filename)]);
   installPackage();
   const install = join(prefix, "lib/node_modules/rex-pack");
+  assert.equal(existsSync(join(install, "docs/install.md")), true);
+  assert.equal(existsSync(join(install, "docs/rexling-v1-fixtures.jsonl")), true);
+  assert.equal(existsSync(join(install, "docs/rexling-grant-fixtures.json")), true);
+  assert.equal(existsSync(join(install, "test")), false);
   const cli = join(prefix, "bin/rex-pack");
   const sdkName = "@anthropic-ai/claude-agent-sdk";
   const sdkDir = join(install, "node_modules", sdkName);
@@ -274,3 +287,158 @@ printf '%s\\n' '{"block":{"block_id":"${block}"}}'
   const [code, signal] = await exited;
   assert.deepEqual({ code, signal, signals }, { code: 0, signal: null, signals: [] }, stderr);
 }
+
+test("claudeSdkRepair suggests private-prefix reinstall only for canonical $HOME/.rexling/prefix, never arbitrary projects", (t) => {
+  const repo = fileURLToPath(new URL("../", import.meta.url));
+  const root = mkdtempSync(join(realpathSync("/tmp"), "rxl-repair-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "home");
+  const rexlingPkg = join(home, ".rexling", "prefix", "node_modules", "rex-pack");
+  const projectPkg = join(home, "some-project", "node_modules", "rex-pack");
+  for (const pkg of [rexlingPkg, projectPkg]) {
+    mkdirSync(join(pkg, "dist"), { recursive: true });
+    cpSync(join(repo, "dist"), join(pkg, "dist"), { recursive: true });
+    cpSync(join(repo, "package.json"), join(pkg, "package.json"));
+    symlinkSync(join(repo, "node_modules", "zod"), join(pkg, "..", "zod"), "dir");
+  }
+  const probe = (pkg: string) =>
+    execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { claudeSdkRepair } from ${JSON.stringify(join(pkg, "dist", "providers", "claude-sdk.js"))};
+         console.log(claudeSdkRepair());`,
+      ],
+      { cwd: home, env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8" },
+    ).trim();
+
+  const rexlingRepair = probe(rexlingPkg);
+  assert.match(
+    rexlingRepair,
+    /--prefix .*\.rexling\/prefix --no-save --package-lock=false --omit=optional --ignore-scripts/,
+  );
+
+  const projectRepair = probe(projectPkg);
+  assert.equal(projectRepair.includes("--omit=optional"), false);
+  assert.equal(projectRepair.includes("--prefix"), false);
+  assert.match(projectRepair, /Reinstall the same version of rex-pack in its original location\./);
+});
+
+test("private-prefix companion install omits duplicate native Claude, loads SDK query, and keeps status off read-only", {
+  skip:
+    process.env.REX_PACK_PACK_NETWORK === "1"
+      ? false
+      : "set REX_PACK_PACK_NETWORK=1 to run private-prefix registry install test",
+}, async (t) => {
+  const repo = fileURLToPath(new URL("../", import.meta.url));
+  const root = mkdtempSync(join(realpathSync("/tmp"), "rxl-pack-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const build = join(root, "build");
+  const home = join(root, "home");
+  const cache = join(root, "npm-cache");
+  const prefix = join(home, ".rexling", "prefix");
+  for (const path of [build, home, cache]) mkdirSync(path, { mode: 0o700 });
+  mkdirSync(join(home, ".rexling"), { mode: 0o700 });
+  mkdirSync(prefix, { mode: 0o700 });
+  for (const entry of ["src", "libexec", "extensions", "skills", "package.json", "tsconfig.json"]) {
+    cpSync(join(repo, entry), join(build, entry), { recursive: true });
+  }
+  for (const file of [
+    "CHANGELOG.md",
+    "docs/install.md",
+    "docs/rexling-v1-fixtures.jsonl",
+    "docs/rexling-grant-fixtures.json",
+  ]) {
+    cpSync(join(repo, file), join(build, file));
+  }
+  symlinkSync(join(repo, "node_modules"), join(build, "node_modules"), "dir");
+  const npmEnv = {
+    HOME: home,
+    PATH: process.env.PATH,
+    npm_config_cache: cache,
+    npm_config_audit: "false",
+    npm_config_fund: "false",
+    npm_config_logs_max: "0",
+  };
+  const npm = (cwd: string, args: string[]) =>
+    execFileSync("npm", args, { cwd, env: npmEnv, encoding: "utf8", timeout: 180_000 });
+  npm(build, ["run", "build"]);
+  const [{ filename }] = JSON.parse(npm(build, ["pack", "--json", "--pack-destination", root]));
+  npm(root, [
+    "install",
+    "--prefix",
+    prefix,
+    "--no-save",
+    "--package-lock=false",
+    "--omit=optional",
+    "--ignore-scripts",
+    "--no-fund",
+    "--no-audit",
+    join(root, filename),
+  ]);
+
+  const install = join(prefix, "node_modules", "rex-pack");
+  const cli = join(install, "dist", "cli.js");
+  assert.equal(existsSync(cli), true);
+  assert.equal(realpathSync(cli), cli);
+  assert.equal(existsSync(join(install, "test")), false);
+  assert.equal(existsSync(join(install, "docs/install.md")), true);
+  assert.equal(existsSync(join(install, "docs/rexling-v1-fixtures.jsonl")), true);
+  assert.equal(existsSync(join(install, "docs/rexling-grant-fixtures.json")), true);
+
+  // Verify no duplicate native Claude platform binary was installed under @anthropic-ai.
+  const anthropicDir = join(prefix, "node_modules", "@anthropic-ai");
+  const anthropicPkgs = readdirSync(anthropicDir);
+  assert.ok(anthropicPkgs.includes("claude-agent-sdk"));
+  assert.equal(
+    anthropicPkgs.some((name) => name.startsWith("claude-agent-sdk-")),
+    false,
+    `unexpected native binary package: ${anthropicPkgs.join(", ")}`,
+  );
+
+  // Verify loadClaudeSdk() loads query and claudeSdkRepair() suggests the private-prefix reinstall.
+  const sdkProbe = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { loadClaudeSdk, claudeSdkRepair } from ${JSON.stringify(join(install, "dist", "providers", "claude-sdk.js"))};
+         const sdk = await loadClaudeSdk();
+         console.log(JSON.stringify({ ok: typeof sdk?.query === "function", repair: claudeSdkRepair() }));`,
+    ],
+    { cwd: home, env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8" },
+  );
+  const parsedSdk = JSON.parse(sdkProbe) as { ok: boolean; repair: string };
+  assert.equal(parsedSdk.ok, true);
+  assert.match(
+    parsedSdk.repair,
+    /--prefix .*\.rexling\/prefix --no-save --package-lock=false --omit=optional --ignore-scripts/,
+  );
+
+  // Verify rex-pack rexling status --json reports off and creates zero files in HOME.
+  const statusOut = execFileSync(process.execPath, [cli, "rexling", "status", "--json"], {
+    cwd: home,
+    env: { HOME: home, PATH: "/usr/bin:/bin" },
+    encoding: "utf8",
+  });
+  const status = JSON.parse(statusOut) as {
+    state: string;
+    login: boolean;
+    monitoring: boolean;
+    missing: string[];
+  };
+  assert.equal(status.state, "off");
+  assert.equal(status.login, false);
+  assert.equal(status.monitoring, false);
+  assert.deepEqual(status.missing, ["setup_required"]);
+  for (const path of [
+    join(home, ".rexling", "companion"),
+    join(home, ".local"),
+    join(home, ".agents"),
+    join(home, ".claude"),
+    join(home, ".config"),
+  ]) {
+    assert.equal(existsSync(path), false, `unexpected file created at ${path}`);
+  }
+});

@@ -17,6 +17,19 @@ From the agent you're already talking to, delegate work to **Claude Code**, **Co
 
 ---
 
+## Optional Rexling companion (macOS, Dev-only)
+
+`rex-pack` includes an optional, off-by-default **Dev-only** Rexling companion (`rex-pack rexling`,
+not yet in a public npm release) for connecting Rexling to Reader threads on macOS with plain
+Node/npm (no `mise` required). Login startup (`--login on|off`) is optional and off by default,
+updates share the Reader drain guard, single-device revocation (`--revoke-device`) keeps other
+enrolled devices, and uninstall removes all companion device grants while preserving shared tools
+and Reader history unless `--purge-history` is passed. See
+[docs/install.md](docs/install.md#optional-rexling-companion-macos-dev-only) for Mac-first and
+phone-guided setup, optional login, update, revocation, and removal steps.
+
+---
+
 ## 🚀 Set it up: paste this to your agent
 
 Open your coding agent **inside a Rex terminal** (if you use Codex as the parent, start it with `codex --no-daemon` when available—see [#74](https://github.com/boundsj/rex-pack/issues/74)) and paste:

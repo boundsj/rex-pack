@@ -5,6 +5,8 @@ import { isDeepStrictEqual } from "node:util";
 import { CLI, checkLauncher, installation, pathNode, ROOT, type ServiceCheck, updateEnv } from "../install.ts";
 import { MIN_NODE } from "../sys/node-version.ts";
 import { isExecutableFile } from "../sys/process.ts";
+import { withSelfUpdateLock } from "../sys/rexling-drain.ts";
+import { rexlingPaths } from "../sys/rexling-paths.ts";
 import { singleLine } from "../ui/format.ts";
 
 export const WARNING = "Warning: rex-pack updates replace files in place. Let active workers finish before updating.";
@@ -82,43 +84,46 @@ export function updateSelf(env: NodeJS.ProcessEnv, service: ServiceCheck, dryRun
   } catch {
     throw new Error("npm is unavailable. Put a working npm on PATH before updating.");
   }
+  const rexling = rexlingPaths(env);
   const action =
     method === "git"
       ? "Fast-forward origin/main, npm ci and npm run build"
       : `npm install -g --prefix ${prefix} rex-pack@latest`;
-  if (!dryRun) {
-    if (method === "git") updateCheckout(clean);
-    else execute(clean, "npm", ["install", "-g", "--prefix", prefix, "--ignore-scripts", "rex-pack@latest"]);
-  }
-  const after = installation(env);
-  if (!isExecutableFile(CLI) || !after.managed || after.method !== method || before.launcher !== after.launcher)
-    throw new Error("Installation changed or incomplete. Run rex-pack doctor before retrying.");
-  const launcher = checkLauncher(after, node);
-  if (method === "git" && !dryRun) {
-    if (!isDeepStrictEqual(before.snapshot, after.snapshot))
-      throw new Error("Launcher changed during update. Run rex-pack doctor.");
-    try {
-      execute(clean, node, [CLI, "install-cli", "--dir", dirname(after.launcher)]);
-    } catch {
-      throw new Error(`Launcher refresh failed. Inspect ${after.launcher} and run npm run install-cli from ${ROOT}.`);
+  return withSelfUpdateLock(rexling, dryRun, () => {
+    if (!dryRun) {
+      if (method === "git") updateCheckout(clean);
+      else execute(clean, "npm", ["install", "-g", "--prefix", prefix, "--ignore-scripts", "rex-pack@latest"]);
     }
-    launcher.status = "refreshed";
-    delete launcher.fix;
-  }
-  const mcp = service(env, node, !dryRun);
-  return {
-    method,
-    dryRun,
-    root: ROOT,
-    version: before.version,
-    installedVersion: after.version,
-    node,
-    action,
-    launcher,
-    service: mcp,
-    warning: WARNING,
-    restart: RESTART,
-  };
+    const after = installation(env);
+    if (!isExecutableFile(CLI) || !after.managed || after.method !== method || before.launcher !== after.launcher)
+      throw new Error("Installation changed or incomplete. Run rex-pack doctor before retrying.");
+    const launcher = checkLauncher(after, node);
+    if (method === "git" && !dryRun) {
+      if (!isDeepStrictEqual(before.snapshot, after.snapshot))
+        throw new Error("Launcher changed during update. Run rex-pack doctor.");
+      try {
+        execute(clean, node, [CLI, "install-cli", "--dir", dirname(after.launcher)]);
+      } catch {
+        throw new Error(`Launcher refresh failed. Inspect ${after.launcher} and run npm run install-cli from ${ROOT}.`);
+      }
+      launcher.status = "refreshed";
+      delete launcher.fix;
+    }
+    const mcp = service(env, node, !dryRun);
+    return {
+      method,
+      dryRun,
+      root: ROOT,
+      version: before.version,
+      installedVersion: after.version,
+      node,
+      action,
+      launcher,
+      service: mcp,
+      warning: WARNING,
+      restart: RESTART,
+    };
+  });
 }
 
 export function formatSelf(result: ReturnType<typeof updateSelf>) {

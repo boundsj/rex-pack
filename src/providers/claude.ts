@@ -1,15 +1,15 @@
 import { spawn } from "node:child_process";
-import { randomUUID, type UUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type * as Sdk from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import type { HostSpec } from "../protocol/host.ts";
 import type * as P from "../protocol/session.ts";
-import { type Failure, SteerRefused, sanitizeToolOptionalFields } from "../protocol/session.ts";
+import { type Failure, SteerRefused } from "../protocol/session.ts";
 import { type GroupIdentity, processInfo, reapGroup } from "../sys/process.ts";
 import { checkClaudeAccount, claudeAccountFingerprint, claudeEnvironment } from "./claude-auth.ts";
 import * as frames from "./claude-frames.ts";
 import { loadClaudeSdk, missingClaudeSdk } from "./claude-sdk.ts";
-import { assertClaudeWritableSettings, checkLoadedClaudeSettings } from "./claude-settings.ts";
+import { assertClaudeWritableSettings, checkIsolatedClaudeInit, checkLoadedClaudeSettings } from "./claude-settings.ts";
 import { classifyClaudeFailure, ProviderFailure } from "./errors.ts";
 import { allowsClaudeReportWrite, asRecord, logReportWrite } from "./shared.ts";
 
@@ -31,7 +31,12 @@ type Injected = {
   archiveSession?: typeof Sdk.archiveSession;
 };
 // `drainMs` bounds how long a turn waits for a result to cover input that could not be cancelled.
-type ClaudeSessionOptions = Injected & { drainMs?: number };
+type ClaudeSessionOptions = Injected & {
+  drainMs?: number;
+  reader?: frames.ReaderReview;
+  onPolicyBlocked?: () => void;
+  strictIsolation?: { allowedTools: readonly string[] };
+};
 type Result = Extract<Sdk.SDKMessage, { type: "result" }>;
 type Running = ReturnType<ClaudeQuery>;
 type Ending = "completed" | "failed" | "interrupted";
@@ -44,37 +49,8 @@ const refuse = (code: string, message: string) =>
   new ProviderFailure({ class: "provider", code, message, retryable: false });
 const unverifiedSettings = () =>
   refuse("claude_settings_unverified", "Claude did not report its settings. Could not verify writable roots.");
-const userMessage = (id: string, content: string): Sdk.SDKUserMessage => {
-  return { type: "user", uuid: id as UUID, parent_tool_use_id: null, message: { role: "user", content } };
-};
-
-class Turn {
-  readonly id: string;
-  readonly ids: Set<string>; // the command ID plus every steer ID
-  readonly covered = new Set<string>(); // IDs a result listed in user_message_uuids
-  readonly cancelled = new Set<string>(); // steers dropped before the SDK took them, or cancelled by it
-  readonly tried = new Set<string>(); // steers cancelAsyncMessage was already tried on
-  readonly usageSpeeds = new Set<string>();
-  held?: { status: "failed" | "interrupted"; failure?: Failure | undefined };
-  drain?: NodeJS.Timeout; // bounds how long a terminal status waits for steers; expiry closes the session
-  deferred?: Result; // a success result that waited on outstanding steers
-  downgrade?: { state: string | undefined; reason: string | undefined };
-  // INVARIANT: once any SDK interrupt for the turn succeeds, `interrupted` stays set until the turn
-  // ends. A rejected attempt clears it only when none succeeded and none is still pending.
-  interrupted = false;
-  interruptSucceeded = false;
-  interruptsPending = 0;
-  interrupting?: Promise<void>;
-  settling = false;
-  error?: string;
-  errorText?: string;
-  rejectedResetAt?: number;
-  model?: string;
-  confirmed = false;
-  constructor(id: string) {
-    [this.id, this.ids] = [id, new Set([id])];
-  }
-}
+type Turn = frames.ClaudeTurn;
+const { ClaudeTurn: Turn, userMessage } = frames;
 
 export class ClaudeSession implements P.ProviderSession {
   readonly capabilities: P.Capabilities = { approvals: true, questions: true, interrupt: true, modelList: "advisory" };
@@ -93,6 +69,8 @@ export class ClaudeSession implements P.ProviderSession {
   private archiveSession: typeof Sdk.archiveSession | undefined;
   private opening = false;
   private ready = false;
+  private policyBlocked = false;
+  private initVerified = false;
   private closed = false;
   private closing?: Promise<void>;
   private failure?: Failure;
@@ -107,7 +85,7 @@ export class ClaudeSession implements P.ProviderSession {
   private pendingRequests = 0;
 
   constructor(spec: HostSpec, hooks: P.SessionHooks, deps: ClaudeSessionOptions = {}) {
-    this.spec = spec;
+    this.spec = deps.reader ? frames.claudeReaderSpec(spec) : spec;
     this.hooks = hooks;
     this.deps = deps;
     this.archiveSession = deps.archiveSession;
@@ -115,6 +93,7 @@ export class ClaudeSession implements P.ProviderSession {
 
   async open() {
     if (this.opening || this.closed) throw new Error("Claude session cannot be opened twice.");
+    if (this.deps.reader && !this.deps.query) throw refuse("reader_disabled", "Reader requires an injected query.");
     this.opening = true;
     const { effort, speed = null } = this.spec;
     const sdkEffort = EFFORTS.find((value) => value === effort);
@@ -144,26 +123,33 @@ export class ClaudeSession implements P.ProviderSession {
   }
 
   private async launch(sdkQuery: ClaudeQuery, sdkEffort: (typeof EFFORTS)[number] | undefined) {
-    const { workdir, jobDir, command, configDirEnv, model, resume } = this.spec;
+    const { configDirEnv, model, resume } = this.spec;
     const env = claudeEnvironment(configDirEnv);
-    const permissionMode: Sdk.PermissionMode = this.spec.approvals === "ask" ? "default" : "auto";
-    const settingSources: NonNullable<Sdk.Options["settingSources"]> = ["user", "project", "local"];
-    const effort = sdkEffort ? { effort: sdkEffort } : {};
-    const fastMode = this.fast ? { fastMode: true } : {};
-    const shared = { permissionMode, settingSources, additionalDirectories: [jobDir] };
-    this.effective = { ...shared, ...(model !== null ? { model } : {}), ...effort, ...fastMode };
     // PROTOCOL: a fresh session picks its ID up front; the SDK refuses sessionId with resume. A resumed
     // session pins the model it last ran on, since system/init only arrives after the first prompt.
     const sessionId = resume ? resume.nativeSessionId : randomUUID();
     this.sessionId = sessionId;
     const pinnedModel = resume?.expectedEffectiveModel ?? null;
-    const runModel = pinnedModel ?? model;
     if (this.closed) throw new Error("Claude session closed during launch.");
-    const options: Sdk.Options = { ...shared, cwd: workdir, pathToClaudeCodeExecutable: command, env, ...effort };
-    Object.assign(options, resume ? { resume: resume.nativeSessionId } : { sessionId });
-    Object.assign(options, runModel !== null ? { model: runModel } : {}, this.fast ? { settings: fastMode } : {});
-    Object.assign(options, { abortController: this.abort, includePartialMessages: true, canUseTool: this.canUseTool });
-    options.spawnClaudeCodeProcess = (spawnOptions) => this.spawnClaude(spawnOptions);
+    const hooks = this.deps.reader
+      ? frames.claudeReaderHooks(
+          async () => this.readerReady() && (await this.verifyReaderSettings()) && this.readerReady(),
+          () => this.blockPolicy(),
+        )
+      : undefined;
+    const { effective, options } = frames.claudeLaunchConfig(
+      this.spec,
+      env,
+      Boolean(this.deps.reader),
+      this.fast,
+      sdkEffort,
+      sessionId,
+      hooks,
+      this.abort,
+      this.canUseTool,
+      (spawnOptions) => this.spawnClaude(spawnOptions),
+    );
+    this.effective = effective;
     const query = sdkQuery({ prompt: this.promptStream(), options });
     this.query = query;
     void this.consume(query);
@@ -174,7 +160,8 @@ export class ClaudeSession implements P.ProviderSession {
     // SAFETY: the child can load remote managed policy that was not on disk before spawn, so the settings
     // Claude actually loaded are checked again. An SDK that cannot report them is refused.
     const settings = query.getSettings?.().catch(() => undefined) ?? Promise.resolve(undefined);
-    const unsafe = checkLoadedClaudeSettings(this.spec, env, await Promise.race([settings, failed]));
+    const reported = await Promise.race([settings, failed]);
+    const unsafe = checkLoadedClaudeSettings(this.spec, env, reported, !!this.deps.reader, !!this.deps.strictIsolation);
     if (unsafe === undefined) throw unverifiedSettings();
     if (unsafe) throw new ProviderFailure(unsafe);
     // supportedModels() is advisory. The provider gets the requested model even on a miss.
@@ -182,8 +169,11 @@ export class ClaudeSession implements P.ProviderSession {
     const match = models.find((entry) => entry.value === model || entry.resolvedModel === model);
     const omitted = `Claude's advisory model list omits ${model}.`;
     if (model !== null && !match) this.hooks.emit({ type: "notice", text: omitted });
-    const initialized = this.fast ? query.initializationResult?.() : undefined;
+    const initialized = this.fast || this.deps.reader ? query.initializationResult?.() : undefined;
     const init = initialized ? await Promise.race([initialized, failed]) : null;
+    const modeFailure =
+      this.deps.reader && init ? frames.permissionModeFailure(asRecord(init)?.permissionMode, false) : null;
+    if (modeFailure) throw new ProviderFailure(modeFailure);
     const slow = this.fast && frames.fastInitRefusal(init, model, match);
     if (slow) throw new ProviderFailure(slow);
     const accountFingerprint = claudeAccountFingerprint(account);
@@ -202,11 +192,17 @@ export class ClaudeSession implements P.ProviderSession {
   }
 
   async startTurn(_turn: number, text: string, commandId: string) {
-    if (!this.ready) throw new ProviderFailure(this.failure ?? transport());
+    if (!this.ready || this.policyBlocked) throw new ProviderFailure(this.failure ?? transport());
     const valid = commandUuid.safeParse(commandId).success;
     if (!valid) throw refuse("invalid_command_id", "Claude requires a UUID command ID.");
     if (this.active) throw new Error("Claude turn is already active.");
     if (this.fast && this.speedRefused) throw new ProviderFailure(this.speedRefused);
+    if (this.deps.reader && this.query) {
+      if (!(await this.verifyReaderSettings())) throw unverifiedSettings();
+      if (!this.ready || this.closed || this.policyBlocked || this.abort.signal.aborted || this.active)
+        throw new ProviderFailure(this.failure ?? transport());
+    }
+    this.initVerified = false;
     this.active = new Turn(commandId);
     this.prompts.push(userMessage(commandId, text));
     this.wakePrompt?.();
@@ -330,6 +326,7 @@ export class ClaudeSession implements P.ProviderSession {
   }
 
   async archive(): Promise<void> {
+    if (this.deps.reader) return;
     const sessionId = this.identified ?? this.sessionId;
     if (sessionId && this.isUsable()) await this.archiveSession?.(sessionId, { dir: this.spec.workdir });
   }
@@ -428,7 +425,7 @@ export class ClaudeSession implements P.ProviderSession {
     if (this.closed || this.group) throw new Error("Claude subprocess cannot be started.");
     const { command, args, env, signal, cwd = this.spec.workdir } = options;
     try {
-      assertClaudeWritableSettings(this.spec, cwd, env);
+      assertClaudeWritableSettings(this.spec, cwd, env, !!this.deps.reader, !!this.deps.strictIsolation);
     } catch (error) {
       if (error instanceof ProviderFailure) this.failStream(error);
       throw error;
@@ -458,6 +455,19 @@ export class ClaudeSession implements P.ProviderSession {
   private canUseTool: Sdk.CanUseTool = async (tool, input, options) => {
     const turn = this.active;
     if (options.signal.aborted || !this.ready || !turn) return cancelled;
+    if (this.deps.reader) {
+      if (!this.readerReady(turn)) return cancelled;
+      this.pendingRequests++;
+      try {
+        const res = await frames.reviewClaudeTool(this.deps.reader, turn.id, this.spec.workdir, tool, input, options);
+        if (res.behavior !== "allow") return res;
+        return (await this.verifyReaderSettings()) && this.readerReady(turn) ? res : cancelled;
+      } catch {
+        return cancelled;
+      } finally {
+        this.pendingRequests--;
+      }
+    }
     const question = tool === "AskUserQuestion";
     const questions = question ? frames.claudeQuestions(input) : null;
     if (question && !questions) return { behavior: "deny", message: "Claude sent invalid questions." };
@@ -471,16 +481,7 @@ export class ClaudeSession implements P.ProviderSession {
     }
     const draft = frames.claudeRequestDraft(tool, input, options, workdir)(ids, questions);
     const decision = await this.ask(draft, options.signal);
-    if (!decision || options.signal.aborted || decision.kind === "cancel") return cancelled;
-    if (decision.kind === "deny") return { behavior: "deny", message: decision.message ?? "Denied." };
-    if (decision.kind === "approve" && !question) return { behavior: "allow", updatedInput: input };
-    const texts = new Map(questions?.map(({ id, text }) => [id, text]));
-    const answers = decision.kind === "answer" ? Object.entries(decision.answers) : [];
-    if (answers.length && answers.every(([id, text]) => texts.has(id) && typeof text === "string")) {
-      const nativeAnswers = Object.fromEntries(answers.map(([id, text]) => [texts.get(id), text]));
-      return { behavior: "allow", updatedInput: { questions: input.questions, answers: nativeAnswers } };
-    }
-    return { behavior: "deny", message: "Decision does not match the Claude request." };
+    return frames.claudeDecisionResult(decision, options.signal.aborted, question, questions, input);
   };
   private async ask(draft: P.RequestDraft, signal: AbortSignal): Promise<P.Decision | undefined> {
     const withdraw = () => this.hooks.emit({ type: "request.withdrawn", nativeId: draft.nativeId });
@@ -520,7 +521,41 @@ export class ClaudeSession implements P.ProviderSession {
     if (wasReady) this.hooks.emit({ type: "exited", ...this.exit, stderrTail: "" });
   }
 
-  private receiveInit(sessionId: string, initModel: unknown): boolean {
+  private readerReady(turn?: Turn): boolean {
+    const alive = this.initVerified && !this.closed && !this.policyBlocked && !this.abort.signal.aborted;
+    return alive && (turn ? this.active === turn : Boolean(this.active));
+  }
+
+  private async verifyReaderSettings(): Promise<boolean> {
+    if (!this.query || this.closed || this.policyBlocked || this.abort.signal.aborted) return false;
+    const env = claudeEnvironment(this.spec.configDirEnv);
+    const get = this.query.getSettings?.().catch(() => undefined) ?? Promise.resolve(undefined);
+    const reply = await Promise.race([get, this.failed()]).catch(() => undefined);
+    if (checkLoadedClaudeSettings(this.spec, env, reply, true, !!this.deps.strictIsolation) !== null) {
+      this.blockPolicy();
+      return false;
+    }
+    return !this.closed && !this.policyBlocked && !this.abort.signal.aborted;
+  }
+
+  private blockPolicy(): void {
+    if (this.policyBlocked) return;
+    this.policyBlocked = true;
+    this.deps.onPolicyBlocked?.();
+    this.abort.abort();
+  }
+
+  private receiveInit(sessionId: string, initModel: unknown, frame?: Record<string, unknown>): boolean {
+    const refusal =
+      (this.deps.reader ? frames.permissionModeFailure(frame?.permissionMode, true) : null) ??
+      (this.deps.strictIsolation ? checkIsolatedClaudeInit(frame, this.deps.strictIsolation.allowedTools) : null);
+    if (refusal) {
+      this.initVerified = false;
+      this.blockPolicy();
+      this.failStream(refusal, "refuse");
+      return false;
+    }
+    if (this.deps.reader) this.initVerified = true;
     const model = typeof initModel === "string" && initModel ? initModel : undefined;
     const changed = sessionId !== this.identified || (model !== undefined && model !== this.initModel);
     this.identified = sessionId;
@@ -533,7 +568,7 @@ export class ClaudeSession implements P.ProviderSession {
   }
   private receive(frame: Sdk.SDKMessage): void {
     const init = frame.type === "system" && frame.subtype === "init" && frame.session_id;
-    if (init && !this.receiveInit(frame.session_id, frame.model)) return;
+    if (init && !this.receiveInit(frame.session_id, frame.model, asRecord(frame))) return;
     if (frame.type === "result") {
       this.receiveResult(frame);
       return;
@@ -556,7 +591,9 @@ export class ClaudeSession implements P.ProviderSession {
     const limit = frame.type === "rate_limit_event" ? frame.rate_limit_info : undefined;
     if (limit?.status === "rejected" && limit.resetsAt !== undefined) turn.rejectedResetAt = limit.resetsAt;
     if (frame.type === "assistant") this.receiveAssistant(turn, frame, echo);
-    if (frame.type === "user") this.receiveToolResults(turn, frame);
+    if (frame.type === "user") {
+      for (const event of frames.claudeToolResultEvents(turn.id, frame, this.tools)) this.hooks.emit(event);
+    }
   }
   private receiveAssistant(turn: Turn, frame: Extract<Sdk.SDKMessage, { type: "assistant" }>, echo: boolean): void {
     const nativeTurnId = turn.id;
@@ -573,30 +610,7 @@ export class ClaudeSession implements P.ProviderSession {
       const speed = asRecord(usage)?.speed;
       if (this.fast && typeof speed === "string" && speed) turn.usageSpeeds.add(speed);
     }
-    for (const block of content) {
-      if (block.type === "text") this.hooks.emit({ type: "message", nativeTurnId, text: block.text });
-      if (block.type !== "tool_use") continue;
-      const meta = frames.claudeToolMeta(block.name, block.input);
-      this.tools.set(block.id, meta);
-      const started = { nativeTurnId, id: block.id, title: meta.title, status: "started" } as const;
-      this.hooks.emit({ type: "tool", ...started, ...meta.fields });
-    }
-  }
-  private receiveToolResults(turn: Turn, frame: Extract<Sdk.SDKMessage, { type: "user" }>): void {
-    const content = Array.isArray(frame.message.content) ? frame.message.content : [];
-    const results = content.flatMap((block) => (block.type === "tool_result" ? [block] : []));
-    // A frame-level tool_use_result describes a block only when the frame carries exactly one result.
-    const raw = results.length === 1 ? asRecord(frame.tool_use_result) : undefined;
-    const result = raw?.detachedToolCall === true ? undefined : raw;
-    for (const block of results) {
-      const meta = this.tools.get(block.tool_use_id);
-      if (!meta) continue;
-      this.tools.delete(block.tool_use_id);
-      const done = frames.claudeToolCompletion(meta.title, block, result);
-      const fields = sanitizeToolOptionalFields({ ...meta.fields, ...done });
-      const event = { nativeTurnId: turn.id, id: block.tool_use_id, title: meta.title, ...fields };
-      this.hooks.emit({ type: "tool", ...event, status: block.is_error ? "failed" : "completed" });
-    }
+    for (const event of frames.claudeAssistantBlocks(nativeTurnId, content, this.tools)) this.hooks.emit(event);
   }
   private confirm(turn: Turn, evidence: P.TurnConfirmationEvidence): void {
     if (turn.confirmed) return;

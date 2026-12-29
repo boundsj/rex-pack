@@ -53,8 +53,10 @@ test("doctor follows the server schemas across CLI versions and never starts a s
   fake.clearCalls();
   const result = run(fake);
   assert.equal(result.status, 0, result.stderr);
-  const { install, claude, ...rex } = JSON.parse(result.stdout);
+  const { install, claude, tunnel, tunnelReason, ...rex } = JSON.parse(result.stdout);
   assert.ok(install.version);
+  assert.notEqual(tunnel, "supported");
+  assert.match(tunnelReason, /dial/);
   assert.deepEqual(claude, [
     { name: "claude", status: "not_installed", transport: "structured", sdkInstalled: true, ready: false },
   ]);
@@ -66,7 +68,7 @@ test("doctor follows the server schemas across CLI versions and never starts a s
     capabilities: { activeArea: true, input: true, layout: null },
     pane: { capture: "active", submit: "atomic", placement: "split" },
   });
-  assert.equal(fake.calls().length, 9);
+  assert.equal(fake.calls().length, 17);
   for (const { args } of fake.calls()) assert.ok(args.includes("--autostart=false"));
   assert.match(run(fake, false).stdout, /Atomic paste and Enter/);
 });

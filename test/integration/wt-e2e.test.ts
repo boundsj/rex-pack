@@ -214,7 +214,9 @@ test("wt NAME -- CMD runs in the worktree, returns its status, and 127 when it i
   assert.equal(ran.stdout, `${join(w.wtDir("feat--cmd"), "sub")}\n[]\n`);
   assert.equal(readFileSync(directive, "utf8"), "", "a command run never writes the directive file");
 
-  const missing = await w.cli(["wt", "feat/cmd", "--", "rex-pack-no-such-command"]);
+  const missing = await w.cli(["wt", "feat/cmd", "--", "rex-pack-no-such-command"], undefined, {
+    PATH: "/usr/bin:/bin",
+  });
   assert.equal(missing.code, 127);
   assert.match(missing.stderr, /ENOENT/);
 });
