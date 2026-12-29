@@ -36,6 +36,8 @@ export interface FakeClaudeTurn {
   echo?: boolean;
   /** Wait this long before answering, so a test can steer or interrupt mid-turn. */
   delayMs?: number;
+  /** Hold this turn in progress until the next `user` message arrives (or this bounded timeout elapses). */
+  waitForNextUserMs?: number;
   /** Exit the process with this code instead of answering. */
   exitCode?: number;
   /** End the turn as SDK 0.3.337+ does when auto mode refused a call because its safety check could not run. */
@@ -162,6 +164,7 @@ function cli(dir: string): void {
   let wake: (() => void) | null = null;
   let interrupted = false;
   let cutDelay: (() => void) | null = null;
+  let releaseNextUser: (() => void) | null = null;
   let turnIndex = 0;
   let requestSeq = 0;
   let reportPath = "";
@@ -384,6 +387,19 @@ function cli(dir: string): void {
       });
       cutDelay = null;
     }
+    if (scripted.waitForNextUserMs && !interrupted && prompts.length === 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, scripted.waitForNextUserMs);
+        const release = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        cutDelay = release;
+        releaseNextUser = release;
+      });
+      cutDelay = null;
+      releaseNextUser = null;
+    }
     if (!interrupted && scripted.configChange && configChangeHookId) {
       const hookResult = await ask({
         subtype: "hook_callback",
@@ -444,6 +460,7 @@ function cli(dir: string): void {
       pending.delete(String(response.request_id));
     } else if (frame.type === "user") {
       prompts.push(frame);
+      releaseNextUser?.();
       wake?.();
     }
   });

@@ -579,7 +579,7 @@ test("approve, deny, and answer refuse with the pane fallback, which resolves re
 });
 
 test("send steers a running structured turn", async (t) => {
-  const w = world(t, { turns: [{ delayMs: 1_500, text: "working" }, report("steered report")] });
+  const w = world(t, { turns: [{ waitForNextUserMs: 15_000, text: "working" }, report("steered report")] });
   const job = await w.launch("claude");
   await until(async () => ((await w.statusOf(job.id)) === "running" ? true : undefined), "running turn");
   const steered = await w.cli(["send", job.id, "also check the tests"]);
