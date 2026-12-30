@@ -128,7 +128,7 @@ test("openDetached sends one request and never retries an unclear reply", async 
     session_id: SESSION,
     flavor: "com.superlogical.terminal.shell",
     label: "-job",
-    options: { cwd: "/work", command: ["node", "host", "--spec", "a b"] },
+    options: { cwd: "/work", command: ["node", "host", "--spec", "a b"], env: { PATH: opts.env.PATH } },
   });
   const failures: [Reply, RegExp][] = [
     [call("new_block", "", 3, "session not found"), /nothing started: session not found/],
@@ -144,6 +144,19 @@ test("openDetached sends one request and never retries an unclear reply", async 
     await assert.rejects(openDetached(SESSION, PANE, opts), message);
     assert.equal(fake.calls().length, 1);
   }
+});
+
+test("openDetached passes on the caller's PATH and nothing else from its environment", async (t) => {
+  const { fake, opts, sent } = rex(t, [call("new_block", { block_id: BLOCK, revision: 1 })]);
+  const envSent = async (env: NodeJS.ProcessEnv) => {
+    fake.clearCalls();
+    await openDetached(SESSION, PANE, { ...opts, env });
+    return JSON.parse(sent("new_block")[0]?.stdin ?? "").options.env;
+  };
+  const PATH = `/opt/agent bin:${opts.env.PATH}`;
+  assert.deepEqual(await envSent({ ...opts.env, PATH, SECRET_TOKEN: "hidden" }), { PATH });
+  // An empty PATH leaves the server's in place.
+  assert.equal(await envSent({ ...opts.env, PATH: "" }), undefined);
 });
 
 test("placement reports only what Rex confirms", async (t) => {

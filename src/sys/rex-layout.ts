@@ -48,7 +48,9 @@ export class HiddenLaunchRejected extends Error {}
 
 /** Start a pane in no window and return its block ID. After an error the pane may exist, so never open another. */
 export async function openDetached(session: string, pane: DetachedPane, opts: RunOptions = {}): Promise<string> {
-  const options = { cwd: pane.dir, command: [pane.command, ...pane.args] };
+  // `rex split` passes on the caller's PATH. This call starts from the server's, which can lack the user's tools.
+  const { PATH } = opts.env ?? process.env;
+  const options = { cwd: pane.dir, command: [pane.command, ...pane.args], ...(PATH && { env: { PATH } }) };
   const request = { session_id: session, flavor: "com.superlogical.terminal.shell", label: pane.label, options };
   const r = await call("new_block", request, opts);
   if (r.code === 3)
