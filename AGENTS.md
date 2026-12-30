@@ -76,3 +76,7 @@ If a task came from a ticket (Notion, Linear, GitHub Issues), keep it current:
 For dependency reviews and Rex release checks, follow the
 [rex-pack maintenance skill](.agents/skills/rex-pack-maintenance/SKILL.md).
 Agents without skill discovery can read that file directly.
+
+For an npm release, use the [rex-pack release skill](.agents/skills/rex-pack-release/SKILL.md)
+and [maintainer guide](docs/releasing.md). Staging requires authorization.
+The maintainer approves the staged package on npm.

@@ -12,6 +12,8 @@ Run `npm ci` from the repository root, then follow the checks for your platform.
 
 ## Platform checks
 
+For npm release preparation, staging and approval, see [Releasing rex-pack](docs/releasing.md).
+
 **macOS** is the supported platform. Run the full suite before submitting changes and before
 release. Verify platform-sensitive changes on macOS before release.
 
