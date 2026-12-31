@@ -17,8 +17,6 @@ From the agent you're already talking to, delegate work to **Claude Code**, **Co
 
 ---
 
-Enabled the optional Rexling companion in 1.2.0? [Retire it before upgrading](docs/install.md#retiring-the-optional-rexling-companion).
-
 ## 🚀 Set it up: paste this to your agent
 
 Open your coding agent **inside a Rex terminal** (if you use Codex as the parent, start it with `codex --no-daemon` when available—see [#74](https://github.com/boundsj/rex-pack/issues/74)) and paste:

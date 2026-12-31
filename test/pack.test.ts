@@ -66,8 +66,8 @@ echo '{"rex_version":"1.0.1","api_revision":31}'
   npm(build, ["run", "build"]);
   const [{ filename, files }] = JSON.parse(npm(build, ["pack", "--json", "--pack-destination", root]));
   assert.deepEqual(
-    files.filter(({ path }: { path: string }) => path.includes("rexling")),
-    [],
+    files.map(({ path }: { path: string }) => path).filter((path: string) => path.startsWith("docs/")),
+    ["docs/install.md"],
   );
   const installPackage = (...flags: string[]) =>
     npm(root, ["install", "-g", "--prefix", prefix, ...flags, join(root, filename)]);

@@ -3,25 +3,6 @@
 You'll need [Rex](https://www.superlogical.com/rex), `jq` and at least one signed-in worker CLI.
 Use Node 26.15.1 or newer and put `~/.local/bin` on your PATH. Pick one install.
 
-## Retiring the optional Rexling companion
-
-Skip this step if you never enabled the companion in 1.2.0. Rexling now uses Rex sessions directly.
-Updating the npm package leaves any existing service and access grants in place.
-
-Before upgrading, finish any active companion chats. Use the **1.2.0** CLI that configured the
-companion. For a private install, substitute `~/.rexling/prefix/node_modules/rex-pack/dist/cli.js`
-for `rex-pack` below. Review the dry run and replace `PLAN_ID` with the returned plan ID.
-
-```sh
-rex-pack rexling stop
-rex-pack rexling uninstall --dry-run --json
-rex-pack rexling uninstall --yes --plan-id "PLAN_ID"
-```
-
-This removes login startup and companion access grants. It keeps history and the package.
-See the [1.2.0 instructions](https://github.com/boundsj/rex-pack/blob/v1.2.0/docs/install.md)
-for the original installer and separate history removal.
-
 ## From npm
 
 Use a prefix you can keep when you change Node versions.
