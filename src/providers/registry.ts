@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PROVIDER_IDS, PROVIDER_LABELS, type ProviderId } from "../protocol/common.ts";
 import type { HostSpec } from "../protocol/host.ts";
-import type { ReaderReview } from "../protocol/rexling-review.ts";
 import type { ProviderSession, SessionHooks } from "../protocol/session.ts";
 import { type AcpAgent, AcpSession } from "./acp.ts";
 import { ClaudeSession } from "./claude.ts";
@@ -63,16 +62,6 @@ export const agyAcp: AcpAgent = {
   reportWriteTools: ["write_file", "edit_file"],
   reportWriteTarget: (input) => (typeof input.Path === "string" ? input.Path : undefined),
 };
-
-export function agyReaderAcp(reader: ReaderReview): AcpAgent {
-  return {
-    reader,
-    args: ["acp", "--sandbox"],
-    splitModelEffort: true,
-    approvalModes: { ask: "default" },
-    hasProjectCode: hasAgyProjectConfig,
-  };
-}
 
 export const grokAcp: AcpAgent = {
   args: ["agent", "stdio"],

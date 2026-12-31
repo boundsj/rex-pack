@@ -2,12 +2,10 @@ import { isAbsolute } from "node:path";
 import { z } from "zod";
 import type { Approvals } from "../protocol/common.ts";
 import type { HostSpec } from "../protocol/host.ts";
-import type { ReaderReview } from "../protocol/rexling-review.ts";
 import type { Capabilities, Failure, ProviderSession, SessionEvent, SessionHooks } from "../protocol/session.ts";
 import { sanitizeToolOptionalFields, type ToolKind, type ToolProgress, transportFailure } from "../protocol/session.ts";
 import { canonicalPath, inside } from "../sys/fs.ts";
 import { gitRepoRoot } from "../sys/process.ts";
-import { mergeInput, reviewAcpTool } from "./acp-reader.ts";
 import { classifyAcp } from "./errors.ts";
 import { type JsonRpc, RpcError, type RpcId, RpcTransportError } from "./jsonrpc.ts";
 import { RpcProcess } from "./rpc-process.ts";
@@ -16,8 +14,6 @@ import * as summary from "./tool-summary.ts";
 
 export interface AcpAgent {
   args: readonly string[];
-  reader?: ReaderReview;
-  readerEnv?: NodeJS.ProcessEnv;
   cachedAuthMethod?: string;
   authProbe?: { method: string; params: Record<string, unknown>; valid: (result: unknown) => boolean };
   signInHint?: string; // Appended to the sign-in failure's message.
@@ -53,20 +49,12 @@ const chunkSchema = z.object({ type: z.literal("text"), text: z.string() });
 const nullStr = z.string().nullish();
 const opaque = z.unknown().optional();
 const strings = { name: nullStr, title: nullStr, kind: nullStr, status: nullStr };
-const opaques = {
-  outsideSandbox: opaque,
-  inputComplete: opaque,
-  rawInput: opaque,
-  rawOutput: opaque,
-  content: opaque,
-  progress: opaque,
-};
+const opaques = { rawInput: opaque, rawOutput: opaque, content: opaque, progress: opaque };
 const locations = z.array(z.object({ path: id })).nullish();
 const toolSchema = z.object({ toolCallId: id, locations, ...strings, ...opaques });
 type ToolCall = z.infer<typeof toolSchema>;
 const choiceList = z.array(z.object({ optionId: id, kind: id }));
 const permissionSchema = z.object({ sessionId: id, toolCall: toolSchema, options: choiceList });
-const readerPermission = permissionSchema.extend({ options: choiceList.catch([]) });
 const stopReasonSchema = z.object({ stopReason: id });
 const cancelled = { outcome: { outcome: "cancelled" } };
 const STOP_MESSAGES: Record<string, string> = {
@@ -83,14 +71,7 @@ const EFFORT_SUFFIXES = new Set(["low", "medium", "high", "xhigh", "max"]);
 
 /** What a call's updates said, so a permission request that sends only the ID can be shown. */
 type Calls = Map<string, { call: ToolCall; payload: ToolEventPayload }>;
-type ActiveTurn = {
-  echo?: string;
-  id: string;
-  cancel: AbortController;
-  finished: Promise<void>;
-  message: string;
-  tools: Calls;
-};
+type ActiveTurn = { id: string; cancel: AbortController; finished: Promise<void>; message: string; tools: Calls };
 
 const int = (value: unknown) => (Number.isSafeInteger(value) ? (value as number) : undefined);
 const records = (value: unknown) => (Array.isArray(value) ? value.map(asRecord) : []);
@@ -183,10 +164,10 @@ function mapAcpToolCall(input: AcpToolInput, previous?: Partial<ToolEventPayload
   return { id: input.toolCallId, status, title: optional.summary ?? optional.kind ?? "tool", ...optional };
 }
 
-const mergeTool = (known: ToolCall | undefined, next: ToolCall, reader?: ReaderReview): ToolCall => ({
+/** ACP updates send only changed fields, so fill a call's gaps from what earlier updates said. */
+const mergeTool = (known: ToolCall | undefined, next: ToolCall): ToolCall => ({
   ...known,
   ...Object.fromEntries(Object.entries(next).filter(([, value]) => value !== undefined && value !== null)),
-  ...(reader && next.rawInput !== undefined ? { rawInput: mergeInput(known?.rawInput, next.rawInput) } : {}),
   toolCallId: next.toolCallId,
 });
 
@@ -205,7 +186,6 @@ export class AcpSession implements ProviderSession {
   private readonly agent: AcpAgent;
   private proc: RpcProcess | undefined;
   private sessionId: string | undefined;
-  private verified: SelectOption[] = [];
   private active: ActiveTurn | undefined;
   private closing: Promise<void> | undefined;
   readonly capabilities: Capabilities = { approvals: true, questions: false, interrupt: true, modelList: "none" };
@@ -227,12 +207,6 @@ export class AcpSession implements ProviderSession {
     const hello = { protocolVersion: 1, clientCapabilities: {}, clientInfo };
     const response = await rpc.call("initialize", hello, authTimeoutMs);
     const init = checked(initialization, response, "initialize", "ACP");
-    // Reader needs positive enforcement evidence. A successful process start alone is insufficient.
-    const meta = asRecord(asRecord(response)?._meta);
-    if (this.agent.reader && meta?.sandbox !== true)
-      throw configFailure("provider", "ACP did not confirm sandbox enforcement.");
-    if (this.agent.reader && meta?.preExecutionApproval !== true)
-      throw configFailure("provider", "ACP did not confirm pre-execution approval enforcement.");
     if (init.protocolVersion !== 1) throw new RpcTransportError(`Unsupported ACP version ${init.protocolVersion}`);
     const methodId = this.agent.cachedAuthMethod;
     if (!methodId) return { rpc, init, authenticated: false };
@@ -274,16 +248,6 @@ export class AcpSession implements ProviderSession {
           retryable: false,
         };
       }
-      if (
-        this.agent.reader &&
-        (("resume" in this.spec && this.spec.resume) ||
-          this.spec.approvals !== "ask" ||
-          this.agent.approvalModes?.ask !== "default" ||
-          this.agent.args.at(-1) !== "--sandbox" ||
-          this.agent.args.at(-2) !== "acp" ||
-          this.agent.addJobDirectory)
-      )
-        throw configFailure("provider", "Reader requires sandbox and ask mode.");
       const { rpc, init } = await this.connect();
       const dirs = init.agentCapabilities?.sessionCapabilities?.additionalDirectories;
       if (typeof this.agent.addJobDirectory === "object" && dirs == null) {
@@ -324,19 +288,6 @@ export class AcpSession implements ProviderSession {
           throw configFailure(EFFORT.failureClass, `ACP did not keep ${EFFORT.configId} ${effort}`);
         }
       }
-      if (this.agent.reader) {
-        for (const target of [MODEL, MODE, EFFORT]) {
-          const selected = find(config, target);
-          if (!selected && target === EFFORT && effort === null) continue;
-          if (
-            !selected ||
-            !optionValues(selected).includes(selected.currentValue) ||
-            (target === MODE && selected.currentValue !== "default")
-          )
-            throw configFailure(target.failureClass, "Unverified Reader session settings.");
-          this.verified.push(selected);
-        }
-      }
       this.sessionId = ready.sessionId;
       const current = find(config, MODEL)?.currentValue ?? ready.models?.currentModelId ?? null;
       const reasoningEffort = find(config, EFFORT)?.currentValue ?? null;
@@ -372,26 +323,15 @@ export class AcpSession implements ProviderSession {
     return next;
   }
 
-  async startTurn(turn: number, text: string, commandId: string) {
+  async startTurn(turn: number, text: string, _commandId: string) {
     const proc = this.proc;
     if (!proc?.usable || !this.sessionId) throw transportFailure("ACP session is closed");
     if (this.active) throw this.classify(new Error("An ACP turn is already active"));
     // PROTOCOL: ACP has no turn IDs, so the host's monotonic turn number makes each one distinct.
     const id = `${this.sessionId}:${turn}`;
-    const active = {
-      ...(this.agent.reader ? { echo: commandId } : {}),
-      id,
-      cancel: new AbortController(),
-      finished: Promise.resolve(),
-      message: "",
-      tools: new Map(),
-    };
+    const active = { id, cancel: new AbortController(), finished: Promise.resolve(), message: "", tools: new Map() };
     this.active = active;
-    const params = {
-      sessionId: this.sessionId,
-      prompt: [{ type: "text", text }],
-      ...(this.agent.reader ? { _meta: { commandId } } : {}),
-    };
+    const params = { sessionId: this.sessionId, prompt: [{ type: "text", text }] };
     const prompt = proc.rpc.call("session/prompt", params, null);
     active.finished = this.finishTurn(active, prompt);
     // The turn ID is made here, not by the agent, so it proves nothing about receipt.
@@ -432,7 +372,6 @@ export class AcpSession implements ProviderSession {
   }
 
   private environment(): NodeJS.ProcessEnv {
-    if (this.agent.reader && this.agent.readerEnv) return this.agent.readerEnv;
     const env = childEnv();
     if (!this.agent.disableProjectConfig) return env;
     // SAFETY: a --trust-hooks child loads project config even when this process inherited suppression.
@@ -469,39 +408,12 @@ export class AcpSession implements ProviderSession {
     turn.message = "";
   }
 
-  private settingsChanged(update: Record<string, unknown>) {
-    if (update.sessionUpdate === "current_mode_update")
-      return update.currentModeId !== find(this.verified, MODE)?.currentValue;
-    if (update.sessionUpdate !== "config_option_update") return false;
-    return records(update.configOptions).some((entry) => {
-      if (!entry) return false;
-      const target = [MODEL, MODE, EFFORT].find(
-        (t) =>
-          entry.category === t.category ||
-          entry.id === t.configId ||
-          (entry.id && entry.id === find(this.verified, t)?.id),
-      );
-      return target && entry.currentValue !== find(this.verified, target)?.currentValue;
-    });
-  }
-
   private notification(method: string, value: unknown): void {
     const turn = this.active;
-    if (method !== "session/update") return;
+    if (method !== "session/update" || !turn) return;
     const params = updateSchema.safeParse(value);
     if (!params.success || params.data.sessionId !== this.sessionId) return;
     const { update } = params.data;
-    if (this.agent.reader && this.settingsChanged(update)) {
-      turn?.cancel.abort();
-      this.proc?.closeAfterFault();
-      return;
-    }
-    if (!turn) return;
-    if (update.sessionUpdate === "user_message_chunk" && turn.echo && asRecord(update._meta)?.commandId === turn.echo) {
-      delete turn.echo;
-      this.hooks.emit({ type: "turn.confirmed", nativeTurnId: turn.id, evidence: "stream_echo" });
-      return;
-    }
     if (update.sessionUpdate === "agent_message_chunk") {
       const text = chunkSchema.safeParse(update.content).data?.text;
       if (text === undefined) return;
@@ -514,15 +426,14 @@ export class AcpSession implements ProviderSession {
     if (!tool.success) return;
     const { toolCallId, status } = tool.data;
     const seen = turn.tools.get(toolCallId);
-    const known = mergeTool(seen?.call, tool.data, this.agent.reader);
+    const known = mergeTool(seen?.call, tool.data);
     const payload = mapAcpToolCall({ ...known, progress: tool.data.progress }, seen?.payload);
     turn.tools.set(toolCallId, { call: known, payload });
     const terminal = status === "completed" || status === "failed";
     if (update.sessionUpdate !== "tool_call" && !terminal) return;
     this.flushMessage(turn);
     const { id: _id, status: _status, title: _title, ...optional } = payload;
-    const title = this.agent.reader ? payload.title : (known.title ?? toolCallId);
-    const event = { nativeTurnId: turn.id, id: toolCallId, title, ...optional };
+    const event = { nativeTurnId: turn.id, id: toolCallId, title: known.title ?? toolCallId, ...optional };
     this.hooks.emit({ type: "tool", status: terminal ? status : "started", ...event });
   }
 
@@ -539,15 +450,11 @@ export class AcpSession implements ProviderSession {
 
   private async request(method: string, value: unknown, requestId: RpcId, signal: AbortSignal): Promise<unknown> {
     if (method !== "session/request_permission") throw new RpcError(-32601, "Method not supported by rex-pack");
-    const parsed = (this.agent.reader ? readerPermission : permissionSchema).safeParse(value);
+    const parsed = permissionSchema.safeParse(value);
     if (!parsed.success) throw new RpcError(-32602, "Invalid ACP permission request");
     const turn = this.active;
     if (!turn || turn.cancel.signal.aborted || parsed.data.sessionId !== this.sessionId) return cancelled;
-    const toolCall = mergeTool(
-      turn.tools.get(parsed.data.toolCall.toolCallId)?.call,
-      parsed.data.toolCall,
-      this.agent.reader,
-    );
+    const toolCall = mergeTool(turn.tools.get(parsed.data.toolCall.toolCallId)?.call, parsed.data.toolCall);
     const ids = { method, nativeId: JSON.stringify(requestId), nativeTurnId: turn.id };
     const allow = parsed.data.options.find((option) => option.kind === "allow_once");
     const deny = parsed.data.options.find((option) => option.kind === "reject_once");
@@ -555,7 +462,7 @@ export class AcpSession implements ProviderSession {
       option ? { outcome: { outcome: "selected", optionId: option.optionId } } : cancelled;
     const paths = toolCall.locations?.map(({ path }) => path) ?? [];
     const input = asRecord(toolCall.rawInput) ?? {};
-    if (!this.agent.reader && allow && this.reportWrite(toolCall, paths, input)) {
+    if (allow && this.reportWrite(toolCall, paths, input)) {
       this.hooks.policyDecision({ outcome: "approve", ...ids });
       return selected(allow);
     }
@@ -564,26 +471,6 @@ export class AcpSession implements ProviderSession {
     const kind = toolCall.kind === "execute" ? "command" : toolCall.kind === "edit" ? "file_change" : "permission";
     const title = toolCall.title ?? toolCall.toolCallId;
     const cmd = commandText(input);
-    if (this.agent.reader) {
-      const option = await reviewAcpTool(
-        this.agent.reader,
-        this.spec.workdir,
-        turn.id,
-        {
-          kind,
-          title,
-          method: toolCall.name ?? method,
-          paths: promptPaths,
-          input,
-          command: cmd,
-          outsideSandbox: toolCall.outsideSandbox,
-          inputComplete: toolCall.inputComplete,
-        },
-        parsed.data.options,
-        withdrawn,
-      );
-      return withdrawn.aborted || this.active !== turn ? cancelled : selected(option);
-    }
     const cwd = typeof input.Cwd === "string" && isAbsolute(input.Cwd) ? input.Cwd : this.spec.workdir;
     const commandInfo = cmd !== undefined ? { command: cmd, cwd } : {};
     const pathInfo = promptPaths.length ? { paths: promptPaths } : {};

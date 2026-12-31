@@ -1,37 +1,11 @@
 // Scripted Pi RPC fake: LF-delimited commands in, responses and events out (the fake side may use readline).
 // Usage: node --experimental-strip-types test/helpers/fake-pi.ts <scenario> [reportPath]
 import { spawn } from "node:child_process";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-const logDir = process.env.FAKE_PI_DIR;
-const fileMode = () => {
-  if (!logDir) return undefined;
-  try {
-    return readFileSync(join(logDir, "mode"), "utf8").trim() || undefined;
-  } catch {
-    return undefined;
-  }
-};
-const log = (name: string, value: unknown) => {
-  if (logDir) appendFileSync(join(logDir, name), `${JSON.stringify(value)}\n`);
-};
-const [argScenario, argReport] = process.argv.slice(2);
-const scenario = fileMode() ?? (argScenario && !argScenario.startsWith("-") ? argScenario : "turn");
-const report = argScenario && !argScenario.startsWith("-") ? argReport : undefined;
-
-log("launches.jsonl", {
-  args: process.argv.slice(2),
-  cwd: process.cwd(),
-  pid: process.pid,
-  env: Object.keys(process.env)
-    .filter((k) => /^(ANTHROPIC_|OPENAI_|GEMINI_|CLAUDE|REX_|PI_)/.test(k))
-    .sort(),
-});
-
+const [scenario = "turn", report] = process.argv.slice(2);
 if (process.argv.includes("--version")) {
   const versionOutput: Record<string, string> = {
     "old-version": "0.78.0\n",
@@ -41,41 +15,7 @@ if (process.argv.includes("--version")) {
     "multiline-version": "1.12.0\nextra output\n",
     "unknown-version": "pi dev-build\n",
   };
-  process.stdout.write(versionOutput[scenario] ?? "1.6.0\n");
-  process.exit(0);
-}
-if (process.argv.includes("--help")) {
-  const flags = [
-    "--mode <mode>",
-    "--no-mcp",
-    "--no-extensions",
-    "--no-skills",
-    "--no-prompt-templates",
-    "--no-themes",
-    "--no-context-files",
-    "--no-approve",
-    "--no-session",
-    "--list-models",
-    "--offline",
-    ...(scenario === "missing-no-tools" ? [] : ["--no-tools", "--exclude-tools"]),
-  ];
-  process.stdout.write(`pi fake help\n${flags.join("\n")}\n`);
-  process.exit(0);
-}
-if (process.argv.includes("--list-models")) {
-  if (scenario === "no-models") {
-    process.stderr.write("No models available. Configure a provider first.\n");
-    process.exit(1);
-  }
-  if (scenario === "credential-error") {
-    process.stderr.write("Failed to load stored token from keyring: operation not permitted\n");
-    process.exit(1);
-  }
-  if (scenario === "unsupported-flag") {
-    process.stderr.write("unknown flag: --list-models\n");
-    process.exit(1);
-  }
-  process.stdout.write("provider  model\nfake      fake-model\n");
+  process.stdout.write(versionOutput[scenario] ?? "1.12.0\n");
   process.exit(0);
 }
 const sessionId = "pi-fake-session";
@@ -279,71 +219,49 @@ let pendingAbortId: string | undefined;
 let sawDuringInterruptCancel = false;
 const dialogScript = dialogScenarios[scenario];
 
-const extAt = process.argv.indexOf("--extension");
-const extPath = extAt >= 0 ? process.argv[extAt + 1] : undefined;
-if (extPath && scenario !== "missing-attestation") {
-  const mod = (await import(pathToFileURL(extPath).href)) as {
-    default?: (pi: { on: (event: string, fn: () => unknown) => void; getActiveTools: () => unknown[] }) => void;
-  };
-  const handlers = new Map<string, () => unknown>();
-  mod.default?.({
-    on: (event, fn) => {
-      handlers.set(event, fn);
-    },
-    getActiveTools: () => (scenario === "nonzero-attestation" ? ["bash"] : []),
-  });
-  handlers.get("session_start")?.();
-  const toolDecision = handlers.get("tool_call")?.();
-  if (toolDecision) log("attest.jsonl", { toolDecision });
-}
-
 for await (const line of createInterface({ input: process.stdin })) {
   const command = JSON.parse(line) as { id?: string; type?: string; message?: string };
-  log("received.jsonl", command);
-  const liveScenario = fileMode() ?? scenario;
   switch (command.type) {
     case "get_state":
       reply(
         command.id ?? "",
         "get_state",
-        liveScenario === "no-model-selected"
+        scenario === "no-model-selected"
           ? { sessionId, model: null, thinkingLevel: "medium", isStreaming: false }
-          : liveScenario === "tools-active"
-            ? { ...state(), tools: ["bash"] }
-            : liveScenario === "clamped-thinking"
-              ? state("high")
-              : state(),
+          : scenario === "clamped-thinking"
+            ? state("high")
+            : state(),
       );
       break;
     case "prompt": {
       const id = command.id ?? "";
-      if (liveScenario === "handled") {
+      if (scenario === "handled") {
         reply(id, "prompt", { disposition: "handled" });
         break;
       }
-      if (liveScenario === "queued") {
+      if (scenario === "queued") {
         reply(id, "prompt", { disposition: "queued" });
         stream(command.message ?? "");
         break;
       }
-      if (liveScenario === "prompt-failure") {
+      if (scenario === "prompt-failure") {
         send({ id, type: "response", command: "prompt", success: false, error: "provider exploded" });
         break;
       }
-      if (liveScenario === "malformed-prompt-success") {
+      if (scenario === "malformed-prompt-success") {
         send({ id, type: "response", command: "prompt", data: { disposition: "started" } });
         break;
       }
-      if (liveScenario === "malformed-prompt-command") {
+      if (scenario === "malformed-prompt-command") {
         send({ id, type: "response", command: "get_state", success: true, data: { disposition: "started" } });
         break;
       }
-      if (liveScenario === "malformed-prompt-disposition") {
+      if (scenario === "malformed-prompt-disposition") {
         send({ id, type: "response", command: "prompt", success: true, data: {} });
         break;
       }
-      if (liveScenario === "silent") break;
-      if (liveScenario === "dialog-expired-then-live") {
+      if (scenario === "silent") break;
+      if (scenario === "dialog-expired-then-live") {
         reply(id, "prompt", { disposition: "started" });
         send({ type: "agent_start" });
         dialogPending = "ui-live";
@@ -353,7 +271,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         }, 200);
         break;
       }
-      if (liveScenario === "dialog-reused-id") {
+      if (scenario === "dialog-reused-id") {
         reply(id, "prompt", { disposition: "started" });
         send({ type: "agent_start" });
         dialogPending = "ui-reused";
@@ -363,7 +281,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         }, 200);
         break;
       }
-      if (liveScenario === "dialog-expired-pre-ack") {
+      if (scenario === "dialog-expired-pre-ack") {
         // No prompt acknowledgement: a timed pre-ack dialog expires, then the watchdog must resume and time out.
         dialogPending = "ui-pre-expired";
         send({ type: "agent_start" });
@@ -376,7 +294,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         });
         break;
       }
-      if (liveScenario === "dialog-pre-ack-watchdog-resume") {
+      if (scenario === "dialog-pre-ack-watchdog-resume") {
         dialogPromptId = id;
         preAckStep = 1;
         dialogPending = "ui-pre-1";
@@ -384,7 +302,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ type: "extension_ui_request", id: "ui-pre-1", method: "input", title: "First" });
         break;
       }
-      if (liveScenario === "dialog-late-abort") {
+      if (scenario === "dialog-late-abort") {
         turnCount++;
         if (turnCount === 1) {
           reply(id, "prompt", { disposition: "started" });
@@ -398,14 +316,14 @@ for await (const line of createInterface({ input: process.stdin })) {
         }
         break;
       }
-      if (liveScenario === "dialog-interrupt-blocks-abort") {
+      if (scenario === "dialog-interrupt-blocks-abort") {
         reply(id, "prompt", { disposition: "started" });
         send({ type: "agent_start" });
         dialogPending = "ui-block-abort";
         send({ type: "extension_ui_request", id: "ui-block-abort", method: "input", title: "Blocks abort" });
         break;
       }
-      if (liveScenario === "descendant") {
+      if (scenario === "descendant") {
         // A descendant keeps stdout open while the leader exits, leaving the prompt pending.
         // The timer must stay ref'd: an unref'd one lets the descendant exit immediately, so stdout
         // closes through the pre-fix path and the hold is never actually exercised.
@@ -413,33 +331,15 @@ for await (const line of createInterface({ input: process.stdin })) {
         process.exit(9);
       }
       if (!dialogScript) reply(id, "prompt", { disposition: "started" });
-      if (liveScenario === "exit") {
+      if (scenario === "exit") {
         send({ type: "agent_start" });
         process.exit(19);
       }
-      if (liveScenario === "reader-rehearsal") {
-        if (command.message?.startsWith("Count from")) {
-          blocking = true;
-          send({ type: "agent_start" });
-          send({
-            type: "message_update",
-            usage: {},
-            assistantMessageEvent: {
-              type: "text_delta",
-              contentIndex: 0,
-              delta: `one\ntwo\n${"three\n".repeat(110)}`,
-            },
-          });
-          break;
-        }
-        stream(command.message?.includes("reader-check") ? "UNAVAILABLE" : "READY");
-        break;
-      }
       if (
-        liveScenario === "blocking" ||
-        liveScenario === "clear-queue-fail" ||
-        liveScenario === "clear-queue-timeout" ||
-        liveScenario === "clear-queue-late"
+        scenario === "blocking" ||
+        scenario === "clear-queue-fail" ||
+        scenario === "clear-queue-timeout" ||
+        scenario === "clear-queue-late"
       ) {
         blocking = true;
         send({ type: "agent_start" });
@@ -450,7 +350,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         });
         break;
       }
-      if (liveScenario === "tools") {
+      if (scenario === "tools") {
         send({ type: "agent_start" });
         send({ type: "tool_execution_start", toolCallId: "call-1", toolName: "bash", args: { command: "echo hi" } });
         send({

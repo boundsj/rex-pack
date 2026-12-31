@@ -19,7 +19,6 @@ import { runPlaybooksTui, type TuiStdin } from "./playbooks-tui.ts";
 import { ApprovalPersist } from "./protocol/session.ts";
 import { DEFAULT_PRUNE_AGE } from "./prune.ts";
 import { cliRex, inspectBlock, sessionRex, workerPlacement } from "./rex.ts";
-import { runRexling } from "./rexling/cli.ts";
 import { runStack } from "./stack/cli.ts";
 import { Store } from "./store.ts";
 import { detectRenderOptions, red } from "./ui/format.ts";
@@ -89,7 +88,6 @@ const HELP_DOC: HelpDoc = {
         cmd("wt", "list | cleanup [NAME] | init zsh", "List, clean up, or install zsh auto-cd."),
         cmd("stack", "init | add | status | list", "Stacked PRs, one worktree per step (`rex-pack stack --help`)."),
         cmd("doctor", "[--json]", "Check the installation, Rex versions, pane features and Claude readiness."),
-        cmd("rexling", "status | setup | start | stop | update | uninstall", "Manage the optional Rexling companion."),
         cmd("usage", "[WORKER...] [--json] [--no-color]", "Remaining quota per worker (5-hour, weekly, model)."),
         cmd("update", "[--local | --hosts LIST] [--dry-run] [--yes]", "Update agent CLIs and Rex Server."),
         cmd("update", "--only rex-pack (--yes | --dry-run) [--json]", "Update this local rex-pack installation."),
@@ -404,7 +402,6 @@ const COMMANDS: Record<string, Command> = {
     io.print(await ops.inspectWorkers(io.readConfig(), { check: values.check === true })),
   ),
   usage: command(LOCAL, (io, _, raw) => runUsage(io, raw)),
-  rexling: command(LOCAL, (io, _, raw) => runRexling(raw, io, io.deps.env)),
   update: command(LOCAL, (io, _, raw) =>
     runUpdate(raw, { ...io, service: refreshService, env: io.deps.env, update: io.deps.update }),
   ),

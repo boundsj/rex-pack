@@ -3,6 +3,25 @@
 You'll need [Rex](https://www.superlogical.com/rex), `jq` and at least one signed-in worker CLI.
 Use Node 26.15.1 or newer and put `~/.local/bin` on your PATH. Pick one install.
 
+## Retiring the optional Rexling companion
+
+Skip this step if you never enabled the companion in 1.2.0. Rexling now uses Rex sessions directly.
+Updating the npm package leaves any existing service and access grants in place.
+
+Before upgrading, finish any active companion chats. Use the **1.2.0** CLI that configured the
+companion. For a private install, substitute `~/.rexling/prefix/node_modules/rex-pack/dist/cli.js`
+for `rex-pack` below. Review the dry run and replace `PLAN_ID` with the returned plan ID.
+
+```sh
+rex-pack rexling stop
+rex-pack rexling uninstall --dry-run --json
+rex-pack rexling uninstall --yes --plan-id "PLAN_ID"
+```
+
+This removes login startup and companion access grants. It keeps history and the package.
+See the [1.2.0 instructions](https://github.com/boundsj/rex-pack/blob/v1.2.0/docs/install.md)
+for the original installer and separate history removal.
+
 ## From npm
 
 Use a prefix you can keep when you change Node versions.
@@ -88,161 +107,3 @@ that points to the copy you're removing. Keep any skills you installed separatel
 - **npm** — Run `npm uninstall -g --prefix ~/.local rex-pack` (use your original prefix).
 - **GitHub** — Remove the generated `~/.local/bin/rex-pack` launcher. Once you've checked
   the checkout for work you want to keep, you can delete the checkout too.
-
-## Optional Rexling companion (macOS)
-
-The Rexling companion is optional and stays off (`providers: false`, `login: false`,
-`monitoring: false`) until you explicitly review and apply setup. On macOS, use a plain Node
-26.15.1+ and npm installation (no `mise` or shims required; `nodePath` must be a canonical,
-non-writable executable). Setting up the companion never installs the `rex-pack` skill, never
-registers MCP servers, never modifies Rex Lua config, and never starts Rex or the companion
-automatically.
-
-### Canonical private paths & reuse
-
-- **Private Rexling prefix (recommended when installing only for Rexling):** Install without `-g`
-  so npm omits the unused ~324 MiB optional native Claude binary while keeping the exact tested JS
-  SDK (`@anthropic-ai/claude-agent-sdk@0.3.358`) and reusing your existing installed `claude` CLI:
-
-  ```sh
-  npm install --prefix ~/.rexling/prefix --no-save --package-lock=false --omit=optional --ignore-scripts --no-fund --no-audit rex-pack@<version>
-  ```
-
-  This places the canonical CLI at `~/.rexling/prefix/node_modules/rex-pack/dist/cli.js` (~76 MiB
-  approximate allocated disk space on an Apple Silicon test Mac, distinct from download size).
-  `rex-pack update --only rex-pack` leaves private non-`-g` prefixes alone; `rex-pack rexling update`
-  owns updating a private companion prefix once releases are enabled.
-- **Reusing an existing verified global install:** If `rex-pack` is already installed globally
-  (`~/.local/bin/rex-pack` via `npm install -g --prefix ~/.local rex-pack`) on a canonical Node
-  `>= 26.15.1`, `rex-pack rexling` reuses that verified installation without reinstalling. Note that
-  npm's `-g` flag installs the optional native Claude platform binary on Apple Silicon (~401 MiB
-  approximate allocated disk space on the test Mac vs ~76 MiB in the private non-`-g` prefix,
-  distinct from download size).
-- **Companion runtime (`0700`):** `~/.rexling/companion/` (`installation.json`, `locks.sqlite`,
-  private `0600` sockets under the 104-byte Unix socket limit, and transient plist when login
-  startup is off).
-- **Reader state & history (`0700`):**
-  `${REX_PACK_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}/rex-pack}/rexling/` (`reader.sqlite`,
-  `.rexling-history`).
-- **Optional login plist (`0600`, off by default):**
-  `~/Library/LaunchAgents/dev.bounds.rex-pack.rexling.plist`.
-
-### Read-only inspection before setup
-
-Inspect the host before writing any files, installing anything, or starting any process:
-
-```sh
-rex-pack rexling status --json
-rex-pack rexling setup --list-devices --json
-```
-
-Before setup, `status --json` exits `0` with `state: "off"`, `installedVersion`, `runningVersion: null`,
-`versions: [1]`, `login: false`, `monitoring: false`, `providers: false`, read-only `rexCli` /
-`rexServer` / `tunnel` probes (checked only from trusted fixed Rex locations, never untrusted `PATH`),
-and `missing: ["setup_required"]` (plus `"retained_history"` if history from an earlier uninstall
-remains). It writes nothing to disk.
-
-### Mac-first setup, provider opt-in, reuse, optional login startup, and stop/start
-
-Review the setup plan first with `--dry-run --json` (shows `planId`, `installed`, `nodePath`,
-`cliPath`, `nodeVersion`, `npmVersion`, `files`, `startup`, `providers`, `monitoring`, `scope`,
-`missing`, and `recovery` without writing anything), then repeat the **same flags** with
-`--yes --plan-id "PLAN_ID"` to apply the reviewed plan.
-
-- **Production provider launches (`--providers on|off`)** are **off by default** (`providers: false`
-  in `status --json`, `providers: "off"` in `setup --dry-run --json`), independent of `--login` and
-  `monitoring`. Toggling `--providers` changes `planId`. Switching `--providers off` stops any
-  running companion and removes active worker grants so stale grants cannot resume later.
-  - **Claude:** reviewed `Write`-only permissions constrained to the trusted project directory (with
-    `settingSources: []`, `skills: []`, `getSettings()`, `PreToolUse`, `ConfigChange`, and
-    post-approval target + settings rechecks).
-  - **Antigravity & Pi:** text-only chat enforced (`tools: []` + `sandbox-exec` + `session/load` for
-    Antigravity; `--no-tools --exclude-tools "*"` + zero-tools extension attestation + literal-text
-    guard for Pi).
-- Re-running setup on an already configured Mac reuses the existing `hostId`, `accountId`, and
-  enrolled devices unless you explicitly enroll or revoke a key.
-- Login startup (`--login on|off`) is off by default; pass `--login on` on both `--dry-run` and
-  `--yes` only if you want `launchd` to start the companion at macOS login.
-
-```sh
-# Manual start, providers off (default)
-rex-pack rexling setup --login off --providers off --dry-run --json
-rex-pack rexling setup --login off --providers off --yes --plan-id "PLAN_ID"
-
-# Explicit opt-in to production Reader providers (login startup still off)
-rex-pack rexling setup --login off --providers on --dry-run --json
-rex-pack rexling setup --login off --providers on --yes --plan-id "PLAN_ID"
-
-# Optional macOS login startup
-rex-pack rexling setup --login on --dry-run --json
-rex-pack rexling setup --login on --yes --plan-id "PLAN_ID"
-
-rex-pack rexling start
-rex-pack rexling stop
-```
-
-### Phone-guided setup
-
-Phone-guided setup over authenticated Rex (Tailscale HTTPS or verified SSH) separates installation
-preview from device-access approval:
-
-1. Rexling previews the exact host plan (`--dry-run --json` with `--enroll-via rex_guided`,
-   `--scope-version 1`, and `--permissions threads.read,threads.act_with_project_trust`).
-2. Applying a `rex_guided` enrollment requires the exact reviewed `--plan-id "PLAN_ID"`. Any
-   changed option, scope, or runtime fails with `plan_changed` and writes nothing.
-3. Before install, cancelling downloads and writes nothing. After install, cancelling phone access
-   leaves the verified package installed, grants no phone access, does not start the companion, and
-   leaves any existing installation and device access unchanged.
-
-### Updates
-
-Both `rex-pack update --only rex-pack` and `rex-pack rexling update` share the Rexling drain guard.
-Updates are allowed when Reader workers are idle or unopened (protocol N / N-1), and blocked
-(`upgrade_busy`) whenever a turn is working, a decision is pending, a live companion lacks a
-verifiable database, or operation/database state is unknown. `rex-pack update --only rex-pack`
-requires Rexling to be stopped first (`rex-pack rexling stop`) and holds the coordinator singleton
-lock across the update on configured homes. `rex-pack rexling update` acquires the lifecycle lock,
-stops a running companion, re-checks drain after stop, and rolls back installation metadata, login
-plist, and service startup on failure without touching Reader history.
-
-Automatic `rex-pack rexling update` requires a verified release manifest. When no manifest is
-configured, perform an explicit user-initiated manual versioned update instead:
-
-```sh
-rex-pack rexling stop
-npm install --prefix ~/.rexling/prefix --no-save --package-lock=false --omit=optional --ignore-scripts --no-fund --no-audit rex-pack@1.2.0
-~/.rexling/prefix/node_modules/rex-pack/dist/cli.js rexling setup --dry-run --json
-~/.rexling/prefix/node_modules/rex-pack/dist/cli.js rexling setup --yes --plan-id "PLAN_ID"
-```
-
-(For a verified global install, run `rex-pack update --only rex-pack --yes` after `rex-pack rexling stop`,
-then review with `rex-pack rexling setup --dry-run --json`.)
-
-### Revoking a single device vs uninstalling
-
-Revoke **one** enrolled device while keeping all other enrolled companion devices intact:
-
-```sh
-rex-pack rexling setup --revoke-device "DEVICE_ID" --dry-run --json
-rex-pack rexling setup --revoke-device "DEVICE_ID" --yes --plan-id "PLAN_ID"
-```
-
-Uninstall the companion to remove **all** companion device grants, worker grants, installation
-metadata, and startup plists while preserving shared tools (Node, npm, Rex, `rex-pack`), unrelated
-files, and Reader history by default:
-
-```sh
-rex-pack rexling uninstall --dry-run --json
-rex-pack rexling uninstall --yes --plan-id "PLAN_ID"
-```
-
-To permanently delete retained Reader history as well, review and apply `--purge-history`
-explicitly:
-
-```sh
-rex-pack rexling uninstall --purge-history --dry-run --json
-rex-pack rexling uninstall --purge-history --yes --plan-id "PLAN_ID"
-```
-
-Remove the corresponding route separately on your phone. Running agent panes may continue until
-stopped or closed.

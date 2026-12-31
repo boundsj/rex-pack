@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.0
+
+- Remove the optional `rex-pack rexling` command and its background service. If you enabled it,
+  [uninstall it with 1.2.0](docs/install.md#retiring-the-optional-rexling-companion) before upgrading.
+  Existing worker commands, Pi RPC and worktrees still work as before.
+- Pass the caller's PATH to Rex worker panes so they can find the same tools as the launching shell.
+
 ## 1.2.0
 
 - Add native Pi RPC support (`use: pi`, Pi `>= 1.1.0`) including interactive extension dialogs

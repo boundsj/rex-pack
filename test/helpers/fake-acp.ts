@@ -5,15 +5,6 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 const mode = process.argv[2];
-if (mode === "acp" || mode === "models" || mode === "login") {
-  // Rexling uses a disposable HOME. Write one mode to $HOME/acp-mode before launching.
-  // slow_initialize and slow_session_new hold that reply until $HOME/acp-release exists.
-  // delayed_echo gates the exact prompt echo on the same file. approval_before_echo
-  // waits for the one-shot decision before echoing. $HOME/acp.jsonl logs received methods.
-  const { readerAcp } = await import("./rexling-acp.ts");
-  await readerAcp();
-  process.exit(0);
-}
 const report = process.argv[3];
 const provider = process.argv[4] ?? "grok";
 const jobDir = process.argv[5];

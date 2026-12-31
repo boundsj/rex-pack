@@ -14,9 +14,8 @@ import { canPlace, LAYOUT_API } from "./protocol/layout.ts";
 import { canSubmit, INPUT_API } from "./protocol/terminal.ts";
 import { canonicalPath } from "./sys/fs.ts";
 import { gitRevParse } from "./sys/process.ts";
-import { probeTerminal } from "./sys/rex-command.ts";
+import { probeTerminal, rexVersions } from "./sys/rex-command.ts";
 import { probeBoard, probeBoardSetup, probeLayout } from "./sys/rex-layout.ts";
-import { probeTunnel } from "./sys/rexling-tunnel.ts";
 import { singleLine } from "./ui/format.ts";
 import { resolveWorker } from "./workers.ts";
 
@@ -83,8 +82,7 @@ async function inspectClaude(readConfig: typeof loadConfig) {
 
 export async function doctor(env: NodeJS.ProcessEnv = process.env, service: ServiceCheck, readConfig = loadConfig) {
   const opts = { env, timeoutMs: 5000 };
-  const [discovery, claude] = await Promise.all([probeTunnel(opts), inspectClaude(readConfig)]);
-  const { cli, server, tunnel } = discovery;
+  const [{ cli, server }, claude] = await Promise.all([rexVersions(opts), inspectClaude(readConfig)]);
   const [format, input, layout, board] = server
     ? await Promise.all([
         probeTerminal("format", opts),
@@ -96,8 +94,6 @@ export async function doctor(env: NodeJS.ProcessEnv = process.env, service: Serv
   return {
     cli,
     server,
-    tunnel,
-    tunnelReason: discovery.reason,
     claude,
     install: inspectInstall(env, service),
     boardSetup: canPlace(layout, { cli, server }) && (await probeBoardSetup(opts)),
@@ -125,8 +121,6 @@ function hiddenPanes(layout: boolean | null, placement: "detached" | "split"): s
 export function formatDoctor({
   boardSetup,
   nativeBoard,
-  tunnel,
-  tunnelReason,
   cli,
   server,
   capabilities,
@@ -136,7 +130,6 @@ export function formatDoctor({
 }: DoctorReport): string {
   const describe = (info: DoctorReport["cli"]) => (info ? `${info.version} (API ${info.apiRevision})` : "unavailable");
   const lines = [`Rex CLI       ${describe(cli)}`, `Rex Server    ${describe(server)}`];
-  lines.push(singleLine(`Reader tunnel ${tunnel} · ${tunnelReason}`));
   if (!cli) lines.push("Check that rex version --json --autostart=false works on your PATH.");
   if (!server || !pane) lines.push("Check the connection with rex server status --json --autostart=false.");
   else {
