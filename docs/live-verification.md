@@ -120,6 +120,12 @@ Otherwise it types, checks the echo and sends Enter. A false capability means un
 A null capability means discovery was inconclusive. Both disable the affected optimization.
 If a write might have reached the pane, rex-pack stops to avoid a duplicate prompt.
 
+Board setup also reads `session.describe_block`. When that schema advertises method
+keys, setup installs the method-key plugin. When the keys member is absent, it
+installs the keys-table plugin. An inconclusive describe reply leaves setup
+unavailable unless the board is already loaded. Preview.5 live verification was not
+run for this change.
+
 ### Tested combinations
 
 | Date (UTC) | Rex CLI (API) | Rex Server (API) | Detected by doctor (capture / submit) | Coverage |

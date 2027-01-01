@@ -117,3 +117,33 @@ export function pluginHost(value: unknown) {
 export function configReload(value: unknown) {
   return localMethod("server.config_reload").safeParse(value).data?.input_schema.required.length === 0;
 }
+
+export const DESCRIBE_BLOCK = "session.describe_block";
+
+const describeBlock = z.object({
+  invoke: z.object({ method: z.literal(DESCRIBE_BLOCK) }),
+  output_schema: z.object({
+    properties: z.object({
+      api: z.object({
+        properties: z.looseObject({}),
+      }),
+    }),
+  }),
+});
+
+const methodKey = z.object({
+  properties: z.object({
+    key: z.object({ type: z.literal("string") }),
+    action: z.object({ type: z.literal("string") }),
+  }),
+});
+
+/** True when describe_block advertises method keys. False when that member is absent. */
+export function supportsMethodKeys(value: unknown): boolean | undefined {
+  const reply = describeBlock.safeParse(value);
+  if (!reply.success) return undefined;
+  const keys = reply.data.output_schema.properties.api.properties.keys;
+  if (keys === undefined) return false;
+  const items = z.object({ items: methodKey }).safeParse(keys);
+  return items.success ? true : undefined;
+}

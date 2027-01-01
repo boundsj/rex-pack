@@ -11,6 +11,7 @@ import {
   openDetached,
   placement,
   placements,
+  probeMethodKeys,
   revealBlock,
 } from "../../src/sys/rex-layout.ts";
 import { fakeRexCli, type World } from "../helpers/fake-rex-cli.ts";
@@ -271,6 +272,45 @@ test("native board needs compatible layout, flavor and exchange schema on the se
   assert.equal(await nativeSupported(opts), false);
 });
 
+const describeBlock = (api: object) =>
+  reply(["api", "describe", "session.describe_block"], {
+    invoke: { method: "session.describe_block" },
+    output_schema: { properties: { api: { properties: api } } },
+  });
+const methodKeyItems = {
+  items: { properties: { key: { type: "string" }, action: { type: "string" } } },
+};
+
+test("method keys follow the describe_block schema and stay unknown when discovery fails", async (t) => {
+  const { fake, opts } = rex(t, []);
+  const missingDescribe = reply(
+    ["api", "describe", "session.describe_block"],
+    "",
+    3,
+    'Error: API method "session.describe_block" not found. Run rex api list',
+  );
+  const cases: [string, Reply, boolean | undefined][] = [
+    ["supported", describeBlock({ events: {}, methods: {}, keys: methodKeyItems }), true],
+    ["missing keys member", describeBlock({ events: {}, methods: {} }), false],
+    ["missing method", missingDescribe, false],
+    [
+      "partial keys",
+      describeBlock({ events: {}, methods: {}, keys: { items: { properties: { key: { type: "string" } } } } }),
+      undefined,
+    ],
+    ["unknown reply", reply(["api", "describe", "session.describe_block"], "{"), undefined],
+    ["failed probe", reply(["api", "describe", "session.describe_block"], "", 1, "timeout"), undefined],
+  ];
+  for (const [name, forced, expected] of cases) {
+    fake.update((w) => {
+      w.force = [forced];
+    });
+    fake.clearCalls();
+    assert.equal(await probeMethodKeys(opts), expected, name);
+    for (const { args } of fake.calls()) assert.ok(args.includes("--autostart=false"), name);
+  }
+});
+
 test("opt-in checks plugin support, registers once, preserves edits and rolls back invalid configuration", async (t) => {
   const local = (name: string, properties = {}, required: string[] = []) =>
     reply(["api", "describe", name], {
@@ -288,7 +328,8 @@ test("opt-in checks plugin support, registers once, preserves edits and rolls ba
   const env = { ...opts.env, XDG_CONFIG_HOME: root, REX_SERVER: "" };
   const options = { ...opts, env };
   const empty = reply(["block", "types"], { creators: [] });
-  const support = [...versions, ...methods, plugin, reload, empty];
+  const keys = describeBlock({ events: {}, methods: {}, keys: methodKeyItems });
+  const support = [...versions, ...methods, plugin, reload, empty, keys];
   const board = reply(["block", "types"], {
     creators: [
       {
@@ -360,8 +401,102 @@ fi
   assert.equal(readFileSync(join(fake.dir, "reloads"), "utf8"), "reload\nreload\n");
   assert.ok(readFileSync(init, "utf8").startsWith(original));
   assert.equal(readFileSync(init, "utf8").match(/rex\.plugin/g)?.length, 1);
-  assert.match(readFileSync(file, "utf8"), /dev\.rexpack\.board/);
+  assert.match(readFileSync(file, "utf8"), /Board\.methods\.down/);
   writeFileSync(file, "-- user changes");
   await assert.rejects(setupBoard(real), /Preserved/);
   assert.equal(readFileSync(file, "utf8"), "-- user changes");
+});
+
+test("opt-in installs the keys table when describe_block does not advertise method keys", async (t) => {
+  const local = (name: string, properties = {}, required: string[] = []) =>
+    reply(["api", "describe", name], {
+      local: true,
+      invoke: { method: name },
+      input_schema: { type: "object", properties, required },
+    });
+  const { fake, opts } = rex(t, []);
+  const root = join(fake.dir, "config");
+  const dir = join(root, "rex");
+  const init = join(dir, "init.lua"),
+    file = join(dir, "pack", "init.lua");
+  const env = { ...opts.env, XDG_CONFIG_HOME: root, REX_SERVER: "" };
+  const empty = reply(["block", "types"], { creators: [] });
+  const board = reply(["block", "types"], {
+    creators: [
+      {
+        name: "dev.rexpack",
+        flavors: [{ flavor: "dev.rexpack.board", ui: ["terminal"] }],
+        api: {
+          methods: {
+            health: {},
+            exchange: { input_schema: { properties: { data: { type: "string" } }, required: ["data"] } },
+          },
+        },
+      },
+    ],
+  });
+  const check = (registered: boolean) =>
+    reply(["config", "check"], {
+      path: init,
+      plugins_incomplete: false,
+      plugins: registered ? [{ name: "pack", enabled: true, module: "pack", module_file: file }] : [],
+    });
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(init, "-- my key bindings\n");
+  const wrapper = join(fake.dir, "wrapper");
+  writeFileSync(
+    wrapper,
+    `#!/bin/sh
+if [ "$1 $2" = "config check" ]; then
+  if grep -q rex.plugin "${init}"; then echo '${check(true).stdout}'; else echo '${check(false).stdout}'; fi
+elif [ "$1 $2" = "config reload" ]; then
+  echo reload >> "${fake.dir}/reloads"
+  touch "${fake.dir}/loaded"
+elif [ "$1 $2" = "block types" ] && [ -f "${fake.dir}/loaded" ]; then
+  echo '${board.stdout}'
+else
+  exec "${fake.rexBin}" "$@"
+fi
+`,
+    { mode: 0o700 },
+  );
+  fake.update((w) => {
+    w.force = [
+      ...versions,
+      ...methods,
+      local("server.plugin_restart", { name: { type: "string" } }, ["name"]),
+      local("server.config_reload"),
+      empty,
+      describeBlock({ events: {}, methods: {} }),
+    ];
+  });
+  assert.equal(await setupBoard({ ...opts, env, rexBin: wrapper }), "Available");
+  assert.match(readFileSync(file, "utf8"), /Board\.keys:down/);
+});
+
+test("opt-in stays unavailable when method-key discovery is inconclusive", async (t) => {
+  const local = (name: string, properties = {}, required: string[] = []) =>
+    reply(["api", "describe", name], {
+      local: true,
+      invoke: { method: name },
+      input_schema: { type: "object", properties, required },
+    });
+  const { fake, opts } = rex(t, []);
+  const root = join(fake.dir, "config");
+  const dir = join(root, "rex");
+  fake.update((w) => {
+    w.force = [
+      ...versions,
+      ...methods,
+      local("server.plugin_restart", { name: { type: "string" } }, ["name"]),
+      local("server.config_reload"),
+      reply(["block", "types"], { creators: [] }),
+      reply(["api", "describe", "session.describe_block"], "{"),
+    ];
+  });
+  assert.match(
+    await setupBoard({ ...opts, env: { ...opts.env, XDG_CONFIG_HOME: root, REX_SERVER: "" } }),
+    /unavailable/,
+  );
+  assert.equal(existsSync(dir), false);
 });

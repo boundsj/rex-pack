@@ -7,7 +7,7 @@ import { z } from "zod";
 import { ROOT } from "../install.ts";
 import { writeFileAtomic, writeFileExclusive } from "../sys/fs.ts";
 import { type RunOptions, run } from "../sys/rex-command.ts";
-import { boardAvailability, layoutSupported, probeBoard, probeBoardSetup } from "../sys/rex-layout.ts";
+import { boardAvailability, layoutSupported, probeBoard, probeBoardSetup, probeMethodKeys } from "../sys/rex-layout.ts";
 
 const register = 'rex.plugin { name = "pack", module = "pack" }';
 const check = z.object({
@@ -54,6 +54,8 @@ export async function setupBoard(opts: RunOptions = {}) {
   const loaded = await boardAvailability(args);
   if (loaded === undefined) return unavailable;
   if (!(await probeBoardSetup(args))) return loaded ? "Available" : unavailable;
+  const methodKeys = await probeMethodKeys(args);
+  if (methodKeys === undefined) return loaded ? "Available" : unavailable;
   const before = await inspect(args);
   const env = args.env ?? process.env;
   const dir = join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config"), "rex");
@@ -66,7 +68,7 @@ export async function setupBoard(opts: RunOptions = {}) {
   if (registered && (!registered.enabled || registered.module !== "pack" || registered.module_file !== file))
     throw new Error("A different or disabled Rex plugin already uses the name pack.");
   if (loaded && !registered) return "Available (externally managed)";
-  const source = readFileSync(join(ROOT, "extensions/pack/init.lua"), "utf8");
+  const source = readFileSync(join(ROOT, methodKeys ? "extensions/pack/init.lua" : "extensions/pack/keys.lua"), "utf8");
   const next = managed(source);
   const original = read(init);
   const existing = entry(folder);

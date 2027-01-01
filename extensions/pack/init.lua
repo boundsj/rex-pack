@@ -55,19 +55,17 @@ local function move(b, n)
     end
   end
 end
-function Board.keys:down()
-  move(self, 1)
+local function down(b)
+  move(b, 1)
 end
-function Board.keys:up()
-  move(self, -1)
+local function up(b)
+  move(b, -1)
 end
-Board.keys.j = Board.keys.down
-Board.keys.k = Board.keys.up
-function Board.keys:escape()
-  self.choice, self.menu = nil, nil
-  self.detail = false
-  self.offset = 0
-  self.notice = nil
+local function back(b)
+  b.choice, b.menu = nil, nil
+  b.detail = false
+  b.offset = 0
+  b.notice = nil
 end
 local function queue(b, r, action, text)
   if b.pending or not r.epoch then
@@ -78,17 +76,17 @@ local function queue(b, r, action, text)
   b.notice = "Sending…"
 end
 -- The original terminal remains available for secret or multi-part input.
-function Board.keys:o()
-  local r = selected(self)
+local function terminal(b)
+  local r = selected(b)
   if not r then
     return
   end
   if r.revealed then
-    queue(self, r, "hide")
+    queue(b, r, "hide")
   elseif r.placement == "detached" then
-    queue(self, r, "show")
+    queue(b, r, "show")
   else
-    self.notice = "Terminal unavailable"
+    b.notice = "Terminal unavailable"
   end
 end
 local function needsTerminal(r)
@@ -109,55 +107,60 @@ local function action(r)
   end
   return r.status == "done" and "Follow up" or "Message"
 end
-function Board.keys:enter()
-  local r = selected(self)
-  if not r or self.pending then
+local function enter(b)
+  local r = selected(b)
+  if not r or b.pending then
     return
   end
-  self.notice = nil
-  if not self.detail then
-    self.detail = true
-    self.offset = 0
+  b.notice = nil
+  if not b.detail then
+    b.detail = true
+    b.offset = 0
     return
   end
   if needsTerminal(r) then
-    Board.keys.o(self)
+    terminal(b)
     return
   end
-  if r.request and (self.offset or 0) < (self.reviewUntil or 0) then
-    self.notice = "Scroll down to read the complete request first."
+  if r.request and (b.offset or 0) < (b.reviewUntil or 0) then
+    b.notice = "Scroll down to read the complete request first."
     return
   end
-  if self.menu and not r.request and r.suggestions then
-    local reply = r.suggestions[self.choice or 1]
+  if b.menu and not r.request and r.suggestions then
+    local reply = r.suggestions[b.choice or 1]
     if reply then
-      queue(self, r, "reply", reply)
+      queue(b, r, "reply", reply)
       return
     end
   end
-  if self.menu and r.request and r.request.choices == self.menu then
-    local pick = self.choice or 1
-    if pick <= self.menu then
-      queue(self, r, "answer", r.detail[r.request.lines - self.menu + pick])
+  if b.menu and r.request and r.request.choices == b.menu then
+    local pick = b.choice or 1
+    if pick <= b.menu then
+      queue(b, r, "answer", r.detail[r.request.lines - b.menu + pick])
       return
     end
   end
   local decision = r.request and r.status ~= "Question"
   local prompt = decision and "Type allow or deny" or action(r)
-  local text = self:input({ title = prompt .. " · " .. clip(r.label, 24) })
+  local text = b:input({ title = prompt .. " · " .. clip(r.label, 24) })
   if not text or not text:find("%S") then
     return
   end
   if #text > 8000 then
-    self.notice = "Please shorten the response."
+    b.notice = "Please shorten the response."
     return
   end
   if decision and text ~= "allow" and text ~= "deny" then
-    self.notice = "Nothing sent. Type allow or deny."
+    b.notice = "Nothing sent. Type allow or deny."
     return
   end
-  queue(self, r, r.request and "answer" or "reply", text)
+  queue(b, r, r.request and "answer" or "reply", text)
 end
+Board.methods.down = { title = "Down", keys = { "down", "j" }, run = down }
+Board.methods.up = { title = "Up", keys = { "up", "k" }, run = up }
+Board.methods.back = { title = "Back", keys = "escape", run = back }
+Board.methods.terminal = { title = "Terminal", keys = "o", run = terminal }
+Board.methods.enter = { title = "Enter", keys = "enter", run = enter }
 Board.methods.health = {
   description = "Check the board service.",
   run = function(b)
