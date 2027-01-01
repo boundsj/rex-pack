@@ -104,6 +104,65 @@ async function groupGone(pgid: number, timeoutMs: number): Promise<boolean> {
   return true;
 }
 
+type TableRow = GroupIdentity & { ppid: number };
+
+/** Every live process, with the start time `processInfo` records; throws when the table can't be read. */
+function processTable(): TableRow[] {
+  const env = { LC_ALL: "C", TZ: "UTC" };
+  const args = ["-axo", "pid=,ppid=,pgid=,stat=,lstart="];
+  const text = execFileSync("/bin/ps", args, {
+    encoding: "utf8",
+    env,
+    timeout: 500,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  return text.split("\n").flatMap((line) => {
+    const [, pid, ppid, pgid, state, started] = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line) ?? [];
+    if (!started || state?.startsWith("Z")) return [];
+    return [{ pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), startedAt: started.trim() + UTC_TAG }];
+  });
+}
+
+/** The live processes below `pid`, in any group. Read it while `pid` lives: its exit cuts their link to it. */
+export function descendants(pid: number): GroupIdentity[] {
+  const table = processTable();
+  const found = new Map<number, GroupIdentity>();
+  for (let parents = new Set([pid]); parents.size > 0; ) {
+    const children = table.filter((row) => parents.has(row.ppid) && !found.has(row.pid));
+    for (const { ppid: _, ...row } of children) found.set(row.pid, row);
+    parents = new Set(children.map((row) => row.pid));
+  }
+  return [...found.values()];
+}
+
+// SAFETY: kills only processes whose PID and start time still match, with the group each one leads. True once all
+// are gone; false when one outlives `waitMs` or the process table can't show that it is gone.
+export async function killProcesses(targets: readonly ProcessIdentity[], waitMs: number): Promise<boolean> {
+  if (targets.length === 0) return true;
+  const deadline = Date.now() + waitMs;
+  const remaining = () => {
+    try {
+      return processTable().filter((row) => targets.some((t) => t.pid === row.pid && t.startedAt === row.startedAt));
+    } catch {
+      return null;
+    }
+  };
+  for (let left = remaining(); left === null || left.length > 0; left = remaining()) {
+    for (const { pid, pgid } of left ?? []) killQuietly(pid === pgid ? -pgid : pid);
+    if (Date.now() >= deadline) return false;
+    await sleep(25);
+  }
+  return true;
+}
+
+function killQuietly(target: number): void {
+  try {
+    signalProcess(target, "SIGKILL");
+  } catch {
+    return;
+  }
+}
+
 export async function within<T>(work: () => Promise<T>, ms: number, message: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<never>((_, reject) => {

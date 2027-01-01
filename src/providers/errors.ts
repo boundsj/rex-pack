@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Failure, transportFailure } from "../protocol/session.ts";
+import { safeLabel, sanitizeText } from "../secrets.ts";
 import { RpcError, RpcTimeoutError, RpcTransportError } from "./jsonrpc.ts";
 import { parseResetTime } from "./reset-time.ts";
 import { asRecord } from "./shared.ts";
@@ -170,7 +171,13 @@ const DSH_SIGN_IN = /^(AUTH|MISSING_CREDENTIAL|INVALID_CREDENTIAL)$/;
 const DSH_MODEL = /^(NO_ADAPTER|UNKNOWN_MODEL|MODEL_UNSUPPORTED|CLIENT_UPGRADE_REQUIRED|UNSUPPORTED_REASONING_EFFORT)$/;
 const DSH_TRANSPORT = /^(TRANSPORT|TIMEOUT|LLM_STREAM_IDLE_TIMEOUT|MESSAGES_IDLE)$/;
 
-export function classifyDshError({ message = "DeepSeek Harness failed", code = "", status }: DshError): Failure {
+/** SAFETY: a code comes from the provider and is saved, so one that isn't a plain name is dropped. */
+const dshCode = (code = "") => (/^[A-Za-z]\w*$/.test(code) && safeLabel(code) === code ? code : "");
+
+export function classifyDshError(error: DshError): Failure {
+  const code = dshCode(error.code);
+  const message = sanitizeText(error.message ?? "DeepSeek Harness failed");
+  const status = error.status ?? (Number(/^HTTP_(\d{3})$/.exec(code)?.[1]) || undefined);
   const failure = (kind: Class, retryable = false) => fail(kind, message, code || null, retryable);
   if (DSH_SIGN_IN.test(code) || status === 401 || status === 403) {
     const hint =
@@ -191,7 +198,9 @@ export function classifyDshError({ message = "DeepSeek Harness failed", code = "
 
 /** A failure of the dsh process itself, rather than one it reported. */
 export function classifyDsh(error: unknown): Failure {
-  return common(error, "DeepSeek Harness") ?? transportFailure(error instanceof Error ? error.message : "dsh exited");
+  const known = common(error, "DeepSeek Harness");
+  const failure = known ?? transportFailure(error instanceof Error ? error.message : "dsh exited");
+  return { ...failure, message: sanitizeText(failure.message) };
 }
 
 export function classifyAcp(error: unknown, fallback: Class = "provider", signInHint?: string): Failure {

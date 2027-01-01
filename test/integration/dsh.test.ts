@@ -1,10 +1,21 @@
 // DeepSeek Harness: what its one-process-per-turn headless mode needs beyond the shared provider contract.
 import assert from "node:assert/strict";
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { HostSpec } from "../../src/protocol/host.ts";
@@ -17,6 +28,13 @@ import { resolveWorker } from "../../src/workers.ts";
 import { until } from "../helpers/until.ts";
 
 const FAKE_DSH = fileURLToPath(new URL("../helpers/fake-dsh.ts", import.meta.url));
+const HOST = fileURLToPath(new URL("../../src/host/main.ts", import.meta.url));
+const ARTIFACTS = fileURLToPath(new URL("../../.agent-artifacts", import.meta.url));
+/** The host gives interrupt() and close() this long each, then stops waiting. */
+const HOST_DEADLINE_MS = 5_000;
+/** Every credential in the fake's leaky text, without the words around it. */
+const LEAKED =
+  /opaque-env-value-1|opaque-bearer-2|url-password-3|url-query-4|fake5abcdefgh|opaque6prose7value|fake8abcdefgh/;
 const SESSION = "0199f0a0-0000-7000-8000-000000000001";
 const opts = { timeout: 30_000 };
 
@@ -32,6 +50,14 @@ type Of<T extends SessionEvent["type"]> = Extract<SessionEvent, { type: T }>;
 
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
+function attempt<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch {
+    return undefined;
+  }
+}
+
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -41,7 +67,20 @@ function alive(pid: number): boolean {
   }
 }
 
-function folders(t: TestContext, scenario: string) {
+/** A folder outside every temp folder, which dsh's sandbox can write and host state must therefore avoid. */
+function outsideTemp(t: TestContext, prefix: string): string {
+  const existed = existsSync(ARTIFACTS);
+  mkdirSync(ARTIFACTS, { recursive: true });
+  const dir = realpathSync(mkdtempSync(join(ARTIFACTS, prefix)));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    if (!existed && readdirSync(ARTIFACTS).length === 0) rmdirSync(ARTIFACTS);
+  });
+  return dir;
+}
+
+/** `stop` ends whatever the test started; only then is a command that is still running a failure. */
+function folders(t: TestContext, scenario: string, stop: () => Promise<unknown>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-pack-dsh-")));
   const [workdir, jobDir, hostDir] = [join(root, "work"), join(root, "job"), join(root, "host")];
   for (const dir of [workdir, jobDir, hostDir]) mkdirSync(dir);
@@ -49,13 +88,20 @@ function folders(t: TestContext, scenario: string) {
   const fake = (job: string) => [process.execPath, FAKE_DSH, scenario, root, job].map(quote).join(" ");
   const install = (job: string) => writeFileSync(command, `#!/bin/sh\nexec ${fake(job)} "$@"\n`, { mode: 0o755 });
   install(jobDir);
-  t.after(() => {
-    const command = join(root, "command.pid");
-    if (existsSync(command)) {
-      const pid = Number(readFileSync(command, "utf8"));
-      if (alive(pid)) process.kill(pid, "SIGKILL");
-    }
+  const commandPid = () =>
+    until(
+      () => Number(attempt(() => readFileSync(join(root, "command.pid"), "utf8"))) || undefined,
+      "the command",
+      8_000,
+    );
+  const sigterms = () => attempt(() => readFileSync(join(root, "sigterms"), "utf8"))?.length ?? 0;
+  t.after(async () => {
+    await stop();
+    const pid = Number(attempt(() => readFileSync(join(root, "command.pid"), "utf8")));
+    const left = pid > 0 && alive(pid);
+    if (left) process.kill(pid, "SIGKILL");
     rmSync(root, { recursive: true, force: true });
+    assert.equal(left, false, "the command dsh started outlived the test");
   });
   const launches = (): Launch[] => {
     const log = join(root, "launches.jsonl");
@@ -66,11 +112,11 @@ function folders(t: TestContext, scenario: string) {
           .map((line) => JSON.parse(line))
       : [];
   };
-  return { root, workdir, jobDir, hostDir, command, install, launches };
+  return { root, workdir, jobDir, hostDir, command, install, launches, commandPid, sigterms };
 }
 
 function session(t: TestContext, scenario = "default", fields: Partial<HostSpec> = {}, timings: Timings = {}) {
-  const dirs = folders(t, scenario);
+  const dirs = folders(t, scenario, () => dsh.close());
   const spec: HostSpec = {
     ...{ version: 1, jobId: "dsh", stateDir: dirs.root, hostDir: dirs.hostDir, jobDir: dirs.jobDir },
     ...{ workdir: dirs.workdir, provider: "dsh", command: dirs.command, model: null, effort: null },
@@ -91,7 +137,6 @@ function session(t: TestContext, scenario = "default", fields: Partial<HostSpec>
     },
     timings,
   );
-  t.after(() => dsh.close().catch(() => undefined));
   const of = <T extends SessionEvent["type"]>(type: T) => events.filter((e): e is Of<T> => e.type === type);
   let turns = 0;
   const start = async (task: string) => (await dsh.startTurn(++turns, task, randomUUID())).nativeTurnId;
@@ -138,12 +183,28 @@ for (const [model, effort, config] of [
     assert.equal(ready.model, model);
     await h.turn("go");
     await h.turn("again");
-    const overlay = { path: join(h.hostDir, "dsh-model.yml"), mode: 0o600 };
+    const overlays = h.launches().map((launch) => launch.overlay);
+    assert.equal(overlays.length, 2);
     const body = [{ id: "agent-default-model", config }];
-    for (const launch of h.launches()) assert.deepEqual(launch.overlay, { ...overlay, body });
-    assert.equal(h.launches().length, 2);
+    for (const overlay of overlays) {
+      assert.deepEqual([overlay?.mode, overlay?.body], [0o600, body]);
+      assert.equal(dirname(overlay?.path ?? ""), h.hostDir);
+    }
+    assert.notEqual(overlays[0]?.path, overlays[1]?.path, "each turn creates its own file");
+    await until(() => readdirSync(h.hostDir).length === 0 || undefined, "the overlays to be removed", 5_000);
   });
 }
+
+test("dsh: the model overlay is never written through a file or link that was already there", opts, async (t) => {
+  const h = session(t, "default", { model: "deepseek-pro" });
+  const victim = join(h.root, "victim");
+  writeFileSync(victim, "untouched", { mode: 0o644 });
+  symlinkSync(victim, join(h.hostDir, "dsh-model.yml"));
+  await h.dsh.open();
+  assert.equal((await h.turn("go")).status, "completed");
+  assert.equal(h.launches()[0]?.overlay?.mode, 0o600);
+  assert.equal(readFileSync(victim, "utf8"), "untouched");
+});
 
 test("dsh: without a model the user's own default stands", opts, async (t) => {
   const h = session(t, "default", { configDirEnv: "/custom/dsh-home" });
@@ -177,25 +238,60 @@ test("dsh: interrupt lets dsh stop its own command, and the session goes on", op
   const h = session(t);
   await h.dsh.open();
   const id = await h.start("block");
-  await until(() => existsSync(join(h.root, "command.pid")) || undefined, "the command", 8_000);
-  const command = Number(readFileSync(join(h.root, "command.pid"), "utf8"));
+  const command = await h.commandPid();
   await h.dsh.interrupt();
   const end = await h.ended(id);
   assert.equal(end.status, "interrupted", "the error dsh reports about its own shutdown is not a failure");
-  await until(() => !alive(command) || undefined, "the command to stop", 2_000);
+  assert.equal(alive(command), false);
+  assert.equal(h.sigterms(), 1);
   assert.equal((await h.turn("carry on")).status, "completed");
   assert.equal(h.launches().at(-1)?.resume, SESSION);
+  assert.deepEqual([...h.of("notice"), ...h.of("spawn.unverified")], []);
 });
 
-test("dsh: interrupt kills a dsh that ignores SIGTERM", opts, async (t) => {
-  const h = session(t, "stubborn", {}, { stopMs: 200 });
+test("dsh: a cleanup that takes too long gets a second SIGTERM, which dsh acts on at once", opts, async (t) => {
+  const h = session(t, "slow-cleanup", {}, { stopMs: 300 });
   await h.dsh.open();
   const id = await h.start("block");
-  await until(() => existsSync(join(h.root, "command.pid")) || undefined, "the command", 8_000);
+  const command = await h.commandPid();
   await h.dsh.interrupt();
+  assert.equal(h.sigterms(), 2);
+  assert.equal(alive(command), false);
   assert.equal((await h.ended(id)).status, "interrupted");
-  const pid = h.of("spawned")[0]?.pid ?? 0;
-  await until(() => !alive(pid) || undefined, "dsh to be gone", 2_000);
+  assert.deepEqual(h.of("spawn.unverified"), []);
+});
+
+test(
+  "dsh: interrupt kills a dsh that ignores SIGTERM, and its command, within the host's deadline",
+  opts,
+  async (t) => {
+    // The default timings, because they are what has to fit.
+    const h = session(t, "stubborn");
+    await h.dsh.open();
+    const id = await h.start("block");
+    const command = await h.commandPid();
+    const pid = h.of("spawned")[0]?.pid ?? 0;
+    assert.ok(alive(pid) && alive(command));
+    const from = performance.now();
+    await h.dsh.interrupt();
+    const took = performance.now() - from;
+    assert.ok(took < HOST_DEADLINE_MS - 250, `took ${Math.round(took)}ms`);
+    assert.deepEqual([alive(pid), alive(command)], [false, false], "both are gone once interrupt() returns");
+    assert.equal((await h.ended(id)).status, "interrupted");
+    assert.deepEqual([...h.of("notice"), ...h.of("spawn.unverified")], []);
+  },
+);
+
+test("dsh: a stop that can't be confirmed says so", opts, async (t) => {
+  // With no time to look again, the kill is sent but nothing shows that it worked.
+  const h = session(t, "stubborn", {}, { stopMs: 200, killMs: 0 });
+  await h.dsh.open();
+  await h.start("block");
+  const command = await h.commandPid();
+  await h.dsh.interrupt();
+  assert.equal(h.of("spawn.unverified").length, 1, "the host saves this as an unconfirmed exit");
+  assert.match(h.of("notice")[0]?.text ?? "", /Could not confirm .* every command/);
+  await until(() => !alive(command) || undefined, "the command to stop", 2_000);
 });
 
 test("dsh: a crash fails its turn with dsh's reason, and the next turn resumes", opts, async (t) => {
@@ -250,6 +346,7 @@ test("dsh: close() while a turn is live ends it, and no turn follows", opts, asy
   const h = session(t);
   await h.dsh.open();
   const id = await h.start("block");
+  await h.commandPid();
   await h.dsh.close();
   assert.equal((await h.ended(id)).status, "interrupted");
   assert.equal(h.dsh.isUsable(), false);
@@ -302,6 +399,10 @@ for (const [kind, expected, retryable] of [
   ["busy", "overloaded", true],
   ["network", "transport", true],
   ["context", "provider", false],
+  ["http401", "sign_in", false],
+  ["http404", "model_unavailable", false],
+  ["http429", "usage_limit", true],
+  ["http503", "overloaded", true],
 ] as const) {
   test(`dsh: a ${kind} failure is ${expected}`, opts, async (t) => {
     const h = session(t);
@@ -317,6 +418,10 @@ test("dsh: an error event, an early stop and an abort each end the turn", opts, 
   await h.dsh.open();
   const error = await h.turn("error");
   assert.deepEqual([error.status, error.failure?.message], ["failed", "the session store is read-only"]);
+  const typed = (await h.turn("typed-error")).failure;
+  assert.deepEqual([typed?.class, typed?.code, typed?.retryable], ["usage_limit", "RATE_LIMIT", true]);
+  const coded = (await h.turn("coded-error")).failure;
+  assert.deepEqual([coded?.class, coded?.code, coded?.retryable], ["overloaded", "HTTP_503", true]);
   const stop = await h.turn("stop max_steps");
   assert.equal(stop.status, "failed");
   assert.match(stop.failure?.message ?? "", /max_steps/);
@@ -326,21 +431,49 @@ test("dsh: an error event, an early stop and an abort each end the turn", opts, 
 test("dsh: open explains a dsh that can't run headless turns", opts, async (t) => {
   const code = "dsh_headless_unavailable";
   await assert.rejects(session(t, "old").dsh.open(), { class: "provider", code, message: /lacks --approval-policy/ });
+  // Real dsh lists --patch only in the launcher's help, and it matters only when a model is set.
+  const model = { model: "deepseek-pro" };
+  await assert.rejects(session(t, "no-patch", model).dsh.open(), { class: "provider", code, message: /lacks --patch/ });
+  await session(t, "no-patch").dsh.open();
+  await session(t, "default", model).dsh.open();
   await assert.rejects(session(t, "bad-env").dsh.open(), { code, message: /\.env sets "PATH"/ });
   await assert.rejects(session(t, "hung-help", {}, { probeMs: 1_000 }).dsh.open(), { code, message: /timed out/ });
   const missing = session(t, "default", { command: "/nonexistent/dsh" });
   await assert.rejects(missing.dsh.open(), { class: "not_installed" });
 });
 
-test("dsh: a host job runs a turn and a follow-up, and stops cleanly", { timeout: 60_000 }, async (t) => {
-  const h = folders(t, "default");
-  const state = join(h.root, "state");
+for (const task of ["fail leak", "leaky-error", "leaky-crash"]) {
+  test(`dsh: a turn that ends in "${task}" reports no credential`, opts, async (t) => {
+    const h = session(t);
+    await h.dsh.open();
+    const { failure } = await h.turn(task);
+    assert.doesNotMatch(JSON.stringify(h.events), LEAKED);
+    assert.match(failure?.message ?? "", /request to https:\/\/api\.example\/v1 .*refused.* for model deepseek-pro/);
+    assert.equal(failure?.code, null, "a code that looks like a key is dropped");
+  });
+}
+
+test("dsh: a stderr tail that starts inside a credential is not quoted", opts, async (t) => {
+  const h = session(t);
+  await h.dsh.open();
+  const end = await h.turn("long-crash");
+  assert.match(end.failure?.message ?? "", /exit code 19/);
+  assert.doesNotMatch(JSON.stringify(h.events), /tail-cut-9/);
+});
+
+/** A job in the real host process, with its state where production keeps it: outside the temp folders. */
+function hostJob(t: TestContext, scenario = "default") {
+  const panes = new Map<string, { child: ChildProcessWithoutNullStreams; listed: boolean }>();
+  const running = (child?: ChildProcessWithoutNullStreams) => child?.exitCode === null && child.signalCode === null;
+  const state = outsideTemp(t, "dsh-host-");
+  const h = folders(t, scenario, async () => {
+    await transport.stop(job).catch(() => undefined);
+    for (const { child } of panes.values()) if (running(child)) child.kill("SIGKILL");
+  });
   const id = `dsh-${randomUUID().slice(0, 8)}`;
   const jobDir = join(state, "jobs", id);
   mkdirSync(jobDir, { recursive: true });
   h.install(jobDir);
-  const panes = new Map<string, { child: ChildProcessWithoutNullStreams; listed: boolean }>();
-  const running = (child?: ChildProcessWithoutNullStreams) => child?.exitCode === null && child.signalCode === null;
   const rex: Rex = {
     async open(o: OpenPane) {
       const block = `pane-${panes.size + 1}`;
@@ -371,34 +504,104 @@ test("dsh: a host job runs a turn and a follow-up, and stops cleanly", { timeout
     ...{ id, job_dir: jobDir, workdir: h.workdir, label: id, provider: "dsh", parent_block: "parent" },
     ...{ block_id: null, model: "cli-default", status: "launching", detail: null, transport: "host", ...at },
   });
-  t.after(async () => {
-    await transport.stop(job).catch(() => undefined);
-    for (const { child } of panes.values()) if (running(child)) child.kill("SIGKILL");
-  });
-  const launched = await transport.launch(job, {
-    worker: resolveWorker("dsh", { workers: { dsh: { command: h.command } } }),
-    ...{ trust: true, trustHooks: false, timeoutMs: 20_000, anchor: "parent", split: "right" },
-    opened: (block) => {
-      job.block_id = block;
-    },
-  });
-  assert.equal(launched.ok, true, JSON.stringify(launched));
-  const turn = async (text: string) => {
+  const launch = () =>
+    transport.launch(job, {
+      worker: resolveWorker("dsh", { workers: { dsh: { command: h.command } } }),
+      ...{ trust: true, trustHooks: false, timeoutMs: 20_000, anchor: "parent", split: "right" },
+      opened: (block) => {
+        job.block_id = block;
+      },
+    });
+  const send = async (text: string) => {
     const commandId = randomUUID();
     const { turn } = await transport.send(job, text, commandId);
-    return transport.wait({ ...job, turn, status: "running", command_id: commandId }, { timeoutMs: 20_000 });
+    return { ...job, turn, status: "running", command_id: commandId } as const;
   };
+  const turn = async (text: string) => transport.wait(await send(text), { timeoutMs: 20_000 });
+  const log = () => readFileSync(join(state, "hosts", id, "events.jsonl"), "utf8");
+  const pids = () => transport.events(job).flatMap((e) => (e.type === "provider.spawned" ? [e.pid] : []));
+  return { ...h, state, jobDir, transport, job, launch, send, turn, log, pids };
+}
+
+test("dsh: a host job runs a turn and a follow-up, and stops cleanly", { timeout: 60_000 }, async (t) => {
+  const h = hostJob(t);
+  const launched = await h.launch();
+  assert.equal(launched.ok, true, JSON.stringify(launched));
   for (const text of ["first", "second"]) {
-    const outcome = await turn(text);
+    const outcome = await h.turn(text);
     assert.equal(outcome.status, "done", JSON.stringify(outcome));
-    assert.match(readFileSync(join(jobDir, "result.md"), "utf8"), new RegExp(text));
+    assert.match(readFileSync(join(h.jobDir, "result.md"), "utf8"), new RegExp(text));
   }
   assert.deepEqual(
     h.launches().map(({ resume }) => resume),
     [undefined, SESSION],
   );
-  const pids = transport.events(job).flatMap((e) => (e.type === "provider.spawned" ? [e.pid] : []));
-  assert.equal(pids.length, 2, "each turn logged its own process");
-  await transport.stop(job);
-  assert.ok(pids.every((pid) => !alive(pid)));
+  assert.equal(h.pids().length, 2, "each turn logged its own process");
+  assert.equal(await h.transport.stop(h.job), "closed");
+  assert.ok(h.pids().every((pid) => !alive(pid)));
+});
+
+test("dsh: the host stops a stubborn dsh and its command before its own deadline", { timeout: 60_000 }, async (t) => {
+  const h = hostJob(t, "stubborn");
+  assert.equal((await h.launch()).ok, true);
+  await h.send("block");
+  const command = await h.commandPid();
+  const from = Date.now();
+  assert.equal(await h.transport.stop(h.job), "closed");
+  const ended = h.transport.events(h.job).find((e) => e.type === "turn.ended");
+  assert.equal(ended?.type === "turn.ended" && ended.status, "interrupted");
+  const took = Date.parse(ended?.at ?? "") - from;
+  assert.ok(took < HOST_DEADLINE_MS, `the host gave up waiting: the turn ended after ${took}ms`);
+  assert.deepEqual([...h.pids(), command].filter(alive), []);
+});
+
+test("dsh: the host saves no credential from a failed start", { timeout: 60_000 }, async (t) => {
+  const h = hostJob(t, "leaky-help");
+  const launched = await h.launch();
+  assert.equal(launched.ok, false);
+  assert.match(h.log(), /"type":"session\.failed".*Could not use dsh's headless mode: request to https:/);
+  assert.doesNotMatch(h.log() + JSON.stringify(launched), LEAKED);
+});
+
+test("dsh: the host saves no credential from a failed turn", { timeout: 60_000 }, async (t) => {
+  const h = hostJob(t);
+  assert.equal((await h.launch()).ok, true);
+  for (const task of ["fail leak", "leaky-error", "leaky-crash"]) {
+    const outcome = await h.turn(task);
+    assert.equal(outcome.status, "error", JSON.stringify(outcome));
+    assert.doesNotMatch(JSON.stringify(outcome), LEAKED);
+  }
+  assert.equal(h.log().match(/"type":"turn\.ended"[^\n]*for model deepseek-pro/g)?.length, 3);
+  assert.doesNotMatch(h.log(), LEAKED);
+});
+
+test("dsh: the host refuses state in a temp folder, which dsh's sandbox can write", opts, (t) => {
+  const outside = outsideTemp(t, "dsh-roots-");
+  const shared = realpathSync(mkdtempSync(join("/tmp", "rex-pack-dsh-state-")));
+  t.after(() => rmSync(shared, { recursive: true, force: true }));
+  const start = (state: string, TMPDIR: string) => {
+    const hostDir = join(state, "hosts", "job");
+    const [workdir, jobDir] = [join(outside, "work"), join(state, "jobs", "job")];
+    for (const dir of [hostDir, workdir, jobDir]) mkdirSync(dir, { recursive: true });
+    const file = join(hostDir, "spec.json");
+    const spec = {
+      ...{ version: 1, jobId: "job", stateDir: state, hostDir, jobDir, workdir, provider: "dsh" },
+      ...{ command: "/nonexistent/dsh", model: null, effort: null, configHome: outside, configDirEnv: null },
+      ...{ trust: { folder: true, hooks: true, reason: "fixture" }, cliDecisions: false },
+    };
+    writeFileSync(file, JSON.stringify(spec));
+    const env = { PATH: process.env.PATH ?? "", TMPDIR };
+    const host = spawnSync(process.execPath, [HOST, "--spec", file], { encoding: "utf8", env, timeout: 20_000 });
+    return { status: host.status, stderr: host.stderr, started: existsSync(join(hostDir, "events.jsonl")) };
+  };
+  const own = join(outside, "tmp");
+  mkdirSync(own);
+  for (const [state, tmp, root] of [
+    [shared, own, realpathSync("/tmp")],
+    [join(own, "state"), own, own],
+  ] as const) {
+    const { status, stderr, started } = start(state, tmp);
+    assert.deepEqual([status, started], [1, false], stderr);
+    assert.ok(stderr.includes(`host state is inside writable root ${root}`), stderr);
+  }
 });

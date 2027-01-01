@@ -1,12 +1,14 @@
 // DeepSeek Harness headless mode: one `dsh --profile headless --json` process per turn, JSON events on stdout.
 
-import { realpathSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HostSpec } from "../protocol/host.ts";
 import { type Failure, type ProviderSession, type SessionHooks, transportFailure } from "../protocol/session.ts";
-import { runSupervised, within } from "../sys/process.ts";
+import { sanitizeText } from "../secrets.ts";
+import { descendants, type GroupIdentity, killProcesses, runSupervised, within } from "../sys/process.ts";
 import { classifyDsh, classifyDshError, ProviderFailure } from "./errors.ts";
-import { JsonlProcess } from "./jsonl-process.ts";
+import { JsonlProcess, STDERR_TAIL } from "./jsonl-process.ts";
 import { asRecord, childEnv, safeInt, str } from "./shared.ts";
 import { collectSafePaths, isNoMatchSearchCommand, namedToolMeta, summarizeSafeCommand } from "./tool-summary.ts";
 
@@ -24,8 +26,10 @@ interface DshTimings {
   startMs?: number;
   /** How long dsh may take to exit by itself after its last event. */
   exitMs?: number;
-  /** How long dsh may take to clean up after SIGTERM; stays inside the host's 5s interrupt budget. */
+  /** How long dsh may take to clean up after SIGTERM: a little over the 3s it gives its own commands. */
   stopMs?: number;
+  /** INVARIANT: how long each of three forced steps may then take; with stopMs they fit the host's 5s deadline. */
+  killMs?: number;
 }
 
 type Rec = Record<string, unknown>;
@@ -34,6 +38,7 @@ type Call = { title: string; command: string | undefined };
 type Run = {
   nativeTurnId: string;
   proc: JsonlProcess;
+  overlay: string | undefined;
   identified: PromiseWithResolvers<void>;
   gone: PromiseWithResolvers<void>;
   started: boolean;
@@ -48,6 +53,11 @@ type Run = {
   exitTimer?: NodeJS.Timeout;
 };
 
+const succeeds = (work: Promise<unknown>) =>
+  work.then(
+    () => true,
+    () => false,
+  );
 const unavailable = (message: string) =>
   new ProviderFailure({ class: "model_unavailable", message, code: null, retryable: false });
 
@@ -64,7 +74,7 @@ export class DshSession implements ProviderSession {
   constructor(spec: HostSpec, hooks: SessionHooks, timings: DshTimings = {}) {
     this.spec = spec;
     this.hooks = hooks;
-    this.timings = { probeMs: 20_000, startMs: 60_000, exitMs: 10_000, stopMs: 4_000, ...timings };
+    this.timings = { probeMs: 20_000, startMs: 60_000, exitMs: 10_000, stopMs: 3_250, killMs: 300, ...timings };
   }
 
   async open() {
@@ -83,7 +93,8 @@ export class DshSession implements ProviderSession {
     if (last && !last.ended) throw new Error(`A ${LABEL} turn is already active`);
     // INVARIANT: one process at a time holds the dsh session, so the last one must be gone before the next starts.
     const waitMs = this.timings.exitMs + this.timings.stopMs + 5_000;
-    if (last) await this.bounded(last.gone.promise, waitMs, `The previous ${LABEL} process did not exit`);
+    const over = last?.gone.promise.then(() => last.stopping);
+    if (over) await this.bounded(over, waitMs, `The previous ${LABEL} process did not exit`);
     if (!this.isUsable()) throw new ProviderFailure(transportFailure(`${LABEL} session is closed`));
     const run = this.spawn(commandId);
     try {
@@ -110,7 +121,9 @@ export class DshSession implements ProviderSession {
 
   async close(): Promise<void> {
     this.closing.abort();
-    if (this.run) await this.stop(this.run);
+    if (!this.run) return;
+    this.run.interrupting = true;
+    await this.stop(this.run);
   }
 
   /** A dead process ends only its own turn: the next turn resumes the saved session in a new one. */
@@ -133,17 +146,23 @@ export class DshSession implements ProviderSession {
     return env;
   }
 
-  /** Checks that dsh starts in this folder and has the flags a turn needs, without a model call. */
+  /** PROTOCOL: shows only that dsh starts here and its help names these flags. `--patch` is in the launcher's help. */
   private async probe(): Promise<void> {
+    await this.requireFlags(HEADLESS, REQUIRED_FLAGS);
+    if (this.spec.model !== null) await this.requireFlags([], ["--patch"]);
+  }
+
+  private async requireFlags(app: readonly string[], flags: readonly string[]): Promise<void> {
     const options = { cwd: this.spec.workdir, env: this.env(), timeoutMs: this.timings.probeMs, output: PROBE_OUTPUT };
-    const args = [...HEADLESS, "--help"];
+    const args = [...app, "--help"];
     const help = await runSupervised(this.spec.command, args, { ...options, signal: this.closing.signal });
     if (!this.isUsable()) throw new ProviderFailure(transportFailure(`${LABEL} closed`));
     if (help.code === 127) throw new ProviderFailure(classifyDsh({ code: "ENOENT" }));
-    const missing = REQUIRED_FLAGS.filter((flag) => !help.stdout.includes(flag));
+    const listed = new Set(help.stdout.match(/--[a-z][a-z-]*/g));
+    const missing = flags.filter((flag) => !listed.has(flag));
     if (help.code === 0 && !missing.length) return;
     const why = help.timedOut ? "timed out" : help.code === 0 ? `lacks ${missing.join(", ")}` : complaint(help.stderr);
-    const message = `Could not use dsh's headless mode: ${why || "no reason given"}. Run \`dsh --profile headless --help\` in the worker's folder to check it, and update DeepSeek Harness if it is old.`;
+    const message = `Could not use dsh's headless mode: ${why || "no reason given"}. Run \`dsh ${args.join(" ")}\` in the worker's folder to check it, and update DeepSeek Harness if it is old.`;
     throw new ProviderFailure({ class: "provider", message, code: "dsh_headless_unavailable", retryable: false });
   }
 
@@ -160,15 +179,20 @@ export class DshSession implements ProviderSession {
     return { provider, model: id, ...(effort === null ? {} : { reasoningEffort: effort }) };
   }
 
-  private args(): string[] {
+  // SAFETY: overlays can run code in dsh outside its sandbox, so each turn creates its own in the host's private
+  // folder, which the worker can't write. "wx" never writes through an existing file or link. JSON is valid YAML.
+  private writeOverlay(): string | undefined {
     const config = this.modelConfig();
-    const overlay = join(this.spec.hostDir, "dsh-model.yml");
-    // SAFETY: overlays can run code in dsh outside its sandbox, so this one lives in the host's private folder,
-    // which the worker can't write, and is written again for every turn. JSON is valid YAML.
-    if (config) writeFileSync(overlay, JSON.stringify([{ id: "agent-default-model", config }]), { mode: 0o600 });
+    if (!config) return undefined;
+    const overlay = join(this.spec.hostDir, `dsh-model-${randomUUID()}.yml`);
+    writeFileSync(overlay, JSON.stringify([{ id: "agent-default-model", config }]), { flag: "wx", mode: 0o600 });
+    return overlay;
+  }
+
+  private args(overlay: string | undefined): string[] {
     return [
       ...HEADLESS,
-      ...(config ? ["--patch", overlay] : []),
+      ...(overlay === undefined ? [] : ["--patch", overlay]),
       "--json",
       // SAFETY: both are explicit so that neither a DSH_* variable nor a saved profile can widen them.
       ...["--permission-mode", "workspace-write", "--approval-policy", "never"],
@@ -179,12 +203,14 @@ export class DshSession implements ProviderSession {
   }
 
   private spawn(nativeTurnId: string): Run {
+    const overlay = this.writeOverlay();
     const proc = new JsonlProcess({
       label: LABEL,
       command: this.spec.command,
-      args: this.args(),
+      args: this.args(overlay),
       cwd: this.spec.workdir,
       env: this.env(),
+      reapMs: this.timings.killMs,
       // Only a fallback: expectExit() stops a broken process sooner and lets it clean up.
       faultDelayMs: this.timings.stopMs + 5_000,
       record: (value) => this.record(run, asRecord(value) ?? {}),
@@ -202,26 +228,34 @@ export class DshSession implements ProviderSession {
         }
         // INVARIANT: the host reads `exited` as the end of the session; here it ends only one turn's process.
         const status = event.signal ?? (event.code === null ? "" : `exit code ${event.code}`);
-        this.exited(run, [status, complaint(event.stderrTail)].filter(Boolean).join(": "));
+        this.exited(run, [status, complaint(wholeLines(event.stderrTail))].filter(Boolean).join(": "));
       },
     });
     const [identified, gone] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
     const state = { started: false, ended: false, interrupting: false, spoke: false };
-    const run: Run = { nativeTurnId, proc, identified, gone, calls: new Map(), ...state };
+    const run: Run = { nativeTurnId, proc, overlay, identified, gone, calls: new Map(), ...state };
     this.run = run;
     return run;
   }
 
-  /**
-   * SAFETY: dsh runs each command in a process group of its own, so only dsh can stop them all. Let it clean up
-   * after SIGTERM before its own group is killed.
-   */
   private stop(run: Run): Promise<void> {
-    run.stopping ??= (async () => {
-      run.proc.child.kill("SIGTERM");
-      await within(() => run.gone.promise, this.timings.stopMs, "still running").catch(() => run.proc.close());
-    })();
+    run.stopping ??= this.shutDown(run);
     return run.stopping;
+  }
+
+  // SAFETY: each command has a process group of its own. SIGTERM lets dsh stop them; the second one, from close(),
+  // makes it kill them and exit at once; SIGKILL is last. Commands seen below a live dsh are then checked and killed.
+  private async shutDown({ proc, gone }: Run): Promise<void> {
+    const before = commandsOf(proc);
+    proc.child.kill("SIGTERM");
+    const clean = await succeeds(within(() => gone.promise, this.timings.stopMs, "still running"));
+    const late = clean ? [] : commandsOf(proc);
+    const closed = clean || (await succeeds(proc.close()));
+    const stopped = await killProcesses([...(before ?? []), ...(late ?? [])], this.timings.killMs);
+    if (closed && stopped && late) return;
+    this.hooks.emit({ type: "notice", text: `Could not confirm that ${LABEL} and every command it ran have stopped` });
+    // The host saves this, so stop and cleanup report that the worker may still be running.
+    this.hooks.emit({ type: "spawn.unverified" });
   }
 
   private expectExit(run: Run, ms: number): void {
@@ -229,14 +263,14 @@ export class DshSession implements ProviderSession {
     run.exitTimer = setTimeout(() => this.discard(run), ms).unref();
   }
 
-  /** Stops a process nobody waits for; a failure to stop it becomes a notice. */
   private discard(run: Run): void {
-    void this.stop(run).catch(() => run.proc.closeAfterFault());
+    void this.stop(run);
   }
 
   private exited(run: Run, detail: string): void {
     clearTimeout(run.exitTimer);
     run.gone.resolve();
+    if (run.overlay !== undefined) rmSync(run.overlay, { force: true });
     if (run.interrupting || !this.isUsable()) {
       this.end(run, "interrupted");
       return;
@@ -282,7 +316,7 @@ export class DshSession implements ProviderSession {
         break;
       case "error":
         // A terminated dsh reports an error about its own shutdown; its exit then ends the turn as interrupted.
-        if (!run.interrupting) this.end(run, "failed", classifyDshError({ message: str(event.message) }));
+        if (!run.interrupting) this.end(run, "failed", reported(event));
         this.expectExit(run, this.timings.exitMs);
         break;
       default:
@@ -358,15 +392,36 @@ export class DshSession implements ProviderSession {
     if (kind === "completed") this.end(run, "completed");
     else if (run.interrupting || kind === "aborted" || kind === "interrupted") this.end(run, "interrupted");
     else {
-      const message = str(error?.message) ?? `${LABEL} ended the turn without finishing it (${kind})`;
-      const code = str(error?.code) ?? kind;
-      this.end(run, "failed", classifyDshError({ message, code, status: safeInt(error?.status) }));
+      const message = `${LABEL} ended the turn without finishing it (${kind})`;
+      this.end(run, "failed", reported(error, { message, code: kind }));
     }
   }
 }
 
+function reported(error: Rec | undefined, fallback: { message?: string; code?: string } = {}): Failure {
+  const [message, code] = [str(error?.message) ?? fallback.message, str(error?.code) ?? fallback.code];
+  return classifyDshError({ message, code, status: safeInt(error?.status) });
+}
+
+function commandsOf({ child }: JsonlProcess): GroupIdentity[] | null {
+  // SAFETY: until Node has seen the child exit, its PID can't belong to another process.
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return [];
+  try {
+    return descendants(child.pid);
+  } catch {
+    return null;
+  }
+}
+
+/** SAFETY: a full tail may start inside a secret, where no pattern would recognise it, so its first line goes. */
+function wholeLines(tail: string): string {
+  return tail.length < STDERR_TAIL ? tail : tail.slice(tail.indexOf("\n") + 1 || tail.length);
+}
+
 /** The reason dsh gave on stderr, which a stack trace may surround, else the last line. */
-function complaint(stderr: string): string {
+function complaint(raw: string): string {
+  // SAFETY: redacted before it is cut, or a cut could leave half a secret that no longer looks like one.
+  const stderr = sanitizeText(raw);
   const reason = /^(?:\w*Error: )?dsh: (.+)$/m.exec(stderr)?.[1] ?? stderr.trim().split("\n").at(-1) ?? "";
   return reason.trim().slice(0, 300);
 }

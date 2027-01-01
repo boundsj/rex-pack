@@ -176,7 +176,8 @@ starts a new process with `--session-id`, after the last one has exited. A proce
 therefore ends only its own turn, and the next `send` resumes the saved session.
 
 - **Model and effort.** dsh has no flags for these, so rex-pack passes them in a config overlay
-  (`--patch`), kept in the host's private folder. A model is `<model>` (DeepSeek's own API) or
+  (`--patch`). Each turn creates its own overlay file in the host's private folder, readable only by
+  you, and removes it once that dsh process is gone. A model is `<model>` (DeepSeek's own API) or
   `<provider>/<model>` for a provider set up in dsh. The overlay replaces dsh's whole model entry, so
   an effort needs a model too. dsh doesn't report which model ran, so the report names the one you
   asked for. An unknown model fails as `model_unavailable` once the API refuses it.
@@ -184,14 +185,28 @@ therefore ends only its own turn, and the next `send` resumes the saved session.
   would need approval, so rex-pack refuses `approvals: ask`. Writes outside the worker's folder, the
   job folder, and temp folders fail. That includes `git commit` in a linked worktree, whose Git data
   lives in the main checkout: let the parent agent commit. The sandbox does not block the network.
-- **Stopping.** dsh starts each command in a process group of its own, so rex-pack sends SIGTERM and
-  gives dsh four seconds to stop them before it kills dsh. A dsh that had to be killed can leave a
-  command running.
+- **Stopping.** dsh starts each command in a process group of its own, so killing dsh alone would
+  leave commands running. rex-pack sends SIGTERM and gives dsh 3.25 seconds, a little over the three
+  seconds dsh gives its own commands. A second SIGTERM then makes dsh kill its commands and exit at
+  once, and SIGKILL follows if it doesn't. rex-pack notes which processes run below dsh while it is
+  alive, checks afterwards that they are gone, and kills any that are left. All of this fits the
+  host's five-second limit. If rex-pack can't confirm the result, the pane says so, and the job is
+  saved as an unconfirmed exit, so `stop` and `cleanup` report that the worker may still be running.
+  Two kinds of process escape this check: a command left behind by a dsh that crashed by itself, and
+  one that detached from its parent before the stop began.
+- **Errors.** dsh's error text, its error codes and its stderr can quote a key or a URL with a
+  password. rex-pack masks anything shaped like a credential before it shortens or saves them, and
+  drops a code that isn't a plain name. `HTTP_<status>` codes are classified by their status even
+  when dsh sends no separate status.
 - **Messages.** dsh cuts long messages in its event stream. rex-pack takes the last one whole from
   `final`, and marks an earlier one that was cut.
 - **Project files.** dsh ignores overlays in a project's `.dsh/` folder, and refuses to start where a
-  project's `.env` sets variables such as `PATH`. rex-pack checks that dsh starts in the worker's
-  folder before the first turn, and reports dsh's reason when it doesn't.
+  project's `.env` sets variables such as `PATH`.
+- **The check before the first turn.** rex-pack runs `dsh --profile headless --help` in the worker's
+  folder, and reports dsh's reason if it fails. That shows that dsh starts there and that its help
+  names the flags a turn passes. With a model set, rex-pack also runs `dsh --help` and looks for
+  `--patch`, which belongs to dsh's launcher and isn't in the headless help. Neither shows that dsh
+  honours a flag, or that the key, the model or the sandbox works.
 
 Current gaps: no steering, and no usage or model list. `workers --check` reports sign-in as
 `unverified`, because dsh can't check its key without a model call. A dsh job whose host crashes is
