@@ -153,6 +153,10 @@ export async function boardCall(session: string, id: string, data?: object): Pro
 
 // A local plugin host and a zero-argument reload are both needed for automatic setup.
 // The config checker still has to resolve our actual Lua module before any reload.
+export async function probeMethodKeys(opts: RunOptions = {}): Promise<boolean | undefined> {
+  return probeMethod(layout.DESCRIBE_BLOCK, layout.supportsMethodKeys, opts);
+}
+
 export async function probeBoardSetup(opts: RunOptions = {}) {
   const env = opts.env ?? process.env;
   if (env.REX_SERVER && !env.REX_SERVER.startsWith("unix:")) return false;

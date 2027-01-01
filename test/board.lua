@@ -1,5 +1,6 @@
--- From the checkout root, run lua test/board.lua (Lua 5.3+).
+-- From the checkout root, run lua test/board.lua [plugin] (Lua 5.3+).
 -- Exercise the actual plugin callbacks without connecting to Rex.
+local plugin = arg[1] or "extensions/pack/init.lua"
 local board = { keys = {}, methods = {} }
 local function identity(value)
   return value
@@ -9,7 +10,7 @@ rex = {
   tui = { style = function() return identity end },
   json = { decode = identity },
 }
-dofile("extensions/pack/init.lua")
+dofile(plugin)
 
 local b = { state = {}, input = function() return "Mint" end }
 local frame = { width = 72, height = 24 }
@@ -29,8 +30,20 @@ end
 local function draw()
   board.draw(b, frame)
 end
+local function handler(name)
+  if board.methods[name] and board.methods[name].run then
+    return board.methods[name].run
+  end
+  if name == "escape" and board.methods.back then
+    return board.methods.back.run
+  end
+  if name == "o" and board.methods.terminal then
+    return board.methods.terminal.run
+  end
+  return board.keys[name]
+end
 local function key(name)
-  board.keys[name](b)
+  handler(name)(b)
   draw()
 end
 
