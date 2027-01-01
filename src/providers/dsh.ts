@@ -246,13 +246,16 @@ export class DshSession implements ProviderSession {
   // SAFETY: each command has a process group of its own. SIGTERM lets dsh stop them; the second one, from close(),
   // makes it kill them and exit at once; SIGKILL is last. Commands seen below a live dsh are then checked and killed.
   private async shutDown({ proc, gone }: Run): Promise<void> {
+    const deadline = Date.now() + this.timings.stopMs + this.timings.killMs * 3;
+    const left = (cap: number) => Math.max(0, Math.min(cap, deadline - Date.now()));
     const before = commandsOf(proc);
     proc.child.kill("SIGTERM");
-    const clean = await succeeds(within(() => gone.promise, this.timings.stopMs, "still running"));
+    const clean = await succeeds(within(() => gone.promise, left(this.timings.stopMs), "still running"));
     const late = clean ? [] : commandsOf(proc);
-    const closed = clean || (await succeeds(proc.close()));
-    const stopped = await killProcesses([...(before ?? []), ...(late ?? [])], this.timings.killMs);
-    if (closed && stopped && late) return;
+    const closed =
+      clean || (await succeeds(within(() => proc.close(), left(this.timings.killMs * 2), "close timed out")));
+    const stopped = await killProcesses([...(before ?? []), ...(late ?? [])], left(this.timings.killMs));
+    if (closed && stopped && before !== undefined && late !== undefined) return;
     this.hooks.emit({ type: "notice", text: `Could not confirm that ${LABEL} and every command it ran have stopped` });
     // The host saves this, so stop and cleanup report that the worker may still be running.
     this.hooks.emit({ type: "spawn.unverified" });

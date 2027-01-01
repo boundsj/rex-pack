@@ -171,8 +171,9 @@ const DSH_SIGN_IN = /^(AUTH|MISSING_CREDENTIAL|INVALID_CREDENTIAL)$/;
 const DSH_MODEL = /^(NO_ADAPTER|UNKNOWN_MODEL|MODEL_UNSUPPORTED|CLIENT_UPGRADE_REQUIRED|UNSUPPORTED_REASONING_EFFORT)$/;
 const DSH_TRANSPORT = /^(TRANSPORT|TIMEOUT|LLM_STREAM_IDLE_TIMEOUT|MESSAGES_IDLE)$/;
 
-/** SAFETY: a code comes from the provider and is saved, so one that isn't a plain name is dropped. */
-const dshCode = (code = "") => (/^[A-Za-z]\w*$/.test(code) && safeLabel(code) === code ? code : "");
+/** SAFETY: a code comes from the provider and is saved, so one that isn't a plain name or looks secret is dropped. */
+const dshCode = (code = "") =>
+  /^[A-Za-z]\w*$/.test(code) && safeLabel(code) === code && sanitizeText(code) === code ? code : "";
 
 export function classifyDshError(error: DshError): Failure {
   const code = dshCode(error.code);

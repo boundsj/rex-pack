@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import type { HostSpec } from "../../src/protocol/host.ts";
 import type { SessionEvent } from "../../src/protocol/session.ts";
 import { DshSession } from "../../src/providers/dsh.ts";
+import { classifyDshError } from "../../src/providers/errors.ts";
 import type { OpenPane, Rex } from "../../src/rex.ts";
 import { Job } from "../../src/store.ts";
 import { HostTransport } from "../../src/transports/host.ts";
@@ -573,6 +574,13 @@ test("dsh: the host saves no credential from a failed turn", { timeout: 60_000 }
   }
   assert.equal(h.log().match(/"type":"turn\.ended"[^\n]*for model deepseek-pro/g)?.length, 3);
   assert.doesNotMatch(h.log(), LEAKED);
+});
+
+test("dsh: credential-shaped error codes are dropped before persisting", () => {
+  const secretCode = `pk_${"live"}_${"a".repeat(24)}`;
+  const failure = classifyDshError({ code: secretCode, message: "provider failed" });
+  assert.equal(failure.code, null);
+  assert.equal(classifyDshError({ code: "RATE_LIMIT", message: "slow down" }).code, "RATE_LIMIT");
 });
 
 test("dsh: the host refuses state in a temp folder, which dsh's sandbox can write", opts, (t) => {
