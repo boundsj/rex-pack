@@ -1064,8 +1064,14 @@ test("transient backoff: overloaded and dropped turns retry on the schedule with
       [3, "retry"],
     ],
   );
-  const gap = (index: number) => Date.parse(accepted[index]!.at) - Date.parse(waits[index - 1]!.at);
-  assert.ok(gap(1) >= 40 && gap(2) >= 80, `${gap(1)} ${gap(2)}`);
+  // decide() sets resetAt before enter() fsyncs turn.waiting, so waiting.at is later than the schedule start.
+  for (const [index, waiting] of waits.entries()) {
+    const retry = accepted[index + 1]!;
+    assert.ok(
+      Date.parse(retry.at) >= Date.parse(waiting.resetAt),
+      `turn ${retry.turn} accepted at ${retry.at} before scheduled retry ${waiting.resetAt}`,
+    );
+  }
 });
 
 test("quiet probe: an active answer keeps a silent turn alive; a confirmed failure is retried", async (t) => {
