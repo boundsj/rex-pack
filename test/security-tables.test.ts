@@ -621,6 +621,13 @@ const TRUST: Record<ProviderId, TrustRow> = {
     trusted: ["main", "sub"],
     parentTrusted: ALL,
   },
+  // dsh records no trust, and it ignores a project's overlays; a Codex-style config in its home must not count.
+  dsh: {
+    save: toml("projects", 'trust_level = "trusted"'),
+    hook: touch(".dsh", "skills"),
+    trusted: [],
+    parentTrusted: [],
+  },
 };
 
 test("trust: every provider has a saved-trust and project-hook policy that matches its CLI", (t) => {
@@ -669,7 +676,7 @@ test("trust: every provider has a saved-trust and project-hook policy that match
     row.hook(project);
     assert.equal(
       hasProjectHooks(provider, project, home),
-      !["opencode", "pi"].includes(provider),
+      !["opencode", "pi", "dsh"].includes(provider),
       `${provider} with hooks`,
     );
   }

@@ -16,7 +16,7 @@ export const Job = z.object({
   id: z.string(),
   parent_block: z.string(),
   block_id: z.string().nullable(),
-  provider: z.string(), // the worker kind (claude, codex, agy, grok, opencode, muse)
+  provider: z.string(), // the worker kind (claude, codex, agy, grok, opencode, pi, muse, dsh)
   // the model passed to the CLI, or "cli-default"; host jobs record the model the provider reported
   model: z.string(),
   label: z.string(),

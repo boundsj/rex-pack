@@ -61,6 +61,7 @@ const FAKE_CODEX = here("../helpers/fake-codex.ts");
 const FAKE_MUSE = here("../helpers/fake-muse.ts");
 const FAKE_ACP = here("../helpers/fake-acp.ts");
 const FAKE_PI = here("../helpers/fake-pi.ts");
+const FAKE_DSH = here("../helpers/fake-dsh.ts");
 
 type TurnEnd = Extract<SessionEvent, { type: "turn.ended" }>;
 type Spawned = Extract<SessionEvent, { type: "spawned" }>;
@@ -157,6 +158,8 @@ interface ProviderFake {
   denySkip?: string;
   /** Set when the provider never raises approval requests at all. */
   approvalSkip?: string;
+  /** Set when each turn runs in a process of its own, so a dead process ends its turn but not the session. */
+  perTurn?: boolean;
   /** A turn that stays live until interrupted or closed. */
   blocking: Scenario;
   interruptSkip?: string;
@@ -322,6 +325,11 @@ function piInstall(_t: TestContext, d: Dirs, scenario: Scenario): Installed {
   };
 }
 
+function dshInstall(_t: TestContext, d: Dirs, scenario: Scenario): Installed {
+  const args = [process.execPath, FAKE_DSH, scenario.name, d.root, d.jobDir].map(quote).join(" ");
+  return { spec: { command: script(join(d.root, "dsh"), [`exec ${args} "$@"`]) }, verdicts: () => [] };
+}
+
 /** Pi session with a short prompt budget, so timeout behaviour is observable in tests. */
 const piSlowSession: ProviderDescriptor["createSession"] = (spec, hooks) =>
   new PiSession(spec, hooks, { promptMs: 60 });
@@ -423,6 +431,16 @@ const FAKES: Record<ProviderId, ProviderFake> = {
     crash: { name: "exit", prompts: ["exit"] },
     auth: { scenario: { name: "usage", prompts: [] }, expect: "unverified" },
   },
+  dsh: {
+    install: dshInstall,
+    perTurn: true,
+    turn: { name: "default", prompts: ["hello"] },
+    approval: { name: "default", prompts: ["hello"] },
+    approvalSkip: "dsh's headless mode rejects whatever needs approval; it has no way to ask",
+    blocking: { name: "default", prompts: ["block"] },
+    crash: { name: "default", prompts: ["crash"] },
+    auth: { scenario: { name: "default", prompts: [] }, expect: "unverified" },
+  },
 };
 
 const opts = { timeout: 30_000 };
@@ -434,10 +452,17 @@ for (const id of PROVIDER_IDS) {
     const h = harness(t, id, fake.turn);
     const ready = await h.session.open();
     assert.ok(ready.model === null || typeof ready.model === "string", "model is a string or null");
-    assert.equal(typeof ready.nativeSessionId, "string");
-    assert.ok(ready.nativeSessionId, "nativeSessionId is non-empty");
     assert.equal(typeof ready.effective, "object");
     assert.ok(ready.effective !== null && !Array.isArray(ready.effective));
+    if (fake.perTurn) {
+      assert.equal(ready.nativeSessionId, undefined, "the first turn names the session");
+      await run(h, fake.turn);
+      const named = h.events.find((e) => e.type === "session.identified");
+      assert.ok(named?.nativeSessionId, "nativeSessionId is non-empty");
+    } else {
+      assert.equal(typeof ready.nativeSessionId, "string");
+      assert.ok(ready.nativeSessionId, "nativeSessionId is non-empty");
+    }
     const spawned = await h.spawned();
     assert.equal(spawned.pgid, spawned.pid, "the provider runs in its own process group");
   });
@@ -501,9 +526,9 @@ for (const id of PROVIDER_IDS) {
     const scenario = fake.crash === "kill" ? fake.blocking : fake.crash;
     const h = harness(t, id, scenario);
     await h.session.open();
-    const spawned = await h.spawned();
+    if (!fake.perTurn) await h.spawned();
     const turn = await (fake.crash === "kill" ? startLive(h, scenario) : h.start(scenario.prompts[0] ?? ""));
-    if (fake.crash === "kill") process.kill(-spawned.pgid, "SIGKILL");
+    if (fake.crash === "kill") process.kill(-(await h.spawned()).pgid, "SIGKILL");
     await until(
       () => h.events.some((e) => e.type === "exited") || h.ended(turn)?.status === "failed",
       "an exit or failed turn",
@@ -513,6 +538,12 @@ for (const id of PROVIDER_IDS) {
       assert.notEqual(end.status, "completed");
       if (end.status === "failed") assert.equal(end.failure?.class, "transport", JSON.stringify(end));
     }
+    if (fake.perTurn) {
+      assert.ok(end, "the turn ended");
+      assert.ok(!h.events.some((e) => e.type === "exited"), "the host would read an exit as the session's end");
+      assert.equal(h.session.isUsable?.(), true, "the next turn starts a new process");
+      return;
+    }
     assert.equal(h.session.isUsable?.() ?? false, false, "the session is no longer usable");
     await assert.rejects(h.session.startTurn(99, "after crash", randomUUID()), { class: "transport" });
   });
@@ -520,8 +551,8 @@ for (const id of PROVIDER_IDS) {
   test(`${id}: close() reaps the provider's process group`, opts, async (t) => {
     const h = harness(t, id, fake.blocking);
     await h.session.open();
-    const spawned = await h.spawned();
     await startLive(h, fake.blocking);
+    const spawned = await h.spawned();
     assert.ok(alive(spawned.pid), "the provider is alive before close");
     await h.session.close();
     // A leader that just exited can linger briefly as a zombie until Node reaps it.

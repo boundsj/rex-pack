@@ -90,7 +90,7 @@ const launchShape = (base: string) => ({
     .describe("Inside Rex, verify and reuse the full parent block ID. Never ask for IDs. Omit for untargeted HTTP."),
   tab: flag.describe("Open a dedicated background tab in session instead of splitting. Omit block."),
   new_session: flag.describe("Launch in a fresh Rex session instead of using a parent pane or an existing session"),
-  worker: nonBlank.describe("A built-in (claude, codex, agy, grok, opencode, muse, pi) or configured worker"),
+  worker: nonBlank.describe("A built-in (claude, codex, agy, grok, opencode, muse, pi, dsh) or configured worker"),
   task: nonBlank.describe("The complete brief for the worker"),
   dir: str.describe(`Folder the worker runs in, and a relative configured command is found from; ${base}`),
   model: str,

@@ -188,6 +188,8 @@ const specs: Record<string, Spec> = {
     modelFlag: "--model",
     effortArgs: (e) => ["--reasoning-effort", e],
   },
+  // dsh takes a model and effort through a config overlay, and its headless mode has no one to ask for approval.
+  dsh: { label: "DeepSeek Harness", structured: "dsh", structuredOnly: true, neverAsks: true },
 };
 
 const defaults = () => ({ args: [], approveWritesInJobDir: false, tested: true });
@@ -195,7 +197,13 @@ export const adapters: Record<string, Adapter> = Object.fromEntries(
   Object.entries(specs).map(([name, spec]) => [name, { name, command: name, ...defaults(), ...spec }]),
 );
 
-const aliases: Record<string, string> = { "claude-code": "claude", neon: "agy", gemini: "agy", antigravity: "agy" };
+const aliases: Record<string, string> = {
+  "claude-code": "claude",
+  neon: "agy",
+  gemini: "agy",
+  antigravity: "agy",
+  deepseek: "dsh",
+};
 
 /** The model a worker runs when none is picked: whatever its CLI is set up to use. */
 export const CLI_DEFAULT = "cli-default";
@@ -256,12 +264,12 @@ function checkSettings(w: Worker, name: string, pinned?: Worker["transport"], mo
     throw new Error(`worker "${name}" runs only through its structured transport; ${fix}`);
   }
   if (w.effort === "") throw new Error("effort must not be empty");
-  // Structured providers take effort through their protocol; a pane launch needs a native flag.
+  // Structured providers take model and effort through their protocol; a pane launch needs native flags.
   if (w.effort && !base.effortArgs && w.transport === "pane") throw unknownHow("effort");
   if (w.speed === "") throw new Error("speed must not be empty");
   if (w.speed && !base.speedArgs) throw unknownHow("speed");
   if (w.speed) base.validateSpeed?.(w.speed);
-  if (w.model && !modelFlag) {
+  if (w.model && !modelFlag && !base.structuredOnly) {
     const how = `Set it once with \`rex-pack config set ${key}.modelFlag <flag>\`, or launch without a model to use its default.`;
     throw new Error(`rex-pack doesn't know how ${base.label} selects a model. ${how}`);
   }

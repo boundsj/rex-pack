@@ -1,4 +1,4 @@
-// LF-delimited JSON process runner for protocols that are not JSON-RPC 2.0 (Pi RPC).
+// LF-delimited JSON process runner for protocols that are not JSON-RPC 2.0 (Pi RPC, dsh headless).
 // PROTOCOL: split records on LF only. readline also splits on U+2028/U+2029, which are valid inside JSON strings.
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";

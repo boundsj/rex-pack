@@ -5,7 +5,7 @@
 # rex-pack 🦖
 
 **Orchestrate a pack of coding agents, right inside [Rex](https://www.superlogical.com/rex).**
-From the agent you're already talking to, delegate work to **Claude Code**, **Codex**, **Google Neon (`agy`)**, **Pi** (including local models), **Grok**, **OpenCode**, and **Muse**—all on the harnesses and sign-ins you already use. Workers run in parallel beside you, and their reports come straight back into your main conversation.
+From the agent you're already talking to, delegate work to **Claude Code**, **Codex**, **Google Neon (`agy`)**, **Pi** (including local models), **Grok**, **OpenCode**, **Muse**, and **DeepSeek Harness (`dsh`)**—all on the harnesses and sign-ins you already use. Workers run in parallel beside you, and their reports come straight back into your main conversation.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/boundsj/rex-pack/main/docs/pack.gif" alt="Your agent launches Claude, Codex, and Muse workers in panes beside it. Each reports its status to Rex, and their reports come back to your agent." width="100%">
@@ -28,7 +28,7 @@ Set up rex-pack (https://github.com/boundsj/rex-pack) for me.
    - macOS, running inside a Rex pane (`rex whoami --json` works and REX_BLOCK is set)
    - Node 26.15.1 or newer (`node --version`) and `jq`
    - At least one worker CLI installed and signed in
-     (`claude auth status`, `codex login status`, `agy models`, `pi --version`, `grok`, `opencode auth list`, or `muse usage`)
+     (`claude auth status`, `codex login status`, `agy models`, `pi --version`, `grok`, `opencode auth list`, `muse usage`, or `dsh --version`)
 2. If rex-pack isn't installed yet, run `npm install -g --prefix ~/.local rex-pack` and verify
    `~/.local/bin` is on PATH. (For a Git checkout or migration, see docs/install.md.)
 3. Run `rex-pack install-skill`, `rex-pack doctor`, and `rex-pack workers --check`.
@@ -106,6 +106,7 @@ Every built-in worker now runs over a **structured protocol by default**—appro
 | `grok` | Grok Build | ACP (`grok agent stdio`) |
 | `opencode` | OpenCode | ACP (`opencode acp`, structured-only) |
 | `muse` | Muse | MSP (`muse serve`) |
+| `dsh` (or `deepseek`) | DeepSeek Harness | JSON events (`dsh --profile headless --json`, structured-only) |
 
 Deep dives: [how rex-pack works](https://github.com/boundsj/rex-pack/blob/main/docs/how-it-works.md) · [which protocol each agent uses, and why](https://github.com/boundsj/rex-pack/blob/main/docs/protocols.md) · [live verification receipts](https://github.com/boundsj/rex-pack/blob/main/docs/live-verification.md)
 
@@ -136,7 +137,7 @@ Want the same `wt` shortcut in your own zsh shell too? Add `eval "$(rex-pack wt 
 
 - **Auto by default, never bypass.** Routine steps are handled by each agent's own reviewer inside its sandbox; anything escalated comes to you (`y` / `n`, or session/always only when a request offers it).
 - **Want to approve every step yourself?** Ask your agent: *"Set rex-pack approvals to ask for Claude"* (or *"run this job with ask-first approvals"*).
-- **No fake guard rails.** Grok, Pi, and OpenCode don't support ask-first approval prompts—rex-pack refuses `approvals: ask` for them rather than pretend. Give them only work you'd run yourself.
+- **No fake guard rails.** Grok, Pi, OpenCode, and DeepSeek Harness don't support ask-first approval prompts—rex-pack refuses `approvals: ask` for them rather than pretend. Give them only work you'd run yourself.
 - **Your sign-ins, your quotas.** Claude workers run on your Claude subscription and refuse to launch if an API key would be billed instead. And reports aren't proof—your agent checks diffs and tests before integrating.
 
 ---

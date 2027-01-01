@@ -59,8 +59,9 @@ pane mode.
 **Structured.** For agents with a programmable mode, rex-pack starts a small *host* process in the
 worker's pane (or detached behind the experimental consolidated board). The host runs the agent in
 that mode and talks to it over a protocol: start a turn, stream events, answer approval requests,
-end the turn. The pane shows a live transcript of what the worker is doing. All seven built-in
-workers—Claude, Codex, muse, agy, grok, OpenCode, and Pi (`>= 1.1.0`)—work this way by default.
+end the turn. The pane shows a live transcript of what the worker is doing. All eight built-in
+workers—Claude, Codex, muse, agy, grok, OpenCode, Pi (`>= 1.1.0`), and DeepSeek Harness
+(`dsh`)—work this way by default.
 
 What you get:
 
@@ -122,8 +123,8 @@ Structured workers (protocol 2) are built so a crash never loses a turn or sends
   `~/.local/state/rex-pack/stops/` before they touch the pane. Every dispatch, wakeup, and resume
   checks it first, so a stopped job stays stopped.
 
-Claude and Codex get all of this. agy (ACP), Grok, OpenCode, muse, and Pi are held for inspection
-when interrupted. In pane mode (`agy.transport = pane`), agy survives Rex outages and reports an
+Claude and Codex get all of this. agy (ACP), Grok, OpenCode, muse, Pi, and dsh are held for
+inspection when interrupted. In pane mode (`agy.transport = pane`), agy survives Rex outages and reports an
 unexpected exit clearly, with `screen.txt` when captured, but rex-pack can't resume it (run
 `agy --resume <id>` yourself).
 
@@ -143,6 +144,7 @@ runs in its agent's own automatic mode, which still has a safety check:
 | grok | runs without asking (see below) | refused |
 | OpenCode | its own permission rules (may ask) | refused |
 | Pi | runs without asking | refused |
+| dsh | its own sandbox (workspace writes, network open); whatever needs approval is rejected | refused |
 
 When an agent's own reviewer escalates something, it comes to you as a request in the worker's
 pane. Type `y` to approve once or `n` to decline (or `s` for this session / `a` always when the
@@ -154,8 +156,10 @@ Grok (1.0.92, in its ACP mode) and Pi never ask before acting. They act with you
 permissions. OpenCode follows its own permission rules instead of rex-pack's gate, so it may ask
 on its own terms but cannot be forced into ask-first. Over ACP, `agy`'s own allow rules and
 `toolPermission` settings take precedence over ACP's `default` mode, so ask-first cannot be
-enforced there either. rex-pack refuses `approvals: ask` for Grok, Pi, and OpenCode rather than
-pretending there's a gate; for `agy` it runs the pane transport instead, which does ask first
+enforced there either. DeepSeek Harness runs commands in its `workspace-write`
+sandbox without asking, and rejects whatever would need approval, because its headless mode can't
+ask. rex-pack refuses `approvals: ask` for Grok, Pi, OpenCode, and dsh rather than pretending
+there's a gate; for `agy` it runs the pane transport instead, which does ask first
 (and refuses if `agy.transport` is pinned to `structured`).
 
 To ask a person first: `rex-pack config set WORKER.approvals ask`, or `--approvals ask` on one

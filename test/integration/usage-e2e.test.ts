@@ -791,12 +791,12 @@ test("agy and Muse keep valid buckets beside malformed ones, and Muse auth gates
   }
 });
 
-test("installed pi and opencode report unsupported without ever being spawned", async (t) => {
+test("installed pi, opencode and dsh report unsupported without ever being spawned", async (t) => {
   const sb = sandbox(t);
   const marker = join(sb.dir, "spawned");
-  for (const name of ["pi", "opencode"]) script(sb.bin, name, `echo ${name} >> ${quote(marker)}`);
-  const r = report(await run(sb, ["pi", "opencode", "--json"]));
-  for (const name of ["pi", "opencode"]) {
+  for (const name of ["pi", "opencode", "dsh"]) script(sb.bin, name, `echo ${name} >> ${quote(marker)}`);
+  const r = report(await run(sb, ["pi", "opencode", "dsh", "--json"]));
+  for (const name of ["pi", "opencode", "dsh"]) {
     const g = group(r, name);
     assert.equal(g.status, "unknown", name);
     assert.equal(g.reason, `${name} doesn't report usage.`, name);

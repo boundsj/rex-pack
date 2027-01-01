@@ -23,6 +23,8 @@ export interface CliTargetAdapter {
   command: string;
   aliases?: string[];
   nativeUpdateArgs?: string[];
+  /** When npm updates an npm install: always, or only in a prefix other than npm's current global one. */
+  npmUpdate?: "always" | "other-prefix";
   versionPrefix: string;
   versionSuffix?: string;
   versionBuild?: boolean;
@@ -59,6 +61,7 @@ export const CLI_ADAPTERS = {
   codex: {
     command: "codex",
     nativeUpdateArgs: ["update"],
+    npmUpdate: "other-prefix",
     versionPrefix: String.raw`(?:codex(?:-cli)?\s+)?`,
     procBin: String.raw`^(codex|codex-(x86_64|aarch64).*|codex\.js)$`,
     procPath: "@openai/codex/",
@@ -104,6 +107,14 @@ export const CLI_ADAPTERS = {
             env: { MUSE_SYNC_UPDATE: "1", MUSE_LOGIN: "0", MUSE_LAUNCHER_INSTALL: null, MUSE_NO_AUTO_UPDATE: null },
           }
         : "not Muse's launcher; no known update path",
+  },
+  dsh: {
+    command: "dsh",
+    aliases: ["deepseek"],
+    npmUpdate: "always",
+    versionPrefix: String.raw`(?:dsh\s+)?`,
+    procBin: "^dsh$",
+    procPath: "@deepseek-ai/dsh/",
   },
 } as const satisfies Record<string, CliTargetAdapter>;
 
@@ -304,12 +315,12 @@ export function classifyCliInstall(spec: TargetSpec, probe: CliProbeInfo, opts: 
   }
   const blocked = adapter.blockUpdate?.(probe);
   if (blocked) return skip(plan, "custom_update_override", blocked);
-  const result = classifyInstalled(plan, spec.cli, adapter, probe);
+  const result = classifyInstalled(plan, adapter, probe);
   if (!busy || result.status !== "planned") return result;
   return { ...result, note: redactSecrets(result.note ? `${result.note}; ${busy}; forced` : `${busy}; forced`) };
 }
 
-function classifyInstalled(plan: TargetPlan, cli: string, adapter: CliTargetAdapter, probe: CliProbeInfo): TargetPlan {
+function classifyInstalled(plan: TargetPlan, adapter: CliTargetAdapter, probe: CliProbeInfo): TargetPlan {
   const path = probe.realPath ?? probe.resolvedPath;
   if (probe.miseTool !== null && probe.miseTool !== "node" && !underMiseNode(path)) {
     const cwd = probe.miseCwd ? { cwd: probe.miseCwd } : {};
@@ -327,14 +338,16 @@ function classifyInstalled(plan: TargetPlan, cli: string, adapter: CliTargetAdap
     const prefix = probe.npmPrefix;
     if (!probe.npmPrefixWritable)
       return skip(plan, "requires_sudo", `npm prefix ${prefix} is not writable without sudo`, "npm");
-    if (cli === "codex" && prefix !== probe.currentNpmGlobalPrefix) {
+    const elsewhere = prefix !== probe.currentNpmGlobalPrefix;
+    if (adapter.npmUpdate === "always" || (adapter.npmUpdate && elsewhere)) {
       const npm = probe.npmBinaryPath;
       if (npm === null || !npm.startsWith("/") || isShimPath(npm)) {
         return skip(plan, "unknown_install_method", "no verified non-shim npm executable found", "npm");
       }
       const args = ["--prefix", prefix, "install", "-g", `${probe.npmPackage}@latest`];
       const action: ExecAction = { kind: "argv", file: npm, args, env: { NPM_CONFIG_PREFIX: prefix } };
-      return planned(plan, "npm", action, `installed under npm prefix ${prefix}, not the current global prefix`);
+      const note = elsewhere ? `installed under npm prefix ${prefix}, not the current global prefix` : null;
+      return planned(plan, "npm", action, note);
     }
   }
   if (probe.brewFormula !== null) {
