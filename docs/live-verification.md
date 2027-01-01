@@ -3,6 +3,24 @@
 `npm test` uses scripted fakes. The live suite uses the real Rex Server and signed-in CLIs.
 It never runs in CI.
 
+## DeepSeek Harness (dsh) structured transport · 2027-01-01
+
+macOS `27.2.1` (`darwin-arm64`), Node `v26.15.1`, clean checkout at `164239d`
+(`feat/dsh-provider`). Matching Rex CLI and server `1.1.0-preview.5` (API 77) with
+`layout: "consolidated"`, `boardSetup: true`, `nativeBoard: true`, and detached pane
+placement (`active` capture, `atomic` submit). DeepSeek Harness `dsh 0.3.0-rc.4`
+running over `transport: "host"`.
+
+`REX_PACK_LIVE=1 npm run test:live -- --workers dsh` passed 7/7 checks (`doctor --json`,
+`rex whoami --json`, `workers --check`, `usage --json`, `run dsh`,
+`result dsh closed its pane`, and `cleanup dsh`), completing job
+`dsh-20270101T220952-6bd7dc` with report collection, pane closure, and cleanup.
+
+Not covered by this run: Linux verification, Rex stable (`1.0.1`) pairing and visible
+host-pane fallback, live follow-up `send` (`--session-id` resume), live `--patch`
+model/effort overlay turn, live sandbox refusal / interrupt of a real `dsh` tool child,
+and linked-worktree commits (which remain parent-side per `docs/protocols.md`).
+
 ## Pi native RPC transport · 2026-12-29
 
 Linux x64, Node `v26.15.1`, commit `1129a96` (`pi-extension-dialogs`). Matching Rex CLI
