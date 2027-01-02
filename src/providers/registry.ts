@@ -15,6 +15,7 @@ import {
 } from "./claude-auth.ts";
 import { claudePaneCommand } from "./claude-pane.ts";
 import { createCodexSession } from "./codex.ts";
+import { DshSession } from "./dsh.ts";
 import { MuseSession } from "./muse.ts";
 import { PiSession } from "./pi.ts";
 import { asRecord, hasAgyProjectConfig } from "./shared.ts";
@@ -246,6 +247,20 @@ export const PROVIDERS = {
       signedOutWhen(/muse usage: not logged in/i, /couldn't read your saved .*credentials/i),
     ),
     createSession: (spec, hooks) => new MuseSession(spec, hooks),
+  },
+  dsh: {
+    label: PROVIDER_LABELS.dsh,
+    configDirEnv: "DSH_HOME",
+    expandConfigDirHome: true,
+    configDirectory: ".dsh",
+    folderTrust: "none",
+    cliDecisions: false,
+    // dsh's workspace-write sandbox also grants the temporary folders.
+    extraForbiddenStateRoots: () => ["/tmp", tmpdir()],
+    scrubHostEnv: keepEnv,
+    // dsh has no sign-in check: its key can come from the environment, a .env file or another provider.
+    checkAuth: async () => "unverified",
+    createSession: (spec, hooks) => new DshSession(spec, hooks),
   },
 } satisfies Record<ProviderId, ProviderDescriptor>;
 

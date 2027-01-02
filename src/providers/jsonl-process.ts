@@ -1,4 +1,4 @@
-// LF-delimited JSON process runner for protocols that are not JSON-RPC 2.0 (Pi RPC).
+// LF-delimited JSON process runner for protocols that are not JSON-RPC 2.0 (Pi RPC, dsh headless).
 // PROTOCOL: split records on LF only. readline also splits on U+2028/U+2029, which are valid inside JSON strings.
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -21,8 +21,11 @@ interface JsonlProcessOptions {
   faultDelayMs?: number;
   /** How long stdin EOF may take to stop the server before the group is reaped. */
   graceMs?: number;
+  /** How long the group may take to go after SIGTERM, and again after SIGKILL. */
+  reapMs?: number;
 }
 
+export const STDERR_TAIL = 4096;
 const maxRecordLength = 32 * 1024 * 1024;
 
 /** A detached JSONL child in its own verified process group, with a stderr tail and group teardown. */
@@ -51,7 +54,7 @@ export class JsonlProcess {
     });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
-      this.stderrTail = (this.stderrTail + chunk).slice(-4096);
+      this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_TAIL);
     });
     child.stdin.on("error", (error: Error) => this.fault(new RpcTransportError(error.message)));
     child.once("spawn", () => this.verify());
@@ -167,7 +170,8 @@ export class JsonlProcess {
     const leaderExited = () => child.exitCode !== null || child.signalCode !== null;
     if (options.graceMs && !leaderExited()) await sleep(options.graceMs);
     if (this.exited) return;
-    if (this.group && !leaderExited() && (await reapGroup(this.group, 2000, false, leaderExited))) return;
+    const reapMs = options.reapMs ?? 2000;
+    if (this.group && !leaderExited() && (await reapGroup(this.group, reapMs, false, leaderExited))) return;
     if (!leaderExited()) await sleep(100);
     if (this.exited) return;
     if (!leaderExited()) throw new Error(`Could not confirm that the ${options.label} process group stopped`);

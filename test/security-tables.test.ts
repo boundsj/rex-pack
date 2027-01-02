@@ -271,6 +271,10 @@ table("redactSecrets drops URL credentials, queries, fragments, and token shapes
   ["xoxb-12345678", "***"],
   ["AKIAABCDEFGHIJKLMNOP", "***"],
   ["sk-abcdefgh", "***"],
+  ["Invalid API key: abcdef0123456789", "Invalid API key: ***"],
+  ["api key 'abcdef0123456789' refused", "api key '***' refused"],
+  ["API key: run dsh login", "API key: run dsh login"],
+  ["API key is not configured", "API key is not configured"],
   ["eyJhbGciOi.eyJzdWIiOi.sig", "***"],
   ['{"password": "two words"}', '{"password": "***"}'],
   ["{'api_key': 'v w'}", "{'api_key': '***'}"],
@@ -621,6 +625,13 @@ const TRUST: Record<ProviderId, TrustRow> = {
     trusted: ["main", "sub"],
     parentTrusted: ALL,
   },
+  // dsh records no trust, and it ignores a project's overlays; a Codex-style config in its home must not count.
+  dsh: {
+    save: toml("projects", 'trust_level = "trusted"'),
+    hook: touch(".dsh", "skills"),
+    trusted: [],
+    parentTrusted: [],
+  },
 };
 
 test("trust: every provider has a saved-trust and project-hook policy that matches its CLI", (t) => {
@@ -669,7 +680,7 @@ test("trust: every provider has a saved-trust and project-hook policy that match
     row.hook(project);
     assert.equal(
       hasProjectHooks(provider, project, home),
-      !["opencode", "pi"].includes(provider),
+      !["opencode", "pi", "dsh"].includes(provider),
       `${provider} with hooks`,
     );
   }

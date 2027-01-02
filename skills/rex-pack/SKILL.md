@@ -1,6 +1,6 @@
 ---
 name: rex-pack
-description: Delegate a bounded task to another coding agent (Claude Code, Codex, OpenCode, Antigravity agy for Google Neon and other Gemini models, Pi with any model including local ones, and other agents Rex supports) running in its own Rex pane on that CLI's existing sign-in, and bring its complete report back into this conversation. Use when the user asks for a subagent or worker from another agent or model, or to run tasks in parallel across agents, from a known Rex parent pane or in a named Rex session. Also use when the user starts a request with "rex pack" or asks to save, show, change, or remove a playbook (a saved way to run the pack).
+description: Delegate a bounded task to another coding agent (Claude Code, Codex, OpenCode, Antigravity agy for Google Neon and other Gemini models, Pi with any model including local ones, DeepSeek Harness dsh, and other agents Rex supports) running in its own Rex pane on that CLI's existing sign-in, and bring its complete report back into this conversation. Use when the user asks for a subagent or worker from another agent or model, or to run tasks in parallel across agents, from a known Rex parent pane or in a named Rex session. Also use when the user starts a request with "rex pack" or asks to save, show, change, or remove a playbook (a saved way to run the pack).
 ---
 
 # Delegate to rex-pack workers
@@ -104,9 +104,9 @@ starting a server or a worker. Stable fallback is expected. A null capability me
 was inconclusive. Check the connection before recommending an upgrade.
 
 `workers` lists built-in and saved workers, whether each CLI is installed, and its model.
-`neon` and `gemini` mean `agy`. Use `$RP workers --check` to check Claude, Codex, agy, Grok, and
+`neon` and `gemini` mean `agy`; `deepseek` means `dsh`. Use `$RP workers --check` to check Claude, Codex, agy, Grok, and
 Muse sign-in without sending a prompt; OpenCode reports `unverified` because ACP auth does not prove
-provider credentials. For Claude, check `check.ready` for the selected transport before
+provider credentials, and so does `dsh`, which can't check its key without a model call. For Claude, check `check.ready` for the selected transport before
 reporting success. A signed-in CLI can still have a missing or broken SDK. Follow
 the repair in `check.fix` if present, then check again.
 
@@ -142,7 +142,7 @@ what could not be read, never guess.
   the worker's saved speed, then its base worker's saved speed (including `use:` variants).
 - Codex passes along any service tier its CLI and API accept (such as `priority`, its alias
   `fast`, `flex`, or `ultrafast` where offered). Claude accepts `fast` only (fast mode). `agy`,
-  `grok`, `opencode`, `pi`, and `muse` have no speed option and fail with an error.
+  `grok`, `opencode`, `pi`, `muse`, and `dsh` have no speed option and fail with an error.
 - In structured (host) mode, rex-pack checks that the provider applied the requested speed
   before sending the prompt, and fails rather than silently downgrading. The report and `status`
   show the provider-reported `Speed: …` line next to `Model:` and `Effort:`. Mention it if it
@@ -165,6 +165,10 @@ what could not be read, never guess.
   allow rules and `toolPermission` settings take precedence over ACP's `default` mode, so ask
   runs `agy` on its pane transport (and is refused if `agy.transport` is pinned to `structured`). Muse asks only about actions its sandbox
   and rules don't cover.
+- `dsh` (DeepSeek Harness) also refuses `approvals: ask`. It runs commands in its own sandbox and
+  rejects whatever would need approval, so it can't write outside its folder (the network stays open), and `git commit` fails
+  in a linked worktree: commit its changes yourself. It takes `effort` only together with a `model`
+  (`<model>`, or `<provider>/<model>` for a provider set up in dsh).
 
 ## Other agents and variants
 
@@ -187,7 +191,7 @@ $RP config set inkling.usage local                       # `$RP usage` reports "
 ```
 
 Write that wrapper only with the user's OK, copying what their alias does. All built-in workers
-(Claude, Codex, agy, Pi, Grok, OpenCode, and Muse) use structured transports by default. The
+(Claude, Codex, agy, Pi, Grok, OpenCode, Muse, and dsh) use structured transports by default. The
 optional pane transport uses Rex status from supported CLIs and the bundled Pi extension. For any
 other agent, tell the user it isn't supported. Pi workers have no approval prompts and act with
 the user's full permissions.
@@ -364,7 +368,7 @@ with a symbol.
    - Steer only to correct course: a wrong file, a changed constraint, "stop doing X". For new
      work, wait for the report and send a follow-up.
    - Answer requests with `approve`, `deny`, or `answer`, or in the pane. Never with `send`.
-   - A refused `send` (Grok, OpenCode, pane workers, a turn typed in the pane, a turn still
+   - A refused `send` (Grok, OpenCode, dsh, pane workers, a turn typed in the pane, a turn still
      starting, a turn being interrupted) took nothing. Wait for the turn to end, then send again.
    - "can't tell whether turn N got this input": don't resend. Wait, then read the report.
    - Muse confirms at its next model step, so a steering `send` can take up to 15 s.
@@ -409,7 +413,7 @@ exit 11, instead of waiting); "don't restart it if it crashes" means
 | Worker | Usage-limit wait and backoff | Interruption |
 |---|---|---|
 | Claude, Codex | yes | auto-resume, `resume`, `recover` |
-| agy (ACP), Grok (ACP), OpenCode (ACP), Muse (MSP), Pi | no | held for inspection (in pane mode, `agy` reports unexpected exits with `screen.txt` and can be resumed manually with `agy --resume <id>`) |
+| agy (ACP), Grok (ACP), OpenCode (ACP), Muse (MSP), Pi, dsh | no | held for inspection (in pane mode, `agy` reports unexpected exits with `screen.txt` and can be resumed manually with `agy --resume <id>`) |
 
 ## Rules
 
@@ -547,7 +551,7 @@ Use `$RP install-skill` to link the bundled skill. Leave existing skills in plac
 
 When the user asks to update the agent CLIs or Rex Server (here or across their Rex hosts), use
 `$RP update`. It works without `REX_BLOCK`. It updates `claude`, `codex`, `agy`, `pi`, `grok`,
-`muse`, and Rex Server through each one's own install method, never uses `sudo`, never installs a
+`muse`, `dsh`, and Rex Server through each one's own install method, never uses `sudo`, never installs a
 missing CLI, and skips anything a running worker or rex-pack job is using.
 
 1. Run `$RP update --dry-run --json` (add `--local` for this machine only, `--hosts a,b`, or

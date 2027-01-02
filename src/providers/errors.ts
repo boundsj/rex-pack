@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Failure, transportFailure } from "../protocol/session.ts";
+import { safeLabel, sanitizeText } from "../secrets.ts";
 import { RpcError, RpcTimeoutError, RpcTransportError } from "./jsonrpc.ts";
 import { parseResetTime } from "./reset-time.ts";
 import { asRecord } from "./shared.ts";
@@ -161,6 +162,46 @@ export function classifyPiError(error: unknown): Failure {
   if (PI_MODEL.test(message)) return fail("model_unavailable", message, null);
   if (PI_OVERLOADED.test(message)) return fail("overloaded", message, null, true);
   return fail("provider", message, null);
+}
+
+/** dsh names failures with its own codes; `HTTP_<status>` stands for any other refused request. */
+type DshError = { message?: string | undefined; code?: string | undefined; status?: number | undefined };
+
+const DSH_SIGN_IN = /^(AUTH|MISSING_CREDENTIAL|INVALID_CREDENTIAL)$/;
+const DSH_MODEL = /^(NO_ADAPTER|UNKNOWN_MODEL|MODEL_UNSUPPORTED|CLIENT_UPGRADE_REQUIRED|UNSUPPORTED_REASONING_EFFORT)$/;
+const DSH_TRANSPORT = /^(TRANSPORT|TIMEOUT|LLM_STREAM_IDLE_TIMEOUT|MESSAGES_IDLE)$/;
+
+/** SAFETY: a code comes from the provider and is saved, so one that isn't a plain name or looks secret is dropped. */
+const dshCode = (code = "") =>
+  /^[A-Za-z]\w*$/.test(code) && safeLabel(code) === code && sanitizeText(code) === code ? code : "";
+
+export function classifyDshError(error: DshError): Failure {
+  const code = dshCode(error.code);
+  const message = sanitizeText(error.message ?? "DeepSeek Harness failed");
+  const status = error.status ?? (Number(/^HTTP_(\d{3})$/.exec(code)?.[1]) || undefined);
+  const failure = (kind: Class, retryable = false) => fail(kind, message, code || null, retryable);
+  if (DSH_SIGN_IN.test(code) || status === 401 || status === 403) {
+    const hint =
+      "Set DEEPSEEK_API_KEY, or your chosen provider's key, in ~/.dsh/.env or the worker pane's environment.";
+    return fail("sign_in", `DeepSeek Harness has no working API key (${code || status}). ${hint}`, code || null);
+  }
+  // An empty balance does not refill by itself; a rate limit does.
+  if (/^(ACCOUNT_)?QUOTA$/.test(code) || status === 402) return usageLimit(message, code || null, undefined, false);
+  if (code === "RATE_LIMIT" || status === 429) return usageLimit(message, code || null);
+  if (DSH_MODEL.test(code) || status === 404) return failure("model_unavailable");
+  if (code === "CONTEXT_WINDOW_EXCEEDED" || tooLarge(code, status, message)) {
+    const text = `The request is too large for the model's context window. ${NO_RETRY} session. (${message})`;
+    return { ...failure("provider"), message: text };
+  }
+  if (status === 503 || status === 529) return failure("overloaded", true);
+  return DSH_TRANSPORT.test(code) ? failure("transport", true) : failure("provider");
+}
+
+/** A failure of the dsh process itself, rather than one it reported. */
+export function classifyDsh(error: unknown): Failure {
+  const known = common(error, "DeepSeek Harness");
+  const failure = known ?? transportFailure(error instanceof Error ? error.message : "dsh exited");
+  return { ...failure, message: sanitizeText(failure.message) };
 }
 
 export function classifyAcp(error: unknown, fallback: Class = "provider", signInHint?: string): Failure {

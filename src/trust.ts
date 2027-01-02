@@ -144,6 +144,9 @@ const POLICIES: Record<ProviderId, TrustPolicy> = {
     },
     hooks: layeredHooks(".muse", ["hooks.json", "hooks", "plugins"]),
   },
+  // SAFETY: dsh saves no folder trust and runs no code from a folder: its overlays and plugins load only from
+  // DSH_HOME, and it refuses a folder's .env that sets DSH_*, PATH, NODE_OPTIONS or an endpoint.
+  dsh: { keys: (workdir) => [workdir], saved: () => false, hooks: () => false },
 };
 
 type TrustOptions = { inParentFolder?: boolean };

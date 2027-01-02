@@ -18,6 +18,7 @@ when it has neither.**
 | `opencode` | ACP | `opencode acp` |
 | `agy` | ACP | `agy acp` |
 | `pi` | Pi's native RPC protocol (LF-delimited JSON) | `pi --mode rpc` |
+| `dsh` | DeepSeek Harness's headless JSON events, one process per turn | `dsh --profile headless --json` |
 
 ## ACP
 
@@ -160,6 +161,60 @@ Pi has no folder sandbox or approval prompts, so it advertises `approvals: false
 refuses `approvals: ask`. Project-local Pi resources are suppressed with `--no-approve` unless the
 launch passed `--trust-hooks`. The pane app (with the Rex status extension) remains available via
 `rex-pack config set pi.transport pane`.
+
+## DeepSeek Harness uses headless JSON events
+
+DeepSeek Harness offers ACP (`dsh --profile acp`) and a headless mode. rex-pack uses headless mode,
+because dsh's ACP mode accepts no additional folders and no permission mode, so a worker there
+couldn't write its report to the job folder. This was checked against dsh `0.3.0-rc.4`.
+
+Headless mode runs one process per turn. rex-pack starts
+`dsh --profile headless --json --permission-mode workspace-write --approval-policy never --add-dir
+<job folder> -`, sends the task on stdin, and reads JSON events from stdout. The `session` event
+names the session and shows that dsh has read the whole task; `final` ends the turn. A follow-up
+starts a new process with `--session-id`, after the last one has exited. A process that dies
+therefore ends only its own turn, and the next `send` resumes the saved session.
+
+- **Model and effort.** dsh has no flags for these, so rex-pack passes them in a config overlay
+  (`--patch`). Each turn creates its own overlay file in the host's private folder, readable only by
+  you, and removes it once that dsh process is gone. A model is `<model>` (DeepSeek's own API) or
+  `<provider>/<model>` for a provider set up in dsh. The overlay replaces dsh's whole model entry, so
+  an effort needs a model too. dsh doesn't report which model ran, so the report names the one you
+  asked for. An unknown model fails as `model_unavailable` once the API refuses it.
+- **Approvals.** Headless mode can't ask. dsh runs commands in its own sandbox and rejects whatever
+  would need approval, so rex-pack refuses `approvals: ask`. Writes outside the worker's folder, the
+  job folder, and temp folders fail. That includes `git commit` in a linked worktree, whose Git data
+  lives in the main checkout: let the parent agent commit. The sandbox does not block the network.
+- **Stopping.** dsh starts each command in a process group of its own, so killing dsh alone would
+  leave commands running. rex-pack sends SIGTERM and gives dsh 3.25 seconds, a little over the three
+  seconds dsh gives its own commands. A second SIGTERM then makes dsh kill its commands and exit at
+  once, and SIGKILL follows if it doesn't. rex-pack notes which processes run below dsh while it is
+  alive, checks afterwards that they are gone, and kills any that are left. All of this fits the
+  host's five-second limit. If rex-pack can't confirm the result, the pane says so, and the job is
+  saved as an unconfirmed exit, so `stop` and `cleanup` report that the worker may still be running.
+  Two kinds of process escape this check: a command left behind by a dsh that crashed by itself, and
+  one that detached from its parent before the stop began.
+- **Errors.** dsh's error text, its error codes and its stderr can quote a key or a URL with a
+  password. rex-pack masks anything shaped like a credential before it shortens or saves them, and
+  drops a code that isn't a plain name. `HTTP_<status>` codes are classified by their status even
+  when dsh sends no separate status.
+- **Messages.** dsh cuts long messages in its event stream. rex-pack takes the last one whole from
+  `final`, and marks an earlier one that was cut.
+- **Project files.** dsh ignores overlays in a project's `.dsh/` folder, and refuses to start where a
+  project's `.env` sets variables such as `PATH`. That `.env` may still set `TMPDIR`, a folder dsh's
+  sandbox lets the worker write to, so rex-pack always passes the temp folder it checked.
+- **`DSH_HOME`.** dsh loads overlays and plugins from this folder and runs them outside its sandbox.
+  rex-pack refuses to start dsh when `DSH_HOME` is a relative path, or leads (also through a symlink)
+  into the worker's folder or its repository, the job folder, or a temp folder.
+- **The check before the first turn.** rex-pack runs `dsh --profile headless --help` in the worker's
+  folder, and reports dsh's reason if it fails. That shows that dsh starts there and that its help
+  names the flags a turn passes. With a model set, rex-pack also runs `dsh --help` and looks for
+  `--patch`, which belongs to dsh's launcher and isn't in the headless help. Neither shows that dsh
+  honours a flag, or that the key, the model or the sandbox works.
+
+Current gaps: no steering, and no usage or model list. `workers --check` reports sign-in as
+`unverified`, because dsh can't check its key without a model call. A dsh job whose host crashes is
+held rather than resumed.
 
 ## The pane path
 

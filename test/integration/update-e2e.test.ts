@@ -445,12 +445,14 @@ test("dry run plans each install method, never runs an update, and skips what is
       ["pi", "skipped", "unknown"],
       ["grok", "planned", "mise"],
       ["muse", "skipped", "unknown"],
+      ["dsh", "skipped", "unknown"],
       ["my-claude", "skipped", "custom_wrapper"],
       ["rex-server", "skipped", "unknown"],
     ],
   );
   assert.equal(t2.get("pi")!.reason, "not_installed");
   assert.equal(t2.get("muse")!.reason, "not_installed");
+  assert.equal(t2.get("dsh")!.reason, "not_installed");
   assert.equal(t2.get("rex-server")!.reason, "not_installed");
   assert.equal(t2.get("my-claude")!.reason, "custom_wrapper");
   assert.match(t2.get("codex")!.note ?? "", /npm prefix .*\/npm/);
@@ -475,7 +477,8 @@ test("--local --yes updates through each method with 0600 redacted logs and no s
   assert.deepEqual(outcome("codex"), ["updated", "0.40.0", "0.41.0"]);
   assert.deepEqual(outcome("grok"), ["updated", "1.0.0", "1.1.0"]);
   assert.deepEqual(outcome("agy"), ["updated", "1.0.0", "1.2.0"]);
-  for (const id of ["pi", "muse", "my-claude", "rex-server"]) assert.equal(results.get(id)!.status, "skipped", id);
+  for (const id of ["pi", "muse", "dsh", "my-claude", "rex-server"])
+    assert.equal(results.get(id)!.status, "skipped", id);
   const calls = sb.calls();
   assert.ok(calls.includes("claude update"));
   assert.ok(
@@ -483,7 +486,7 @@ test("--local --yes updates through each method with 0600 redacted logs and no s
     calls.join("\n"),
   );
   assert.ok(calls.includes("mise upgrade grok") && calls.includes("brew upgrade agy"));
-  assert.ok(!calls.some((c) => /^(sudo|claude-wrap|grok-shim|pi|muse) /.test(c)), calls.join("\n"));
+  assert.ok(!calls.some((c) => /^(sudo|claude-wrap|grok-shim|pi|muse|dsh) /.test(c)), calls.join("\n"));
   assertNoLeaks(r.stdout + r.stderr, "report");
   const logs = logFiles(sb);
   assert.equal(logs.length, 4);
@@ -1612,6 +1615,39 @@ test("5b: Muse's launcher probes with auto-update off and updates with MUSE_SYNC
   assert.equal((await b5Report(sb, "muse")).results.get("muse")!.status, "skipped");
   assert.ok(!sb.calls().some((c) => c.includes("sync=1")), sb.calls().join("\n"));
   assert.equal(sb.version("muse"), "1.4.25");
+});
+
+test("5b: dsh has no updater of its own, so npm updates it even in npm's own prefix; other installs are skipped", {
+  timeout: 120_000,
+}, async (t) => {
+  const sb = sandbox(t);
+  const prefix = join(sb.root, "npm");
+  const js = join(prefix, "lib", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
+  fakeCli(sb, js, "dsh", "$v", "0.3.0-rc.4", "unused");
+  symlinkSync(js, join(prefix, "bin", "dsh"));
+  const install = `--prefix ${prefix} install -g @deepseek-ai/dsh@latest`;
+  script(
+    join(sb.bin, "npm"),
+    `echo "npm $*" >>"$FAKE_ROOT/calls.log"
+case "$*" in "prefix -g") echo ${quote(prefix)} ;;
+  ${quote(install)}) echo 0.4.0-rc.2 >"$FAKE_ROOT/ver/dsh" ;;
+  *) exit 1 ;;
+esac`,
+  );
+  const plan = (await b5Plan(sb, "deepseek")).get("dsh")!;
+  assert.deepEqual([plan.status, plan.method, plan.note], ["planned", "npm", null]);
+  assert.equal(plan.currentVersion, "0.3.0-rc.4");
+  const ran = await b5Report(sb, "dsh");
+  assert.equal(ran.code, 0, ran.out);
+  const r = ran.results.get("dsh")!;
+  assert.deepEqual([r.status, r.beforeVersion, r.afterVersion], ["updated", "0.3.0-rc.4", "0.4.0-rc.2"]);
+  assert.ok(sb.calls().includes(`npm ${install}`), sb.calls().join("\n"));
+  assert.ok(!sb.calls().includes("dsh update"), "dsh would take `update` as a task");
+
+  rmSync(join(prefix, "bin", "dsh"));
+  fakeCli(sb, join(sb.bin, "dsh"), "dsh", "$v", "0.3.0", "unused");
+  const other = (await b5Plan(sb, "dsh")).get("dsh")!;
+  assert.deepEqual([other.status, other.reason], ["skipped", "unknown_install_method"]);
 });
 
 test("5b: an npm prefix that is not writable is requires_sudo, and sudo is never run", {

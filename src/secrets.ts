@@ -166,6 +166,8 @@ const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bxox[abprs]-[A-Za-z0-9-]{8,}/g, MASK],
   [/\bAKIA[0-9A-Z]{16}\b/g, MASK],
   [/\b(?:sk|pk)[-_][A-Za-z0-9_-]{8,}/g, MASK],
+  // "API key" as prose: only a long value with a digit is a key, so "API key: run login" stays readable.
+  [/\b(API key)(\s*[=:]\s*|\s+)(["']?)(?=[^\s"']*\d)[A-Za-z0-9._~+/=-]{12,}/gi, `$1$2$3${MASK}`],
   [new RegExp(String.raw`${KEY}"(?!\*\*\*")(?:[^"\\\r\n]|\\.)*"`, "gi"), `$1$2$3"${MASK}"`],
   [new RegExp(String.raw`${KEY}'(?!\*\*\*')[^'\r\n]*'`, "gi"), `$1$2$3'${MASK}'`],
 ];

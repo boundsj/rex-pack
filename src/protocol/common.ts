@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const PROVIDER_IDS = ["claude", "codex", "agy", "grok", "opencode", "pi", "muse"] as const;
+export const PROVIDER_IDS = ["claude", "codex", "agy", "grok", "opencode", "pi", "muse", "dsh"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 export const PROVIDER_LABELS: Record<ProviderId, string> = {
   claude: "Claude",
@@ -10,6 +10,7 @@ export const PROVIDER_LABELS: Record<ProviderId, string> = {
   opencode: "OpenCode",
   pi: "Pi",
   muse: "Muse",
+  dsh: "DeepSeek Harness",
 };
 
 /** Whether a worker's tool approvals are granted by policy ("auto") or asked of the caller first ("ask"). */

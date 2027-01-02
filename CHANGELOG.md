@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add DeepSeek Harness support (`dsh`, or `deepseek`) through its headless JSON mode, with follow-ups,
+  model and effort selection, and `rex-pack update`. It has no ask-first approvals or usage report.
+
 ## 1.3.0
 
 - Pass the caller's PATH to detached Rex worker panes so they can find the same tools as the launching shell.
