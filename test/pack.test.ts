@@ -86,8 +86,10 @@ echo '{"rex_version":"1.0.1","api_revision":31}'
     execFileSync(command, args, { cwd: root, env, encoding: "utf8", timeout: 10_000 });
   assert.equal(run(process.execPath, [hostMain, "--version"]).trim(), version);
   assert.ok(readFileSync(join(install, "docs/install.md"), "utf8").includes("rex-pack install-skill"));
-  assert.match(readFileSync(join(install, "extensions/pack/init.lua"), "utf8"), /dev\.rexpack\.board/);
-  assert.match(readFileSync(join(install, "extensions/pack/keys.lua"), "utf8"), /Board\.keys:down/);
+  const boardLua = readFileSync(join(install, "extensions/pack/init.lua"), "utf8");
+  assert.match(boardLua, /dev\.rexpack\.board/);
+  assert.match(boardLua, /Board\.methods\.down/);
+  assert.doesNotMatch(boardLua, /Board\.keys/);
   assert.match(readFileSync(join(install, "skills/rex-pack/SKILL.md"), "utf8"), /config set layout consolidated/);
   const layout = () => JSON.parse(run(cli, ["config"])).config.layout;
   assert.equal(layout(), undefined);

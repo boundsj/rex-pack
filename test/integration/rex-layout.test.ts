@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { setupBoard } from "../../src/console/install.ts";
@@ -402,12 +402,13 @@ fi
   assert.ok(readFileSync(init, "utf8").startsWith(original));
   assert.equal(readFileSync(init, "utf8").match(/rex\.plugin/g)?.length, 1);
   assert.match(readFileSync(file, "utf8"), /Board\.methods\.down/);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /Board\.keys/);
   writeFileSync(file, "-- user changes");
   await assert.rejects(setupBoard(real), /Preserved/);
   assert.equal(readFileSync(file, "utf8"), "-- user changes");
 });
 
-test("opt-in installs the keys table when describe_block does not advertise method keys", async (t) => {
+test("opt-in installs the keys table without method keys and upgrades a managed install when advertised", async (t) => {
   const local = (name: string, properties = {}, required: string[] = []) =>
     reply(["api", "describe", name], {
       local: true,
@@ -451,6 +452,7 @@ if [ "$1 $2" = "config check" ]; then
   if grep -q rex.plugin "${init}"; then echo '${check(true).stdout}'; else echo '${check(false).stdout}'; fi
 elif [ "$1 $2" = "config reload" ]; then
   echo reload >> "${fake.dir}/reloads"
+  if [ "$REJECT" = yes ]; then exit 1; fi
   touch "${fake.dir}/loaded"
 elif [ "$1 $2" = "block types" ] && [ -f "${fake.dir}/loaded" ]; then
   echo '${board.stdout}'
@@ -460,21 +462,36 @@ fi
 `,
     { mode: 0o700 },
   );
+  const setupBase = [
+    ...versions,
+    ...methods,
+    local("server.plugin_restart", { name: { type: "string" } }, ["name"]),
+    local("server.config_reload"),
+    empty,
+  ];
   fake.update((w) => {
-    w.force = [
-      ...versions,
-      ...methods,
-      local("server.plugin_restart", { name: { type: "string" } }, ["name"]),
-      local("server.config_reload"),
-      empty,
-      describeBlock({ events: {}, methods: {} }),
-    ];
+    w.force = [...setupBase, describeBlock({ events: {}, methods: {} })];
   });
   assert.equal(await setupBoard({ ...opts, env, rexBin: wrapper }), "Available");
-  assert.match(readFileSync(file, "utf8"), /Board\.keys:down/);
+  const legacyInstalled = readFileSync(file, "utf8");
+  assert.match(legacyInstalled, /Board\.keys\.down/);
+  assert.doesNotMatch(legacyInstalled, /Board\.methods\.down/);
+
+  // Simulate upgrading Rex to a server that requires method keys (the legacy plugin is no longer loaded).
+  unlinkSync(join(fake.dir, "loaded"));
+  fake.update((w) => {
+    w.force = [...setupBase, describeBlock({ events: {}, methods: {}, keys: methodKeyItems })];
+  });
+  await assert.rejects(setupBoard({ ...opts, env: { ...env, REJECT: "yes" }, rexBin: wrapper }), /reload unconfirmed/);
+  assert.equal(readFileSync(file, "utf8"), legacyInstalled);
+  assert.equal(await setupBoard({ ...opts, env, rexBin: wrapper }), "Available");
+  const upgraded = readFileSync(file, "utf8");
+  assert.match(upgraded, /Board\.methods\.down/);
+  assert.doesNotMatch(upgraded, /Board\.keys/);
+  assert.equal(readFileSync(init, "utf8").match(/rex\.plugin/g)?.length, 1);
 });
 
-test("opt-in stays unavailable when method-key discovery is inconclusive", async (t) => {
+test("opt-in and doctor agree on board setup availability across describe_block outcomes", async (t) => {
   const local = (name: string, properties = {}, required: string[] = []) =>
     reply(["api", "describe", name], {
       local: true,
@@ -484,19 +501,27 @@ test("opt-in stays unavailable when method-key discovery is inconclusive", async
   const { fake, opts } = rex(t, []);
   const root = join(fake.dir, "config");
   const dir = join(root, "rex");
-  fake.update((w) => {
-    w.force = [
-      ...versions,
-      ...methods,
-      local("server.plugin_restart", { name: { type: "string" } }, ["name"]),
-      local("server.config_reload"),
-      reply(["block", "types"], { creators: [] }),
-      reply(["api", "describe", "session.describe_block"], "{"),
-    ];
-  });
-  assert.match(
-    await setupBoard({ ...opts, env: { ...opts.env, XDG_CONFIG_HOME: root, REX_SERVER: "" } }),
-    /unavailable/,
-  );
-  assert.equal(existsSync(dir), false);
+  const base = [
+    ...versions,
+    ...methods,
+    local("server.plugin_restart", { name: { type: "string" } }, ["name"]),
+    local("server.config_reload"),
+    reply(["block", "types"], { creators: [] }),
+  ];
+  const env = { ...opts.env, XDG_CONFIG_HOME: root, REX_SERVER: "", PATH: `${fake.bin}:${process.env.PATH}` };
+  for (const [name, describeReply, expected] of [
+    ["supported", describeBlock({ events: {}, methods: {}, keys: methodKeyItems }), true],
+    ["missing keys", describeBlock({ events: {}, methods: {} }), true],
+    ["inconclusive", reply(["api", "describe", "session.describe_block"], "{"), false],
+  ] as [string, Reply, boolean][]) {
+    fake.update((w) => {
+      w.force = [...base, describeReply];
+    });
+    const report = await doctor(env, null as never, () => ({}));
+    assert.equal(report.boardSetup, expected, name);
+    if (!expected) {
+      assert.match(await setupBoard({ ...opts, env }), /unavailable/, name);
+      assert.equal(existsSync(dir), false, name);
+    }
+  }
 });

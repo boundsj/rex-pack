@@ -81,7 +81,7 @@ On the board: **↑/↓** picks a worker · **Enter** inspects it, answers a que
 <summary>Details: Rex preview requirement, plugin installation, and offline demo</summary>
 
 - Uses [Rex's experimental Lua custom blocks](https://www.superlogical.com/rex/changelog#server-1.1.0-preview.2) (`rex.block_type` + `rex.tui`). Tested on Rex Server `1.1.0-preview.4` with Claude, Codex, AGY, and Pi.
-- Enabling consolidated mode (`rex-pack config set layout consolidated`) installs the bundled Lua plugin at `~/.config/rex/pack/init.lua`, registers it in Rex's `init.lua`, and reloads Rex without restarting the server. Setup reads the advertised `session.describe_block` schema and writes method keys when that schema includes them, or the keys-table plugin when it does not. If your Rex server doesn't advertise custom blocks, new launches fall back to ordinary panes.
+- Enabling consolidated mode (`rex-pack config set layout consolidated`) installs the bundled Lua plugin at `~/.config/rex/pack/init.lua`, registers it in Rex's `init.lua`, and reloads Rex without restarting the server. Setup reads the advertised `session.describe_block` schema and writes method keys when that schema includes them, or a keys table when it does not. If your Rex server doesn't advertise custom blocks, new launches fall back to ordinary panes.
 - Closing the board leaves workers running; ask your agent to reopen the console (`rex-pack console`). Before downgrading to a build without the layout setting, unset it with `rex-pack config unset layout`.
 - Want to try it offline in a built checkout? Run `npm run demo:console` inside Rex for a 5-worker scripted demo.
 

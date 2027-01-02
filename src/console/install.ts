@@ -7,7 +7,13 @@ import { z } from "zod";
 import { ROOT } from "../install.ts";
 import { writeFileAtomic, writeFileExclusive } from "../sys/fs.ts";
 import { type RunOptions, run } from "../sys/rex-command.ts";
-import { boardAvailability, layoutSupported, probeBoard, probeBoardSetup, probeMethodKeys } from "../sys/rex-layout.ts";
+import {
+  type BoardPluginMode,
+  boardAvailability,
+  layoutSupported,
+  probeBoard,
+  probeBoardPlugin,
+} from "../sys/rex-layout.ts";
 
 const register = 'rex.plugin { name = "pack", module = "pack" }';
 const check = z.object({
@@ -23,6 +29,27 @@ const check = z.object({
   ),
 });
 const unavailable = "Board unavailable. Using worker panes. Run rex-pack doctor on the Rex server host.";
+const methodKeyBindings = [
+  'Board.methods.down = { title = "Down", keys = { "down", "j" }, run = down }',
+  'Board.methods.up = { title = "Up", keys = { "up", "k" }, run = up }',
+  'Board.methods.back = { title = "Back", keys = "escape", run = back }',
+  'Board.methods.terminal = { title = "Terminal", keys = "o", run = terminal }',
+  'Board.methods.enter = { title = "Enter", keys = "enter", run = enter }',
+].join("\n");
+const tableKeyBindings = [
+  "Board.keys.down, Board.keys.j = down, down",
+  "Board.keys.up, Board.keys.k = up, up",
+  "Board.keys.escape, Board.keys.o, Board.keys.enter = back, terminal, enter",
+].join("\n");
+
+export function boardPluginSource(
+  mode: BoardPluginMode,
+  template = readFileSync(join(ROOT, "extensions/pack/init.lua"), "utf8"),
+) {
+  if (!template.includes(methodKeyBindings))
+    throw new Error("Bundled board plugin is missing the expected method-key bindings.");
+  return mode === "method-keys" ? template : template.replace(methodKeyBindings, tableKeyBindings);
+}
 const entry = (path: string) => lstatSync(path, { throwIfNoEntry: false });
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const managed = (text: string) => `-- Managed by rex-pack ${hash(text)}\n${text}`;
@@ -53,9 +80,8 @@ export async function setupBoard(opts: RunOptions = {}) {
   if (!(await layoutSupported(args))) return unavailable;
   const loaded = await boardAvailability(args);
   if (loaded === undefined) return unavailable;
-  if (!(await probeBoardSetup(args))) return loaded ? "Available" : unavailable;
-  const methodKeys = await probeMethodKeys(args);
-  if (methodKeys === undefined) return loaded ? "Available" : unavailable;
+  const pluginMode = await probeBoardPlugin(args);
+  if (!pluginMode) return loaded ? "Available" : unavailable;
   const before = await inspect(args);
   const env = args.env ?? process.env;
   const dir = join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config"), "rex");
@@ -68,7 +94,7 @@ export async function setupBoard(opts: RunOptions = {}) {
   if (registered && (!registered.enabled || registered.module !== "pack" || registered.module_file !== file))
     throw new Error("A different or disabled Rex plugin already uses the name pack.");
   if (loaded && !registered) return "Available (externally managed)";
-  const source = readFileSync(join(ROOT, methodKeys ? "extensions/pack/init.lua" : "extensions/pack/keys.lua"), "utf8");
+  const source = boardPluginSource(pluginMode);
   const next = managed(source);
   const original = read(init);
   const existing = entry(folder);
