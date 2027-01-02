@@ -12,6 +12,7 @@ const SESSION = "0199f0a0-0000-7000-8000-000000000001";
 const LAUNCHER_FLAGS = ["--profile <name>", "--patch <path>", "--dump-config"];
 const FLAGS = ["--json", "--session-id <id>", "--permission-mode <mode>", "--approval-policy <p>", "--add-dir <dir>"];
 const lock = join(state, "dsh.lock");
+const env = { home: process.env.DSH_HOME ?? null, tmp: process.env.TMPDIR ?? null };
 
 const emit = (type: string, fields: object = {}) => process.stdout.write(`${JSON.stringify({ type, ...fields })}\n`);
 
@@ -34,6 +35,7 @@ const LEAK =
   "(Invalid API key: opaque6prose7value) for model deepseek-pro";
 
 async function help(): Promise<never> {
+  appendFileSync(join(state, "probes.jsonl"), `${JSON.stringify({ args, env })}\n`);
   if (scenario === "bad-env")
     await fail(
       '/opt/dsh/lib/bin.js:10\n    throw error;\n    ^\n\nError: dsh: /work/.env sets "PATH", which is not allowed\n' +
@@ -181,7 +183,6 @@ assert.ok(!existsSync(lock), "another dsh process still holds the session");
 writeFileSync(lock, String(process.pid));
 let task = "";
 for await (const chunk of process.stdin.setEncoding("utf8")) task += chunk;
-const env = { home: process.env.DSH_HOME ?? null };
 appendFileSync(join(state, "launches.jsonl"), `${JSON.stringify({ args, task, resume, overlay, env })}\n`);
 if (scenario === "no-session") await sleep(60_000);
 if (task === "lost") {

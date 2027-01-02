@@ -1,6 +1,6 @@
 // DeepSeek Harness: what its one-process-per-turn headless mode needs beyond the shared provider contract.
 import assert from "node:assert/strict";
-import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";
+import childProcess, { type ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -14,6 +14,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type TestContext, test } from "node:test";
@@ -40,12 +41,11 @@ const SESSION = "0199f0a0-0000-7000-8000-000000000001";
 const opts = { timeout: 30_000 };
 
 type Timings = ConstructorParameters<typeof DshSession>[2];
-type Launch = {
-  args: string[];
+type Probe = { args: string[]; env: { home: string | null; tmp: string | null } };
+type Launch = Probe & {
   task: string;
   resume?: string;
   overlay: { path: string; mode: number; body: unknown } | null;
-  env: { home: string | null };
 };
 type Of<T extends SessionEvent["type"]> = Extract<SessionEvent, { type: T }>;
 
@@ -104,8 +104,8 @@ function folders(t: TestContext, scenario: string, stop: () => Promise<unknown>)
     rmSync(root, { recursive: true, force: true });
     assert.equal(left, false, "the command dsh started outlived the test");
   });
-  const launches = (): Launch[] => {
-    const log = join(root, "launches.jsonl");
+  const logged = (name: string) => {
+    const log = join(root, name);
     return existsSync(log)
       ? readFileSync(log, "utf8")
           .trim()
@@ -113,7 +113,9 @@ function folders(t: TestContext, scenario: string, stop: () => Promise<unknown>)
           .map((line) => JSON.parse(line))
       : [];
   };
-  return { root, workdir, jobDir, hostDir, command, install, launches, commandPid, sigterms };
+  const launches = (): Launch[] => logged("launches.jsonl");
+  const probes = (): Probe[] => logged("probes.jsonl");
+  return { root, workdir, jobDir, hostDir, command, install, launches, probes, commandPid, sigterms };
 }
 
 function session(t: TestContext, scenario = "default", fields: Partial<HostSpec> = {}, timings: Timings = {}) {
@@ -215,6 +217,109 @@ test("dsh: without a model the user's own default stands", opts, async (t) => {
   assert.equal(h.launches()[0]?.env.home, "/custom/dsh-home");
 });
 
+/** Sets or, with undefined, unsets a variable of this process until the test ends. */
+function setEnv(t: TestContext, name: string, value: string | undefined) {
+  const before = process.env[name];
+  const put = (to: string | undefined) => {
+    if (to === undefined) delete process.env[name];
+    else process.env[name] = to;
+  };
+  put(value);
+  t.after(() => put(before));
+}
+
+for (const state of ["set", "unset"]) {
+  test(`dsh: every process gets the temp folder the host checked, with TMPDIR ${state}`, opts, async (t) => {
+    const own = outsideTemp(t, "dsh-tmp-");
+    mkdirSync(join(own, "real"));
+    symlinkSync(join(own, "real"), join(own, "link"));
+    setEnv(t, "TMPDIR", state === "set" ? join(own, "link") : undefined);
+    setEnv(t, "DSH_HOME", "/inherited/dsh-home");
+    // A model makes open() run both help checks.
+    const h = session(t, "default", { model: "deepseek-pro" });
+    await h.dsh.open();
+    await h.turn("one");
+    await h.turn("two");
+    const tmp = state === "set" ? join(own, "real") : realpathSync("/tmp");
+    // The spec has no DSH_HOME, so an inherited one doesn't reach dsh either.
+    const expected = { home: null, tmp };
+    assert.deepEqual(
+      h.probes().map(({ env }) => env),
+      [expected, expected],
+    );
+    assert.deepEqual(
+      h.launches().map(({ env }) => env),
+      [expected, expected],
+    );
+  });
+}
+
+/** A worker in a subfolder of a repository, outside every temp folder, so that each writable root counts alone. */
+function project(t: TestContext) {
+  const root = outsideTemp(t, "dsh-home-");
+  const at = (...parts: string[]) => join(root, ...parts);
+  const [repo, workdir, jobDir, outside] = [at("repo"), at("repo", "app"), at("job"), at("outside")];
+  for (const dir of [join(repo, ".git"), join(repo, "config"), workdir, jobDir, outside]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  writeFileSync(join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
+  const link = (target: string) => {
+    rmSync(at("link"), { force: true });
+    symlinkSync(target, at("link"));
+    return at("link");
+  };
+  return { repo, workdir, jobDir, outside, link };
+}
+
+type Project = ReturnType<typeof project>;
+const REFUSED = { class: "provider", code: "dsh_home_writable", retryable: false };
+
+for (const [name, home, root] of [
+  ["in the worker's folder", (p: Project) => p.workdir, (p: Project) => p.workdir],
+  ["in a folder the worker could create", (p: Project) => join(p.workdir, "new"), (p: Project) => p.workdir],
+  ["in the repository above the worker", (p: Project) => join(p.repo, "config"), (p: Project) => p.repo],
+  ["in the job folder", (p: Project) => join(p.jobDir, "dsh"), (p: Project) => p.jobDir],
+  ["in /tmp", () => "/tmp/rex-pack-dsh-home", () => realpathSync("/tmp")],
+  ["in TMPDIR", () => join(tmpdir(), "rex-pack-dsh-home"), () => realpathSync(tmpdir())],
+  ["linked to the worker's folder", (p: Project) => p.link(p.workdir), (p: Project) => p.workdir],
+  ["below a link to the repository", (p: Project) => join(p.link(p.repo), "config"), (p: Project) => p.repo],
+  ["linked to the job folder", (p: Project) => p.link(p.jobDir), (p: Project) => p.jobDir],
+  ["linked to a temp folder", (p: Project) => p.link("/tmp"), () => realpathSync("/tmp")],
+  ["given as a relative path", () => "config/dsh", () => undefined],
+] as const) {
+  test(`dsh: a DSH_HOME ${name} is refused before anything runs`, opts, async (t) => {
+    const p = project(t);
+    const configDirEnv = home(p);
+    const h = session(t, "default", { workdir: p.workdir, jobDir: p.jobDir, configDirEnv });
+    const within = root(p);
+    const message = within === undefined ? /is not an absolute path/ : new RegExp(`is inside ${within}, which`);
+    await assert.rejects(h.dsh.open(), { ...REFUSED, message });
+    assert.deepEqual([h.probes(), h.launches(), h.events], [[], [], []]);
+  });
+}
+
+test(
+  "dsh: a DSH_HOME the worker can't write to is used where it really is, and checked again each turn",
+  opts,
+  async (t) => {
+    const p = project(t);
+    const fields = { workdir: p.workdir, jobDir: p.jobDir, model: "deepseek-pro", configDirEnv: p.link(p.outside) };
+    const h = session(t, "default", fields);
+    h.install(p.jobDir);
+    await h.dsh.open();
+    await h.turn("one");
+    assert.deepEqual(
+      [...h.probes(), ...h.launches()].map(({ env }) => env.home),
+      [p.outside, p.outside, p.outside],
+    );
+    await until(() => readdirSync(h.hostDir).length === 0 || undefined, "the overlay to be removed", 5_000);
+    p.link(p.workdir);
+    await assert.rejects(h.start("two"), REFUSED);
+    assert.equal(h.launches().length, 1);
+    assert.deepEqual(readdirSync(h.hostDir), [], "a refused turn leaves no overlay");
+  },
+);
+
 for (const [name, fields] of [
   ["an effort without a model", { effort: "high" }],
   ["a provider without a model", { model: "router/" }],
@@ -294,6 +399,44 @@ test("dsh: a stop that can't be confirmed says so", opts, async (t) => {
   assert.match(h.of("notice")[0]?.text ?? "", /Could not confirm .* every command/);
   await until(() => !alive(command) || undefined, "the command to stop", 2_000);
 });
+
+/** Makes the nth reading of the whole process table from now on fail, and returns how many there were. */
+function failProcessTable(t: TestContext, nth: number) {
+  const real = childProcess.execFileSync;
+  let reads = 0;
+  const mock = t.mock.method(childProcess, "execFileSync", (...args: Parameters<typeof real>) => {
+    if (args[0] === "/bin/ps" && args[1]?.[0] === "-axo" && ++reads === nth) throw new Error("ps timed out");
+    return real(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return () => reads;
+}
+
+for (const [name, scenario, nth, sigterms] of [
+  ["before a clean stop", "default", 1, 1],
+  ["after a dsh that ignored SIGTERM", "stubborn", 2, 2],
+] as const) {
+  test(`dsh: a failed look at the running commands ${name} leaves the stop unconfirmed`, opts, async (t) => {
+    const h = session(t, scenario, {}, scenario === "stubborn" ? { stopMs: 300, killMs: 1_000 } : {});
+    await h.dsh.open();
+    const id = await h.start("block");
+    const command = await h.commandPid();
+    const pid = h.of("spawned")[0]?.pid ?? 0;
+    const reads = failProcessTable(t, nth);
+    await h.dsh.interrupt();
+    assert.ok(reads() >= nth, "the failed reading happened");
+    assert.equal(h.sigterms(), sigterms);
+    // Everything did stop, so only the failed reading can be what leaves it unconfirmed.
+    assert.deepEqual([alive(pid), alive(command)], [false, false]);
+    assert.equal(h.of("spawn.unverified").length, 1);
+    assert.match(h.of("notice")[0]?.text ?? "", /Could not confirm .* every command/);
+    assert.equal((await h.ended(id)).status, "interrupted");
+  });
+}
 
 test("dsh: a crash fails its turn with dsh's reason, and the next turn resumes", opts, async (t) => {
   const h = session(t);

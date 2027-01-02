@@ -201,7 +201,11 @@ therefore ends only its own turn, and the next `send` resumes the saved session.
 - **Messages.** dsh cuts long messages in its event stream. rex-pack takes the last one whole from
   `final`, and marks an earlier one that was cut.
 - **Project files.** dsh ignores overlays in a project's `.dsh/` folder, and refuses to start where a
-  project's `.env` sets variables such as `PATH`.
+  project's `.env` sets variables such as `PATH`. That `.env` may still set `TMPDIR`, a folder dsh's
+  sandbox lets the worker write to, so rex-pack always passes the temp folder it checked.
+- **`DSH_HOME`.** dsh loads overlays and plugins from this folder and runs them outside its sandbox.
+  rex-pack refuses to start dsh when `DSH_HOME` is a relative path, or leads (also through a symlink)
+  into the worker's folder or its repository, the job folder, or a temp folder.
 - **The check before the first turn.** rex-pack runs `dsh --profile headless --help` in the worker's
   folder, and reports dsh's reason if it fails. That shows that dsh starts there and that its help
   names the flags a turn passes. With a model set, rex-pack also runs `dsh --help` and looks for

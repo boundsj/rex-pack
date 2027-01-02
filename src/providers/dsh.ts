@@ -2,11 +2,13 @@
 
 import { randomUUID } from "node:crypto";
 import { realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import type { HostSpec } from "../protocol/host.ts";
 import { type Failure, type ProviderSession, type SessionHooks, transportFailure } from "../protocol/session.ts";
 import { sanitizeText } from "../secrets.ts";
-import { descendants, type GroupIdentity, killProcesses, runSupervised, within } from "../sys/process.ts";
+import { canonicalPath, inside } from "../sys/fs.ts";
+import { descendants, type GroupIdentity, gitRepoRoot, killProcesses, runSupervised, within } from "../sys/process.ts";
 import { classifyDsh, classifyDshError, ProviderFailure } from "./errors.ts";
 import { JsonlProcess, STDERR_TAIL } from "./jsonl-process.ts";
 import { asRecord, childEnv, safeInt, str } from "./shared.ts";
@@ -66,6 +68,7 @@ export class DshSession implements ProviderSession {
   private readonly spec: HostSpec;
   private readonly hooks: SessionHooks;
   private readonly timings: Required<DshTimings>;
+  private readonly temp = canonicalPath(tmpdir());
   private readonly closing = new AbortController();
   private opened = false;
   private sessionId: string | undefined;
@@ -139,11 +142,27 @@ export class DshSession implements ProviderSession {
     }
   }
 
+  // SAFETY: a project's .env fills what is unset, and dsh's sandbox grants TMPDIR, so dsh gets the one the host checked.
   private env(): NodeJS.ProcessEnv {
-    const env = childEnv();
-    if (this.spec.configDirEnv === null) delete env.DSH_HOME;
-    else env.DSH_HOME = this.spec.configDirEnv;
+    const env: NodeJS.ProcessEnv = { ...childEnv(), TMPDIR: this.temp };
+    const home = this.spec.configDirEnv;
+    if (home === null) delete env.DSH_HOME;
+    else env.DSH_HOME = home && this.protectedHome(home);
     return env;
+  }
+
+  // SAFETY: dsh runs code from DSH_HOME outside its sandbox, so the worker must not be able to write there. A link may
+  // change between turns, so each process is checked and gets the resolved path.
+  private protectedHome(home: string): string {
+    const real = canonicalPath(home);
+    const workdir = canonicalPath(this.spec.workdir);
+    const checkout = gitRepoRoot(workdir)?.checkout ?? workdir;
+    const roots = [workdir, checkout, canonicalPath(this.spec.jobDir), canonicalPath("/tmp"), this.temp];
+    const root = roots.find((path) => inside(path, real));
+    if (isAbsolute(home) && root === undefined) return real;
+    const why = isAbsolute(home) ? `is inside ${root}, which the worker may write to` : "is not an absolute path";
+    const message = `DSH_HOME (${home}) ${why}. dsh runs code from that folder, so move it elsewhere or unset DSH_HOME, then launch again.`;
+    throw new ProviderFailure({ class: "provider", message, code: "dsh_home_writable", retryable: false });
   }
 
   /** PROTOCOL: shows only that dsh starts here and its help names these flags. `--patch` is in the launcher's help. */
@@ -203,13 +222,14 @@ export class DshSession implements ProviderSession {
   }
 
   private spawn(nativeTurnId: string): Run {
+    const env = this.env(); // First, so that a refusal leaves no overlay behind.
     const overlay = this.writeOverlay();
     const proc = new JsonlProcess({
       label: LABEL,
       command: this.spec.command,
       args: this.args(overlay),
       cwd: this.spec.workdir,
-      env: this.env(),
+      env,
       reapMs: this.timings.killMs,
       // Only a fallback: expectExit() stops a broken process sooner and lets it clean up.
       faultDelayMs: this.timings.stopMs + 5_000,
@@ -255,7 +275,7 @@ export class DshSession implements ProviderSession {
     const closed =
       clean || (await succeeds(within(() => proc.close(), left(this.timings.killMs * 2), "close timed out")));
     const stopped = await killProcesses([...(before ?? []), ...(late ?? [])], left(this.timings.killMs));
-    if (closed && stopped && before !== undefined && late !== undefined) return;
+    if (closed && stopped && before !== null && late !== null) return;
     this.hooks.emit({ type: "notice", text: `Could not confirm that ${LABEL} and every command it ran have stopped` });
     // The host saves this, so stop and cleanup report that the worker may still be running.
     this.hooks.emit({ type: "spawn.unverified" });
