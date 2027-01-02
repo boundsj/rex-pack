@@ -151,18 +151,26 @@ export async function boardCall(session: string, id: string, data?: object): Pro
   return parse(r.stdout);
 }
 
-// A local plugin host and a zero-argument reload are both needed for automatic setup.
-// The config checker still has to resolve our actual Lua module before any reload.
+export type BoardPluginMode = "method-keys" | "keys-table";
+
 export async function probeMethodKeys(opts: RunOptions = {}): Promise<boolean | undefined> {
   return probeMethod(layout.DESCRIBE_BLOCK, layout.supportsMethodKeys, opts);
 }
 
-export async function probeBoardSetup(opts: RunOptions = {}) {
+// A local plugin host, a zero-argument reload, and conclusive key-style discovery are needed for setup.
+// The config checker still has to resolve our actual Lua module before any reload.
+export async function probeBoardPlugin(opts: RunOptions = {}): Promise<BoardPluginMode | false> {
   const env = opts.env ?? process.env;
   if (env.REX_SERVER && !env.REX_SERVER.startsWith("unix:")) return false;
   const [plugin, reload] = await Promise.all([
     probeMethod("server.plugin_restart", layout.pluginHost, opts),
     probeMethod("server.config_reload", layout.configReload, opts),
   ]);
-  return plugin === true && reload === true;
+  if (plugin !== true || reload !== true) return false;
+  const methodKeys = await probeMethodKeys(opts);
+  return methodKeys === undefined ? false : methodKeys ? "method-keys" : "keys-table";
+}
+
+export async function probeBoardSetup(opts: RunOptions = {}) {
+  return (await probeBoardPlugin(opts)) !== false;
 }

@@ -30,27 +30,46 @@ end
 local function draw()
   board.draw(b, frame)
 end
+local function hasKey(keys, name)
+  if type(keys) == "string" then
+    return keys == name
+  end
+  if type(keys) == "table" then
+    for _, keyName in ipairs(keys) do
+      if keyName == name then
+        return true
+      end
+    end
+  end
+  return false
+end
 local function handler(name)
-  if board.methods[name] and board.methods[name].run then
-    return board.methods[name].run
-  end
-  if name == "escape" and board.methods.back then
-    return board.methods.back.run
-  end
-  if name == "o" and board.methods.terminal then
-    return board.methods.terminal.run
+  for _, method in pairs(board.methods) do
+    if method.run and hasKey(method.keys, name) then
+      return method.run
+    end
   end
   return board.keys[name]
 end
 local function key(name)
-  handler(name)(b)
+  local fn = assert(handler(name), "missing key handler: " .. name)
+  fn(b)
   draw()
+end
+if plugin == "extensions/pack/init.lua" then
+  assert(next(board.keys) == nil, "method-key plugin must not populate Board.keys")
 end
 
 sync()
 draw()
 key("enter")
 assert(b.menu == 3 and frame[11]:find("› Teal"))
+key("j")
+sync()
+draw()
+assert(frame[12]:find("› Orange"))
+key("k")
+assert(frame[11]:find("› Teal"))
 key("down")
 sync()
 draw()
@@ -58,6 +77,8 @@ assert(frame[12]:find("› Orange"))
 key("enter")
 local answer = sync()
 assert(answer.text == "Orange" and answer.action == "answer" and answer.seq == 12)
+key("o")
+assert(sync().action == "show")
 key("down")
 key("down")
 key("enter")
