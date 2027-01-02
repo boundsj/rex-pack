@@ -1064,8 +1064,15 @@ test("transient backoff: overloaded and dropped turns retry on the schedule with
       [3, "retry"],
     ],
   );
-  // decide() sets resetAt before enter() fsyncs turn.waiting, so waiting.at is later than the schedule start.
+  const confirmed = ofType(f.events(), "turn.confirmed");
+  const schedule = [40, 80];
+  // decide() sets resetAt before enter() timestamps turn.waiting, so waiting.at can be later than the schedule start.
   for (const [index, waiting] of waits.entries()) {
+    const start = confirmed.find((event) => event.turn === waiting.turn)!;
+    assert.ok(
+      Date.parse(waiting.resetAt) - Date.parse(start.at) >= schedule[index]!,
+      `turn ${waiting.turn} scheduled at ${waiting.resetAt}, under ${schedule[index]} ms after ${start.at}`,
+    );
     const retry = accepted[index + 1]!;
     assert.ok(
       Date.parse(retry.at) >= Date.parse(waiting.resetAt),
